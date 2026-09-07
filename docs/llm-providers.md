@@ -130,6 +130,8 @@ Context window sizes:
   replies with a `tool_calls` or `content` object through Claude Code's
   StructuredOutput tool instead of free text. This needs a Claude Code version
   with `--json-schema`; it was validated with 2.1.308.
+- The review's system prompt goes to the CLI through `--system-prompt-file`,
+  replacing Claude Code's own system prompt. This was validated with 2.1.337.
 - Earlier claude-cli response-cache entries are not reused with this restricted
   completion profile; responses are regenerated on the next request.
 - User/project settings are not loaded. CLI subscription credentials and

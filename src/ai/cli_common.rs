@@ -104,11 +104,29 @@ pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
         out.push_str("\n</system>\n\n");
     }
 
+    out.push_str(&build_conversation(request, tool_reply));
+    out
+}
+
+/// Build the prompt without the system section, for a CLI that takes the
+/// system prompt on its own channel.
+///
+/// A `<system>` block inside the user turn reads to a model that already
+/// has a real system prompt as an injection attempt: claude-sonnet-5 under
+/// `claude --print` declined the review on those grounds.
+///
+/// A request with tools ends with `tool_reply`, which tells the model how
+/// to shape its reply.
+pub fn build_conversation(request: &AiRequest, tool_reply: &str) -> String {
+    let mut out = String::new();
+
     // Conversation history
     for msg in &request.messages {
         match &msg.role {
             AiRole::System => {
-                // Already handled above; skip embedded system messages
+                // request.system is the system prompt, rendered by
+                // build_prompt_with() or sent on the CLI's own channel.
+                // Embedded system messages are not rendered.
             }
             AiRole::User => {
                 out.push_str("<user>\n");

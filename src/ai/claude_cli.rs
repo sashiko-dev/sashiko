@@ -29,17 +29,23 @@
 //! A request with tools also gets `--json-schema`. Claude Code serves it with
 //! a single StructuredOutput tool that takes the reply object and nothing
 //! else, so it gives the model no access to files, commands or the network.
+//!
+//! The system prompt goes out through `--system-prompt-file` rather than
+//! inline in the prompt: it replaces Claude Code's own system prompt, and a
+//! file sidesteps the per-argument size limit that a subsystem guide can
+//! exceed.
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 use tokio::process::Command;
 use tracing::debug;
 
 use super::cli_common::{
-    CliIoError, IDLE_TIMEOUT, build_prompt_with, parse_inner_response, spawn_cli,
+    CliIoError, IDLE_TIMEOUT, build_conversation, parse_inner_response, spawn_cli,
     write_prompt_and_wait,
 };
 use crate::ai::{
@@ -54,6 +60,8 @@ pub enum ClaudeCliError {
     Spawn(String),
     #[error("Failed to create claude CLI working directory: {0}")]
     WorkingDirectory(#[source] std::io::Error),
+    #[error("Failed to write claude CLI system prompt file: {0}")]
+    SystemPromptFile(#[source] std::io::Error),
     #[error("claude CLI produced no output for {0}s")]
     Timeout(u64),
     #[error("claude CLI wait error: {0}")]
@@ -72,7 +80,7 @@ impl ClassifyAiError for ClaudeCliError {
     fn ai_error_class(&self) -> AiErrorClass {
         match self {
             ClaudeCliError::Spawn(_) => AiErrorClass::Fatal,
-            ClaudeCliError::WorkingDirectory(error)
+            ClaudeCliError::WorkingDirectory(error) | ClaudeCliError::SystemPromptFile(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::PermissionDenied
@@ -88,9 +96,11 @@ impl ClassifyAiError for ClaudeCliError {
             }
             // Resource pressure can clear during backoff, including OS errors
             // that std::io does not map to a more specific ErrorKind.
-            ClaudeCliError::WorkingDirectory(_) => AiErrorClass::Transient {
-                retry_after: Duration::from_secs(30),
-            },
+            ClaudeCliError::WorkingDirectory(_) | ClaudeCliError::SystemPromptFile(_) => {
+                AiErrorClass::Transient {
+                    retry_after: Duration::from_secs(30),
+                }
+            }
             ClaudeCliError::Timeout(_) => AiErrorClass::Transient {
                 retry_after: Duration::from_secs(30),
             },
@@ -180,7 +190,7 @@ const STRUCTURED_OUTPUT_REPLY: &str = "RESPONSE FORMAT: Reply by calling the Str
      Do not mix both.\n";
 
 fn build_prompt(request: &AiRequest) -> String {
-    build_prompt_with(request, STRUCTURED_OUTPUT_REPLY)
+    build_conversation(request, STRUCTURED_OUTPUT_REPLY)
 }
 
 /// Returns the argv passed to `claude` (the prompt goes on stdin). Extracted
@@ -237,9 +247,35 @@ impl ClaudeCliProvider {
     ) -> Result<AiResponse> {
         let prompt = build_prompt(&request);
 
-        debug!("claude-cli prompt length: {} chars", prompt.len());
+        debug!(
+            "claude-cli prompt length: {} chars, system prompt {} chars",
+            prompt.len(),
+            request.system.as_ref().map_or(0, String::len)
+        );
 
         let has_tools = request.tools.as_ref().is_some_and(|t| !t.is_empty());
+        // Held until the CLI exits; dropping it unlinks the file.
+        let mut system_file: Option<NamedTempFile> = None;
+        if let Some(sys) = &request.system {
+            let f = tokio::task::spawn_blocking({
+                let sys = sys.clone();
+                move || -> std::io::Result<NamedTempFile> {
+                    use std::io::Write;
+                    let mut f = tempfile::Builder::new()
+                        .prefix("sashiko-claude-system-")
+                        .suffix(".txt")
+                        .tempfile()?;
+                    f.write_all(sys.as_bytes())?;
+                    f.flush()?;
+                    Ok(f)
+                }
+            })
+            .await
+            .map_err(|e| ClaudeCliError::Spawn(e.to_string()))?
+            .map_err(ClaudeCliError::SystemPromptFile)?;
+            system_file = Some(f);
+        }
+
         let working_directory = tempfile::tempdir().map_err(ClaudeCliError::WorkingDirectory)?;
         let mut command = Command::new(binary);
         command
@@ -252,6 +288,13 @@ impl ClaudeCliProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The path goes over as an OsStr, so a TMPDIR that is not UTF-8
+        // reaches the CLI intact. The child runs in working_directory, so a
+        // relative TMPDIR must be resolved here, against this process's cwd.
+        if let Some(f) = &system_file {
+            let path = std::path::absolute(f.path()).map_err(ClaudeCliError::SystemPromptFile)?;
+            command.arg("--system-prompt-file").arg(path);
+        }
 
         let child = spawn_cli(&mut command).map_err(|e| ClaudeCliError::Spawn(e.to_string()))?;
 
@@ -267,6 +310,7 @@ impl ClaudeCliProvider {
                 CliIoError::Wait(e) => ClaudeCliError::Wait(e.to_string()),
                 CliIoError::Idle(idle) => ClaudeCliError::Timeout(idle.after.as_secs()),
             })?;
+        drop(system_file);
 
         let stderr = log_and_redact_stderr("claude-cli", &output.stderr);
         let raw = String::from_utf8_lossy(&output.stdout);
@@ -306,7 +350,7 @@ impl AiProvider for ClaudeCliProvider {
             &self.model,
             &[
                 ("effort", self.effort.as_deref()),
-                ("completion_profile", Some("restricted-v2")),
+                ("completion_profile", Some("restricted-v3")),
             ],
         )
     }

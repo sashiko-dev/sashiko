@@ -32,6 +32,14 @@ fn cache_identity_excludes_unrestricted_responses() {
             ],
         );
         assert_ne!(provider.cache_identity(), before_json_schema);
+        let before_system_prompt_file = cache_identity_with(
+            model,
+            &[
+                ("effort", effort),
+                ("completion_profile", Some("restricted-v2")),
+            ],
+        );
+        assert_ne!(provider.cache_identity(), before_system_prompt_file);
     }
 }
 

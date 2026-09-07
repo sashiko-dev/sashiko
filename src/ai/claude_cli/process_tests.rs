@@ -26,6 +26,13 @@ fn fake_cli(response: &str, status: u8) -> tempfile::TempDir {
         r#"#!/bin/sh
 fixture_dir=${0%/*}
 printf '%s\n' "$PWD" "$@" > "$fixture_dir/args"
+previous=
+for arg in "$@"; do
+    if [ "$previous" = --system-prompt-file ]; then
+        cat "$arg" > "$fixture_dir/system"
+    fi
+    previous=$arg
+done
 ls -A > "$fixture_dir/cwd-entries"
 cat > "$fixture_dir/stdin"
 cat "$fixture_dir/response"
@@ -113,6 +120,45 @@ async fn cli_disables_native_tools_and_configuration_in_an_empty_directory() {
     assert!(
         !cwd.exists(),
         "the completed call must remove its scratch directory"
+    );
+}
+
+#[tokio::test]
+async fn cli_takes_the_system_prompt_from_a_file_it_removes_afterwards() {
+    let fixture = fake_cli(r#"{"result":"OK","is_error":false}"#, 0);
+    let provider = ClaudeCliProvider {
+        model: "test-model".to_string(),
+        effort: None,
+    };
+    let system = "You are a kernel maintainer.".to_string();
+    let mut request = request();
+    request.system = Some(system.clone());
+    provider
+        .generate_content_with_binary(
+            request,
+            fixture.path().join("claude").as_os_str(),
+            Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("system")).unwrap(),
+        system
+    );
+    let stdin = std::fs::read_to_string(fixture.path().join("stdin")).unwrap();
+    assert!(!stdin.contains("<system>"));
+    assert!(!stdin.contains(&system));
+
+    let captured = std::fs::read_to_string(fixture.path().join("args")).unwrap();
+    let args: Vec<_> = captured.lines().skip(1).collect();
+    let index = args
+        .iter()
+        .position(|arg| *arg == "--system-prompt-file")
+        .expect("missing --system-prompt-file");
+    assert!(
+        !std::path::Path::new(args[index + 1]).exists(),
+        "the completed call must remove its system prompt file"
     );
 }
 
