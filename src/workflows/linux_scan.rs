@@ -41,7 +41,7 @@ use crate::workflows::linux_patch_review::{
     AnalysisStage, ConsolidationStage, MAX_POST_VERIFICATION_STAGES, POST_VERIFICATION_STAGE_NAMES,
     PostVerificationOutput, StageConcernsOutput, VerificationOutput,
     append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
-    batch_inconclusive_concerns_by_severity, collect_stage_prompts,
+    batch_inconclusive_concerns_by_severity, collect_stage_prompts, dismissed_concern_has_content,
     enrich_post_verification_output, extra_prompt_paths_for_items, extract_item_stages_and_prompts,
     format_post_verification_feedback, format_verification_stage_feedback, push_unique_prompt,
     push_unique_string,
@@ -799,18 +799,14 @@ fn validate_scan_concerns_output(
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let has_desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_desc || !has_reasoning {
-            return Err(format!(
-                "dismissed_concerns[{idx}] must have non-empty 'description' and 'reasoning' strings."
-            ));
+        if !dismissed.is_object() {
+            return Err(format!("dismissed_concerns[{idx}] must be a JSON object."));
+        }
+        if !dismissed_concern_has_content(dismissed) {
+            // A contentless dismissal asserts nothing about why the candidate
+            // concern fails to apply; dropping it keeps the candidate
+            // unresolved downstream instead of failing the stage.
+            continue;
         }
         if !has_valid_scan_proof_location(dismissed) {
             return Err(format!(
@@ -869,18 +865,12 @@ pub fn validate_scan_verification_output(
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if desc.is_empty() || !has_reasoning {
+        if !dismissed_concern_has_content(dismissed) {
+            // Both stages are terminal: a contentless stub would be
+            // persisted as a VD/PVD entry without reasoning or disproving
+            // code, so it is rejected here instead of skipped.
             return Err(format!(
-                "dismissed_concerns[{idx}] must have non-empty 'description' and 'reasoning' strings."
+                "dismissed_concerns[{idx}] must include non-empty 'description' and 'reasoning' strings: a dismissal without them asserts nothing about why the candidate concern fails to apply."
             ));
         }
         if !has_valid_scan_proof_location(dismissed) {
@@ -994,17 +984,12 @@ pub fn validate_scan_post_verification_batch_items(
         validate_scan_finding_object(finding, idx)?;
     }
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let has_desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_desc || !has_reasoning {
+        if !dismissed_concern_has_content(dismissed) {
+            // Both stages are terminal: a contentless stub would be
+            // persisted as a VD/PVD entry without reasoning or disproving
+            // code, so it is rejected here instead of skipped.
             return Err(format!(
-                "dismissed_concerns[{idx}] must be an object with non-empty 'description' and 'reasoning' strings."
+                "dismissed_concerns[{idx}] must include non-empty 'description' and 'reasoning' strings: a dismissal without them asserts nothing about why the candidate concern fails to apply."
             ));
         }
         if !has_valid_scan_proof_location(dismissed) {
@@ -2677,6 +2662,50 @@ F:\tfs/smb/
         };
         let err = validate_scan_verification_output(&empty_out, &state).unwrap_err();
         assert!(err.contains("At least one concern was raised"));
+    }
+
+    #[test]
+    fn test_validate_scan_concerns_output_rejects_non_object_dismissals() {
+        let state = LinuxScanState::default();
+        let out = StageConcernsOutput {
+            concerns: vec![],
+            dismissed_concerns: vec![json!("nope")],
+        };
+        let err = validate_scan_concerns_output(&out, &state).unwrap_err();
+        assert!(
+            err.contains("dismissed_concerns[0] must be a JSON object"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_scan_verification_stages_reject_contentless_dismissals() {
+        // Both stages are terminal and persist what they accept, so a
+        // contentless stub must fail validation instead of being recorded
+        // as a VD/PVD entry without reasoning or disproving code.
+        let state = LinuxScanState::default();
+        let out = VerificationOutput {
+            findings: vec![],
+            inconclusive_concerns: vec![],
+            dismissed_ids: vec![],
+            dismissed_concerns: vec![json!({"source_ids": ["C1"]})],
+        };
+        let err = validate_scan_verification_output(&out, &state).unwrap_err();
+        assert!(
+            err.contains("non-empty 'description' and 'reasoning'"),
+            "{err}"
+        );
+
+        let batch = vec![json!({"id": "I1"})];
+        let post = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({"source_ids": ["I1"]})],
+        };
+        let err = validate_scan_post_verification_batch_items(&post, &batch).unwrap_err();
+        assert!(
+            err.contains("non-empty 'description' and 'reasoning'"),
+            "{err}"
+        );
     }
 
     #[test]
