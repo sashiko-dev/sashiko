@@ -41,7 +41,7 @@ use crate::workflows::linux_patch_review::{
     AnalysisStage, ConsolidationStage, MAX_POST_VERIFICATION_STAGES, POST_VERIFICATION_STAGE_NAMES,
     PostVerificationOutput, StageConcernsOutput, VerificationOutput,
     append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
-    batch_inconclusive_concerns_by_severity, collect_stage_prompts,
+    batch_inconclusive_concerns_by_severity, collect_stage_prompts, dismissed_concern_has_content,
     enrich_post_verification_output, extra_prompt_paths_for_items, extract_item_stages_and_prompts,
     format_post_verification_feedback, format_verification_stage_feedback, push_unique_prompt,
     push_unique_string,
@@ -799,18 +799,11 @@ fn validate_scan_concerns_output(
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let has_desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_desc || !has_reasoning {
-            return Err(format!(
-                "dismissed_concerns[{idx}] must have non-empty 'description' and 'reasoning' strings."
-            ));
+        if !dismissed_concern_has_content(dismissed) {
+            // A contentless dismissal asserts nothing about why the candidate
+            // concern fails to apply; dropping it keeps the candidate
+            // unresolved downstream instead of failing the stage.
+            continue;
         }
         if !has_valid_scan_proof_location(dismissed) {
             return Err(format!(
@@ -869,19 +862,11 @@ pub fn validate_scan_verification_output(
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if desc.is_empty() || !has_reasoning {
-            return Err(format!(
-                "dismissed_concerns[{idx}] must have non-empty 'description' and 'reasoning' strings."
-            ));
+        if !dismissed_concern_has_content(dismissed) {
+            // A contentless dismissal asserts nothing about why the candidate
+            // concern fails to apply; dropping it keeps the candidate
+            // unresolved downstream instead of failing the stage.
+            continue;
         }
         if !has_valid_scan_proof_location(dismissed) {
             return Err(format!(
@@ -994,18 +979,11 @@ pub fn validate_scan_post_verification_batch_items(
         validate_scan_finding_object(finding, idx)?;
     }
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
-        let has_desc = dismissed
-            .get("description")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_reasoning = dismissed
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_desc || !has_reasoning {
-            return Err(format!(
-                "dismissed_concerns[{idx}] must be an object with non-empty 'description' and 'reasoning' strings."
-            ));
+        if !dismissed_concern_has_content(dismissed) {
+            // A contentless dismissal asserts nothing about why the candidate
+            // concern fails to apply; dropping it keeps the candidate
+            // unresolved downstream instead of failing the stage.
+            continue;
         }
         if !has_valid_scan_proof_location(dismissed) {
             return Err(format!(
