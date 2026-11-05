@@ -433,6 +433,7 @@ mod tests {
             "gcc/maintainers/middle-end.md",
             "gcc/maintainers/rtl-backend.md",
             "gcc/maintainers/libstdcxx.md",
+            "gcc/maintainers/testsuite.md",
             "gcc/notes/profile.toml",
             "gcc/notes/17/manifest.json",
             "gcc/notes/17/units/tree-optimization.md",
