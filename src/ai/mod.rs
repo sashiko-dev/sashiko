@@ -2515,6 +2515,7 @@ mod tests {
                 max_tokens: None,
                 context_window_size: None,
                 effort: None,
+                prompt_caching: true,
             });
             let err = validate_provider_credentials_with(&settings.ai, |_| None, false)
                 .expect_err("the hosted endpoint without a key must fail");
@@ -2529,6 +2530,7 @@ mod tests {
             max_tokens: None,
             context_window_size: None,
             effort: None,
+            prompt_caching: true,
         });
         assert!(validate_provider_credentials_with(&settings.ai, |_| None, false).is_ok());
     }
