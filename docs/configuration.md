@@ -145,7 +145,7 @@ Core AI settings that apply to all providers.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
+| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `mistral`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
 | `model` | string | -- | Model identifier (provider-specific). |
 | `max_input_tokens` | integer | `150000` | Maximum input tokens per request. |
 | `max_interactions` | integer | `100` | Maximum tool-call rounds per review turn. |
@@ -228,6 +228,18 @@ Settings for the OpenAI providers (`provider = "openai"` or `provider = "openai-
 | `api` | string | `"chat"` | Which OpenAI endpoint to speak: `"chat"` for `/v1/chat/completions`, or `"responses"` for `/v1/responses`. Only OpenAI's own API serves the latter, and it is the only endpoint that accepts function tools and a reasoning effort in the same request. |
 | `service_tier` | string | -- | Processing tier, one of `"auto"`, `"default"`, `"flex"`, `"priority"`, or `"scale"`, sent as `service_tier` on both endpoints and omitted when unset. `"flex"` runs at half the standard per-token price with higher latency and more 429s, which the usual retry absorbs; raise `api_timeout_secs` to at least `900` with it, since a flex response can take longer than the default timeout and a timed-out request is retried and billed again. `"priority"` pays more for lower latency. Only OpenAI's own API accepts the field, so it is an error with `provider = "openai-compatible"`. |
 | `stream` | bool | `false` | Request server-sent events on either endpoint. Sashiko assembles the full reply and accepts regular JSON as a fallback. Chat requests ask for `stream_options.include_usage` to get token counts. With streaming enabled, `extra_body` cannot set `stream` or `stream_options`. `api_timeout_secs` still bounds the whole request. |
+
+#### `[ai.mistral]`
+
+Settings for the Mistral AI provider (`provider = "mistral"`). The API key
+comes from `MISTRAL_API_KEY` (or `LLM_API_KEY`).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `base_url` | string | `https://api.mistral.ai/v1/chat/completions` | Chat completions endpoint: the API host, any `…/v1` root (the `/chat/completions` suffix is appended), or the full URL. Any other path is rejected at startup. |
+| `max_tokens` | integer | `32768` | Max output tokens per response, reasoning tokens included. The prompt plus `max_tokens` may not exceed the model's context length. |
+| `context_window_size` | integer | model-derived | Context window override; `1048576` for the hosted `zai-glm-*`/`glm-*` models, `131072` for everything else. |
+| `effort` | string | -- | Reasoning effort sent as the `reasoning_effort` request field when a review stage does not ask for one itself: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`. Leave unset for the model default. |
 
 #### `[ai.ollama]`
 
