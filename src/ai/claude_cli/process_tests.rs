@@ -65,6 +65,7 @@ async fn cli_disables_native_tools_and_configuration_in_an_empty_directory() {
     let provider = ClaudeCliProvider {
         model: "test-model[1m]".to_string(),
         effort: Some("high".to_string()),
+        ..Default::default()
     };
     let expected_prompt = build_prompt(&request());
     let response = provider
@@ -97,7 +98,8 @@ async fn cli_disables_native_tools_and_configuration_in_an_empty_directory() {
     assert_eq!(value("--setting-sources"), "");
     assert!(args.contains(&"--strict-mcp-config"));
     assert!(args.contains(&"--disable-slash-commands"));
-    assert!(args.contains(&"--no-session-persistence"));
+    assert!(!args.contains(&"--no-session-persistence"));
+    assert!(!args.contains(&"--resume"));
     assert_eq!(value("--model"), provider.model);
     assert_eq!(value("--effort"), "high");
     let mcp: Value = serde_json::from_str(value("--mcp-config")).unwrap();
@@ -122,6 +124,7 @@ async fn cli_removes_its_scratch_directory_after_an_error() {
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     let error = provider
         .generate_content_with_binary(
@@ -157,6 +160,7 @@ exit 0
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     let error = provider
         .generate_content_with_binary(
@@ -186,6 +190,7 @@ exit 1
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     let error = timeout(
         Duration::from_secs(5),
@@ -211,6 +216,7 @@ async fn cli_timeout_covers_a_stalled_stdin_write() {
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     let error = timeout(
         Duration::from_secs(3),
@@ -241,6 +247,7 @@ printf '%s' '{"result":"OK","is_error":false}'
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     let response = timeout(
         Duration::from_secs(10),
@@ -273,6 +280,7 @@ async fn cli_passes_json_schema_only_for_requests_with_tools() {
     let provider = ClaudeCliProvider {
         model: "test-model".to_string(),
         effort: None,
+        ..Default::default()
     };
     for (request, expect_schema) in [
         (request(), false),
@@ -298,4 +306,308 @@ async fn cli_passes_json_schema_only_for_requests_with_tools() {
             expect_schema
         );
     }
+}
+
+/// A claude that records each call as argsN and stdinN and answers with
+/// session sN. Call N fails when the fixture holds failN, which gives the
+/// exit status, with the message in errorN or a lost session's, and reports
+/// session sN too when the fixture holds forkN. It replies with the text in
+/// replyN when there is one
+fn session_cli() -> tempfile::TempDir {
+    cli_script(
+        r#"#!/bin/sh
+d=${0%/*}
+n=$(($(cat "$d/n" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$d/n"
+printf '%s\n' "$PWD" "$@" > "$d/args$n"
+cat > "$d/stdin$n"
+if [ -f "$d/fail$n" ]; then
+  error="No conversation found with session ID: s1"
+  [ -f "$d/error$n" ] && error=$(cat "$d/error$n")
+  if [ -f "$d/fork$n" ]; then
+    printf '{"result":"%s","is_error":true,"session_id":"s%s"}' "$error" "$n"
+  else
+    printf '{"result":"%s","is_error":true}' "$error"
+  fi
+  exit "$(cat "$d/fail$n")"
+fi
+reply=OK
+[ -f "$d/reply$n" ] && reply=$(cat "$d/reply$n")
+printf '{"result":"%s","is_error":false,"session_id":"s%s"}' "$reply" "$n"
+"#,
+    )
+}
+
+fn call_record(fixture: &tempfile::TempDir, n: usize) -> (PathBuf, Vec<String>, String) {
+    let args = std::fs::read_to_string(fixture.path().join(format!("args{n}"))).unwrap();
+    let mut lines = args.lines().map(str::to_string);
+    let cwd = PathBuf::from(lines.next().unwrap());
+    let stdin = std::fs::read_to_string(fixture.path().join(format!("stdin{n}"))).unwrap();
+    (cwd, lines.collect(), stdin)
+}
+
+fn turn(role: AiRole, content: &str) -> AiMessage {
+    AiMessage {
+        role,
+        content: Some(content.to_string()),
+        thought: None,
+        thought_signature: None,
+        tool_calls: None,
+        tool_call_id: None,
+    }
+}
+
+fn continued(previous: &AiRequest, reply: &str, next: &str) -> AiRequest {
+    let mut request = previous.clone();
+    request.messages.push(turn(AiRole::Assistant, reply));
+    request.messages.push(turn(AiRole::User, next));
+    request
+}
+
+fn resume_target(args: &[String]) -> Option<&str> {
+    let index = args.iter().position(|arg| arg == "--resume")?;
+    assert_eq!(args[index + 2], "--fork-session");
+    Some(args[index + 1].as_str())
+}
+
+#[tokio::test]
+async fn later_turns_resume_the_session_with_only_the_new_messages() {
+    let fixture = session_cli();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let first = request();
+    let second = continued(&first, "OK", "Look closer.");
+    let third = continued(&second, "OK", "Once more.");
+    for request in [first, second.clone(), third.clone()] {
+        provider
+            .generate_content_with_binary(request, binary.as_os_str(), Duration::from_secs(600))
+            .await
+            .unwrap();
+    }
+
+    let (cwd1, args1, stdin1) = call_record(&fixture, 1);
+    let (cwd2, args2, stdin2) = call_record(&fixture, 2);
+    let (cwd3, args3, stdin3) = call_record(&fixture, 3);
+    assert_eq!(resume_target(&args1), None);
+    assert_eq!(stdin1, build_prompt(&request()));
+    assert_eq!(resume_target(&args2), Some("s1"));
+    assert_eq!(stdin2, render_turns(&second.messages[2..]));
+    assert_eq!(resume_target(&args3), Some("s2"));
+    assert_eq!(stdin3, render_turns(&third.messages[4..]));
+    assert_eq!(cwd1, cwd2);
+    assert_eq!(cwd2, cwd3);
+    assert!(
+        cwd1.exists(),
+        "a session's directory lives while it can be resumed"
+    );
+
+    drop(provider);
+    removed_soon(&cwd1).await;
+}
+
+/// Waits for path to go. Dropping a provider on the runtime removes its
+/// session files on a blocking thread
+async fn removed_soon(path: &std::path::Path) {
+    let removed = async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), removed)
+        .await
+        .unwrap_or_else(|_| panic!("{} is still there", path.display()));
+}
+
+/// Sends first, then second as a turn that continues it, and returns what
+/// the second call gave: the error of a resume that failed for the first time
+async fn first_and_second(
+    provider: &ClaudeCliProvider,
+    binary: &std::path::Path,
+) -> (AiRequest, Result<AiResponse>) {
+    let first = request();
+    let second = continued(&first, "OK", "Look closer.");
+    provider
+        .generate_content_with_binary(first, binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+    let result = provider
+        .generate_content_with_binary(second.clone(), binary.as_os_str(), Duration::from_secs(600))
+        .await;
+    (second, result)
+}
+
+#[tokio::test]
+async fn a_failed_resume_is_left_to_the_backoff() {
+    let fixture = session_cli();
+    std::fs::write(fixture.path().join("fail2"), "1").unwrap();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let (second, result) = first_and_second(&provider, &binary).await;
+    let error = result.unwrap_err();
+    assert!(matches!(
+        crate::ai::classify_ai_error(&error),
+        AiErrorClass::Transient { .. }
+    ));
+    assert!(
+        !fixture.path().join("args3").exists(),
+        "no call until the backoff retries"
+    );
+
+    provider
+        .generate_content_with_binary(second.clone(), binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (cwd1, _, _) = call_record(&fixture, 1);
+    let (cwd3, args3, stdin3) = call_record(&fixture, 3);
+    assert_eq!(resume_target(&args3), Some("s1"));
+    assert_eq!(stdin3, render_turns(&second.messages[2..]));
+    assert_eq!(cwd1, cwd3);
+}
+
+#[tokio::test]
+async fn a_resume_that_fails_for_another_reason_keeps_its_class() {
+    let fixture = session_cli();
+    std::fs::write(fixture.path().join("fail2"), "1").unwrap();
+    std::fs::write(fixture.path().join("error2"), "Credit balance is too low").unwrap();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let (second, result) = first_and_second(&provider, &binary).await;
+    let error = result.unwrap_err();
+    assert!(matches!(
+        crate::ai::classify_ai_error(&error),
+        AiErrorClass::Fatal
+    ));
+    assert!(!fixture.path().join("args3").exists(), "no second run");
+
+    provider
+        .generate_content_with_binary(second.clone(), binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (_, args3, _) = call_record(&fixture, 3);
+    assert_eq!(resume_target(&args3), Some("s1"), "the session is kept");
+}
+
+#[tokio::test]
+async fn a_second_failed_resume_starts_the_conversation_over() {
+    for status in ["1", "0"] {
+        let fixture = session_cli();
+        std::fs::write(fixture.path().join("fail2"), status).unwrap();
+        std::fs::write(fixture.path().join("fail3"), status).unwrap();
+        let binary = fixture.path().join("claude");
+        let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+        let (second, result) = first_and_second(&provider, &binary).await;
+        result.unwrap_err();
+        provider
+            .generate_content_with_binary(
+                second.clone(),
+                binary.as_os_str(),
+                Duration::from_secs(600),
+            )
+            .await
+            .unwrap();
+
+        let (cwd1, _, _) = call_record(&fixture, 1);
+        let (_, args3, _) = call_record(&fixture, 3);
+        let (cwd4, args4, stdin4) = call_record(&fixture, 4);
+        assert_eq!(resume_target(&args3), Some("s1"), "exit {status}");
+        assert_eq!(resume_target(&args4), None, "exit {status}");
+        assert_eq!(stdin4, build_prompt(&second));
+        assert_ne!(cwd1, cwd4);
+        assert!(!cwd1.exists(), "the session that failed to resume is gone");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_fork_leaves_the_session_it_resumed() {
+    for status in ["1", "0"] {
+        let fixture = session_cli();
+        std::fs::write(fixture.path().join("fail2"), status).unwrap();
+        std::fs::write(fixture.path().join("fork2"), "").unwrap();
+        std::fs::write(fixture.path().join("error2"), "Overloaded").unwrap();
+        let binary = fixture.path().join("claude");
+        let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+        let (second, result) = first_and_second(&provider, &binary).await;
+        result.unwrap_err();
+        provider
+            .generate_content_with_binary(second, binary.as_os_str(), Duration::from_secs(600))
+            .await
+            .unwrap();
+
+        let (cwd1, _, _) = call_record(&fixture, 1);
+        let (cwd3, args3, _) = call_record(&fixture, 3);
+        assert_eq!(resume_target(&args3), Some("s1"), "exit {status}");
+        assert_eq!(cwd1, cwd3);
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_turn_says_no_tool_ran_after_an_xml_reply() {
+    let fixture = session_cli();
+    let xml = "<tool_call>git_log</tool_call>";
+    std::fs::write(fixture.path().join("reply1"), xml).unwrap();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let first = request_with_tools(vec![crate::ai::AiTool {
+        name: "git_log".to_string(),
+        description: "Show git log".to_string(),
+        parameters: serde_json::json!({"type": "object"}),
+    }]);
+    let reply = provider
+        .generate_content_with_binary(first.clone(), binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert_eq!(reply.content.as_deref(), Some(xml));
+    let second = continued(&first, xml, "Go on.");
+    provider
+        .generate_content_with_binary(second.clone(), binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+
+    let (_, args2, stdin2) = call_record(&fixture, 2);
+    assert_eq!(resume_target(&args2), Some("s1"));
+    let note = crate::ai::cli_common::xml_retry_note(&second).unwrap();
+    assert_eq!(stdin2, render_turns(&second.messages[2..]) + note);
+}
+
+#[tokio::test]
+async fn a_resumed_turn_repeats_the_answer_format() {
+    let fixture = session_cli();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let first = AiRequest {
+        response_format: Some(crate::ai::AiResponseFormat::Json {
+            schema: Some(serde_json::json!({"type": "object"})),
+        }),
+        ..request()
+    };
+    let second = continued(&first, "OK", "That was not JSON.");
+    for request in [first, second.clone()] {
+        provider
+            .generate_content_with_binary(request, binary.as_os_str(), Duration::from_secs(600))
+            .await
+            .unwrap();
+    }
+
+    let (_, args2, stdin2) = call_record(&fixture, 2);
+    assert_eq!(resume_target(&args2), Some("s1"));
+    let instruction = crate::ai::cli_common::format_instruction(&second).unwrap();
+    assert_eq!(
+        stdin2,
+        render_turns(&second.messages[2..]) + &instruction + "\n"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_turn_leaves_no_session_files() {
+    let fixture = session_cli();
+    std::fs::write(fixture.path().join("fail1"), "1").unwrap();
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    provider
+        .generate_content_with_binary(request(), binary.as_os_str(), Duration::from_secs(600))
+        .await
+        .unwrap_err();
+
+    let (cwd, _, _) = call_record(&fixture, 1);
+    assert!(!cwd.exists());
 }
