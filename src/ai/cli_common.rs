@@ -35,7 +35,7 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
-use crate::ai::{AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
+use crate::ai::{AiMessage, AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
 
 /// The tags `build_prompt` frames turns with.
 const FRAME_TAGS: [&str; 6] = [
@@ -105,7 +105,78 @@ pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
     }
 
     // Conversation history
-    for msg in &request.messages {
+    out.push_str(&render_turns(&request.messages));
+
+    // Tool definitions and response instructions
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        out.push_str("<available_tools>\n");
+        for tool in tools {
+            out.push_str(&format!(
+                "- name: {}\n  description: {}\n  parameters: {}\n\n",
+                tool.name, tool.description, tool.parameters
+            ));
+        }
+        out.push_str("</available_tools>\n\n");
+        out.push_str(tool_reply);
+        if let Some(note) = xml_retry_note(request) {
+            out.push_str(note);
+        }
+    } else if let Some(instruction) = format_instruction(request) {
+        out.push_str(&instruction);
+        out.push('\n');
+    }
+
+    out
+}
+
+/// The answer format a request without tools asks for. A CLI that resumes a
+/// session sends it again after the new turns, where a retry for a reply in
+/// the wrong format needs it
+pub fn format_instruction(request: &AiRequest) -> Option<String> {
+    if request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return None;
+    }
+    request
+        .response_format
+        .as_ref()
+        .and_then(|f| f.format_json_schema_instruction())
+}
+
+/// Tells the model no tool ran when its latest reply wrote the calls as XML.
+/// It depends on that reply, so a CLI that resumes a session, and sends only
+/// the new turns, adds it to them as well
+pub fn xml_retry_note(request: &AiRequest) -> Option<&'static str> {
+    let has_tools = request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty());
+    let xml_reply = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == AiRole::Assistant)
+        .is_some_and(|message| {
+            message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && message.content.as_deref().is_some_and(is_xml_tool_reply)
+        });
+    (has_tools && xml_reply).then_some(
+        "Your previous reply used unsupported XML tool-call syntax. No tool was executed from that reply. \
+         Reissue the intended calls as a JSON object with a tool_calls array, using id, function_name, and arguments. \
+         Do not put tool requests in content or replace them with a final stage answer.\n",
+    )
+}
+
+/// Renders messages in the frames build_prompt uses, without the system
+/// prompt or the tool definitions
+pub fn render_turns(messages: &[AiMessage]) -> String {
+    let mut out = String::new();
+    for msg in messages {
         match &msg.role {
             AiRole::System => {
                 // Already handled above; skip embedded system messages
@@ -155,45 +226,6 @@ pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
             }
         }
     }
-
-    // Tool definitions and response instructions
-    if let Some(tools) = &request.tools
-        && !tools.is_empty()
-    {
-        out.push_str("<available_tools>\n");
-        for tool in tools {
-            out.push_str(&format!(
-                "- name: {}\n  description: {}\n  parameters: {}\n\n",
-                tool.name, tool.description, tool.parameters
-            ));
-        }
-        out.push_str("</available_tools>\n\n");
-        out.push_str(tool_reply);
-        if request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == AiRole::Assistant)
-            .is_some_and(|message| {
-                message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-                    && message.content.as_deref().is_some_and(is_xml_tool_reply)
-            })
-        {
-            out.push_str(
-                "Your previous reply used unsupported XML tool-call syntax. No tool was executed from that reply. \
-                 Reissue the intended calls as a JSON object with a tool_calls array, using id, function_name, and arguments. \
-                 Do not put tool requests in content or replace them with a final stage answer.\n",
-            );
-        }
-    } else if let Some(instruction) = request
-        .response_format
-        .as_ref()
-        .and_then(|f| f.format_json_schema_instruction())
-    {
-        out.push_str(&instruction);
-        out.push('\n');
-    }
-
     out
 }
 
