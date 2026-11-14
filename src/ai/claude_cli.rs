@@ -40,8 +40,8 @@ use tokio::process::Command;
 use tracing::debug;
 
 use super::cli_common::{
-    CliIoError, IDLE_TIMEOUT, build_prompt_with, format_instruction, parse_inner_response,
-    render_turns, spawn_cli, write_prompt_and_wait, xml_retry_note,
+    CliIoError, GroupGuard, IDLE_TIMEOUT, build_prompt_with, format_instruction,
+    parse_inner_response, render_turns, spawn_cli, write_prompt_and_wait, xml_retry_note,
 };
 use std::sync::Arc;
 use tracing::warn;
@@ -75,6 +75,10 @@ pub enum ClaudeCliError {
     Parse(String),
     #[error("claude CLI returned an empty reply to a request with tools")]
     EmptyReply,
+    #[error(
+        "Claude Code {found} is too old for the claude-cli provider, which needs {MIN_CLAUDE_CODE} or later. Run claude update"
+    )]
+    TooOld { found: Version },
 }
 
 impl ClassifyAiError for ClaudeCliError {
@@ -119,6 +123,7 @@ impl ClassifyAiError for ClaudeCliError {
             ClaudeCliError::EmptyReply => AiErrorClass::Transient {
                 retry_after: Duration::from_secs(30),
             },
+            ClaudeCliError::TooOld { .. } => AiErrorClass::Fatal,
         }
     }
 }
@@ -170,11 +175,125 @@ fn extract_cli_result(outer: &Value, has_schema: bool) -> Result<String, ClaudeC
     Ok(result)
 }
 
+/// A Claude Code release, as claude --version reports it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(u32, u32, u32);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+impl Version {
+    /// Reads the release from the start of claude --version output, such as
+    /// "2.1.308 (Claude Code)"
+    fn parse(output: &str) -> Option<Self> {
+        let mut parts = output.split_whitespace().next()?.splitn(3, '.');
+        let mut next = || parts.next()?.parse().ok();
+        Some(Self(next()?, next()?, next()?))
+    }
+}
+
+/// The oldest Claude Code that takes every flag build_claude_args passes.
+/// An older one rejects the first flag it does not know, and that error says
+/// nothing about the version
+const MIN_CLAUDE_CODE: Version = Version(2, 1, 308);
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long requests go through unchecked after claude --version could not
+/// tell, before the next one asks again
+const VERSION_RETRY: Duration = Duration::from_secs(600);
+
+/// The bytes of claude --version's output read. The version is its first
+/// word. A binary that writes more than the pipe then holds fails on the
+/// closed pipe, and the probe counts as unanswered
+const VERSION_READ_LIMIT: u64 = 256;
+
+/// What claude --version said
+enum Probe {
+    Current,
+    Outdated(Version),
+    /// It could not be asked, or answered in a form this does not read. The
+    /// call itself then fails with its own error, or works
+    Unknown,
+}
+
+async fn probe_version(binary: &std::ffi::OsStr, timeout: Duration) -> Probe {
+    use tokio::io::AsyncReadExt;
+    let mut command = Command::new(binary);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let run = async {
+        // A launcher that leaves a helper holding stdout keeps the read open
+        // until the timeout, which then takes down the helper too
+        let mut child = spawn_cli(&mut command)?;
+        let mut group = GroupGuard::new(child.id().map(|id| id as i32));
+        let mut head = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(VERSION_READ_LIMIT)
+                .read_to_end(&mut head)
+                .await?;
+        }
+        let status = child.wait().await?;
+        group.disarm();
+        Ok::<_, std::io::Error>((status, head))
+    };
+    let prefix = crate::ai::get_log_prefix();
+    let (status, head) = match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(e)) => {
+            warn!("{prefix}Failed to run claude --version: {e}");
+            return Probe::Unknown;
+        }
+        Err(_) => {
+            warn!("{prefix}claude --version gave no answer in {timeout:?}");
+            return Probe::Unknown;
+        }
+    };
+    if !status.success() {
+        warn!("{prefix}claude --version exited with {status}");
+        return Probe::Unknown;
+    }
+    let text = String::from_utf8_lossy(&head);
+    match Version::parse(&text) {
+        Some(found) if found < MIN_CLAUDE_CODE => Probe::Outdated(found),
+        Some(_) => Probe::Current,
+        None => {
+            let shown = redact_secret(text.trim());
+            warn!(
+                "{prefix}Could not read the Claude Code version from {:?}",
+                utf8_prefix(&shown, 200)
+            );
+            Probe::Unknown
+        }
+    }
+}
+
+/// What is known of the installed Claude Code
+#[derive(Default)]
+enum VersionCheck {
+    #[default]
+    NotAsked,
+    /// Kept for good. A refusal is not kept, so a claude update takes effect
+    /// without a restart
+    Passed,
+    /// The last probe could not tell, and the next one is due at this time
+    Unknown(std::time::Instant),
+}
+
 #[derive(Default)]
 pub struct ClaudeCliProvider {
     pub model: String,
     pub effort: Option<String>,
     sessions: Sessions,
+    /// Held while a probe runs, so requests that start together ask once
+    version: tokio::sync::Mutex<VersionCheck>,
 }
 
 impl ClaudeCliProvider {
@@ -183,6 +302,7 @@ impl ClaudeCliProvider {
             model,
             effort,
             sessions: Sessions::default(),
+            version: Default::default(),
         }
     }
 }
@@ -268,6 +388,29 @@ pub fn build_claude_args(model: &str, effort: Option<&str>, has_tools: bool) -> 
 }
 
 impl ClaudeCliProvider {
+    async fn refuse_outdated(&self, binary: &std::ffi::OsStr) -> Result<(), ClaudeCliError> {
+        let mut check = self.version.lock().await;
+        match *check {
+            VersionCheck::Passed => return Ok(()),
+            VersionCheck::Unknown(due) if std::time::Instant::now() < due => return Ok(()),
+            _ => {}
+        }
+        match probe_version(binary, VERSION_TIMEOUT).await {
+            Probe::Current => {
+                *check = VersionCheck::Passed;
+                Ok(())
+            }
+            Probe::Outdated(found) => {
+                *check = VersionCheck::NotAsked;
+                Err(ClaudeCliError::TooOld { found })
+            }
+            Probe::Unknown => {
+                *check = VersionCheck::Unknown(std::time::Instant::now() + VERSION_RETRY);
+                Ok(())
+            }
+        }
+    }
+
     async fn generate_content_with_binary(
         &self,
         request: AiRequest,
@@ -436,7 +579,9 @@ impl ClaudeCliProvider {
 #[async_trait]
 impl AiProvider for ClaudeCliProvider {
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
-        self.generate_content_with_binary(request, std::ffi::OsStr::new("claude"), IDLE_TIMEOUT)
+        let binary = std::ffi::OsStr::new("claude");
+        self.refuse_outdated(binary).await?;
+        self.generate_content_with_binary(request, binary, IDLE_TIMEOUT)
             .await
     }
 
@@ -516,6 +661,17 @@ mod isolation_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_version_is_three_numbers_at_the_start() {
+        assert!(matches!(
+            Version::parse("2.1.308 (Claude Code)\n"),
+            Some(Version(2, 1, 308))
+        ));
+        for odd in ["2.1.308-beta", "v2.1.308", "2.1.308.1", "2.1", ""] {
+            assert!(Version::parse(odd).is_none(), "{odd:?}");
+        }
+    }
 
     #[test]
     fn test_parse_error_preview_handles_multibyte_cutoff() {

@@ -611,3 +611,156 @@ async fn a_failed_first_turn_leaves_no_session_files() {
     let (cwd, _, _) = call_record(&fixture, 1);
     assert!(!cwd.exists());
 }
+
+fn version_cli(answer: &str) -> tempfile::TempDir {
+    cli_script(&format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo '{answer}'\n"
+    ))
+}
+
+#[tokio::test]
+async fn an_outdated_claude_code_is_refused_before_the_first_call() {
+    let fixture = version_cli("2.1.170 (Claude Code)");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    let error = provider
+        .refuse_outdated(fixture.path().join("claude").as_os_str())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ClaudeCliError::TooOld {
+            found: Version(2, 1, 170)
+        }
+    ));
+    assert_eq!(error.ai_error_class(), AiErrorClass::Fatal);
+    assert!(error.to_string().contains("2.1.170"));
+    assert!(error.to_string().contains(&MIN_CLAUDE_CODE.to_string()));
+
+    let asked = fixture.path().join("asked");
+    crate::test_support::write_executable_script(
+        &fixture.path().join("claude"),
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{MIN_CLAUDE_CODE} (Claude Code)'\n",
+            asked.display()
+        ),
+    );
+    provider
+        .refuse_outdated(fixture.path().join("claude").as_os_str())
+        .await
+        .expect("an update is seen without a restart");
+    assert!(asked.exists(), "the updated claude was asked again");
+}
+
+#[tokio::test]
+async fn a_pass_is_kept_and_an_unreadable_answer_is_not() {
+    let fixture = version_cli(&format!("{MIN_CLAUDE_CODE} (Claude Code)"));
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    provider.refuse_outdated(binary.as_os_str()).await.unwrap();
+    let asked = fixture.path().join("asked");
+    crate::test_support::write_executable_script(
+        &binary,
+        &format!("#!/bin/sh\ntouch '{}'\necho '2.1.170'\n", asked.display()),
+    );
+    provider.refuse_outdated(binary.as_os_str()).await.unwrap();
+    assert!(!asked.exists(), "a pass is not asked again");
+
+    let fixture = version_cli("unknown");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    provider
+        .refuse_outdated(fixture.path().join("claude").as_os_str())
+        .await
+        .unwrap();
+    assert!(matches!(
+        *provider.version.lock().await,
+        VersionCheck::Unknown(_)
+    ));
+}
+
+#[tokio::test]
+async fn an_unreadable_answer_is_asked_again_only_after_a_while() {
+    let fixture = version_cli("2.1.170 (Claude Code)");
+    let binary = fixture.path().join("claude");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    *provider.version.lock().await =
+        VersionCheck::Unknown(std::time::Instant::now() + VERSION_RETRY);
+    provider
+        .refuse_outdated(binary.as_os_str())
+        .await
+        .expect("not asked again within the window");
+
+    *provider.version.lock().await = VersionCheck::Unknown(std::time::Instant::now());
+    let error = provider.refuse_outdated(binary.as_os_str()).await;
+    assert!(matches!(error, Err(ClaudeCliError::TooOld { .. })));
+}
+
+#[tokio::test]
+async fn a_failing_version_probe_is_let_through() {
+    let fixture = cli_script("#!/bin/sh\necho '2.1.170 (Claude Code)'\nexit 1\n");
+    let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+    provider
+        .refuse_outdated(fixture.path().join("claude").as_os_str())
+        .await
+        .unwrap();
+    assert!(matches!(
+        *provider.version.lock().await,
+        VersionCheck::Unknown(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_version_probe_that_hangs_is_killed_with_its_helpers() {
+    let fixture = cli_script(
+        "#!/bin/sh\nsleep 60 &\necho $! > \"${0%/*}/helper\"\necho '2.1.170 (Claude Code)'\n",
+    );
+    let binary = fixture.path().join("claude");
+    let probe = probe_version(binary.as_os_str(), Duration::from_secs(3)).await;
+    assert!(matches!(probe, Probe::Unknown));
+
+    let helper = std::fs::read_to_string(fixture.path().join("helper")).unwrap();
+    let stat = PathBuf::from(format!("/proc/{}/stat", helper.trim()));
+    let gone = async {
+        // A killed helper whose parent exited may linger as a zombie
+        while std::fs::read_to_string(&stat).is_ok_and(|s| {
+            s.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("the helper holding stdout was killed");
+}
+
+#[tokio::test]
+async fn a_long_version_answer_is_read_from_its_start() {
+    let fixture = cli_script(
+        "#!/bin/sh\necho '2.1.170 (Claude Code)'\nhead -c 1000 /dev/zero | tr '\\0' x\n",
+    );
+    let binary = fixture.path().join("claude");
+    let probe = probe_version(binary.as_os_str(), Duration::from_secs(10)).await;
+    assert!(matches!(probe, Probe::Outdated(Version(2, 1, 170))));
+}
+
+#[tokio::test]
+async fn a_current_or_unreadable_version_is_let_through() {
+    for (answer, passed) in [
+        (format!("{MIN_CLAUDE_CODE} (Claude Code)"), true),
+        ("3.0.0 (Claude Code)".to_string(), true),
+        ("unknown".to_string(), false),
+    ] {
+        let fixture = version_cli(&answer);
+        let provider = ClaudeCliProvider::new("test-model".to_string(), None);
+        provider
+            .refuse_outdated(fixture.path().join("claude").as_os_str())
+            .await
+            .unwrap_or_else(|e| panic!("{answer}: {e}"));
+        let check = provider.version.lock().await;
+        if passed {
+            assert!(matches!(*check, VersionCheck::Passed), "{answer}");
+        } else {
+            assert!(matches!(*check, VersionCheck::Unknown(_)), "{answer}");
+        }
+    }
+}
