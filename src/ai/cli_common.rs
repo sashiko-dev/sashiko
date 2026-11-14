@@ -329,10 +329,10 @@ pub fn kill_live_groups() {
 /// The group must not be signalled once its leader has been reaped, because
 /// the pid is then free for reuse, so `disarm` follows the wait and `kill`
 /// precedes it.
-struct GroupGuard(Option<i32>);
+pub(crate) struct GroupGuard(Option<i32>);
 
 impl GroupGuard {
-    fn new(pgid: Option<i32>) -> Self {
+    pub(crate) fn new(pgid: Option<i32>) -> Self {
         if let Some(pgid) = pgid {
             LIVE_GROUPS
                 .lock()
@@ -342,7 +342,7 @@ impl GroupGuard {
         Self(pgid)
     }
 
-    fn disarm(&mut self) -> Option<i32> {
+    pub(crate) fn disarm(&mut self) -> Option<i32> {
         let pgid = self.0.take()?;
         LIVE_GROUPS
             .lock()
