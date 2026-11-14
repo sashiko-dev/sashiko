@@ -59,15 +59,17 @@ const EXPIRY_TICK: Duration = Duration::from_secs(15 * 60);
 /// destructor
 static LIVE_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
-/// A working directory, the lock that says its process is alive, and the
-/// transcripts Claude Code keeps for it.
+/// A working directory, the system prompt file for the conversation run in
+/// it, the lock that says its process is alive, and the transcripts Claude
+/// Code keeps for it.
 ///
 /// Claude Code files a session under the directory it ran in, and `--resume`
 /// looks it up there, so every turn of a conversation runs in the same one.
-/// The working directory is empty: the lock sits next to it, in a temporary
-/// directory that holds both.
+/// The working directory is empty: the system prompt and the lock sit next
+/// to it, in a temporary directory that holds all three.
 pub(super) struct SessionDir {
     root: PathBuf,
+    system_prompt: Option<PathBuf>,
     /// Held for as long as the session lives. The kernel releases it when the
     /// process dies, however it dies, so a sweep that can take it knows the
     /// directory was left behind
@@ -75,7 +77,10 @@ pub(super) struct SessionDir {
 }
 
 impl SessionDir {
-    pub(super) fn new() -> std::io::Result<Self> {
+    /// Creates the directories and writes the system prompt, once for the
+    /// whole conversation, so turns resumed in parallel never read a file
+    /// another turn is still writing
+    pub(super) fn new(system_prompt: Option<&str>) -> std::io::Result<Self> {
         let root = tempfile::Builder::new()
             .prefix(&dir_prefix(this_boot()))
             .tempdir()?
@@ -85,7 +90,11 @@ impl SessionDir {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(root.clone());
-        let mut dir = Self { root, lock: None };
+        let mut dir = Self {
+            root,
+            system_prompt: None,
+            lock: None,
+        };
         // The lock only tells a sweep that this process is alive, so where
         // the filesystem has no flock the directory goes after a reboot
         // instead, and the request still runs
@@ -98,11 +107,20 @@ impl SessionDir {
             ),
         }
         std::fs::create_dir(dir.path())?;
+        if let Some(text) = system_prompt {
+            let path = dir.root.join("system-prompt");
+            std::fs::write(&path, text)?;
+            dir.system_prompt = Some(path);
+        }
         Ok(dir)
     }
 
     pub(super) fn path(&self) -> PathBuf {
         self.root.join("cwd")
+    }
+
+    pub(super) fn system_prompt(&self) -> Option<&Path> {
+        self.system_prompt.as_deref()
     }
 }
 
@@ -942,7 +960,7 @@ mod tests {
     fn session(id: &str) -> Session {
         Session {
             id: id.to_string(),
-            dir: Arc::new(SessionDir::new().unwrap()),
+            dir: Arc::new(SessionDir::new(None).unwrap()),
         }
     }
 
@@ -1111,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_session_directory_names_its_boot_and_holds_its_lock() {
-        let dir = SessionDir::new().unwrap();
+        let dir = SessionDir::new(None).unwrap();
         let name = dir.root.file_name().unwrap().to_str().unwrap();
         assert_eq!(dir_boot(name), Some(this_boot()));
         let other = std::fs::File::options()
@@ -1517,7 +1535,7 @@ mod tests {
     async fn a_dropped_session_takes_its_own_transcript_only() {
         let projects = tempfile::tempdir().unwrap();
         let projects = projects.path();
-        let dir = Arc::new(SessionDir::new().unwrap());
+        let dir = Arc::new(SessionDir::new(None).unwrap());
         let transcripts = transcripts_dir_in(projects, &dir.path()).unwrap();
         std::fs::create_dir_all(transcripts.join("s1")).unwrap();
         for id in ["s1", "s2"] {
@@ -1556,7 +1574,7 @@ mod tests {
 
     #[test]
     fn an_exit_finds_every_live_session_directory() {
-        let dir = SessionDir::new().unwrap();
+        let dir = SessionDir::new(Some("system")).unwrap();
         let root = dir.root.clone();
         let live = || LIVE_DIRS.lock().unwrap().contains(&root);
         assert!(live(), "remove_session_files reaches it on exit");
