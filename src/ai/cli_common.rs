@@ -100,12 +100,19 @@ pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
     // System prompt
     if let Some(sys) = &request.system {
         out.push_str("<system>\n");
-        out.push_str(&escape_frames(sys));
+        out.push_str(&render_system(sys));
         out.push_str("\n</system>\n\n");
     }
 
+    out.push_str(&build_turns_with(request, tool_reply));
+    out
+}
+
+/// Like build_prompt_with, without the system prompt, for a CLI that takes
+/// the system prompt separately
+pub fn build_turns_with(request: &AiRequest, tool_reply: &str) -> String {
     // Conversation history
-    out.push_str(&render_turns(&request.messages));
+    let mut out = render_turns(&request.messages);
 
     // Tool definitions and response instructions
     if let Some(tools) = &request.tools
@@ -170,6 +177,12 @@ pub fn xml_retry_note(request: &AiRequest) -> Option<&'static str> {
          Reissue the intended calls as a JSON object with a tool_calls array, using id, function_name, and arguments. \
          Do not put tool requests in content or replace them with a final stage answer.\n",
     )
+}
+
+/// The system prompt with the frame tags of the turns escaped, so text
+/// quoted in it cannot pose as a turn
+pub fn render_system(system: &str) -> String {
+    escape_frames(system)
 }
 
 /// Renders messages in the frames build_prompt uses, without the system
