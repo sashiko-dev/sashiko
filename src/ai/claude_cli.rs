@@ -27,6 +27,12 @@
 //! These restrictions disable agent functionality, not operating-system
 //! access: the CLI is still trusted to read credentials and contact the model.
 //!
+//! Sashiko's system prompt goes in a file passed with
+//! `--append-system-prompt-file`, after Claude Code's own, rather than at the
+//! start of the user message: Claude Code marks a cache breakpoint at the end
+//! of the system prompt but none inside the first message, so only there can
+//! conversations that share a system prompt read it from the cache.
+//!
 //! A request with tools also gets `--json-schema`. Claude Code serves it with
 //! a single StructuredOutput tool that takes the reply object and nothing
 //! else, so it gives the model no access to files, commands or the network.
@@ -40,8 +46,9 @@ use tokio::process::Command;
 use tracing::debug;
 
 use super::cli_common::{
-    CliIoError, GroupGuard, IDLE_TIMEOUT, build_prompt_with, format_instruction,
-    parse_inner_response, render_turns, spawn_cli, write_prompt_and_wait, xml_retry_note,
+    CliIoError, GroupGuard, IDLE_TIMEOUT, build_turns_with, format_instruction,
+    parse_inner_response, render_system, render_turns, spawn_cli, write_prompt_and_wait,
+    xml_retry_note,
 };
 use std::sync::Arc;
 use tracing::warn;
@@ -195,11 +202,12 @@ impl Version {
     }
 }
 
-/// The oldest Claude Code known to take every flag build_claude_args
-/// passes: --exclude-dynamic-system-prompt-sections was verified with
-/// 2.1.323. An older one rejects the first flag it does not know, and that
-/// error says nothing about the version
-const MIN_CLAUDE_CODE: Version = Version(2, 1, 323);
+/// The oldest Claude Code known to take every flag claude-cli passes:
+/// --exclude-dynamic-system-prompt-sections was verified with 2.1.323 and
+/// --append-system-prompt-file, which --help does not list, with 2.1.325.
+/// An older one rejects the first flag it does not know, and that error says
+/// nothing about the version
+const MIN_CLAUDE_CODE: Version = Version(2, 1, 325);
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -340,16 +348,19 @@ const STRUCTURED_OUTPUT_REPLY: &str = "RESPONSE FORMAT: Reply by calling the Str
      The requested answer format applies to the content string. If plain text is requested, do not wrap that text in Markdown code fences.\n\
      Do not mix both.\n";
 
+/// The first message of a conversation. The system prompt goes separately,
+/// through the session directory
 fn build_prompt(request: &AiRequest) -> String {
-    build_prompt_with(request, STRUCTURED_OUTPUT_REPLY)
+    build_turns_with(request, STRUCTURED_OUTPUT_REPLY)
 }
 
 /// Returns the argv passed to `claude` (the prompt goes on stdin). Extracted
 /// so tests can assert that no tool survives.
 pub fn build_claude_args(model: &str, effort: Option<&str>, has_tools: bool) -> Vec<String> {
     // Isolation arguments/settings verified with Claude Code 2.1.170,
-    // --json-schema with 2.1.308 and --exclude-dynamic-system-prompt-sections
-    // with 2.1.323
+    // --json-schema with 2.1.308, --exclude-dynamic-system-prompt-sections
+    // with 2.1.323 and --append-system-prompt-file, passed in run_claude,
+    // with 2.1.325
     let mut args = vec![
         "--print".to_string(),
         "--output-format".to_string(),
@@ -464,7 +475,14 @@ impl ClaudeCliProvider {
                 result => return result,
             }
         }
-        let dir = SessionDir::new().map_err(ClaudeCliError::WorkingDirectory)?;
+        let system = request.system.as_deref().map(render_system);
+        let prefix = crate::ai::get_log_prefix();
+        let dir = tokio::task::spawn_blocking(move || {
+            crate::ai::LOG_CONTEXT.sync_scope(prefix, || SessionDir::new(system.as_deref()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(ClaudeCliError::WorkingDirectory)?;
         let turn = Turn {
             prompt: build_prompt(&request),
             dir: Arc::new(dir),
@@ -520,6 +538,9 @@ impl ClaudeCliProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(path) = turn.dir.system_prompt() {
+            command.arg("--append-system-prompt-file").arg(path);
+        }
         if let Some((id, _)) = &turn.resume {
             command.args(["--resume", id, "--fork-session"]);
         }
