@@ -1,0 +1,170 @@
++++
+title = "AMD-Vi Emulation (amd-iommu)"
+paths = [
+    "hw/i386/amd_iommu*",
+    "tests/qtest/amd-iommu-test.c",
+]
+symbols = [
+    "amdvi_*",
+    "AMDVIState",
+    "AMDVIAddressSpace",
+    "AMDVIIOTLBKey",
+]
++++
+
+# AMD-Vi Emulation
+
+The `amd-iommu` device emulates the AMD I/O Virtualization Technology
+IOMMU in software: MMIO registers, device-table and I/O page-table walks,
+the command buffer, the event log, IOTLB invalidation, and interrupt
+remapping. The MAINTAINERS section is "AMD-Vi Emulation". The rules below
+state how the hardware behaves; a patch that departs from them changes
+what the guest driver sees. This is not Intel VT-d; `intel_iommu.c`
+register layouts and `DMAR_*` offsets do not apply.
+
+The rules come from the AMD IOMMU specification (48882 rev 3.11).
+Function, macro, and structure names below point to where a rule
+applies; confirm the current names and layouts in the target tree
+before applying a rule.
+
+## MMIO registers
+
+- Guest writes go through `amdvi_writew`, `amdvi_writel`, and
+  `amdvi_writeq`. A write to a read-only bit is ignored. Writing 1 to a
+  write-1-to-clear bit clears it, and writing 0 leaves it unchanged. A
+  write must not clear a write-1-to-clear bit the guest wrote 0 to.
+- In `AMDVI_MMIO_STATUS`, EventLogRun (bit 3), CmdBufRun (4), and
+  PprLogRun (7) are read-only (romask `0x98`); EventOverflow (0),
+  EventLogInt (1), ComWaitInt (2), PprOverflow (5), and PprInt (6) are
+  write-1-to-clear (w1cmask `0x67`). If GA logging is added, GALogRun
+  (8) is read-only and GALOverflow (9) and GAInt (10) are
+  write-1-to-clear.
+- A base-register write that takes effect reloads the ring and clears
+  both the head and tail registers: `AMDVI_MMIO_EVENT_HEAD` and
+  `AMDVI_MMIO_EVENT_TAIL` for the event log, `AMDVI_MMIO_COMMAND_HEAD`
+  and `AMDVI_MMIO_COMMAND_TAIL` for the command buffer. A base update
+  that takes effect and keeps the old offsets is a finding.
+- `AMDVI_MMIO_STATUS_CMDBUF_RUN` and `AMDVI_MMIO_STATUS_EVT_RUN` in
+  `AMDVI_MMIO_STATUS` are set only while `AMDVI_MMIO_CONTROL_AMDVIEN`
+  and the buffer's own enable bit are both set.
+- A control register write honours XTEn only when XTSup and GAEn are
+  both set, and IntCapXTEn whenever XTSup is set, independent of XTEn.
+  Without XTSup both control bits are reserved. Dropping either
+  condition is a finding.
+
+## Command buffer
+
+- A command is two little-endian quadwords in guest memory, converted
+  with `le64_to_cpu()` before decoding. The opcode is bits 63:60 of the
+  first quadword. An unknown opcode logs ILLEGAL_COMMAND_ERROR with the
+  command's address.
+- Every reserved field of a command must be zero; a non-zero reserved
+  field makes the command illegal. Check the reserved fields and return
+  before any side effect. A new or changed handler that logs the error
+  and then still invalidates, writes guest memory, or raises an
+  interrupt is a finding.
+
+## Event log
+
+- `amdvi_log_event`, including its overflow path, raises the event log
+  interrupt only when the control register's EventIntEn bit
+  (`AMDVI_MMIO_CONTROL_EVENTINTEN`) is set.
+- `amdvi_log_event` writes nothing unless event logging is enabled
+  (`AMDVI_MMIO_CONTROL_AMDVIEN` and `AMDVI_MMIO_CONTROL_EVENTLOGEN` both
+  set), and nothing while EventOverflow is set: the hardware stops
+  logging on overflow until software restarts the log. In neither case
+  does the log tail advance.
+- Event entries written to guest memory are little-endian.
+
+## Device table
+
+- Non-zero bits under `AMDVI_DTE_QUAD0_RESERVED` through
+  `AMDVI_DTE_QUAD3_RESERVED` log ILLEGAL_DEV_TABLE_ENTRY and fail the
+  lookup. A mask change must keep every DTE field the device model does
+  not implement inside the mask. Bits 6:4 (CXLMemAttr) stay masked:
+  without CXLMemAttrSup they must be zero.
+- V=0 forwards the access untranslated with read and write permission
+  (`amdvi_do_translate`). V=1 with TV=0 terminates the walk and must not
+  fall back to that passthrough (`amdvi_page_walk`).
+- Mode=0 returns SPA equal to GPA with the DTE IR and IW permissions.
+  With `dma-translation=off` (IVHD HATDis), a non-zero host page table
+  root pointer is an ILLEGAL_DEV_TABLE_ENTRY (`amdvi_validate_dte`).
+
+## Page walks
+
+- A page-walk helper that can fail does not return its error inside a
+  `uint64_t` PTE: `pte < 0` on an unsigned value is not an error check,
+  and an in-band sentinel such as `(uint64_t)-1` is also a legal PTE.
+  The helper reports failure through a separate status value.
+- Next Level 0 (4 KB page) and 7 (large page) end the walk at a leaf
+  entry. For any other `PTE_NEXT_LEVEL` the next level must be strictly
+  lower than the current level; otherwise the walk returns
+  `-AMDVI_FR_PT_ENTRY_INV`. A range check such as
+  `level > 0 && level < 7` does not stop a walk from revisiting a
+  level, so the strict comparison is required for non-leaf entries.
+  Applying it before the leaf check wrongly rejects large pages.
+- Permissions are ANDed at every level, including the DTE. A walk that
+  enforces only the leaf permissions grants access an upper level
+  denied.
+- Only a guest DMA translation logs `IO_PAGE_FAULT` through
+  `amdvi_page_fault`. Replay, shadow page table sync, and notifier setup
+  reuse the walk and must not log it for an absent mapping.
+
+## Invalidation and notifiers
+
+- `amdvi_decode_invalidation_size`: with S=0 the command invalidates one
+  4K page. With S=1 the size is set by the first zero bit at or above
+  bit 12, and invalidate-all is a first zero bit at position 51 or
+  above. An S=1 command whose address field is 0 is an 8K range at
+  IOVA 0, not invalidate-all.
+- INVALIDATE_IOMMU_PAGES names a DomainID, not a device. It must sync
+  every address space with registered notifiers whose DTE DomainID
+  matches, without stopping at the first match, because each address
+  space has its own notifiers.
+- When DMA translation is turned off, every notifier's mappings must be
+  unmapped before the address space is switched, so no stale mapping
+  survives. A patch that switches first is a finding.
+- An invalidation command for cached DTE or page-table entries must drop
+  the matching IOTLB entries and notify registered IOMMU notifiers. A
+  handler for such a command that skips either is a finding. Guest writes
+  to page tables or DTEs do not flush the IOTLB by themselves.
+- IOTLB keys are initialized with designated initializers, so a field
+  added or reordered later cannot silently change what a key stores.
+- Keep the guest frame number and the device ID separate in IOTLB keys
+  and lookups. Packing them into one integer lets a high guest page
+  number overlap the device ID.
+- `AMDVI_CMD_INVAL_IOTLB_PAGES` takes the device ID from bits [15:0] of
+  the first quadword. The IOTLB removal must use that device ID, not a
+  value extracted from another offset.
+
+## Interrupt remapping and x2APIC
+
+- With KVM, an APIC ID above 255 requires `xtsup=on`, and `xtsup=on`
+  with a split irqchip requires `kvm_enable_x2apic()`. The call sits
+  behind a KVM-only test of its own, `kvm_irqchip_is_split()`, not mixed
+  with other variables, so builds without KVM do not reference it.
+- An MSI from the I/O APIC may not equal `APIC_DEFAULT_ADDRESS`
+  exactly; interrupt-remap address checks cover the APIC range.
+- DTE IV=0 forwards the MSI unchanged. With IV=1, IntCtl 00b
+  target-aborts, 01b forwards unmapped, and 10b remaps.
+- The IRTE index is MSI data bits 10:0, with a 4-byte stride for the
+  legacy IRTE and 16 bytes when GAEn is set. The destination is 8 bits
+  in the legacy IRTE;
+  Destination[31:24] of the 128-bit IRTE is used only when XTEn
+  (`AMDVI_MMIO_CONTROL_XTEN`) is set.
+- NMI, INIT, and ExtInt from the I/O APIC pass only when the DTE
+  NMIPass, INITPass, or EIntPass bit is set, and logical destination
+  mode is rejected on that path.
+
+## PCI capability
+
+- The capability BAR low register holds bits [31:14] of `AMDVI_BASE_ADDR`
+  and the high register holds bits [63:32]. Splitting at bit 16 gives the
+  guest the wrong control-register base.
+
+## Migration and qtest
+
+- A vmstate slot retired with `VMSTATE_UNUSED()` is never reused; new
+  guest-visible device state needs a version bump or a subsection.
+- A change to register reset or readback behavior updates
+  `tests/qtest/amd-iommu-test.c`.
