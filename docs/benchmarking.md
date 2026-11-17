@@ -12,8 +12,9 @@ ground-truth descriptions.
 - `Settings.toml` (or `~/.config/sashiko.toml`) with a configured LLM provider
   and git repository path
 - A benchmark JSON file (primary Linux kernel suites live in
-  `projects/linux/benchmarks/`, and GCC pilot suites live in
-  `projects/gcc/benchmarks/`)
+  `projects/linux/benchmarks/`, GCC pilot suites live in
+  `projects/gcc/benchmarks/`, and QEMU suites live in
+  `projects/qemu/benchmarks/`)
 
 ## Quick start
 
@@ -23,6 +24,9 @@ sashiko benchmark projects/linux/benchmarks/benchmark_tiny.json
 
 # Run a GCC benchmark suite
 sashiko --project gcc benchmark projects/gcc/benchmarks/benchmark_10.json
+
+# Run a QEMU benchmark suite against a QEMU checkout
+sashiko --project qemu benchmark --repo ~/qemu projects/qemu/benchmarks/benchmark_amd_iommu.json
 
 # Or via cargo
 cargo run --bin sashiko -- benchmark projects/linux/benchmarks/benchmark_tiny.json
@@ -51,6 +55,18 @@ cargo run --bin sashiko -- benchmark projects/linux/benchmarks/benchmark_tiny.js
 | `projects/gcc/benchmarks/benchmark_10.json` | Minimal GCC set for quick iteration (10 entries). |
 | `projects/gcc/benchmarks/benchmark_100.json` | Standard GCC set for development iteration (100 entries). |
 | `projects/gcc/benchmarks/benchmark.json` | Full GCC benchmark suite. |
+
+### QEMU (`projects/qemu/benchmarks/`, run with `--project qemu`)
+
+| File | Description |
+|------|-------------|
+| `projects/qemu/benchmarks/benchmark_amd_iommu.json` | AMD-Vi emulation (`hw/i386/amd_iommu*`) bugs, each an introducing commit and its fix linked by the fix's `Fixes:` trailer in QEMU master (15 entries). |
+
+Nine AMD-Vi entries share the introducing commit `d29a09ca6842` ("hw/i386:
+Introduce AMD IOMMU"); a review of that commit is scored once per defect.
+The AMD-Vi maintainer note (`projects/qemu/prompts/maintainers/amd-vi.md`)
+states several of these defects as rules, so a run with the note measures
+whether the note is applied, not whether the defect is found unaided.
 
 Each file contains entries with a `Commit` hash (or target patch `Message-ID` for
 versioned mbox entries), an optional `Fixed-by` reference, an optional
