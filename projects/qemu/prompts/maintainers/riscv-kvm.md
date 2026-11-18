@@ -2,15 +2,17 @@
 title = "RISC-V KVM Register Synchronization"
 paths = [
     "target/riscv/kvm/",
+    "target/riscv/kvm.c",
 ]
 +++
 
 # RISC-V KVM: Defect Classes to Check
 
-`target/riscv/kvm/kvm-cpu.c` moves vCPU state between KVM and
-`CPURISCVState`. KVM's copy is what the guest runs on; QEMU's copy is what
-migration, reset, gdbstub, and the monitor see. A register missing from one
-direction is guest state silently lost or silently stale.
+`target/riscv/kvm/kvm-cpu.c` (`target/riscv/kvm.c` in older trees) moves
+vCPU state between KVM and `CPURISCVState`. KVM's copy is what the guest
+runs on; QEMU's copy is what migration, reset, gdbstub, and the monitor see.
+A register missing from one direction is guest state silently lost or
+silently stale.
 
 Function names below point to where a rule applies; confirm the current
 names in the target tree with `git_grep` before applying a rule, and
