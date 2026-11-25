@@ -155,6 +155,47 @@ before applying a rule.
 - NMI, INIT, and ExtInt from the I/O APIC pass only when the DTE
   NMIPass, INITPass, or EIntPass bit is set, and logical destination
   mode is rejected on that path.
+- Remapping I/O APIC interrupts (requester ID `AMDVI_IOAPIC_SB_DEVID`)
+  also needs the IVRS special device entry (48h) for the I/O APIC in
+  `build_amd_iommu`; without it Linux disables interrupt remapping. A
+  patch that enables or extends I/O APIC remapping must check
+  `hw/i386/acpi-build.c` in the same tree for that entry.
+  This includes a patch that first implements or completes a remapping
+  path or lets a guest turn remapping on: it makes the I/O APIC's
+  interrupts go through the IOMMU even if no line in `acpi-build.c`
+  changes.
+
+## IVRS and guest discovery
+
+The guest finds the IOMMU and the devices it translates only from the
+IVRS table built in `hw/i386/acpi-build.c`, so a change to the device
+model that the diff does not mirror in `build_amd_iommu` can leave the
+guest unable to use it. `hw/i386/amd_iommu.c` and `acpi-build.c` are
+reviewed together.
+
+The IVRS table layout rules (IVHD blocks, device entries, IVinfo and EFR
+fields) are in the separate AMD-Vi IVRS note. It loads only when the
+diff touches the IVRS builder or the IVHD and feature macros, which a
+patch confined to `amd_iommu.c` often does not, so the cross-checks a
+device-model patch needs stay here.
+
+- A patch that enables, advertises, or completes a guest-visible feature
+  or an interrupt/DMA source in the device model must be checked against
+  the IVRS. Read `build_amd_iommu` and confirm that the matching IVHD
+  field, EFR-derived field, or special device entry (48h) is present.
+  A missing table entry is Medium even when the patch does not touch
+  `acpi-build.c`; an unchanged table is the case to check, not a reason
+  to skip it.
+- A patch that makes the location of the IOMMU's PCI function
+  configurable (a `pci-id` link, a pre-created `AMDVI-PCI` device, or
+  an explicit bus or `addr`) invalidates every place that derives a
+  BDF, DeviceID, or requester ID from that function without its bus
+  number: the `addr` property and the device's devfn carry only the
+  device and function, and a hard-coded bus 0 is wrong. Look for them in
+  `build_amd_iommu` (both IVHD blocks), event log and MSI requester IDs,
+  and any DeviceID comparison, and require `pci_get_bdf()` or
+  `pci_requester_id()` on the actual device. When a patch edits only
+  how the device is reached on such a line, review the whole expression.
 
 ## PCI capability
 
