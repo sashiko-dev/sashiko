@@ -61,12 +61,19 @@ cargo run --bin sashiko -- benchmark projects/linux/benchmarks/benchmark_tiny.js
 | File | Description |
 |------|-------------|
 | `projects/qemu/benchmarks/benchmark_amd_iommu.json` | AMD-Vi emulation (`hw/i386/amd_iommu*`) bugs, each an introducing commit and its fix linked by the fix's `Fixes:` trailer in QEMU master (15 entries). |
+| `projects/qemu/benchmarks/benchmark_amd_iommu_ivrs.json` | AMD-Vi IVRS table (`build_amd_iommu` in `hw/i386/acpi-build.c`) bugs, each an introducing commit and the QEMU commit that fixed the problem; most fixes have no `Fixes:` trailer, so the pairs were traced by hand (7 entries). |
 
 Nine AMD-Vi entries share the introducing commit `d29a09ca6842` ("hw/i386:
 Introduce AMD IOMMU"); a review of that commit is scored once per defect.
 The AMD-Vi maintainer note (`projects/qemu/prompts/maintainers/amd-vi.md`)
 states several of these defects as rules, so a run with the note measures
 whether the note is applied, not whether the defect is found unaided.
+
+Four IVRS entries share `fb9f592623b0` ("hw/i386: AMD IOMMU IVRS
+table"). The IVRS note (`projects/qemu/prompts/maintainers/amd-vi-ivrs.md`)
+loads on the introducing commit of every entry except the PCI alias
+one (`77ef8f8db2b2`), which changes only `hw/pci/pci.c`; that entry
+measures whether a review sees the IVRS impact unaided.
 
 Each file contains entries with a `Commit` hash (or target patch `Message-ID` for
 versioned mbox entries), an optional `Fixed-by` reference, an optional
