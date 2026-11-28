@@ -52,7 +52,7 @@ sashiko init
 export LLM_API_KEY="your-api-key-here"
 ```
 
-Gemini is used by default. For Claude, OpenAI-compatible endpoints, AWS Bedrock, Vertex AI, Claude Code CLI, GitHub Copilot CLI, Kiro CLI, Devin CLI, or goose, see the [LLM Provider Configuration Guide](docs/llm-providers.md).
+Gemini is used by default. For Claude, OpenAI-compatible endpoints, AWS Bedrock, Vertex AI, Antigravity CLI (`agy`), Claude Code CLI, GitHub Copilot CLI, Kiro CLI, Devin CLI, or goose, see the [LLM Provider Configuration Guide](docs/llm-providers.md).
 
 ### 3. Review Your Patches
 

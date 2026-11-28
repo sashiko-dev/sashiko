@@ -145,7 +145,7 @@ Core AI settings that apply to all providers.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `provider` | string | -- | LLM provider: `gemini`, `claude`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
+| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
 | `model` | string | -- | Model identifier (provider-specific). |
 | `max_input_tokens` | integer | `150000` | Maximum input tokens per request. |
 | `max_interactions` | integer | `100` | Maximum tool-call rounds per review turn. |
@@ -177,6 +177,17 @@ Settings for the Claude Code CLI provider (`provider = "claude-cli"`).
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `effort` | string | -- | Thinking effort: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. |
+
+#### `[ai.agy_cli]`
+
+Settings for the Google Antigravity CLI provider (`provider = "agy-cli"`).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary` | string | `"agy"` | Path to the `agy` binary. |
+| `effort` | string | -- | Reasoning effort passed via `--effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Leave unset on base model names (such as `"gemini-4-carbon"`) to use per-stage `[review] effort`. |
+| `context_window_size` | integer | `150000` | Context window size advertised to Sashiko's token budgeter. Keep `max_input_tokens` below this (e.g. `120000`) to fit within `agy`'s internal trajectory serializer budget. |
+| `cleanup_conversations` | bool | `true` | Delete each temporary CLI conversation after completion via `agy conversations clean`. |
 
 #### `[ai.codex_cli]`
 
