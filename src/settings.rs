@@ -747,6 +747,38 @@ pub struct CodexCliSettings {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
+pub struct AgyCliSettings {
+    /// Path to the Antigravity CLI binary (`agy`).
+    #[serde(default = "default_agy_cli_binary")]
+    pub binary: String,
+    /// Reasoning effort passed via `--effort`: `"low"`, `"medium"`, `"high"`,
+    /// `"xhigh"`, or `"max"`. Leave unset on base model names (such as
+    /// `"gemini-4-carbon"`) to let Sashiko supply per-stage reasoning effort.
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default = "default_agy_cli_context_window")]
+    pub context_window_size: usize,
+    /// Delete each temporary CLI conversation from `~/.gemini/antigravity-cli`
+    /// after completion so headless reviews do not accumulate SQLite databases.
+    #[serde(default = "default_agy_cli_cleanup")]
+    pub cleanup_conversations: bool,
+}
+
+fn default_agy_cli_binary() -> String {
+    "agy".to_string()
+}
+
+fn default_agy_cli_context_window() -> usize {
+    150_000
+}
+
+fn default_agy_cli_cleanup() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+#[allow(unused)]
 pub struct DevinCliSettings {
     /// Path to a Devin declarative agent config file (JSON or YAML) passed via
     /// `--agent-config`. Use this to disable all tools for a strictly
@@ -811,6 +843,7 @@ pub struct AiSettings {
     pub claude_cli: Option<ClaudeCliSettings>,
     pub codex_cli: Option<CodexCliSettings>,
     pub devin_cli: Option<DevinCliSettings>,
+    pub agy_cli: Option<AgyCliSettings>,
 }
 
 impl AiSettings {

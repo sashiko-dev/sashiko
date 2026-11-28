@@ -296,7 +296,9 @@ pub fn model_supports_effort(model: &str) -> bool {
 pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => !model.trim().is_empty(),
-        "vertex" | "stdio-gemini" => is_gemini_model_name(model),
+        "vertex" | "stdio-gemini" | "agy-cli" => {
+            is_gemini_model_name(model) && !agy_cli::model_has_effort_suffix(model)
+        }
         _ => false,
     }
 }
@@ -306,7 +308,9 @@ pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
 pub fn provider_defaults_to_effort(provider: &str, model: &str) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => !model.trim().is_empty() && !is_legacy_gemini_model(model),
-        "vertex" | "stdio-gemini" => model_supports_effort(model),
+        "vertex" | "stdio-gemini" | "agy-cli" => {
+            model_supports_effort(model) && !agy_cli::model_has_effort_suffix(model)
+        }
         _ => false,
     }
 }
@@ -489,6 +493,9 @@ fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
         return Some(e);
     }
     if let Some(e) = error.downcast_ref::<claude_cli::ClaudeCliError>() {
+        return Some(e);
+    }
+    if let Some(e) = error.downcast_ref::<agy_cli::AgyCliError>() {
         return Some(e);
     }
     if let Some(e) = error.downcast_ref::<gemini::GeminiError>() {
@@ -1175,6 +1182,18 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 effort: cfg.and_then(|c| c.effort.clone()),
             }))
         }
+        "agy-cli" => {
+            let cfg = ai.agy_cli.as_ref();
+            Ok(Arc::new(agy_cli::AgyCliProvider {
+                model: ai.model.clone(),
+                binary: cfg
+                    .map(|c| c.binary.clone())
+                    .unwrap_or_else(|| "agy".to_string()),
+                effort: cfg.and_then(|c| c.effort.clone()),
+                context_window_size: cfg.map(|c| c.context_window_size).unwrap_or(150_000),
+                cleanup_conversations: cfg.map(|c| c.cleanup_conversations).unwrap_or(true),
+            }))
+        }
         "devin-cli" => {
             let cfg = ai.devin_cli.as_ref();
             // An empty model string in [ai] means "use the devin default".
@@ -1273,6 +1292,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     }
 }
 pub mod acp;
+pub mod agy_cli;
 pub mod backoff_provider;
 #[cfg(feature = "bedrock")]
 pub mod bedrock;

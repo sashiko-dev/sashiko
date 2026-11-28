@@ -140,6 +140,52 @@ Context window sizes:
 **Note:** Each review may spawn many CLI processes. Lower
 `review.concurrency` if you hit subscription rate limits.
 
+## Antigravity CLI
+
+Uses a local [Google Antigravity CLI](https://antigravity.google/docs) (`agy`)
+installation as the completion backend. This uses your Antigravity OAuth
+subscription or enterprise login -- no standalone API key required.
+
+**Prerequisites:**
+
+- `agy` CLI installed and on `$PATH` (`agy --version`)
+- Authenticated session (run `agy` once interactively to sign in)
+
+**Apply the example config:**
+
+```bash
+cp docs/examples/Settings.agy-cli.toml Settings.toml
+```
+
+**Model and effort selection:**
+
+- Use a base model family identifier such as `gemini-4-argon`,
+  `gemini-4-carbon`, or `gemini-3.8-flash` so Sashiko can pass dynamic
+  per-stage `--effort` (`low`, `medium`, `high`), or pin a fixed effort
+  globally via `[ai.agy_cli] effort`.
+- Effort-suffixed aliases from `agy models` (such as `gemini-4-carbon-high`)
+  also work; Sashiko omits `--effort` automatically when the model name
+  already carries an effort suffix unless `[ai.agy_cli] effort` is set
+  explicitly.
+
+**What you get:**
+
+- Stateless NDJSON transport (`--input-format stream-json --output-format
+  stream-json` over `stdin`/`stdout`), avoiding `ARG_MAX` limits on large
+  kernel diffs.
+- Native tools disabled: each call runs inside a fresh temporary directory
+  with an isolated zero-tool agent (`tools: []`), a deny-all `PreToolUse`
+  hook, `--disable-slash-commands`, and `--sandbox`, keeping Sashiko's
+  `ToolBox` as the sole tool layer.
+- Disk hygiene: per-call CLI logs are written inside the temporary directory,
+  and temporary saved conversations are cleaned automatically via
+  `agy conversations clean` unless `cleanup_conversations = false`.
+- Exact prompt, completion, and cached token accounting from `agy`'s
+  `result.usage` payload.
+
+**Note:** Each review spawns many `agy` processes. Lower `review.concurrency`
+(for example, `concurrency = 2`) if you hit subscription rate limits.
+
 ## GitHub Copilot CLI
 
 Uses a local
