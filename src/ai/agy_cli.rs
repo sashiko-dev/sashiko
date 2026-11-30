@@ -683,7 +683,7 @@ mod tests {
              fi\n\
              cat >/dev/null\n\
              printf '{{\"event\":\"init\",\"conversation_id\":\"5548ef3f-1709-4cc8-a777-c1ae33d5bede\"}}\\n'\n\
-             printf '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"5548ef3f-1709-4cc8-a777-c1ae33d5bede\",\"status\":\"SUCCESS\",\"response\":\"{{\\\"tool_calls\\\":[{{\\\"id\\\":\\\"c1\\\",\\\"function_name\\\":\\\"git_show\\\",\\\"arguments\\\":{{\\\"object\\\":\\\"HEAD\\\"}}}}]}}\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":40,\"thinking_tokens\":20,\"cache_read_tokens\":200,\"total_tokens\":540}}}}}}\\n'\n",
+             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"5548ef3f-1709-4cc8-a777-c1ae33d5bede\",\"status\":\"SUCCESS\",\"response\":\"{{\\\"tool_calls\\\":[{{\\\"id\\\":\\\"c1\\\",\\\"function_name\\\":\\\"git_show\\\",\\\"arguments\\\":{{\\\"object\\\":\\\"HEAD\\\"}}}}]}}\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":40,\"thinking_tokens\":20,\"cache_read_tokens\":200,\"total_tokens\":540}}}}}}'\n",
             clean_marker.display()
         );
         crate::test_support::write_executable_script(&fake_bin, &script);
@@ -851,7 +851,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
              cat > \"{}\"\n\
-             printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"tool_calls\\\":[{{\\\"id\\\":\\\"c1\\\",\\\"function_name\\\":\\\"git_grep\\\",\\\"arguments\\\":{{}}}}]}}\"}}}}\\n'\n",
+             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"{{\\\"tool_calls\\\":[{{\\\"id\\\":\\\"c1\\\",\\\"function_name\\\":\\\"git_grep\\\",\\\"arguments\\\":{{}}}}]}}\"}}}}'\n",
             stdin_capture.display()
         );
         crate::test_support::write_executable_script(&fake_bin, &script);
