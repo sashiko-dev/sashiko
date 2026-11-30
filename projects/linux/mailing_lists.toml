@@ -504,3 +504,6 @@ reply_to = ["author"]
 
 ["gfs2@lists.linux.dev"]
 reply_to = ["author", "list", "recipients"]
+
+["google-soc@lists.linux.dev"]
+reply_to = ["author", "list"]
