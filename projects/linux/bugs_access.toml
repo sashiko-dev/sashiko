@@ -41,3 +41,10 @@ paths = ["arch/*/boot/dts/", "drivers/soc/", "drivers/firmware/"]
 [[grant]]
 section = "BTRFS FILE SYSTEM"
 read_write = [ "fdmanana@suse.com", "wqu@suse.com", "neelx@suse.com", "johannes.thumshirn@wdc.com", "boris@bur.io" ]
+
+# Grant David Hildenbrand triage access across all MEMORY MANAGEMENT bugs
+# (mm/ and tools/mm/), beyond the individual MM sub-sections he maintains.
+[[grant]]
+section = "MEMORY MANAGEMENT"
+read_write = ["david@kernel.org"]
+
