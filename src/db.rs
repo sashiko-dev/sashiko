@@ -5316,6 +5316,142 @@ impl Database {
         Ok(())
     }
 
+    /// Reconciles `source = 'maintainers_section'` rows in `bug_subsystems`
+    /// for a page of bugs against current `MAINTAINERS` attribution.
+    ///
+    /// Pre-checks the page on the read connection so pages with no diff never
+    /// acquire the SQLite write lock. For changed bugs, updates audit metadata
+    /// without bumping `bugs.updated_at`, deletes stale `maintainers_section`
+    /// rows, and upserts newly matched rows (leaving unrelated `path_prefix`
+    /// and `caller_supplied` rows untouched). Returns the number of bugs
+    /// updated.
+    pub async fn reconcile_bug_maintainer_sections_batch(
+        &self,
+        rows: &[(i64, Vec<String>)],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let existing_by_bug = self.maintainer_sections_for_bugs(&ids).await?;
+
+        let mut to_update: Vec<(i64, std::collections::BTreeSet<&str>)> = Vec::new();
+        for (bug_id, wanted_list) in rows {
+            let wanted: std::collections::BTreeSet<&str> = wanted_list
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let current = existing_by_bug.get(bug_id);
+            let unchanged = match current {
+                Some(cur) => {
+                    cur.len() == wanted.len() && cur.iter().all(|s| wanted.contains(s.as_str()))
+                }
+                None => wanted.is_empty(),
+            };
+            if !unchanged {
+                to_update.push((*bug_id, wanted));
+            }
+        }
+        if to_update.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        let mut updated = 0usize;
+        for (bug_id, wanted) in to_update {
+            // Re-read inside the write transaction and drain the cursor before
+            // issuing writes so concurrent bug updates cannot be clobbered.
+            let existing: std::collections::BTreeSet<String> = {
+                let mut qrows = tx_db
+                    .read_conn()
+                    .query(
+                        "SELECT subsystem FROM bug_subsystems WHERE bug_id = ? AND source = ?",
+                        libsql::params![bug_id, SubsystemSource::MaintainersSection.as_str()],
+                    )
+                    .await?;
+                let mut found = std::collections::BTreeSet::new();
+                while let Some(row) = qrows.next().await? {
+                    found.insert(row.get::<String>(0)?);
+                }
+                found
+            };
+            if existing.len() == wanted.len()
+                && existing.iter().all(|s| wanted.contains(s.as_str()))
+            {
+                continue;
+            }
+            // Stamp audit metadata without changing `updated_at` so listing
+            // sort order, fix_check cursors, and 60d fixed metrics stay stable.
+            tx_db
+                .execute(
+                    "UPDATE bugs SET audit_author = 'system', audit_tool = 'maintainers_reconcile', audit_model = NULL WHERE id = ?",
+                    libsql::params![bug_id],
+                )
+                .await?;
+            for sub in &existing {
+                if !wanted.contains(sub.as_str()) {
+                    tx_db
+                        .execute(
+                            "DELETE FROM bug_subsystems WHERE bug_id = ? AND subsystem = ? AND source = ?",
+                            libsql::params![
+                                bug_id,
+                                sub.as_str(),
+                                SubsystemSource::MaintainersSection.as_str()
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            for name in &wanted {
+                if !existing.contains(*name) {
+                    tx_db
+                        .execute(
+                            UPSERT_BUG_SUBSYSTEM_SQL,
+                            libsql::params![
+                                bug_id,
+                                *name,
+                                SubsystemSource::MaintainersSection.as_str()
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            updated += 1;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn maintainer_sections_for_bugs(
+        &self,
+        bug_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, std::collections::BTreeSet<String>>> {
+        let mut by_bug: std::collections::HashMap<i64, std::collections::BTreeSet<String>> =
+            std::collections::HashMap::new();
+        if bug_ids.is_empty() {
+            return Ok(by_bug);
+        }
+        let placeholders = vec!["?"; bug_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT bug_id, subsystem FROM bug_subsystems
+              WHERE source = '{}' AND bug_id IN ({placeholders})",
+            SubsystemSource::MaintainersSection.as_str(),
+        );
+        let params: Vec<libsql::Value> = bug_ids
+            .iter()
+            .map(|&id| libsql::Value::Integer(id))
+            .collect();
+        let mut rows = self.read_conn().query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            let bug_id: i64 = row.get(0)?;
+            let subsystem: String = row.get(1)?;
+            by_bug.entry(bug_id).or_default().insert(subsystem);
+        }
+        Ok(by_bug)
+    }
+
     /// Replaces the upstream grant rows of a page of patchsets in one short
     /// transaction.
     pub async fn replace_patchset_upstream_sections_batch(
