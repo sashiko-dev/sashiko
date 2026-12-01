@@ -1,17 +1,32 @@
+use crate::db::Database;
 use crate::git_ops::{BackoffError, FetchOutcome, refresh_remote};
+use crate::project::ProjectId;
 use anyhow::Result;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
 pub struct GitSyncWorker {
     repo_path: PathBuf,
+    maintainers_sync: Option<(ProjectId, Arc<Database>)>,
 }
 
 impl GitSyncWorker {
     pub fn new(repo_path: PathBuf) -> Self {
-        Self { repo_path }
+        Self {
+            repo_path,
+            maintainers_sync: None,
+        }
+    }
+
+    /// Enables hot-reloading `GLOBAL_MAINTAINERS` and reconciling stored bug
+    /// sections whenever a sync cycle fetches a new top-of-trunk `MAINTAINERS`
+    /// blob.
+    pub fn with_maintainers_sync(mut self, project: ProjectId, db: Arc<Database>) -> Self {
+        self.maintainers_sync = Some((project, db));
+        self
     }
 
     pub async fn run(&self) {
@@ -162,7 +177,85 @@ impl GitSyncWorker {
                 fetched, skipped, backed_off, stale, failed
             );
         }
+        if fetched > 0 {
+            self.maybe_refresh_maintainers().await;
+        } else {
+            self.reconcile_maintainers_sections().await;
+        }
         Ok(())
+    }
+
+    /// Reloads `GLOBAL_MAINTAINERS` if the top-of-trunk `MAINTAINERS` blob OID
+    /// changed after a fetch, then runs fingerprint-gated bug section
+    /// reconciliation even when the blob OID is unchanged so a failed startup
+    /// or prior reconciliation retries on the next sync cycle.
+    async fn maybe_refresh_maintainers(&self) {
+        let Some((project, _db)) = &self.maintainers_sync else {
+            return;
+        };
+        if !project.uses_maintainers() {
+            return;
+        }
+
+        let latest_oid =
+            crate::maintainers::MaintainersIndex::top_of_trunk_blob_oid_async(&self.repo_path)
+                .await;
+        let current = crate::maintainers::get_global_maintainers();
+        let needs_reload = match (&current, &latest_oid) {
+            (None, _) => true,
+            (Some(idx), _) if !idx.is_ready_for_reconcile() => true,
+            (Some(idx), Some(oid)) => idx.source_blob_oid() != Some(oid.as_str()),
+            (Some(_), None) => false,
+        };
+
+        if needs_reload {
+            let repo_path = self.repo_path.clone();
+            let project = *project;
+            let reloaded = tokio::task::spawn_blocking(move || {
+                crate::maintainers::MaintainersIndex::load_for_project(project, &repo_path)
+            })
+            .await;
+
+            match reloaded {
+                Ok(idx) if idx.is_ready_for_reconcile() && !idx.sections().is_empty() => {
+                    let new_oid = idx.source_blob_oid().unwrap_or("disk").to_string();
+                    let section_count = idx.len();
+                    crate::maintainers::replace_global_maintainers(idx);
+                    info!(
+                        "GitSyncWorker: Reloaded GLOBAL_MAINTAINERS ({} sections, blob {})",
+                        section_count, new_oid
+                    );
+                }
+                Ok(_) => {
+                    warn!(
+                        "GitSyncWorker: MAINTAINERS reload produced an unready or empty index; \
+                         keeping existing GLOBAL_MAINTAINERS."
+                    );
+                }
+                Err(e) => {
+                    error!("GitSyncWorker: MAINTAINERS reload task panicked: {}", e);
+                }
+            }
+        }
+
+        self.reconcile_maintainers_sections().await;
+    }
+
+    /// Runs the fingerprint-gated `MAINTAINERS` and upstream-grant bug section
+    /// reconciliations against the currently installed `GLOBAL_MAINTAINERS`.
+    async fn reconcile_maintainers_sections(&self) {
+        let Some((project, db)) = &self.maintainers_sync else {
+            return;
+        };
+        if !project.uses_maintainers() {
+            return;
+        }
+        if let Err(e) = crate::backfill::reconcile_bug_maintainer_sections(db).await {
+            error!("GitSyncWorker: MAINTAINERS bug section reconciliation failed: {e:#}");
+        }
+        if let Err(e) = crate::backfill::reconcile_upstream_grant_sections(db).await {
+            error!("GitSyncWorker: Upstream grant reconciliation failed: {e:#}");
+        }
     }
 }
 
@@ -284,6 +377,165 @@ mod tests {
             "secret token parameter leaked in list remotes logs: {bad_logs}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_maybe_refresh_maintainers_hot_reloads_on_blob_change() -> Result<()> {
+        let _guard = crate::maintainers::GLOBAL_INDEX_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let repo = repo_path.clone();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            async move {
+                let out = crate::git_cmd::in_dir_async(&repo)
+                    .args(owned)
+                    .output()
+                    .await?;
+                assert!(
+                    out.status.success(),
+                    "git failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok::<(), anyhow::Error>(())
+            }
+        };
+
+        run_git(&["init", "-b", "master"]).await?;
+        let initial_maintainers = "\
+Maintainers List
+===================
+
+MEMORY MAPPING
+M:\tOld Maintainer <old@example.org>
+S:\tMaintained
+F:\tmm/vma.c
+";
+        std::fs::write(repo_path.join("MAINTAINERS"), initial_maintainers)?;
+        run_git(&["add", "MAINTAINERS"]).await?;
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "initial maintainers",
+        ])
+        .await?;
+
+        let initial_idx = Arc::new(crate::maintainers::MaintainersIndex::from_top_of_trunk(
+            &repo_path,
+        )?);
+        let initial_oid = initial_idx
+            .source_blob_oid()
+            .expect("git-loaded index records blob OID")
+            .to_string();
+        crate::maintainers::clear_global_maintainers();
+        crate::maintainers::init_global_maintainers(initial_idx);
+
+        let db = Arc::new(
+            Database::new(&crate::settings::DatabaseSettings {
+                url: ":memory:".to_string(),
+                token: String::new(),
+            })
+            .await?,
+        );
+        db.migrate().await?;
+
+        let mut bug: crate::db::NewBug =
+            serde_json::from_value(serde_json::json!({"bugid": "b-sync", "title": "vma"}))?;
+        bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let bug_id = db
+            .create_bug_with_enrichment(
+                &bug,
+                Some(&crate::db::NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: "test".to_string(),
+                    created_at: 1,
+                    data_json: Some(serde_json::json!({"source_files": ["mm/vma.c"]})),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+
+        // Commit a renamed MAINTAINERS entry with a new maintainer address.
+        let updated_maintainers = "\
+Maintainers List
+===================
+
+MEMORY MANAGEMENT - VMA
+M:\tLorenzo Stoakes <ljs@kernel.org>
+S:\tMaintained
+F:\tmm/vma.c
+";
+        std::fs::write(repo_path.join("MAINTAINERS"), updated_maintainers)?;
+        run_git(&["add", "MAINTAINERS"]).await?;
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "rename section to MEMORY MANAGEMENT - VMA",
+        ])
+        .await?;
+
+        let worker = GitSyncWorker::new(repo_path.clone())
+            .with_maintainers_sync(ProjectId::Linux, db.clone());
+        worker.maybe_refresh_maintainers().await;
+
+        let reloaded = crate::maintainers::get_global_maintainers().unwrap();
+        let reloaded_oid = reloaded
+            .source_blob_oid()
+            .expect("reloaded index records blob OID")
+            .to_string();
+        assert_ne!(reloaded_oid, initial_oid);
+        assert!(reloaded.has_access_for_address("ljs@kernel.org"));
+        assert_eq!(
+            db.authorizing_sections_for_bug(bug_id).await?,
+            vec!["MEMORY MANAGEMENT - VMA".to_string()]
+        );
+
+        // Simulate a prior reconciliation failure while GLOBAL_MAINTAINERS
+        // already matches the top-of-trunk blob OID: a subsequent refresh must
+        // skip reloading the index yet still run the fingerprint-gated
+        // reconciliation.
+        let mut stale_bug: crate::db::NewBug =
+            serde_json::from_value(serde_json::json!({"bugid": "b-sync-retry", "title": "vma2"}))?;
+        stale_bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let stale_bug_id = db
+            .create_bug_with_enrichment(
+                &stale_bug,
+                Some(&crate::db::NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: "test".to_string(),
+                    created_at: 2,
+                    data_json: Some(serde_json::json!({"source_files": ["mm/vma.c"]})),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        db.set_meta("maintainers_sections_fingerprint", "stale-fp")
+            .await?;
+
+        worker.maybe_refresh_maintainers().await;
+
+        let after_retry = crate::maintainers::get_global_maintainers().unwrap();
+        assert!(Arc::ptr_eq(&reloaded, &after_retry));
+        assert_eq!(
+            db.authorizing_sections_for_bug(stale_bug_id).await?,
+            vec!["MEMORY MANAGEMENT - VMA".to_string()]
+        );
+
+        crate::maintainers::clear_global_maintainers();
         Ok(())
     }
 }

@@ -1180,9 +1180,12 @@ async fn run_daemon(
         warn!("Patchset MAINTAINERS attribution backfill failed: {e}");
     }
 
-    // Brings stored upstream grant rows in line with the grants loaded now.
-    // A failure leaves the rows from the last complete walk in place, and the
-    // walk is retried on the next boot.
+    // Brings stored MAINTAINERS bug sections and upstream grant rows in line
+    // with the index loaded now. A failure leaves the rows from the last
+    // complete walk in place, and the walk is retried on the next boot or sync.
+    if let Err(e) = sashiko::backfill::reconcile_bug_maintainer_sections(&db).await {
+        error!("MAINTAINERS bug section reconciliation failed: {e:#}");
+    }
     if let Err(e) = sashiko::backfill::reconcile_upstream_grant_sections(&db).await {
         error!("Upstream grant reconciliation failed: {e:#}");
     }
@@ -1878,7 +1881,10 @@ async fn run_daemon(
 
     // Start Git Sync Worker
     let sync_handle = {
-        let sync_worker = Arc::new(sashiko::worker::sync::GitSyncWorker::new(repo_path.clone()));
+        let sync_worker = Arc::new(
+            sashiko::worker::sync::GitSyncWorker::new(repo_path.clone())
+                .with_maintainers_sync(project, db.clone()),
+        );
         spawn_supervised_worker("GitSyncWorker", move || {
             let worker = Arc::clone(&sync_worker);
             async move {
