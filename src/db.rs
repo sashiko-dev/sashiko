@@ -1472,6 +1472,51 @@ fn authorized_bug_ids_subquery(n: usize) -> String {
     )
 }
 
+/// Builds a SQL predicate for [`BugVisibility::Scoped`] matching either
+/// authorized section membership or direct bug assignment, appending bind
+/// parameters to `params`. Returns `None` when both scope and assignee are
+/// empty (caller must fail closed and return no rows).
+#[cfg(feature = "server")]
+fn scoped_bug_visibility_predicate(
+    id_col: &str,
+    assignee_col: &str,
+    sections: &[String],
+    assignee: Option<&str>,
+    params: &mut Vec<libsql::Value>,
+) -> Option<String> {
+    let titles: Vec<&str> = sections
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let assignee_email = assignee.map(str::trim).filter(|s| !s.is_empty());
+
+    match (titles.is_empty(), assignee_email) {
+        (true, None) => None,
+        (false, None) => {
+            let subquery = authorized_bug_ids_subquery(titles.len());
+            for title in titles.iter().chain(&titles) {
+                params.push(libsql::Value::Text((*title).to_string()));
+            }
+            Some(format!("{id_col} IN ({subquery})"))
+        }
+        (true, Some(who)) => {
+            params.push(libsql::Value::Text(who.to_string()));
+            Some(format!("{assignee_col} = ? COLLATE NOCASE"))
+        }
+        (false, Some(who)) => {
+            let subquery = authorized_bug_ids_subquery(titles.len());
+            for title in titles.iter().chain(&titles) {
+                params.push(libsql::Value::Text((*title).to_string()));
+            }
+            params.push(libsql::Value::Text(who.to_string()));
+            Some(format!(
+                "({id_col} IN ({subquery}) OR {assignee_col} = ? COLLATE NOCASE)"
+            ))
+        }
+    }
+}
+
 /// Splits an attribution into the rows for the `source`-carrying table and
 /// the upstream grant titles, trimmed, without empties or duplicates.
 #[cfg(feature = "server")]
@@ -1685,15 +1730,32 @@ pub enum BugVisibility<'a> {
     /// Every bug. For Sashiko operators, the kernel security list, and
     /// maintainers of a section that claims the whole tree.
     Unrestricted,
-    /// Only bugs that the MAINTAINERS file attributes to one of these section
-    /// titles. Matching is ASCII case-insensitive, and rows attributed by a
-    /// directory prefix or by the caller are never matched.
-    Sections(&'a [String]),
+    /// Only bugs that the MAINTAINERS file or `bugs_access.toml` attributes to
+    /// one of `sections` (ASCII case-insensitive; path-prefix and
+    /// caller-supplied rows are never matched), plus any bug directly assigned
+    /// to `assignee` (ASCII case-insensitive) when present.
+    Scoped {
+        sections: &'a [String],
+        assignee: Option<&'a str>,
+    },
+}
+
+impl<'a> BugVisibility<'a> {
+    /// Convenience constructor for section-only visibility without an assignee.
+    pub const fn sections(sections: &'a [String]) -> Self {
+        Self::Scoped {
+            sections,
+            assignee: None,
+        }
+    }
 }
 
 impl Default for BugVisibility<'_> {
     fn default() -> Self {
-        BugVisibility::Sections(&[])
+        BugVisibility::Scoped {
+            sections: &[],
+            assignee: None,
+        }
     }
 }
 
@@ -3642,6 +3704,11 @@ impl Database {
                 (),
             )
             .await?;
+            self.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bugs_assignee_nocase ON bugs(assignee COLLATE NOCASE, lifecycle_status)",
+                (),
+            )
+            .await?;
         }
 
         debug!("Database schema is up to date at version 23.");
@@ -4977,6 +5044,52 @@ impl Database {
             sections.entry(bug_id).or_default().push(subsystem);
         }
         Ok(sections)
+    }
+
+    /// Returns whether `email` is currently assigned to at least one bug
+    /// (ASCII case-insensitive).
+    pub async fn has_assigned_bug(&self, email: &str) -> Result<bool> {
+        let trimmed = email.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT EXISTS(SELECT 1 FROM bugs WHERE assignee = ? COLLATE NOCASE)",
+                libsql::params![trimmed.to_string()],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        })
+    }
+
+    /// Batch-fetches non-null `assignee` values for the given `bug_ids`.
+    pub async fn assignees_for_bugs(
+        &self,
+        bug_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>> {
+        let mut assignees = std::collections::HashMap::new();
+        if bug_ids.is_empty() {
+            return Ok(assignees);
+        }
+        let placeholders = vec!["?"; bug_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT id, assignee FROM bugs WHERE assignee IS NOT NULL AND id IN ({placeholders})"
+        );
+        let params: Vec<libsql::Value> = bug_ids
+            .iter()
+            .map(|&id| libsql::Value::Integer(id))
+            .collect();
+        let mut rows = self.read_conn().query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            let id: i64 = row.get(0)?;
+            let assignee: String = row.get(1)?;
+            assignees.insert(id, assignee);
+        }
+        Ok(assignees)
     }
 
     /// Adds MAINTAINERS sections to a patchset without removing any.
@@ -7404,20 +7517,17 @@ impl Database {
         // The scope predicate goes in before the caller's own filters so that a
         // subsystem filter can only narrow what the principal may already see.
         // Filtering in Rust after the query would corrupt the pagination count.
-        if let BugVisibility::Sections(scope) = params.visibility {
-            let titles: Vec<&str> = scope
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if titles.is_empty() {
+        if let BugVisibility::Scoped { sections, assignee } = params.visibility {
+            let Some(pred) = scoped_bug_visibility_predicate(
+                "id",
+                "assignee",
+                sections,
+                assignee,
+                &mut query_params,
+            ) else {
                 return Ok((Vec::new(), 0));
-            }
-            let subquery = authorized_bug_ids_subquery(titles.len());
-            conditions.push(format!("id IN ({subquery})").into());
-            for title in titles.iter().chain(&titles) {
-                query_params.push(libsql::Value::Text(title.to_string()));
-            }
+            };
+            conditions.push(pred.into());
         }
 
         if let Some(subs) = params.subsystems {
@@ -7694,20 +7804,17 @@ impl Database {
         let mut params: Vec<libsql::Value> = vec![libsql::Value::Text(st.as_str().to_string())];
         let scope_clause = match visibility {
             BugVisibility::Unrestricted => String::new(),
-            BugVisibility::Sections(scope) => {
-                let titles: Vec<&str> = scope
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if titles.is_empty() {
+            BugVisibility::Scoped { sections, assignee } => {
+                let Some(pred) = scoped_bug_visibility_predicate(
+                    "b.id",
+                    "b.assignee",
+                    sections,
+                    assignee,
+                    &mut params,
+                ) else {
                     return Ok(Vec::new());
-                }
-                let subquery = authorized_bug_ids_subquery(titles.len());
-                for title in titles.iter().chain(&titles) {
-                    params.push(libsql::Value::Text((*title).to_string()));
-                }
-                format!(" AND b.id IN ({subquery})")
+                };
+                format!(" AND {pred}")
             }
         };
         let sql = format!(
@@ -18653,7 +18760,7 @@ mod tests {
         let scope = vec!["btrfs file system".to_string()];
         let (items, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18679,7 +18786,7 @@ mod tests {
         let counts = db
             .get_subsystems_bug_counts(
                 Some(BugLifecycleStatus::New),
-                BugVisibility::Sections(&scope),
+                BugVisibility::sections(&scope),
             )
             .await?;
         assert_eq!(counts, vec![("BTRFS FILE SYSTEM".to_string(), 1)]);
@@ -18693,6 +18800,92 @@ mod tests {
             .get_subsystems_bug_counts(Some(BugLifecycleStatus::New), BugVisibility::Unrestricted)
             .await?;
         assert_eq!(counts.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_has_assigned_bug_and_scoped_assignee_visibility() -> Result<()> {
+        let db = setup_db().await;
+
+        let mut mm_bug: NewBug = serde_json::from_value(json!({"bugid": "mm-1", "title": "mm"}))?;
+        mm_bug.subsystems = vec![AttributedSubsystem::from_maintainers("MEMORY MAPPING")];
+        let mm_id = db.create_bug(&mm_bug).await?;
+
+        let mut other_mm: NewBug =
+            serde_json::from_value(json!({"bugid": "mm-2", "title": "mm2"}))?;
+        other_mm.subsystems = vec![AttributedSubsystem::from_maintainers("MEMORY MAPPING")];
+        let _other_mm_id = db.create_bug(&other_mm).await?;
+
+        let mut vma_bug: NewBug =
+            serde_json::from_value(json!({"bugid": "vma-1", "title": "vma"}))?;
+        vma_bug.subsystems = vec![AttributedSubsystem::from_maintainers(
+            "MEMORY MANAGEMENT - VMA",
+        )];
+        let vma_id = db.create_bug(&vma_bug).await?;
+
+        assert!(!db.has_assigned_bug("dev@example.org").await?);
+
+        db.assign_bug(mm_id, Some("Dev@Example.Org"), None, None)
+            .await?;
+        assert!(db.has_assigned_bug("dev@example.org").await?);
+        assert!(db.has_assigned_bug("  DEV@EXAMPLE.ORG ").await?);
+        assert!(!db.has_assigned_bug("other@example.org").await?);
+
+        let batch = db.assignees_for_bugs(&[mm_id, vma_id]).await?;
+        assert_eq!(
+            batch.get(&mm_id).map(String::as_str),
+            Some("Dev@Example.Org")
+        );
+        assert!(!batch.contains_key(&vma_id));
+
+        // Assignee-only caller (empty sections) sees only the assigned bug.
+        let assignee_only = BugVisibility::Scoped {
+            sections: &[],
+            assignee: Some("dev@example.org"),
+        };
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: assignee_only,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, mm_id);
+
+        // Subsystem facet counts for assignee-only caller reflect only the
+        // assigned bug (count 1, not 2 for both MEMORY MAPPING bugs).
+        let counts = db
+            .get_subsystems_bug_counts(Some(BugLifecycleStatus::New), assignee_only)
+            .await?;
+        assert_eq!(counts, vec![("MEMORY MAPPING".to_string(), 1)]);
+
+        // Maintainer with section scope + assignee sees the union of both.
+        let vma_scope = vec!["MEMORY MANAGEMENT - VMA".to_string()];
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: BugVisibility::Scoped {
+                    sections: &vma_scope,
+                    assignee: Some("dev@example.org"),
+                },
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 2);
+        let ids: std::collections::HashSet<i64> = items.into_iter().map(|b| b.id).collect();
+        assert!(ids.contains(&mm_id));
+        assert!(ids.contains(&vma_id));
+
+        // Unassigning revokes sign-in eligibility and assignee visibility.
+        db.assign_bug(mm_id, None, None, None).await?;
+        assert!(!db.has_assigned_bug("dev@example.org").await?);
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: assignee_only,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 0);
+        assert!(items.is_empty());
         Ok(())
     }
 
@@ -18727,7 +18920,7 @@ mod tests {
         let scope = vec![soc.to_ascii_lowercase()];
         let (items, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18735,7 +18928,7 @@ mod tests {
         let counts = db
             .get_subsystems_bug_counts(
                 Some(BugLifecycleStatus::New),
-                BugVisibility::Sections(&scope),
+                BugVisibility::sections(&scope),
             )
             .await?;
         assert_eq!(counts, vec![("ARM/QUALCOMM SUPPORT".to_string(), 1)]);
@@ -18754,7 +18947,7 @@ mod tests {
         );
         let (_, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18795,7 +18988,7 @@ mod tests {
         );
         let (_, total_after_fold) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;

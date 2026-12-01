@@ -1849,9 +1849,11 @@ impl Database {
     ///
     /// - `BugVisibility::Unrestricted`: returns top `limit` authorizing
     ///   subsystems ordered by open then total bug count.
-    /// - `BugVisibility::Sections(scope)`: queries only authorizing sections in
-    ///   `scope` (`COLLATE NOCASE`, chunked by `SUB_BATCH_SIZE`), leaking zero
-    ///   counts for unauthorized subsystems.
+    /// - `BugVisibility::Scoped { sections, .. }`: queries only authorizing
+    ///   sections in `sections` (`COLLATE NOCASE`, chunked by `SUB_BATCH_SIZE`),
+    ///   leaking zero counts for unauthorized subsystems. Per-bug `assignee`
+    ///   delegation is deliberately excluded here because rollup rows hold
+    ///   whole-subsystem totals across all bugs in a subsystem.
     pub async fn get_bug_subsystem_facets_o1(
         &self,
         lifecycle_status: Option<BugLifecycleStatus>,
@@ -1900,7 +1902,9 @@ impl Database {
                     fold_subsystem_facet_row(&mut map, &row)?;
                 }
             }
-            BugVisibility::Sections(scope) => {
+            BugVisibility::Scoped {
+                sections: scope, ..
+            } => {
                 let titles: Vec<&str> = scope
                     .iter()
                     .map(|s| s.trim())
@@ -3432,7 +3436,7 @@ mod tests {
         let scoped = db
             .get_bug_subsystem_facets_o1(
                 Some(BugLifecycleStatus::Open),
-                BugVisibility::Sections(&["networking".to_string()]),
+                BugVisibility::sections(&["networking".to_string()]),
                 50,
             )
             .await?;
@@ -3440,9 +3444,17 @@ mod tests {
         assert_eq!(scoped[0].subsystem, "NETWORKING");
         assert_eq!(scoped[0].open, 1);
 
-        // Empty scope sees nothing (zero oracle).
+        // Empty scope sees nothing (zero oracle), even when an assignee email
+        // is present (subsystem rollups hold whole-subsystem counts).
         let none = db
-            .get_bug_subsystem_facets_o1(None, BugVisibility::Sections(&[]), 50)
+            .get_bug_subsystem_facets_o1(
+                None,
+                BugVisibility::Scoped {
+                    sections: &[],
+                    assignee: Some("dev@example.org"),
+                },
+                50,
+            )
             .await?;
         assert!(none.is_empty());
 
@@ -3455,7 +3467,7 @@ mod tests {
         let after_partial = db
             .get_bug_subsystem_facets_o1(
                 None,
-                BugVisibility::Sections(&["NETWORKING".to_string()]),
+                BugVisibility::sections(&["NETWORKING".to_string()]),
                 50,
             )
             .await?;
@@ -3930,7 +3942,7 @@ mod tests {
         let facets = db
             .get_bug_subsystem_facets_o1(
                 None,
-                BugVisibility::Sections(&["NETWORKING".to_string()]),
+                BugVisibility::sections(&["NETWORKING".to_string()]),
                 50,
             )
             .await?;

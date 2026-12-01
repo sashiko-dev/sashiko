@@ -1574,7 +1574,7 @@ async fn load_authorized_bug_subsystems(
     let vis = principal.visibility(&scope);
     let res = match vis {
         crate::db::BugVisibility::Unrestricted => state.get_cached_unrestricted_bug_facets().await,
-        crate::db::BugVisibility::Sections(_) => {
+        crate::db::BugVisibility::Scoped { .. } => {
             state.db.get_bug_subsystem_facets_o1(None, vis, 200).await
         }
     };
