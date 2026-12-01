@@ -2017,22 +2017,25 @@ async fn get_review_log(
 }
 
 /// Resolves what the caller may do to one bug, from the MAINTAINERS sections
-/// attributed to it. Subsystem names derived from a path prefix or supplied by
-/// the reporter name nobody and are excluded by the accessor.
+/// attributed to it and its optional `assignee`. Subsystem names derived from
+/// a path prefix or supplied by the reporter name nobody and are excluded by
+/// the accessor.
 async fn bug_access(
     state: &AppState,
     principal: &Principal,
     bug_id: i64,
+    assignee: Option<&str>,
 ) -> Result<BugAccess, StatusCode> {
-    bug_access_for_query(state, principal, bug_id, false).await
+    bug_access_for_query(state, principal, bug_id, assignee, false).await
 }
 
-/// Resolves what the caller may do to one bug, accounting for whether the
-/// request addressed the bug by its `bugid` / `slug`.
+/// Resolves what the caller may do to one bug, accounting for its optional
+/// `assignee` and whether the request addressed the bug by its `bugid` / `slug`.
 async fn bug_access_for_query(
     state: &AppState,
     principal: &Principal,
     bug_id: i64,
+    assignee: Option<&str>,
     by_bugid: bool,
 ) -> Result<BugAccess, StatusCode> {
     let sections = state
@@ -2044,7 +2047,7 @@ async fn bug_access_for_query(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     let titles: Vec<SectionTitle> = sections.iter().map(|s| SectionTitle::new(s)).collect();
-    Ok(principal.access_to_with_bugid(&titles, by_bugid))
+    Ok(principal.access_to_bug(&titles, assignee, by_bugid))
 }
 
 /// Resolves the caller's standing for a single-bug read route.
@@ -2066,7 +2069,8 @@ fn resolve_bug_read_principal(
     }
 }
 
-/// The subset of the given bugs the caller may read, resolved in one query.
+/// The subset of the given bugs the caller may read, resolved in two batch
+/// queries (authorizing sections and assignees).
 async fn readable_bug_ids(
     state: &AppState,
     principal: &Principal,
@@ -2080,6 +2084,10 @@ async fn readable_bug_ids(
             tracing::error!("Database error resolving bug authority: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    let assignees = state.db.assignees_for_bugs(bug_ids).await.map_err(|e| {
+        tracing::error!("Database error resolving bug assignees: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(bug_ids
         .iter()
         .copied()
@@ -2088,7 +2096,8 @@ async fn readable_bug_ids(
                 .get(id)
                 .map(|names| names.iter().map(|s| SectionTitle::new(s)).collect())
                 .unwrap_or_default();
-            principal.access_to(&titles).can_read()
+            let assignee = assignees.get(id).map(String::as_str);
+            principal.access_to_bug(&titles, assignee, false).can_read()
         })
         .collect())
 }
@@ -2120,7 +2129,10 @@ async fn readable_bug(
     query: &BugQuery,
 ) -> Result<crate::db::Bug, StatusCode> {
     let bug = lookup_bug(state, query).await?;
-    if !bug_access(state, principal, bug.id).await?.can_read() {
+    if !bug_access(state, principal, bug.id, bug.assignee.as_deref())
+        .await?
+        .can_read()
+    {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(bug)
@@ -2134,7 +2146,14 @@ async fn readable_bug_for_view(
     query: &BugQuery,
 ) -> Result<(crate::db::Bug, BugAccess), StatusCode> {
     let bug = lookup_bug(state, query).await?;
-    let access = bug_access_for_query(state, principal, bug.id, query.by_bugid()).await?;
+    let access = bug_access_for_query(
+        state,
+        principal,
+        bug.id,
+        bug.assignee.as_deref(),
+        query.by_bugid(),
+    )
+    .await?;
     if !access.can_read() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -2461,12 +2480,20 @@ async fn readable_canonical_target(
     let Some(canonical_id) = bug.duplicate_of_id else {
         return Ok(None);
     };
-    if !bug_access(state, principal, canonical_id).await?.can_read() {
-        return Ok(None);
-    }
     let Some(canonical) = state.db.get_bug(canonical_id).await.ok().flatten() else {
         return Ok(None);
     };
+    if !bug_access(
+        state,
+        principal,
+        canonical.id,
+        canonical.assignee.as_deref(),
+    )
+    .await?
+    .can_read()
+    {
+        return Ok(None);
+    }
     Ok(Some((
         canonical.id,
         crate::bug_markdown::CanonicalDuplicate {
@@ -3689,7 +3716,10 @@ async fn list_bug_subsystems(
     // reach. Every principal who reads everything shares one entry.
     let scope_key = match visibility {
         crate::db::BugVisibility::Unrestricted => "*".to_string(),
-        crate::db::BugVisibility::Sections(sections) => sections.join("\n"),
+        crate::db::BugVisibility::Scoped { sections, assignee } => {
+            let assignee_key = assignee.map(str::to_ascii_lowercase).unwrap_or_default();
+            format!("a:{}\n{}", assignee_key, sections.join("\n"))
+        }
     };
     let cache_key = Some(format!("{}|{}", lifecycle_status.as_str(), scope_key));
 
@@ -3826,14 +3856,34 @@ fn build_bug_assignment_email(
     (subject, body)
 }
 
-/// Whether an assignment notice may go to `address`.
+/// Whether `bare` (already lowercased) appears as an `L:` mailing list entry in
+/// `maintainers`.
+fn is_maintainers_mailing_list(
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
+    bare: &str,
+) -> bool {
+    maintainers.is_some_and(|index| {
+        index.sections().iter().any(|section| {
+            section
+                .mailing_lists
+                .iter()
+                .any(|list| list.eq_ignore_ascii_case(bare))
+        })
+    })
+}
+
+/// Whether `address` is a deliverable individual email address — a plain
+/// `lettre::Address` that is not a known or `MAINTAINERS` mailing list, not
+/// Sashiko's own SMTP sender address, and not on the ACL blocklist.
 ///
-/// Email to a list address lands in the list's public archive with the bug's
-/// link, and an address that is not a plain one, Sashiko's own, or a
-/// blocklisted one is not a person to notify.
+/// Email to a list address lands in the list's public archive with a bug
+/// capability link or sign-in bearer token, and an angle-bracket string that
+/// fails plain `lettre::Address` parsing would mint a token for the full string
+/// while SMTP delivers to the bracketed inner address.
 fn is_notifiable_address(
-    state: &AppState,
-    smtp: &crate::settings::SmtpSettings,
+    acl: &crate::settings::AclSettings,
+    smtp: Option<&crate::settings::SmtpSettings>,
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
     address: &str,
 ) -> bool {
     if address.parse::<lettre::Address>().is_err() {
@@ -3841,8 +3891,9 @@ fn is_notifiable_address(
     }
     let bare = address.to_ascii_lowercase();
     !crate::email_router::is_known_mailing_list_bare(&bare)
-        && crate::email_policy::extract_bare_email(&smtp.sender_address) != bare
-        && !state.settings.server.acl.is_blocklisted(address)
+        && !is_maintainers_mailing_list(maintainers, &bare)
+        && smtp.is_none_or(|s| crate::email_policy::extract_bare_email(&s.sender_address) != bare)
+        && !acl.is_blocklisted(address)
 }
 
 /// The notice to queue with an assignment.
@@ -3868,7 +3919,13 @@ fn assignment_notice(
     if assigner.is_empty() || assignee.eq_ignore_ascii_case(assigner) {
         return None;
     }
-    if !is_notifiable_address(state, smtp, assignee) {
+    let maintainers = crate::maintainers::get_global_maintainers();
+    if !is_notifiable_address(
+        &state.settings.server.acl,
+        Some(smtp),
+        maintainers.as_deref(),
+        assignee,
+    ) {
         tracing::warn!(
             "Not emailing the new assignee of bug {}: {} is a list, Sashiko's own, \
              blocklisted or not a plain address",
@@ -3911,11 +3968,12 @@ async fn bug_action(
     }
 
     // The check can only run once the bug is loaded, because what the caller
-    // may do depends on which subsystems the bug is attributed to.
+    // may do depends on which subsystems the bug is attributed to and whether
+    // the bug is assigned to the caller.
     let bug = readable_bug(&state, &principal, &query)
         .await
         .map_err(bug_lookup_denial)?;
-    let access = bug_access(&state, &principal, bug.id)
+    let access = bug_access(&state, &principal, bug.id, bug.assignee.as_deref())
         .await
         .map_err(bug_lookup_denial)?;
     let required = required_access(&payload.action);
@@ -4007,9 +4065,10 @@ async fn bug_action(
             // Marking a bug duplicate of one the caller cannot manage would
             // both disclose that the target exists and rewrite its history, so
             // that case answers exactly like a target that is not there.
-            let target_access = bug_access(&state, &principal, target.id)
-                .await
-                .map_err(bug_lookup_denial)?;
+            let target_access =
+                bug_access(&state, &principal, target.id, target.assignee.as_deref())
+                    .await
+                    .map_err(bug_lookup_denial)?;
             if !target_access.can_manage() {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -7398,6 +7457,236 @@ F:	net/
     }
 
     #[tokio::test]
+    async fn test_assignee_sign_in_eligibility_and_triage_access() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-assignee".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        settings.server.acl.blocklist = vec!["blocked@example.org".to_string()];
+        settings.server.read_only = false;
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(587),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "Sashiko <sashiko@sashiko.dev>".to_string(),
+            reply_to: None,
+            dry_run: false,
+        });
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let maintainers = crate::maintainers::MaintainersIndex::from_reader(
+            "\
+Maintainers List
+===================
+
+CUSTOM SUBSYSTEM
+L:\tcustom-list@example.org (open list)
+F:\tdrivers/custom/
+"
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let mut assigned_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-assign-1",
+            "title": "assigned mm bug"
+        }))
+        .unwrap();
+        assigned_bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let assigned_id = db.create_bug(&assigned_bug).await.unwrap();
+
+        let mut other_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-assign-2",
+            "title": "unassigned mm bug"
+        }))
+        .unwrap();
+        other_bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let other_id = db.create_bug(&other_bug).await.unwrap();
+
+        let acl = &settings.server.acl;
+        let smtp = settings.smtp.as_ref();
+        assert!(
+            !is_sign_in_eligible_for_request("ljs@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+
+        // Assigning a bug makes a deliverable individual email sign-in eligible,
+        // while blocklisted, mailing-list, sender, and non-plain addresses stay
+        // ineligible even when stored in bugs.assignee.
+        db.assign_bug(assigned_id, Some("ljs@kernel.org"), None, None)
+            .await
+            .unwrap();
+        assert!(
+            is_sign_in_eligible_for_request("LJS@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+        for rejected in [
+            "blocked@example.org",
+            "kvmarm@lists.linux.dev",
+            "linux-mm@kvack.org",
+            "custom-list@example.org",
+            "sashiko@sashiko.dev",
+            "x<y@example.com>@example.org",
+        ] {
+            db.assign_bug(other_id, Some(rejected), None, None)
+                .await
+                .unwrap();
+            assert!(
+                !is_sign_in_eligible_for_request(rejected, acl, smtp, Some(&maintainers), &db)
+                    .await,
+                "assignee {rejected} must not be eligible for sign-in links"
+            );
+        }
+        db.assign_bug(other_id, Some("blocked@example.org"), None, None)
+            .await
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(
+            settings.clone(),
+            db.clone(),
+            event_tx,
+            fetch_tx,
+            ServerOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let ljs_token = crate::auth::create_token(
+            "ljs@kernel.org",
+            "test-jwt-secret-assignee",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+
+        // Assignee gets can_comment + can_manage on the assigned bug via slug.
+        let view = client
+            .get(format!("http://{addr}/api/bug?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(view.status(), 200);
+        let view_body: serde_json::Value = view.json().await.unwrap();
+        assert_eq!(view_body["can_comment"], true);
+        assert_eq!(view_body["can_manage"], true);
+
+        // Assignee sees only their assigned bug in /api/bugs?assignee=me.
+        let list: serde_json::Value = client
+            .get(format!("http://{addr}/api/bugs?assignee=me"))
+            .bearer_auth(&ljs_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["bugid"], "linux-assign-1");
+
+        // Assignee can dismiss their assigned bug, but cannot touch an unrelated bug.
+        let dismiss = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "dismiss",
+                "reason": "Not a bug"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dismiss.status(), 200);
+
+        let forbidden = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-2"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "comment",
+                "content": "nope"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), 404);
+
+        // End-to-end request-link: assigning to a mailing list or non-plain
+        // address must never queue a sign-in bearer token, while a real
+        // individual assignee gets one.
+        for rejected in ["kvmarm@lists.linux.dev", "x<y@example.com>@example.org"] {
+            db.assign_bug(other_id, Some(rejected), None, None)
+                .await
+                .unwrap();
+            let res = client
+                .post(format!("http://{addr}/api/auth/request-link"))
+                .json(&serde_json::json!({ "email": rejected }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }
+        assert!(db.lock_pending_email().await.unwrap().is_none());
+
+        let ok_link = client
+            .post(format!("http://{addr}/api/auth/request-link"))
+            .json(&serde_json::json!({ "email": "ljs@kernel.org" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_link.status(), 200);
+        let queued = db
+            .lock_pending_email()
+            .await
+            .unwrap()
+            .expect("individual assignee receives sign-in link");
+        assert_eq!(queued.kind, crate::db::EmailKind::SignInLink);
+        assert_eq!(queued.to_addresses, r#"["ljs@kernel.org"]"#);
+        db.mark_email_sent(queued.id).await.unwrap();
+
+        // Unassigning revokes sign-in eligibility and bug access.
+        db.assign_bug(assigned_id, None, None, None).await.unwrap();
+        assert!(
+            !is_sign_in_eligible_for_request("ljs@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+        let revoked = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "comment",
+                "content": "after unassign"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 404);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
     async fn test_health_check_email_worker_heartbeat() {
         let mut settings = crate::settings::Settings::new().unwrap();
         settings.database.url = ":memory:".to_string();
@@ -9242,6 +9531,35 @@ fn is_sign_in_eligible(
             || maintainers.is_some_and(|m| m.has_access_for_address(email)))
 }
 
+async fn is_sign_in_eligible_for_request(
+    email: &str,
+    acl: &crate::settings::AclSettings,
+    smtp: Option<&crate::settings::SmtpSettings>,
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
+    db: &Database,
+) -> bool {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || acl.is_blocklisted(trimmed) {
+        return false;
+    }
+    if is_sign_in_eligible(trimmed, acl, maintainers) {
+        return true;
+    }
+    if !is_notifiable_address(acl, smtp, maintainers, trimmed) {
+        return false;
+    }
+    match db.has_assigned_bug(trimmed).await {
+        Ok(assigned) => assigned,
+        Err(e) => {
+            tracing::error!(
+                "Database error checking bug assignment for sign-in eligibility: {}",
+                e
+            );
+            false
+        }
+    }
+}
+
 use crate::db::SIGN_IN_LINK_LIFETIME_SECONDS;
 
 async fn request_link(
@@ -9265,7 +9583,14 @@ async fn request_link(
 
         let acl = &state.settings.server.acl;
         let maintainers = crate::maintainers::get_global_maintainers();
-        let is_eligible = is_sign_in_eligible(email, acl, maintainers.as_deref());
+        let is_eligible = is_sign_in_eligible_for_request(
+            email,
+            acl,
+            state.settings.smtp.as_ref(),
+            maintainers.as_deref(),
+            &state.db,
+        )
+        .await;
 
         if is_eligible && rate_ok {
             let token = crate::auth::create_token(
