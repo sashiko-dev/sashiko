@@ -285,6 +285,9 @@
         tr { cursor: pointer; }
         tr:hover { background-color: var(--hover); }
         tr.selected { background-color: var(--selected); outline: 1px solid var(--border); }
+        a.row-link { color: inherit; text-decoration: none; }
+        a.row-link-block { display: block; }
+        a.row-link:hover, a.row-link:focus-visible { color: var(--link); text-decoration: underline; }
 
         /* Status Badge & Dots */
         .status-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85em; font-weight: bold; background: transparent; border: none; }
@@ -1113,6 +1116,19 @@
         function goBack() {
             if (hasNavigatedInternally) window.history.back();
             else navigate('#/');
+        }
+        function handleBackClick(e) {
+            if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            goBack();
+        }
+        function handlePatchSummaryClick(e, pid) {
+            if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+            if (e.target.closest('.lineage-badge')) return;
+            if (window.getSelection && window.getSelection().toString()) return;
+            e.preventDefault();
+            const el = document.getElementById('patch-' + pid);
+            if (el) el.scrollIntoView({ behavior: 'smooth' });
         }
 
         let config = {};
@@ -1944,10 +1960,19 @@
         let listFetchRequestId = 0;
 
         function bindRowNav(row, target) {
+            row.onmousedown = (e) => {
+                if (e.button === 1 && !e.target.closest('a[href], button, .copy-btn, input, select')) {
+                    e.preventDefault();
+                }
+            };
             const handler = (e) => {
-                if (e.target.closest('.copy-btn, a[href]')) return;
-                if (e.button === 1 || e.ctrlKey || e.metaKey) window.open(target, '_blank');
-                else if (e.button === 0) navigate(target);
+                if (e.target.closest('a[href], button, .copy-btn, input, select')) return;
+                if (window.getSelection && window.getSelection().toString()) return;
+                if (e.button === 1 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                    window.open(target, '_blank', 'noopener');
+                } else if (e.button === 0 && !e.altKey) {
+                    navigate(target);
+                }
             };
             row.onclick = handler;
             row.onauxclick = handler;
@@ -2066,7 +2091,8 @@
                 items.forEach(p => {
                     const row = document.createElement('tr');
                     if (state.listMode === 'patchsets') {
-                        bindRowNav(row, `#/patchset/${encodeURIComponent(p.slug || p.message_id || p.id)}`);
+                        const target = `#/patchset/${encodeURIComponent(p.slug || p.message_id || p.id)}`;
+                        bindRowNav(row, target);
                         const parts = (p.received_parts === p.total_parts && p.total_parts > 0) ? `${p.total_parts}` : `${p.received_parts || 0}/${p.total_parts || 0}`;
                         const lists = p.mailing_lists || p.subsystems;
                         const tagsHtml = (lists && Array.isArray(lists) && lists.length > 0)
@@ -2080,7 +2106,7 @@
                             }, statusLabel);
                         }
                         row.innerHTML = `
-                            <td><div>${escapeHtml(p.subject) || '(no subject)'}</div>${tagsHtml}</td>
+                            <td><div><a href="${escapeHtml(target)}" class="row-link row-link-block">${escapeHtml(p.subject) || '(no subject)'}</a></div>${tagsHtml}</td>
                             <td style="line-height:1.2;">${renderAuthorCell(p.author)}</td>
                             <td style="line-height:1.2;">${renderDateCell(p.date)}</td>
                             <td>${parts}</td>
@@ -2088,7 +2114,8 @@
                             <td>${findingsHtml}</td>
                         `;
                     } else if (state.listMode === 'bugs') {
-                        bindRowNav(row, `#/bug/${encodeURIComponent(p.bugid || p.slug || p.id)}`);
+                        const target = `#/bug/${encodeURIComponent(p.bugid || p.slug || p.id)}`;
+                        bindRowNav(row, target);
                         const attachmentBadgesHtml = renderBugAttachmentBadges(p);
                         const tagsHtml = (p.subsystems && Array.isArray(p.subsystems) && p.subsystems.length > 0)
                             ? '<div style="margin-top:2px">' + p.subsystems.map(s => `<span class="tag">${escapeHtml(s)}</span>`).join('') + '</div>' : '';
@@ -2103,7 +2130,7 @@
                         const discoveriesTitle = `${discoveriesCount} ${discoveriesCount === 1 ? 'discovery' : 'discoveries'} (${toolsCount} ${toolsCount === 1 ? 'tool' : 'tools'}, ${modelsCount} ${modelsCount === 1 ? 'model' : 'models'})`;
 
                         row.innerHTML = `
-                            <td class="bug-problem-td"><div class="bug-problem-cell"><div class="bug-problem-main"><div>${escapeHtml(p.problem) || '(no description)'}</div>${tagsHtml}${fixedByHtml}</div>${attachmentBadgesHtml}</div></td>
+                            <td class="bug-problem-td"><div class="bug-problem-cell"><div class="bug-problem-main"><div><a href="${escapeHtml(target)}" class="row-link row-link-block">${escapeHtml(p.problem) || '(no description)'}</a></div>${tagsHtml}${fixedByHtml}</div>${attachmentBadgesHtml}</div></td>
                             <td style="line-height:1.2;">${sevHtml}</td>
                             <td style="line-height:1.2;">${renderSecurityCell(p)}</td>
                             <td title="${escapeHtml(discoveriesTitle)}">${discoveriesCount}</td>
@@ -2112,9 +2139,10 @@
                             <td><span class="status-badge ${statusInfo.cls}">${statusInfo.label}</span></td>
                         `;
                     } else {
-                        bindRowNav(row, `#/message/${encodeURIComponent(p.message_id)}`);
+                        const target = `#/message/${encodeURIComponent(p.message_id)}`;
+                        bindRowNav(row, target);
                         row.innerHTML = `
-                            <td>${escapeHtml(p.subject) || '(no subject)'}</td>
+                            <td><a href="${escapeHtml(target)}" class="row-link row-link-block">${escapeHtml(p.subject) || '(no subject)'}</a></td>
                             <td style="line-height:1.2;">${renderAuthorCell(p.author)}</td>
                             <td style="line-height:1.2;">${renderDateCell(p.date)}</td>
                             <td><button class="copy-btn" data-copy="${escapeHtml(p.message_id)}">📋</button></td>
@@ -2546,7 +2574,8 @@
                     ? `Patch ${patch.part_index}: <a href="#/message/${encodeURIComponent(patch.message_id)}">${escapeHtml(patch.subject || '(no subject)')}</a>${lineageBadge}`
                     : `Patch ID ${pid}`;
                 const encodedPatchsetId = encodeURIComponent(data.slug || data.message_id || state.patchsetId).replace(/'/g, '%27');
-                const patchLink = window.location.origin + window.location.pathname + `#/patchset/${encodedPatchsetId}?${patch ? 'part=' + encodeURIComponent(patch.part_index) : 'patch=' + encodeURIComponent(pid)}`;
+                const patchHash = `#/patchset/${encodedPatchsetId}?${patch ? 'part=' + encodeURIComponent(patch.part_index) : 'patch=' + encodeURIComponent(pid)}`;
+                const patchLink = window.location.origin + window.location.pathname + patchHash;
                 header += `<a href="${escapeHtml(patchLink)}" class="permalink-icon" onclick="copyToClipboard(this.href); return false;" title="Copy permalink to this patch"><svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="m7.775 3.275 1.25-1.25a3.5 3.5 0 1 1 4.95 4.95l-2.5 2.5a3.5 3.5 0 0 1-4.95 0 .751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018 1.998 1.998 0 0 0 2.83 0l2.5-2.5a2.002 2.002 0 0 0-2.83-2.83l-1.25 1.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042Zm-4.69 9.64a1.998 1.998 0 0 0 2.83 0l1.25-1.25a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-1.25 1.25a3.5 3.5 0 1 1-4.95-4.95l2.5-2.5a3.5 3.5 0 0 1 4.95 0 .751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018 1.998 1.998 0 0 0-2.83 0l-2.5 2.5a1.998 1.998 0 0 0 0 2.83Z"></path></svg></a>`;
 
                 const statusHtml = (patch && (patch.status === 'error' || patch.status === 'failed'))
@@ -2578,7 +2607,8 @@
                     const summaryStatus = computeReviewSummaryStatus(reviews, patch);
                     const patchLabel = patch ? `Patch ${patch.part_index}` : `Patch ${pid}`;
                     const patchSubject = patch ? escapeHtml(patch.subject || '(no subject)') : '';
-                    summaryHtml += `<tr onclick="document.getElementById('patch-${pid}').scrollIntoView({behavior: 'smooth'})" style="cursor:pointer"><td><strong>${patchLabel}</strong>: ${patchSubject}${lineageBadge}</td><td>${summaryStatus}</td></tr>`;
+                    const numericPid = Number(pid);
+                    summaryHtml += `<tr onclick="if (!event.target.closest('a[href]')) handlePatchSummaryClick(event, ${numericPid})" style="cursor:pointer"><td><a href="${escapeHtml(patchHash)}" class="row-link" onclick="handlePatchSummaryClick(event, ${numericPid})"><strong>${patchLabel}</strong>: ${patchSubject}</a>${lineageBadge}</td><td>${summaryStatus}</td></tr>`;
                 }
             });
 
@@ -2711,8 +2741,9 @@
                 versionsRowHtml = `<div class="kv"><div class="label">Version:</div><div>${escapeHtml(versionLabel(data.version, data.subject))}</div></div>`;
             }
 
+            document.title = `${getHeaderTitle()} - ${data.subject || '(no subject)'}`;
             document.getElementById('app').innerHTML = `
-                <div class="nav"><a href="#/" onclick="event.preventDefault(); goBack();">← Back</a></div>
+                <div class="nav"><a href="#/" onclick="handleBackClick(event);">← Back</a></div>
                 <h1>
                     <span>${escapeHtml(data.subject) || '(no subject)'}</span>
                     <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px; flex-shrink:0;">
@@ -2789,8 +2820,9 @@
                 }
             } catch (e) { logContent = 'Failed to parse baseline logs'; }
 
+            document.title = `${getHeaderTitle()} - Baseline log: ${baselineName}`;
             document.getElementById('app').innerHTML = `
-                <div class="nav"><a href="#/" onclick="event.preventDefault(); goBack();">← Back</a></div>
+                <div class="nav"><a href="#/" onclick="handleBackClick(event);">← Back</a></div>
                 <h1>
                     <span>Baseline Application Log</span>
                     <span class="header-subtitle">${escapeHtml(baselineName)} · <span class="status-badge status-${(status || '').replace(/ /g, '')}">${escapeHtml(status)}</span></span>
@@ -2939,7 +2971,7 @@
             const threadHtml = (!isGitSubmission && data.thread?.length > 0) ? renderThreadTree(data.thread, data.message_id) : '';
 
             document.getElementById('app').innerHTML = `
-                <div class="nav"><a href="#/" onclick="event.preventDefault(); goBack();">← Back</a></div>
+                <div class="nav"><a href="#/" onclick="handleBackClick(event);">← Back</a></div>
                 <h1>${escapeHtml(data.subject) || '(no subject)'}</h1>
                 <div class="message-meta">
                     <div><span class="label">From:</span> ${escapeHtml(formatAuthor(data.author))}</div>
@@ -3263,7 +3295,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             const bugMarkdownUrl = `/bug/${encodeURIComponent(bugid)}.md`;
 
             document.getElementById('app').innerHTML = `
-                <div class="nav"><a href="#/" onclick="event.preventDefault(); goBack();">← Back</a></div>
+                <div class="nav"><a href="#/" onclick="handleBackClick(event);">← Back</a></div>
                 <h1>
                     <span>${escapeHtml(data.problem || data.title || 'Untitled bug')}</span>
                     <span class="status-badge ${status.cls}">${status.label}</span>
@@ -3534,9 +3566,10 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             const statusRaw = data.status || 'Finished';
             const ver = data.prompts_hash || config.git_hash || config.version;
 
+            document.title = `${getHeaderTitle()} - Interaction log #${id}`;
             document.getElementById('app').innerHTML = `
                 <div class="nav" style="display:flex; justify-content:space-between; align-items:center;">
-                    <a href="#/" onclick="event.preventDefault(); goBack();">← Back</a>
+                    <a href="#/" onclick="handleBackClick(event);">← Back</a>
                     <a href="#/map/${encodeURIComponent(id)}" style="font-weight:600;">View Review Map →</a>
                 </div>
                 <h1>
@@ -4222,10 +4255,11 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             const promptsHash = data.prompts_hash ? String(data.prompts_hash).substring(0, 8) : '';
             const statusRaw = data.status || 'Finished';
 
+            document.title = `${getHeaderTitle()} - ${data.subject || `Review #${data.id || id}`}`;
             document.getElementById('app').innerHTML = `
                 <div class="nav" style="display:flex; justify-content:space-between; align-items:center;">
                     <div>
-                        <a href="#/" onclick="event.preventDefault(); goBack();">← Back</a>
+                        <a href="#/" onclick="handleBackClick(event);">← Back</a>
                         ${data.patchset_id ? `<span style="color:var(--text-dim); margin:0 6px;">&middot;</span><a href="#/patchset/${encodeURIComponent(data.patchset_ref || data.patchset_id)}">Patchset #${escapeHtml(String(data.patchset_id))}</a>` : ''}
                     </div>
                     <a href="#/log/${encodeURIComponent(id)}" style="font-weight:600; color:var(--text-dim); text-decoration:none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">View Raw Log</a>
@@ -4386,8 +4420,10 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     state.selectedIndex = Math.max(state.selectedIndex - 1, 0);
                     updateRowSelection(rows);
                 } else if ((e.key === 'Enter' || e.key === 'o') && state.selectedIndex >= 0 && rows[state.selectedIndex]) {
+                    if (e.key === 'Enter' && activeEl && (activeEl.tagName === 'A' || activeEl.tagName === 'BUTTON')) return;
                     e.preventDefault();
-                    rows[state.selectedIndex].click();
+                    const row = rows[state.selectedIndex];
+                    (row.querySelector('a.row-link') || row).click();
                 } else if ((e.key === 'l' || e.key === 'ArrowRight') && state.currentPage < state.totalPages) {
                     changePage(1);
                 } else if ((e.key === 'h' || e.key === 'ArrowLeft') && state.currentPage > 1) {
@@ -4680,7 +4716,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             `;
 
             const backEl = document.getElementById('statsBackLink');
-            if (backEl) backEl.addEventListener('click', ev => { ev.preventDefault(); goBack(); });
+            if (backEl) backEl.addEventListener('click', handleBackClick);
             bindStatsToolbarEvents(tab);
 
             try {
