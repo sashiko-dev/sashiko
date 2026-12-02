@@ -7718,7 +7718,7 @@ fi
         let candidates = Reviewer::candidate_related_bugs(&ctx, &diffs).await;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["bug_id"], json!(101));
-        assert_eq!(candidates[0]["bugid"], json!("linux-bug-101"));
+        assert!(candidates[0].get("bugid").is_none());
         Ok(())
     }
 

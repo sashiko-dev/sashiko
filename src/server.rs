@@ -1966,6 +1966,7 @@ async fn get_patchset_summary(
                 false,
             )
             .await?;
+            redact_embedded_bugs(&state, &principal, &mut details).await?;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -2239,29 +2240,467 @@ async fn transcript_bug(
     Ok(bug)
 }
 
-/// Removes embedded bug summaries the caller may not read.
-///
-/// The patchset and review payloads carry each bug's problem statement,
-/// severity and inline review. That is bug data and answers to the same
-/// authority as `/api/bug`, so it is filtered here rather than being left to
-/// the single-bug endpoints to protect.
+/// Removes embedded bug summaries the caller may not read, and strips private
+/// pre-existing bug artifacts (dismissed related candidates, `preexisting: true`
+/// concerns, capability `bugid` slugs, and transcripts containing them) from
+/// review payloads when the caller does not hold global bug visibility.
 async fn redact_embedded_bugs(
     state: &AppState,
     principal: &Principal,
     payload: &mut serde_json::Value,
 ) -> Result<(), StatusCode> {
-    let Some(bugs) = payload.get("bugs").and_then(|b| b.as_array()) else {
-        return Ok(());
-    };
-    if bugs.is_empty() {
-        return Ok(());
-    };
-    let ids: Vec<i64> = bugs.iter().filter_map(|b| b["id"].as_i64()).collect();
-    let readable = readable_bug_ids(state, principal, &ids).await?;
-    if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
-        array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+    let had_bugs = payload
+        .get("bugs")
+        .and_then(|b| b.as_array())
+        .is_some_and(|b| !b.is_empty());
+
+    if had_bugs {
+        let ids: Vec<i64> = payload
+            .get("bugs")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["id"].as_i64())
+            .collect();
+        let readable = readable_bug_ids(state, principal, &ids).await?;
+        if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
+            array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+        }
     }
+
+    if !principal.has_global_bug_visibility() {
+        // Patchset endpoints embed an array under `reviews`; single-review
+        // endpoints place `output`/`logs`/`input` at the top level.
+        if let Some(reviews) = payload.get_mut("reviews").and_then(|r| r.as_array_mut()) {
+            for review in reviews.iter_mut() {
+                redact_review_private_preexisting(review, had_bugs);
+            }
+        } else {
+            redact_review_private_preexisting(payload, had_bugs);
+        }
+    }
+
     Ok(())
+}
+
+/// Strips private pre-existing bug details and capability `bugid` slugs from a
+/// single review JSON object (`output`, `logs`, `input`) for callers without
+/// global bug visibility.
+fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: bool) {
+    let Some(obj) = review.as_object_mut() else {
+        return;
+    };
+
+    let mut touched_private = false;
+    if let Some(output_str) = obj.get("output").and_then(|v| v.as_str()).map(str::to_string) {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
+            if redact_review_output_json(&mut parsed) {
+                touched_private = true;
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    obj.insert("output".to_string(), serde_json::Value::String(serialized));
+                }
+            }
+        } else if raw_text_mentions_private_bug_data(&output_str) {
+            touched_private = true;
+            obj.insert("output".to_string(), serde_json::Value::Null);
+        }
+    }
+
+    let logs_sensitive = obj.get("logs").is_some_and(logs_value_may_contain_private_bugs);
+    if had_bugs || touched_private || logs_sensitive {
+        if obj.contains_key("logs") {
+            obj.insert("logs".to_string(), serde_json::Value::Null);
+        }
+        if obj.contains_key("input") {
+            obj.insert("input".to_string(), serde_json::Value::Null);
+        }
+    }
+}
+
+/// Removes private pre-existing fields from parsed `ai_interactions.output_raw`.
+/// Returns `true` if any private field, `preexisting: true` item (or upstream
+/// concern/cluster linked to one), or `related-preexisting-*` stage was removed.
+fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
+    let Some(map) = output.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if let Some(removed) = map.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(failed) = map.get_mut("failed_stages").and_then(|v| v.as_array_mut()) {
+        let before = failed.len();
+        failed.retain(|entry| {
+            !entry.get("stage").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if failed.len() != before {
+            changed = true;
+        }
+    }
+
+    let private_ids = collect_private_preexisting_ids(map);
+
+    for key in ["concerns", "dismissed_concerns", "findings"] {
+        if let Some(arr) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_preexisting_and_bugids(arr, &private_ids);
+        }
+    }
+
+    if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
+        changed |= redact_review_map_json(rm, &private_ids);
+    }
+
+    changed
+}
+
+fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
+    item.get("preexisting")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || item.get("outcome").and_then(|v| v.as_str()) == Some("preexisting_concern")
+}
+
+const ITEM_SCALAR_ID_KEYS: [&str; 6] = [
+    "id",
+    "stage_item_id",
+    "verification_id",
+    "post_verification_id",
+    "inconclusive_id",
+    "cluster_id",
+];
+
+const ITEM_ARRAY_ID_KEYS: [&str; 6] = [
+    "source_ids",
+    "cluster_ids",
+    "raw_concern_ids",
+    "raw_dismissed_ids",
+    "verification_ids",
+    "concern_ids",
+];
+
+fn collect_item_reference_ids(
+    item: &serde_json::Value,
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for key in ITEM_SCALAR_ID_KEYS {
+        if let Some(s) = item.get(key).and_then(|v| v.as_str())
+            && !s.is_empty()
+        {
+            ids.insert(s.to_string());
+        }
+    }
+    for key in ITEM_ARRAY_ID_KEYS {
+        if let Some(arr) = item.get(key).and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !s.is_empty() {
+                    ids.insert(s.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn item_references_any_id(
+    item: &serde_json::Value,
+    ids: &std::collections::HashSet<String>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    for key in ITEM_SCALAR_ID_KEYS {
+        if let Some(s) = item.get(key).and_then(|v| v.as_str())
+            && ids.contains(s)
+        {
+            return true;
+        }
+    }
+    for key in ITEM_ARRAY_ID_KEYS {
+        if let Some(arr) = item.get(key).and_then(|v| v.as_array())
+            && arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| ids.contains(s))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_private_ids_from_array(
+    arr: &[serde_json::Value],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for item in arr {
+        if is_private_preexisting_item(item) || item_references_any_id(item, ids) {
+            collect_item_reference_ids(item, ids);
+        }
+    }
+}
+
+/// Collects concern, cluster, and verification IDs linked to any `preexisting: true`
+/// item across top-level outputs and `review_map` subfields so upstream items
+/// reclassified as pre-existing during verification are also stripped.
+fn collect_private_preexisting_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    // Iterate until fixpoint (bounded at 4 passes) so downstream -> cluster ->
+    // raw_concern chains propagate completely.
+    for _ in 0..4 {
+        let before = ids.len();
+        for key in ["concerns", "dismissed_concerns", "findings"] {
+            if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                collect_private_ids_from_array(arr, &mut ids);
+            }
+        }
+        if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
+            for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
+                if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+                    collect_private_ids_from_array(arr, &mut ids);
+                }
+            }
+            for (section, subkeys) in [
+                (
+                    "verification",
+                    &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
+                ),
+                ("post_verification", &["findings", "dismissed_concerns"][..]),
+            ] {
+                if let Some(sec) = rm.get(section).and_then(|v| v.as_object()) {
+                    for subkey in subkeys {
+                        if let Some(arr) = sec.get(*subkey).and_then(|v| v.as_array()) {
+                            collect_private_ids_from_array(arr, &mut ids);
+                        }
+                    }
+                }
+            }
+            if let Some(clusters) = rm.get("deduplicated_clusters").and_then(|v| v.as_array()) {
+                for cluster in clusters {
+                    let cluster_private = is_private_preexisting_item(cluster)
+                        || item_references_any_id(cluster, &ids);
+                    if cluster_private {
+                        collect_item_reference_ids(cluster, &mut ids);
+                    }
+                    if let Some(concerns) = cluster.get("concerns").and_then(|v| v.as_array()) {
+                        for c in concerns {
+                            if cluster_private
+                                || is_private_preexisting_item(c)
+                                || item_references_any_id(c, &ids)
+                            {
+                                collect_item_reference_ids(c, &mut ids);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    ids
+}
+
+fn redact_review_map_json(
+    rm: &mut serde_json::Map<String, serde_json::Value>,
+    private_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(removed) = rm.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(stages) = rm.get_mut("stages").and_then(|v| v.as_array_mut()) {
+        let before = stages.len();
+        stages.retain(|stage| {
+            !stage.get("name").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if stages.len() != before {
+            changed = true;
+        }
+    }
+
+    for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_preexisting_and_bugids(arr, private_ids);
+        }
+    }
+
+    for (section, subkeys) in [
+        (
+            "verification",
+            &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
+        ),
+        ("post_verification", &["findings", "dismissed_concerns"][..]),
+    ] {
+        if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
+            for subkey in subkeys {
+                if let Some(arr) = sec.get_mut(*subkey).and_then(|v| v.as_array_mut()) {
+                    changed |= strip_preexisting_and_bugids(arr, private_ids);
+                }
+            }
+        }
+    }
+
+    if let Some(clusters) = rm
+        .get_mut("deduplicated_clusters")
+        .and_then(|v| v.as_array_mut())
+    {
+        clusters.retain_mut(|cluster| {
+            if is_private_preexisting_item(cluster) || item_references_any_id(cluster, private_ids)
+            {
+                changed = true;
+                return false;
+            }
+            if let Some(obj) = cluster.as_object_mut() {
+                if obj.remove("bugid").is_some() {
+                    changed = true;
+                }
+                if let Some(concerns) = obj.get_mut("concerns").and_then(|v| v.as_array_mut()) {
+                    let had_concerns = !concerns.is_empty();
+                    if strip_preexisting_and_bugids(concerns, private_ids) {
+                        changed = true;
+                        if had_concerns && concerns.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    changed
+}
+
+fn strip_preexisting_and_bugids(
+    items: &mut Vec<serde_json::Value>,
+    private_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    items.retain_mut(|item| {
+        if is_private_preexisting_item(item) || item_references_any_id(item, private_ids) {
+            changed = true;
+            return false;
+        }
+        if let Some(obj) = item.as_object_mut()
+            && obj.remove("bugid").is_some()
+        {
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
+fn raw_text_mentions_private_bug_data(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("related_preexisting_dismissed")
+        || lower.contains("related-preexisting-")
+        || lower.contains("pick related pre-existing bugs")
+        || lower.contains("already-verified pre-existing bugs")
+        || lower.contains("security_sensitivity")
+        || lower.contains("securitysensitive")
+        || lower.contains("\"bugid\"")
+        || lower.contains("\\\"bugid\\\"")
+}
+
+fn assistant_text_has_preexisting_true(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"preexisting";
+    let mut pos = 0;
+    while let Some(idx) = text[pos..].find("preexisting") {
+        let mut i = pos + idx + needle.len();
+        // Skip optional closing quote/backslash before ':'
+        while i < bytes.len() && matches!(bytes[i], b'\\' | b'"' | b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if bytes[i..].starts_with(b"true") {
+                return true;
+            }
+        }
+        pos += idx + needle.len();
+    }
+    false
+}
+
+fn logs_value_may_contain_private_bugs(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                json_logs_contain_private_bugs(&parsed, false)
+            } else {
+                raw_text_mentions_private_bug_data(s)
+            }
+        }
+        other => json_logs_contain_private_bugs(other, false),
+    }
+}
+
+fn json_logs_contain_private_bugs(val: &serde_json::Value, in_assistant: bool) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            raw_text_mentions_private_bug_data(s)
+                || (in_assistant && assistant_text_has_preexisting_true(s))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_logs_contain_private_bugs(v, in_assistant)),
+        serde_json::Value::Object(map) => {
+            for name_key in ["stage", "stage_name", "name"] {
+                if let Some(stage) = map.get(name_key).and_then(|v| v.as_str())
+                    && crate::workflows::related_preexisting::is_related_preexisting_stage_name(
+                        stage,
+                    )
+                {
+                    return true;
+                }
+            }
+            if map.contains_key("related_preexisting_dismissed")
+                || map.contains_key("security_sensitivity")
+                || map.contains_key("security_reasoning")
+                || map.contains_key("bugid")
+            {
+                return true;
+            }
+            if in_assistant
+                && map
+                    .get("preexisting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            let next_assistant = in_assistant
+                || map
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model"));
+            map.values()
+                .any(|v| json_logs_contain_private_bugs(v, next_assistant))
+        }
+        _ => false,
+    }
 }
 
 fn attach_security_fields(
@@ -7682,6 +8121,343 @@ F:\tdrivers/custom/
             .await
             .unwrap();
         assert_eq!(revoked.status(), 404);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_public_review_endpoints_redact_private_preexisting_bugs_and_logs() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-redact".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let secret_bugid = "linux-00000000-0000-0000-0000-000000000042";
+        let output_raw = serde_json::json!({
+            "findings": [
+                {"id": "VF2", "description": "Patch-introduced null deref", "severity": "High", "preexisting": false}
+            ],
+            "concerns": [
+                {"id": "VF1", "description": "Private pre-existing UAF", "preexisting": true, "bugid": secret_bugid},
+                {"id": "C99", "description": "Patch concern", "preexisting": false}
+            ],
+            "related_preexisting_dismissed": [
+                {
+                    "bug_id": 1,
+                    "bugid": secret_bugid,
+                    "description": "Secret SecuritySensitive bug",
+                    "security_sensitivity": "SecuritySensitive",
+                    "security_reasoning": "Exploitable by unprivileged user"
+                }
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ],
+                "raw_concerns": [
+                    {"id": "C1", "description": "Private raw concern", "preexisting": true, "bugid": secret_bugid},
+                    {"id": "C2", "description": "Reclassified upstream raw concern", "preexisting": false},
+                    {"id": "C3", "description": "Public raw concern", "preexisting": false}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Private dismissed concern", "preexisting": true}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "source_ids": ["C2"],
+                        "concerns": [
+                            {"id": "C2", "description": "Reclassified cluster concern", "preexisting": false}
+                        ]
+                    },
+                    {
+                        "id": "G2",
+                        "source_ids": ["C3"],
+                        "concerns": [
+                            {"id": "C3", "description": "Public cluster concern", "preexisting": false}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "source_ids": ["C2"], "cluster_ids": ["G1"], "problem": "Private verified finding", "preexisting": true},
+                        {"id": "VF2", "source_ids": ["C3"], "cluster_ids": ["G2"], "problem": "Public verified finding", "preexisting": false}
+                    ],
+                    "inconclusive_concerns": [
+                        {"id": "H1", "problem": "Private inconclusive concern", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "problem": "Private verification dismissal", "preexisting": true}
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {"id": "PVF1", "problem": "Private post-verification finding", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "PVD1", "problem": "Private post-verification dismissal", "preexisting": true}
+                    ]
+                },
+                "threads": [
+                    {"outcome": "preexisting_concern", "title": "Private thread title", "preexisting": true, "raw_concern_ids": ["C2"], "verification_id": "VF1"},
+                    {"outcome": "finding", "title": "Public thread title", "preexisting": false, "raw_concern_ids": ["C3"], "verification_id": "VF2"}
+                ]
+            }
+        })
+        .to_string();
+        let logs_json = serde_json::json!([
+            {
+                "role": "user",
+                "content": format!("Candidate bugid {secret_bugid}")
+            }
+        ])
+        .to_string();
+        // Review 3 simulates a failed/aborted related-preexisting-selection stage
+        // where related_preexisting_dismissed is absent and reviews.logs is a
+        // production Vec<AiMessage> (no stage key, user message without bugid).
+        let output_selection_stage_only = serde_json::json!({
+            "findings": [],
+            "failed_stages": [
+                {"stage": "related-preexisting-selection", "error": "timeout"}
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ]
+            }
+        })
+        .to_string();
+        let selection_only_logs = serde_json::json!([
+            {
+                "role": "system",
+                "content": "You are a senior Linux kernel maintainer deciding which already-verified pre-existing bugs are worth mentioning"
+            },
+            {
+                "role": "user",
+                "content": "# Pick related pre-existing bugs worth telling the author about\n\nCandidates:\n[{\"id\":\"RP1\",\"bug_id\":77,\"description\":\"Unpublished open kernel UAF\"}]"
+            }
+        ])
+        .to_string();
+
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+             VALUES (1, 'qa-patch-1', 'Reviewed', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 1, 1),
+                    (2, 'qa-clean-2', 'Reviewed', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 1, 1),
+                    (3, 'qa-sel-3', 'Reviewed', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('<qa-1@example.org>', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 'body'),
+                    ('<qa-2@example.org>', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 'body'),
+                    ('<qa-3@example.org>', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 'body')",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index)
+             VALUES (1, 1, '<qa-1@example.org>', 1),
+                    (2, 2, '<qa-2@example.org>', 1),
+                    (3, 3, '<qa-3@example.org>', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ai_interactions (id, provider, model, input_context, output_raw, tokens_in, tokens_out, created_at)
+             VALUES ('ai-1', 'test', 'm', 'secret prompt input', ?1, 10, 5, 1000),
+                    ('ai-2', 'test', 'm', 'clean prompt input', '{\"findings\":[]}', 10, 5, 1001),
+                    ('ai-3', 'test', 'm', 'secret selection input', ?2, 10, 5, 1002)",
+            libsql::params![output_raw, output_selection_stage_only],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
+            libsql::params![logs_json, selection_only_logs],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(
+            settings,
+            db,
+            event_tx,
+            fetch_tx,
+            ServerOptions::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // Anonymous callers must not receive dismissed related bugs,
+        // preexisting:true concerns, bugid slugs, or sensitive logs/inputs.
+        for path in [
+            "/api/patch?id=qa-patch-1",
+            "/api/patchset?id=qa-patch-1",
+            "/api/review?id=1",
+            "/api/review_log?id=1",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!text.contains(secret_bugid), "{path} leaked bugid");
+            assert!(
+                !text.contains("related_preexisting_dismissed"),
+                "{path} leaked related_preexisting_dismissed"
+            );
+            assert!(
+                !text.contains("SecuritySensitive"),
+                "{path} leaked SecuritySensitive"
+            );
+            assert!(
+                !text.contains("Private pre-existing UAF"),
+                "{path} leaked preexisting concern"
+            );
+            assert!(
+                !text.contains("Private raw concern"),
+                "{path} leaked preexisting raw_concern"
+            );
+            assert!(
+                !text.contains("Reclassified upstream raw concern"),
+                "{path} leaked upstream raw_concern reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Reclassified cluster concern"),
+                "{path} leaked deduplicated_clusters item reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Private verified finding"),
+                "{path} leaked review_map.verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private inconclusive concern"),
+                "{path} leaked review_map.verification.inconclusive_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private verification dismissal"),
+                "{path} leaked review_map.verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification finding"),
+                "{path} leaked review_map.post_verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification dismissal"),
+                "{path} leaked review_map.post_verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private thread title"),
+                "{path} leaked review_map.threads preexisting item"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked related-preexisting stage entry"
+            );
+            assert!(
+                !text.contains("secret prompt input"),
+                "{path} leaked sensitive input_context"
+            );
+            assert!(
+                text.contains("Patch-introduced null deref"),
+                "{path} must keep non-preexisting patch findings"
+            );
+            assert!(
+                text.contains("Public thread title"),
+                "{path} must keep non-preexisting review_map threads"
+            );
+        }
+
+        // Review 3: failed/aborted related-preexisting-selection with no
+        // related_preexisting_dismissed and standard Vec<AiMessage> logs must
+        // still withhold logs and input_context from anonymous callers.
+        for path in [
+            "/api/patch?id=qa-sel-3",
+            "/api/review?id=3",
+            "/api/review_log?id=3",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                !text.contains("Unpublished open kernel UAF"),
+                "{path} leaked related-preexisting-selection candidate log"
+            );
+            assert!(
+                !text.contains("secret selection input"),
+                "{path} leaked related-preexisting-selection input_context"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked failed/stage related-preexisting-selection metadata"
+            );
+        }
+
+        // Operators with global bug visibility still receive full output & logs.
+        let op_token = crate::auth::create_token(
+            "operator@example.org",
+            "test-jwt-secret-redact",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+        let op_text = client
+            .get(format!("http://{addr}/api/review?id=1"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(op_text.contains("related_preexisting_dismissed"));
+        assert!(op_text.contains(secret_bugid));
+
+        // Ordinary public reviews with no private pre-existing bug data keep
+        // their public logs readable.
+        let clean_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/review?id=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(clean_body["logs"].as_str().is_some_and(|s| s.contains("clean")));
 
         server_handle.abort();
     }

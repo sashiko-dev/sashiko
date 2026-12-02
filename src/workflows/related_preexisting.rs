@@ -237,6 +237,7 @@ pub fn apply_selection(
     for d in out.dismissed {
         if let Some(mut candidate) = by_id(&d.id) {
             if let Some(map) = candidate.as_object_mut() {
+                map.remove("bugid");
                 map.insert("dismissed_by".to_string(), json!(SELECTION_STAGE_NAME));
                 map.insert("dismissed_reason".to_string(), json!(d.reason));
             }
@@ -475,6 +476,7 @@ pub fn apply_disclosure_check(
                 map.insert("report_text".to_string(), json!(fallback_note));
             }
         } else {
+            map.remove("bugid");
             map.insert("dismissed_by".to_string(), json!(stage_name));
             let reason = if out.drop_reason.trim().is_empty() {
                 "did not pass the disclosure check".to_string()
