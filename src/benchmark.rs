@@ -1248,7 +1248,7 @@ pub async fn run_benchmark(
         sashiko_version: env!("CARGO_PKG_VERSION").to_string(),
         sashiko_git_sha,
         sashiko_git_dirty,
-        prompts_git_hash: crate::prompt_bundle::PROMPT_BUNDLE_REVISION.to_string(),
+        prompts_git_hash: crate::prompt_bundle::prompt_bundle_revision().to_string(),
         benchmark_file: options.file.display().to_string(),
         total_entries: entries.len(),
         unique_commits: unique_commits.len(),

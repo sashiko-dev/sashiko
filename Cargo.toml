@@ -2,6 +2,8 @@
 members = [
     ".",
     "crates/sashiko-notes-pack",
+    "projects/linux/prompts/notes/6.18",
+    "projects/linux/prompts/notes/7.3",
 ]
 
 [package]
@@ -25,6 +27,16 @@ exclude = [
     "review_trees/",
     "deployment/",
     "designs/",
+    ".github/",
+    "scripts/",
+    "docs/*.md",
+    "static/logo_large.png",
+    "GEMINI.md",
+    "AGENTS.md",
+    "PRESS.md",
+    "CONTRIBUTING.md",
+    "Dockerfile",
+    "Makefile",
     ".sashiko*",
     "*.log",
     "*.pid",
@@ -96,6 +108,9 @@ regex = "1.12.2"
 reqwest = { version = "0.13.1", default-features = false, features = ["default-tls", "http2", "system-proxy", "json", "query"] }
 rustix = { version = "1.1.4", features = ["process", "termios"] }
 rustls-native-certs = { version = "0.8.4", optional = true }
+sashiko-linux-notes-6-18 = { version = "0.1.0", path = "projects/linux/prompts/notes/6.18" }
+sashiko-linux-notes-7-3 = { version = "0.1.0", path = "projects/linux/prompts/notes/7.3" }
+sashiko-notes-pack = { version = "0.1.0", path = "crates/sashiko-notes-pack" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.11.0"
