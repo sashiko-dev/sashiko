@@ -391,6 +391,7 @@ mod tests {
             "sashiko/severity.md",
             "sashiko/false-positive-guide.md",
             "sashiko/prompt-injection.md",
+            "sashiko/security-audit.md",
             "sashiko/github-summary-template.md",
             "sashiko/maintainers/general.md",
         ];

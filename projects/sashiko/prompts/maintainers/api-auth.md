@@ -6,6 +6,7 @@ paths = [
     "src/auth.rs",
     "src/db/preexisting_disclosures.rs",
     "src/server.rs",
+    "src/worker/prompts.rs",
     "src/workflows/linux_patch_review.rs",
     "src/workflows/related_preexisting.rs",
     "src/workflows/review_map.rs",

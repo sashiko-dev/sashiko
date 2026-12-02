@@ -437,9 +437,9 @@ pub static ANALYSIS_STAGES: &[AnalysisStage] = &[
         name: "security",
         short: "Security Audit",
         instruction: STAGE_SECURITY_INSTRUCTION,
-        guides: &["prompt-injection.md"],
+        guides: &["prompt-injection.md", "security-audit.md"],
         uses_commit_log: false,
-        optional: true,
+        optional: false,
         wants_series_context: false,
     },
     AnalysisStage {
@@ -865,7 +865,7 @@ pub fn planning_stage_with_effort(
         let stage_efforts_schema = build_stage_efforts_schema(ANALYSIS_STAGES);
         (
             format!(
-                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow) always run.\n1. Select which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\nInclude an optional stage when the patch touches or interacts with that domain (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types; always include security when a patch touches src/server.rs, src/auth.rs, src/access.rs, src/forge.rs, src/fetcher.rs, src/git_ops.rs, src/workflows/related_preexisting.rs, src/workflows/review_map.rs, or static/); omit stages that are clearly irrelevant to the modified code.\n\n2. Select the reasoning effort (\"medium\" or \"high\") in stage_efforts for each stage that will run (goal, implementation, execution-flow, plus each stage selected in relevant_stages):\n- Use \"high\" for stages whose domain is central to the patch or where complex control flow, subtle error/teardown paths, concurrency, or non-trivial invariants must be verified.\n- Use \"medium\" for stages performing a routine check on a straightforward aspect of the patch.\n\nRespond with ONLY a JSON object. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"], \"stage_efforts\": {{\"goal\": \"medium\", \"implementation\": \"high\", \"execution-flow\": \"high\", \"concurrency\": \"high\", \"persistence\": \"medium\"}}}}\n```"
+                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow, security) always run.\n1. Select which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\nInclude an optional stage when the patch touches or interacts with that domain (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types); omit stages that are clearly irrelevant to the modified code.\n\n2. Select the reasoning effort (\"medium\" or \"high\") in stage_efforts for each stage that will run (goal, implementation, execution-flow, security, plus each stage selected in relevant_stages):\n- Use \"high\" for stages whose domain is central to the patch or where complex control flow, subtle error/teardown paths, concurrency, or non-trivial invariants must be verified (for security, always use \"high\" when the patch touches src/server.rs, src/auth.rs, src/access.rs, src/bugs_access.rs, src/forge.rs, src/fetcher.rs, src/git_ops.rs, src/db/, src/worker/prompts.rs, src/workflows/, src/toolbox/, or static/).\n- Use \"medium\" for stages performing a routine check on a straightforward aspect of the patch.\n\nRespond with ONLY a JSON object. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"], \"stage_efforts\": {{\"goal\": \"medium\", \"implementation\": \"high\", \"execution-flow\": \"high\", \"security\": \"high\", \"concurrency\": \"high\", \"persistence\": \"medium\"}}}}\n```"
             ),
             OutputFormat::json_with_schema(json!({
                 "type": "object",
@@ -884,7 +884,7 @@ pub fn planning_stage_with_effort(
     } else {
         (
             format!(
-                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow) always run.\nSelect which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\n\nCRITICAL BIAS RULE: Err on the side of inclusion. Include any stage whose domain could plausibly be affected by the patch (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types; always include security when a patch touches src/server.rs, src/auth.rs, src/access.rs, src/forge.rs, src/fetcher.rs, src/git_ops.rs, src/workflows/related_preexisting.rs, src/workflows/review_map.rs, or static/).\n\nRespond with ONLY a JSON object listing the relevant optional stages. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"]}}\n```"
+                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow, security) always run.\nSelect which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\n\nCRITICAL BIAS RULE: Err on the side of inclusion. Include any stage whose domain could plausibly be affected by the patch (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types).\n\nRespond with ONLY a JSON object listing the relevant optional stages. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"]}}\n```"
             ),
             OutputFormat::json_with_schema(json!({
                 "type": "object",
@@ -1509,12 +1509,16 @@ mod tests {
         assert!(!analysis_stage_by_name("goal").unwrap().optional);
         assert!(!analysis_stage_by_name("implementation").unwrap().optional);
         assert!(!analysis_stage_by_name("execution-flow").unwrap().optional);
+        assert!(!analysis_stage_by_name("security").unwrap().optional);
+        assert_eq!(
+            analysis_stage_by_name("security").unwrap().guides,
+            &["prompt-injection.md", "security-audit.md"]
+        );
 
         // Specialized planner-gated stages
         assert!(analysis_stage_by_name("concurrency").unwrap().optional);
         assert!(analysis_stage_by_name("persistence").unwrap().optional);
         assert!(analysis_stage_by_name("llm-pipeline").unwrap().optional);
-        assert!(analysis_stage_by_name("security").unwrap().optional);
         assert!(
             analysis_stage_by_name("interfaces-compat")
                 .unwrap()
@@ -1746,8 +1750,8 @@ mod tests {
             .unwrap();
 
         let recorded = provider.temperatures.lock().unwrap().clone();
-        // planning + 3 core analysis stages (goal, implementation, execution-flow) + summary
-        assert_eq!(recorded.len(), 5);
+        // planning + 4 core analysis stages (goal, implementation, execution-flow, security) + summary
+        assert_eq!(recorded.len(), 6);
         assert!(
             recorded.iter().all(|&t| t == Some(1.0)),
             "expected all stages including planning to receive temperature 1.0, got {recorded:?}"
@@ -1835,6 +1839,7 @@ mod tests {
         std::fs::write(prompts_dir.join("false-positive-guide.md"), "").unwrap();
         std::fs::write(prompts_dir.join("severity.md"), "").unwrap();
         std::fs::write(prompts_dir.join("prompt-injection.md"), "").unwrap();
+        std::fs::write(prompts_dir.join("security-audit.md"), "").unwrap();
 
         let provider = std::sync::Arc::new(MockVerificationProvider);
         let tools =
@@ -1850,7 +1855,7 @@ mod tests {
             all_concerns: vec![json!({
                 "stage": "security",
                 "stages": ["security"],
-                "prompts": ["prompt-injection.md"],
+                "prompts": ["prompt-injection.md", "security-audit.md"],
                 "description": "candidate"
             })],
             ..Default::default()
@@ -1859,6 +1864,7 @@ mod tests {
         let stage = verification_stage(1, 0.0);
         let rendered_ver_log = stage.user_prompt.render_for_log(&state);
         assert!(rendered_ver_log.contains("@prompt-injection.md"));
+        assert!(rendered_ver_log.contains("@security-audit.md"));
         stage.execute(&env, &mut state, None).await.unwrap();
 
         assert_eq!(state.findings.len(), 1);
@@ -1868,7 +1874,10 @@ mod tests {
         );
         assert_eq!(state.findings[0]["stage"], "security");
         assert_eq!(state.findings[0]["stages"], json!(["security"]));
-        assert_eq!(state.findings[0]["prompts"], json!(["prompt-injection.md"]));
+        assert_eq!(
+            state.findings[0]["prompts"],
+            json!(["prompt-injection.md", "security-audit.md"])
+        );
         assert_eq!(state.concerns.len(), 1);
         assert_eq!(
             state.concerns[0]["description"],
@@ -1877,7 +1886,10 @@ mod tests {
         assert_eq!(state.concerns[0]["preexisting"], true);
         assert_eq!(state.concerns[0]["stage"], "security");
         assert_eq!(state.concerns[0]["stages"], json!(["security"]));
-        assert_eq!(state.concerns[0]["prompts"], json!(["prompt-injection.md"]));
+        assert_eq!(
+            state.concerns[0]["prompts"],
+            json!(["prompt-injection.md", "security-audit.md"])
+        );
 
         // When report_preexisting is true, the verified pre-existing finding is also retained in findings,
         // and state.concerns appends without clearing earlier items.
