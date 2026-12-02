@@ -92,6 +92,9 @@ port = 8080
 # Optional bearer token required to scrape GET /metrics (prefer
 # SASHIKO__SERVER__METRICS_TOKEN). When unset, GET /metrics is open.
 # metrics_token = ""
+# Optional Google Analytics measurement ID (e.g. "G-..."). Disabled by default
+# and never loaded on /auth/verify.
+# analytics_id = ""
 
 # Capabilities of signed-in (JWT) identities. Empty lists grant nothing
 # (fail-closed). Do NOT list arbitrary users here. Each list also accepts

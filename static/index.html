@@ -2,15 +2,6 @@
 <html lang="en">
 
 <head>
-    <!-- Google tag (gtag.js) -->
-    <script async src="https://www.googletagmanager.com/gtag/js?id=G-MWD10CMTCP"></script>
-    <script>
-        window.dataLayer = window.dataLayer || [];
-        function gtag(){dataLayer.push(arguments);}
-        gtag('js', new Date());
-
-        gtag('config', 'G-MWD10CMTCP');
-    </script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" type="image/x-icon" href="static/favicon.ico">
@@ -844,7 +835,11 @@
 
         async function fetchNewSessionToken(signInToken) {
             try {
-                const res = await originalFetch(`/api/auth/verify?token=${encodeURIComponent(signInToken)}`);
+                const res = await originalFetch('/api/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token: signInToken }),
+                });
                 if (res.ok) {
                     const data = await res.json();
                     if (data.token) {
@@ -1148,6 +1143,29 @@
             }
         }
 
+        let analyticsInitialized = false;
+        function maybeInitAnalytics(analyticsId) {
+            if (analyticsInitialized || typeof analyticsId !== 'string') return;
+            const id = analyticsId.trim();
+            if (!/^G-[A-Z0-9]+$/i.test(id)) return;
+            // Never load third-party analytics on auth verification routes or
+            // while a token parameter is present in the URL.
+            if (window.location.pathname.startsWith('/auth/verify')
+                || window.location.search.includes('token=')
+                || window.location.hash.includes('token=')) {
+                return;
+            }
+            analyticsInitialized = true;
+            window.dataLayer = window.dataLayer || [];
+            window.gtag = function gtag() { window.dataLayer.push(arguments); };
+            window.gtag('js', new Date());
+            window.gtag('config', id);
+            const s = document.createElement('script');
+            s.async = true;
+            s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(id)}`;
+            document.head.appendChild(s);
+        }
+
         async function fetchConfig() {
             try {
                 const res = await fetch('/api/config');
@@ -1156,6 +1174,7 @@
                     document.title = getHeaderTitle();
                     updateAboutModal();
                     syncMyBugsButton();
+                    maybeInitAnalytics(config.analytics_id);
                 }
             } catch (e) { console.error("Failed to load config", e); }
         }

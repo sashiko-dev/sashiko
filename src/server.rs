@@ -971,7 +971,10 @@ pub fn build_router(
             "/api/auth/request-link",
             post(request_link).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/api/auth/verify", get(verify_link))
+        .route(
+            "/api/auth/verify",
+            get(verify_link).post(verify_link_post).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/auth/refresh", post(refresh_token))
         .route(
             "/api/auth/token",
@@ -1002,10 +1005,7 @@ pub fn build_router(
         )
         .route("/", get_service(ServeFile::new("static/index.html")))
         .route("/robots.txt", get(robots_txt))
-        .route(
-            "/auth/verify",
-            get_service(ServeFile::new("static/index.html")),
-        )
+        .route("/auth/verify", get(serve_auth_verify_page))
         .nest_service("/static", ServeDir::new("static"))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -3682,6 +3682,7 @@ async fn get_config(
         "bugs_enabled": state.settings.linux_bug.enabled,
         "bug_fix_check_enabled": state.settings.linux_bug.fix_check_enabled,
         "read_only": state.read_only,
+        "analytics_id": state.settings.server.analytics_id,
         "permissions": {
             "review": can_review,
             "cancel": can_cancel,
@@ -6124,7 +6125,7 @@ mod tests {
         assert!(
             email
                 .body
-                .contains("https://sashiko.dev/auth/verify?token=")
+                .contains("https://sashiko.dev/auth/verify#token=")
         );
         assert!(email.body.contains("Requested from 198.51.100.24."));
         assert!(email.body.contains("Open this link within 30 minutes"));
@@ -8463,6 +8464,147 @@ F:\tdrivers/custom/
     }
 
     #[tokio::test]
+    async fn test_auth_verify_page_isolation_and_single_use_sign_in_token() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-single-use".to_string());
+        settings.server.acl.admins = vec!["admin@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // /auth/verify serves a minimal page with strict security headers and
+        // no third-party scripts (no Google Analytics, no jsDelivr).
+        let page = client
+            .get(format!("http://{addr}/auth/verify?token=dummy-token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(
+            page.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            page.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            page.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(page.headers().get("content-security-policy").is_some());
+        let html = page.text().await.unwrap();
+        assert!(!html.contains("googletagmanager"));
+        assert!(!html.contains("G-MWD10CMTCP"));
+        assert!(!html.contains("jsdelivr"));
+        assert!(html.contains("sashiko_session_token"));
+        assert!(html.contains("sashiko_session_email"));
+        assert!(!html.contains("sashiko_api_token"));
+
+        // Sign-in link JWT is strictly single-use across both POST and GET.
+        let sign_in_jwt = crate::auth::create_token(
+            "admin@example.org",
+            "test-jwt-secret-single-use",
+            Some("sign_in_link".to_string()),
+            1800,
+        )
+        .unwrap();
+
+        let first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let first_body: serde_json::Value = first.json().await.unwrap();
+        assert!(first_body["token"].as_str().is_some());
+
+        // Replaying the same sign-in JWT via POST or GET must be rejected.
+        let replay_post = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_post.status(), 401);
+
+        let replay_get = client
+            .get(format!(
+                "http://{addr}/api/auth/verify?token={}",
+                sign_in_jwt
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_get.status(), 401);
+
+        // Even a token whose nominal `exp` is slightly in the past (still within
+        // jsonwebtoken's 60-second validation leeway) must remain single-use.
+        let now_secs = chrono::Utc::now().timestamp() as u64;
+        let leeway_claims = crate::auth::Claims {
+            sub: "admin@example.org".to_string(),
+            exp: now_secs.saturating_sub(10),
+            typ: Some("sign_in_link".to_string()),
+            iat: Some(now_secs.saturating_sub(100)),
+            sid: None,
+            max_bug_access: None,
+        };
+        let leeway_jwt = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &leeway_claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"test-jwt-secret-single-use").unwrap(),
+        )
+        .unwrap();
+        let leeway_first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_first.status(), 200);
+        let leeway_replay = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_replay.status(), 401);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
     async fn test_health_check_email_worker_heartbeat() {
         let mut settings = crate::settings::Settings::new().unwrap();
         settings.database.url = ":memory:".to_string();
@@ -10377,7 +10519,7 @@ async fn request_link(
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let base_url = state.settings.server.sign_in_base_url();
-            let link = format!("{}/auth/verify?token={}", base_url, token);
+            let link = format!("{}/auth/verify#token={}", base_url, token);
 
             if state.settings.smtp.is_some() {
                 let body = build_sign_in_link_email(email, &link, &base_url, lifetime, client_ip);
@@ -10448,35 +10590,179 @@ async fn request_link(
 const SESSION_TOKEN_LIFETIME_SECONDS: u64 = 30 * 24 * 3600;
 const MAX_SESSION_LIFETIME_SECONDS: u64 = 365 * 24 * 3600;
 
+const AUTH_VERIFY_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>Signing in - Sashiko</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; margin: 3rem auto; max-width: 32rem; padding: 0 1rem; color: #24292f; }
+        .err { color: #b71c1c; }
+    </style>
+</head>
+<body>
+    <p id="status">Signing in to Sashiko...</p>
+    <script>
+        (async function () {
+            const statusEl = document.getElementById('status');
+            const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+            const queryParams = new URLSearchParams(window.location.search);
+            const token = hashParams.get('token') || queryParams.get('token');
+            window.history.replaceState({}, document.title, '/auth/verify');
+            if (!token) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Missing sign-in token.';
+                return;
+            }
+            try {
+                const res = await fetch('/api/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token }),
+                });
+                if (!res.ok) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = res.status === 403
+                        ? 'Sign-in rejected: this account is not authorized or is blocked.'
+                        : 'Sign-in link is invalid, already used, or has expired.';
+                    return;
+                }
+                const data = await res.json();
+                if (!data.token) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = 'Sign-in failed: no session token returned.';
+                    return;
+                }
+                let user = 'Authorized User';
+                try {
+                    const parts = data.token.split('.');
+                    if (parts.length === 3) {
+                        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                        const payload = JSON.parse(atob(b64));
+                        if (payload && payload.sub) user = payload.sub;
+                    }
+                } catch (_) {}
+                try {
+                    localStorage.setItem('sashiko_session_token', data.token);
+                    localStorage.setItem('sashiko_session_email', user);
+                } catch (_) {}
+                window.location.replace('/');
+            } catch (_) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Network error while completing sign-in.';
+            }
+        })();
+    </script>
+</body>
+</html>
+"#;
+
+async fn serve_auth_verify_page() -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/html; charset=utf-8",
+            ),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        AUTH_VERIFY_PAGE_HTML,
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct VerifyLinkBody {
+    token: String,
+}
+
+async fn verify_sign_in_token(
+    state: &Arc<AppState>,
+    token: &str,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    let Some(secret) = resolve_jwt_secret(state) else {
+        return Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"));
+    };
+    let claims = crate::auth::verify_token(token, &secret)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
+    if claims.typ.as_deref() != Some("sign_in_link") {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
+    }
+    if state.settings.server.acl.is_blocklisted(&claims.sub) {
+        return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
+    }
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let mut token_hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut token_hash, "{byte:02x}");
+    }
+    // Retain consumed token rows past jsonwebtoken's default 60-second `exp`
+    // validation leeway so a consumed JWT can never be replayed during leeway.
+    const JWT_EXP_LEEWAY_BUFFER_SECONDS: i64 = 120;
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = i64::try_from(claims.exp)
+        .unwrap_or(now + SIGN_IN_LINK_LIFETIME_SECONDS)
+        .saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS)
+        .max(now.saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS));
+    let first_use = state
+        .db
+        .consume_sign_in_token(&token_hash, expires_at, now)
+        .await
+        .map_err(|e| {
+            error!("Failed to record sign-in token consumption: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify sign-in link",
+            )
+        })?;
+    if !first_use {
+        return Err((StatusCode::UNAUTHORIZED, "Sign-in link already used"));
+    }
+
+    let session_token = crate::auth::create_token(
+        &claims.sub,
+        &secret,
+        Some("session".to_string()),
+        SESSION_TOKEN_LIFETIME_SECONDS,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to create session",
+        )
+    })?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "token": session_token })),
+    )
+        .into_response())
+}
+
 async fn verify_link(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<VerifyLinkQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
-    if let Some(secret) = resolve_jwt_secret(&state) {
-        let claims = crate::auth::verify_token(&query.token, &secret)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
-        if claims.typ.as_deref() != Some("sign_in_link") {
-            return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
-        }
-        if state.settings.server.acl.is_blocklisted(&claims.sub) {
-            return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
-        }
-        let session_token = crate::auth::create_token(
-            &claims.sub,
-            &secret,
-            Some("session".to_string()),
-            SESSION_TOKEN_LIFETIME_SECONDS,
-        )
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to create session",
-            )
-        })?;
-        Ok(Json(serde_json::json!({ "token": session_token })))
-    } else {
-        Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"))
-    }
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &query.token).await
+}
+
+async fn verify_link_post(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Json(body): Json<VerifyLinkBody>,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &body.token).await
 }
 
 async fn refresh_token(

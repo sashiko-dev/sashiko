@@ -3711,9 +3711,50 @@ impl Database {
             .await?;
         }
 
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS consumed_sign_in_tokens (
+                token_hash TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )",
+            (),
+        )
+        .await?;
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_consumed_sign_in_tokens_expires
+             ON consumed_sign_in_tokens(expires_at)",
+            (),
+        )
+        .await?;
+
         debug!("Database schema is up to date at version 23.");
 
         Ok(())
+    }
+
+    /// Atomically marks a sign-in link token hash as consumed so each magic
+    /// sign-in link can only be redeemed once. Returns `true` on the first
+    /// redemption and `false` on any replay.
+    pub async fn consume_sign_in_token(
+        &self,
+        token_hash: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.begin_immediate_transaction().await?;
+        tx.execute(
+            "DELETE FROM consumed_sign_in_tokens WHERE expires_at < ?1",
+            libsql::params![now],
+        )
+        .await?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO consumed_sign_in_tokens (token_hash, expires_at)
+                 VALUES (?1, ?2)",
+                libsql::params![token_hash, expires_at],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(inserted > 0)
     }
 
     /// Repeats the borrowed name repair until it stops rewriting rows.
