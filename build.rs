@@ -88,13 +88,11 @@ fn main() {
             .iter()
             .map(|(relative, content)| (*relative, content.as_slice())),
     );
-    let revision = format!("prompts-{fingerprint:016x}");
 
     let mut generated_bytes = Vec::new();
     writeln!(
         generated_bytes,
-        "pub const PROMPT_BUNDLE_REVISION: &str = {:?};",
-        revision
+        "const CORE_BUNDLE_FINGERPRINT: u64 = 0x{fingerprint:016x};"
     )
     .unwrap();
     writeln!(
@@ -260,6 +258,13 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) ->
         }
 
         if path.is_dir() {
+            // Subdirectories with their own Cargo.toml are packaged and linked
+            // as separate workspace data crates (for example Linux code-notes
+            // snapshots), so the root build skips them to avoid double
+            // embedding.
+            if path.join("Cargo.toml").is_file() {
+                continue;
+            }
             collect_files(root, &path, files)?;
         } else if path.is_file() {
             let relative = path

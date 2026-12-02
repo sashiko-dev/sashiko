@@ -3292,6 +3292,9 @@ dependencies = [
  "reqwest",
  "rustix 1.1.6",
  "rustls-native-certs",
+ "sashiko-linux-notes-6-18",
+ "sashiko-linux-notes-7-3",
+ "sashiko-notes-pack",
  "serde",
  "serde_json",
  "sha2",
@@ -3311,6 +3314,20 @@ dependencies = [
  "tree-sitter-c",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "sashiko-linux-notes-6-18"
+version = "0.1.0"
+dependencies = [
+ "sashiko-notes-pack",
+]
+
+[[package]]
+name = "sashiko-linux-notes-7-3"
+version = "0.1.0"
+dependencies = [
+ "sashiko-notes-pack",
 ]
 
 [[package]]
