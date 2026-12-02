@@ -504,7 +504,7 @@
         .stats-table tr { cursor: default; }
         .stats-summary tr:hover { background-color: transparent; }
     </style>
-    <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js" referrerpolicy="no-referrer"></script>
 </head>
 
 <body>
@@ -2763,7 +2763,7 @@
                     <div class="kv"><div class="label">Model:</div><div>${escapeHtml(providerModel)}</div></div>
                     <div class="kv"><div class="label">Sashiko ver.:</div><div>${escapeHtml(promptsHash)}</div></div>
                 </div>
-                ${data.mr_url ? `<div class="section"><h2>Merge Request</h2><div style="padding: 12px; background: var(--card-bg); border-radius: 6px; border: 1px solid var(--border);"><a href="${escapeHtml(data.mr_url)}" target="_blank" rel="noopener noreferrer" style="color: var(--link); text-decoration: none; font-weight: 500;">${escapeHtml(data.mr_url)} ↗</a></div></div>` : ''}
+                ${typeof data.mr_url === 'string' && /^https?:\/\//i.test(data.mr_url.trim()) ? `<div class="section"><h2>Merge Request</h2><div style="padding: 12px; background: var(--card-bg); border-radius: 6px; border: 1px solid var(--border);"><a href="${escapeHtml(data.mr_url.trim())}" target="_blank" rel="noopener noreferrer" style="color: var(--link); text-decoration: none; font-weight: 500;">${escapeHtml(data.mr_url.trim())} ↗</a></div></div>` : ''}
                 ${threadHtml ? `<div class="section"><h2>Thread</h2>${threadHtml}</div>` : ''}
                 ${baselineLogsHtml}
                 ${preexistingBugsHtml}
@@ -4588,6 +4588,10 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
         function mountStatsChart(elId, option) {
             const el = document.getElementById(elId);
             if (!el) return;
+            if (typeof echarts === 'undefined') {
+                el.innerHTML = '<div class="muted">Chart library unavailable</div>';
+                return;
+            }
             const pal = getStatsPalette();
             const chart = echarts.init(el, pal.isDark ? 'dark' : null);
             const merged = Object.assign({

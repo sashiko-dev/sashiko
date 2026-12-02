@@ -241,7 +241,12 @@ impl SignInLinkRateLimiter {
             return true;
         }
 
-        evict_bucket_map_if_full(&mut guard.per_ip, now, fifteen_mins, SIGN_IN_MAX_TRACKED_IPS);
+        evict_bucket_map_if_full(
+            &mut guard.per_ip,
+            now,
+            fifteen_mins,
+            SIGN_IN_MAX_TRACKED_IPS,
+        );
         guard.per_ip.insert(client_ip.to_string(), vec![now]);
         true
     }
@@ -344,7 +349,12 @@ impl SignInLinkRateLimiter {
         if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
             ip_attempts.push(now);
         } else {
-            evict_bucket_map_if_full(&mut guard.per_ip, now, fifteen_mins, SIGN_IN_MAX_TRACKED_IPS);
+            evict_bucket_map_if_full(
+                &mut guard.per_ip,
+                now,
+                fifteen_mins,
+                SIGN_IN_MAX_TRACKED_IPS,
+            );
             guard.per_ip.insert(client_ip.to_string(), vec![now]);
         }
         if !normalized_email.is_empty() {
@@ -1092,7 +1102,9 @@ pub fn build_router(
         )
         .route(
             "/api/auth/verify",
-            get(verify_link).post(verify_link_post).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            get(verify_link)
+                .post(verify_link_post)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/auth/refresh", post(refresh_token))
         .route(
@@ -1130,8 +1142,39 @@ pub fn build_router(
             state.clone(),
             reject_invalid_authorization,
         ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            add_security_headers,
+        ))
         .layer(middleware::from_fn(redirect_www))
         .with_state(state)
+}
+
+async fn add_security_headers(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    headers
+        .entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    let csp = if state.settings.server.analytics_id.is_some() {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    };
+    headers
+        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(csp));
+    response
 }
 
 async fn reject_invalid_authorization(
@@ -2422,7 +2465,11 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
     };
 
     let mut touched_private = false;
-    if let Some(output_str) = obj.get("output").and_then(|v| v.as_str()).map(str::to_string) {
+    if let Some(output_str) = obj
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
         if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
             if redact_review_output_json(&mut parsed) {
                 touched_private = true;
@@ -2436,7 +2483,9 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
         }
     }
 
-    let logs_sensitive = obj.get("logs").is_some_and(logs_value_may_contain_private_bugs);
+    let logs_sensitive = obj
+        .get("logs")
+        .is_some_and(logs_value_may_contain_private_bugs);
     if had_bugs || touched_private || logs_sensitive {
         if obj.contains_key("logs") {
             obj.insert("logs".to_string(), serde_json::Value::Null);
@@ -2822,10 +2871,9 @@ fn json_logs_contain_private_bugs(val: &serde_json::Value, in_assistant: bool) -
                 return true;
             }
             let next_assistant = in_assistant
-                || map
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model"));
+                || map.get("role").and_then(|v| v.as_str()).is_some_and(|r| {
+                    r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model")
+                });
             map.values()
                 .any(|v| json_logs_contain_private_bugs(v, next_assistant))
         }
@@ -3410,6 +3458,14 @@ async fn get_bug_markdown(
     render_bug_markdown_response(principal, &state, &headers, &query).await
 }
 
+fn is_valid_bugid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 async fn bug_path_handler(
     OptionalPrincipal(principal): OptionalPrincipal,
     State(state): State<Arc<AppState>>,
@@ -3417,7 +3473,7 @@ async fn bug_path_handler(
     Path(bugid): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
     if let Some(stem) = bugid.strip_suffix(".md") {
-        if stem.trim().is_empty() {
+        if !is_valid_bugid_slug(stem) {
             return Err(StatusCode::NOT_FOUND);
         }
         let query = BugQuery {
@@ -3426,6 +3482,9 @@ async fn bug_path_handler(
             slug: None,
         };
         return render_bug_markdown_response(principal, &state, &headers, &query).await;
+    }
+    if !is_valid_bugid_slug(&bugid) {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Redirect::temporary(&format!("/#/bug/{}", bugid)).into_response())
 }
@@ -6647,7 +6706,10 @@ mod tests {
         // Untrusted public peer cannot spoof X-Forwarded-For / X-Real-Ip.
         let public_peer: SocketAddr = "198.51.100.5:43210".parse().unwrap();
         let mut spoofed = axum::http::HeaderMap::new();
-        spoofed.insert("x-forwarded-for", "203.0.113.9, 198.51.100.99".parse().unwrap());
+        spoofed.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.99".parse().unwrap(),
+        );
         spoofed.insert("x-real-ip", "203.0.113.7".parse().unwrap());
         assert_eq!(
             extract_client_ip(&public_peer, &spoofed),
@@ -6678,7 +6740,12 @@ mod tests {
         // Map sizes stay bounded by SIGN_IN_MAX_TRACKED_IPS / ADDRESSES.
         let bounded = SignInLinkRateLimiter::new();
         for i in 0..(SIGN_IN_MAX_TRACKED_IPS + 25) {
-            assert!(bounded.check_and_record_ip(&format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255)));
+            assert!(bounded.check_and_record_ip(&format!(
+                "10.{}.{}.{}",
+                (i >> 16) & 255,
+                (i >> 8) & 255,
+                i & 255
+            )));
         }
         assert!(bounded.lock_state().per_ip.len() <= SIGN_IN_MAX_TRACKED_IPS);
     }
@@ -8466,13 +8533,7 @@ F:\tdrivers/custom/
 
         let (event_tx, _event_rx) = mpsc::channel(10);
         let (fetch_tx, _fetch_rx) = mpsc::channel(10);
-        let app = build_router(
-            settings,
-            db,
-            event_tx,
-            fetch_tx,
-            ServerOptions::default(),
-        );
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = tokio::spawn(async move {
@@ -8629,7 +8690,11 @@ F:\tdrivers/custom/
             .json()
             .await
             .unwrap();
-        assert!(clean_body["logs"].as_str().is_some_and(|s| s.contains("clean")));
+        assert!(
+            clean_body["logs"]
+                .as_str()
+                .is_some_and(|s| s.contains("clean"))
+        );
 
         server_handle.abort();
     }
@@ -8771,6 +8836,76 @@ F:\tdrivers/custom/
             .await
             .unwrap();
         assert_eq!(leeway_replay.status(), 401);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_bug_path_rejects_control_chars_and_sets_security_headers() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Percent-encoded control chars must return 400 rather than panicking
+        // inside Redirect::temporary.
+        let bad = client
+            .get(format!("http://{addr}/bug/linux-123%0d%0aSet-Cookie:a=b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+
+        // Valid slug redirects cleanly and includes baseline security headers.
+        let ok = client
+            .get(format!("http://{addr}/bug/linux-abc_123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 307);
+        assert_eq!(
+            ok.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/#/bug/linux-abc_123")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(ok.headers().get("content-security-policy").is_some());
 
         server_handle.abort();
     }
