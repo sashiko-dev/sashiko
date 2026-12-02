@@ -1364,6 +1364,17 @@ async fn submit_patch(
                 repo.clone()
             };
 
+            if let Some(ref repo_url) = effective_repo
+                && !crate::forge::is_safe_submit_repo_url(repo_url)
+            {
+                warn!(
+                    "Refused remote fetch request for {}: rejected unsafe repository URL {}",
+                    sha,
+                    crate::utils::redact_secret(repo_url)
+                );
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            }
+
             let repo_display = if already_local {
                 "local".to_string()
             } else {

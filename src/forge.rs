@@ -34,46 +34,203 @@ pub fn is_valid_repo_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://") || url.starts_with("git@")
 }
 
-/// Check that a repository URL does not target known internal or metadata
-/// endpoints. Parses the URL and checks the host component only, avoiding
-/// false positives from blocklist patterns appearing in usernames or paths.
+/// Returns `true` if `ip` is not globally routable (loopback, private RFC 1918,
+/// CGNAT `100.64.0.0/10`, link-local, unspecified, broadcast, multicast,
+/// reserved, IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10`, or IPv4-mapped /
+/// IPv4-compatible IPv6 wrapping any non-global IPv4 address).
+fn is_non_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        // 0.0.0.0/8 ("this network")
+        || o[0] == 0
+        // 100.64.0.0/10 (RFC 6598 CGNAT)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 (benchmarking) and 240.0.0.0/4 (reserved)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240
+}
+
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_non_global_ipv4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 (ULA)
+                || (seg0 & 0xfe00) == 0xfc00
+                // fe80::/10 (link-local)
+                || (seg0 & 0xffc0) == 0xfe80
+                // fec0::/10 (deprecated site-local)
+                || (seg0 & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+/// Parses alternate numeric IPv4 notations (decimal/octal/hex u32 or dotted
+/// quads with octal/hex components) that `url::Url` does not normalize for
+/// `git@` hosts.
+fn parse_numeric_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip);
+    }
+    if let Some(hex) = host.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .map(std::net::Ipv4Addr::from);
+    }
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        if host.len() > 1 && host.starts_with('0') {
+            return u32::from_str_radix(host, 8)
+                .ok()
+                .map(std::net::Ipv4Addr::from);
+        }
+        return host.parse::<u32>().ok().map(std::net::Ipv4Addr::from);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if (2..=4).contains(&parts.len()) {
+        let mut parsed = Vec::with_capacity(parts.len());
+        for part in parts {
+            let val = if let Some(hex) = part.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).ok()?
+            } else if part.len() > 1 && part.starts_with('0') {
+                u32::from_str_radix(part, 8).ok()?
+            } else {
+                part.parse::<u32>().ok()?
+            };
+            parsed.push(val);
+        }
+        let ip_u32 = match parsed.as_slice() {
+            [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+            [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+            [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+                (a << 24) | (b << 16) | (c << 8) | d
+            }
+            _ => return None,
+        };
+        return Some(std::net::Ipv4Addr::from(ip_u32));
+    }
+    None
+}
+
+/// Extracts the host portion of an SCP-style `git@<host>:<path>` URL, keeping
+/// bracketed IPv6 literals intact before splitting on the path separator `:`
+/// and honoring SSH's last-`@` user/host separation.
+fn extract_git_scp_host(rest: &str) -> Option<&str> {
+    let mut in_brackets = false;
+    let mut colon_idx = None;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => in_brackets = true,
+            b']' => in_brackets = false,
+            b':' if !in_brackets => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if in_brackets {
+        return None;
+    }
+    let before_colon = &rest[..colon_idx?];
+    Some(before_colon.rsplit('@').next().unwrap_or(before_colon))
+}
+
+fn is_safe_repo_host(raw_host: &str) -> bool {
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return !is_non_global_ip(ip);
+    }
+    if let Some(v4) = parse_numeric_ipv4_host(unbracketed) {
+        return !is_non_global_ipv4(v4);
+    }
+
+    // Valid DNS hostnames never contain brackets, colons, or percent signs
+    // (e.g. malformed IPv6 literals or link-local zone identifiers), nor
+    // dotless numeric-only/hex-only labels that overflowed integer IP parsing.
+    if host.bytes().any(|b| matches!(b, b'[' | b']' | b':' | b'%'))
+        || host.bytes().all(|b| b.is_ascii_digit())
+        || host
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+
+    host != "localhost"
+        && !host.starts_with("localhost.")
+        && !host.ends_with(".localhost")
+        && host != "metadata.google.internal"
+        && host != "metadata.goog"
+}
+
+/// Check that a repository URL does not target known internal, private, or
+/// metadata endpoints. Parses the URL and checks the host component via
+/// `std::net::IpAddr` (unwrapping IPv4-mapped IPv6) plus hostname blocklists,
+/// avoiding false positives from patterns appearing in usernames or paths.
 ///
 /// This is a best-effort blocklist, not a complete SSRF mitigation. DNS
 /// rebinding can bypass host-based checks. The primary access control
-/// is webhook signature verification.
+/// is webhook signature verification / ingest auth.
 pub fn is_safe_repo_url(url: &str) -> bool {
-    if !is_valid_repo_url(url) {
+    if !is_valid_repo_url(url)
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
-    // For git@ URLs, extract the host portion. SSH interprets the LAST
-    // '@' as the user/host separator, so we must do the same to prevent
-    // injection via URLs like "git@github.com@127.0.0.1:repo.git".
     let host = if let Some(rest) = url.strip_prefix("git@") {
-        let before_colon = rest.split(':').next().unwrap_or("");
-        // Use the portion after the last '@' — this is what SSH resolves
-        let ssh_host = before_colon.rsplit('@').next().unwrap_or(before_colon);
-        ssh_host.to_ascii_lowercase()
+        let Some(ssh_host) = extract_git_scp_host(rest) else {
+            return false;
+        };
+        ssh_host.to_string()
     } else if let Ok(parsed) = url::Url::parse(url) {
-        parsed.host_str().unwrap_or("").to_ascii_lowercase()
+        parsed.host_str().unwrap_or("").to_string()
     } else {
         return false;
     };
 
-    // Blocklist applied to the host component only
-    !host.starts_with("169.254.")
-        && host != "metadata.google.internal"
-        && !host.starts_with("localhost")
-        && !host.starts_with("127.")
-        && host != "[::1]"
-        && host != "0.0.0.0"
-        // Decimal representations of loopback (127.0.0.0/8)
-        && !(2130706432..=2130706687).contains(&host.parse::<u64>().unwrap_or(0))
-        // Decimal representation of 169.254.169.254
-        && host != "2852039166"
-        // Hex and octal IP representations
-        && !host.starts_with("0x7f")
-        && !host.starts_with("0xa9fe")
-        && !host.starts_with("0177")
+    is_safe_repo_host(&host)
+}
+
+/// Strict URL validator for `POST /api/submit` remote fetches: allows only
+/// `https://`, `http://`, and `git://` (never `file://`, `ssh://`, `git@`, or
+/// bare filesystem paths) and requires a safe, non-internal host.
+pub fn is_safe_submit_repo_url(url: &str) -> bool {
+    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "http" | "git") {
+        return false;
+    }
+    parsed.host_str().is_some_and(is_safe_repo_host)
 }
 
 /// Decode a webhook secret. If prefixed with "whsec_", strip the prefix
@@ -1520,6 +1677,40 @@ mod tests {
         assert!(!is_safe_repo_url("http://0xa9fea9fe/latest/"));
         // Decimal for 127.0.0.2 (other loopback addresses in 127.0.0.0/8)
         assert!(!is_safe_repo_url("http://2130706434/repo"));
+        // RFC 1918, CGNAT, IPv4-mapped IPv6, unspecified, ULA, and link-local IPv6
+        assert!(!is_safe_repo_url("http://10.0.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://172.16.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://192.168.1.1/repo.git"));
+        assert!(!is_safe_repo_url("http://100.64.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://[::ffff:127.0.0.1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[::ffff:169.254.169.254]/latest/"));
+        assert!(!is_safe_repo_url("http://[::ffff:10.0.0.1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[::]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fc00::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fd12:3456::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fe80::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://metadata.goog/"));
+    }
+
+    #[test]
+    fn test_is_safe_submit_repo_url_enforces_scheme_and_host() {
+        assert!(is_safe_submit_repo_url(
+            "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+        ));
+        assert!(is_safe_submit_repo_url(
+            "git://git.kernel.org/pub/scm/linux/kernel/git/netdev/net.git"
+        ));
+        assert!(!is_safe_submit_repo_url("file:///etc/passwd"));
+        assert!(!is_safe_submit_repo_url("/etc/passwd"));
+        assert!(!is_safe_submit_repo_url(
+            "ssh://git@github.com/org/repo.git"
+        ));
+        assert!(!is_safe_submit_repo_url("git@github.com:org/repo.git"));
+        assert!(!is_safe_submit_repo_url("--upload-pack=id"));
+        assert!(!is_safe_submit_repo_url("http://10.0.0.1/repo.git"));
+        assert!(!is_safe_submit_repo_url(
+            "http://[::ffff:169.254.169.254]/x"
+        ));
     }
 
     #[test]
@@ -1528,6 +1719,17 @@ mod tests {
         assert!(!is_safe_repo_url("git@github.com@127.0.0.1:repo.git"));
         assert!(!is_safe_repo_url("git@github.com@localhost:repo.git"));
         assert!(!is_safe_repo_url("git@legit.com@169.254.169.254:repo.git"));
+        // Bracketed IPv6 and zone-ID literals in git@ SCP-style URLs
+        assert!(!is_safe_repo_url("git@[::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fc00::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fe80::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fe80::1%eth0]:repo.git"));
+        assert!(!is_safe_repo_url("git@[::ffff:169.254.169.254]:repo.git"));
+        assert!(!is_safe_repo_url("git@user@[::1]:repo.git"));
+        // Single-integer octal IPv4 hosts in git@ URLs
+        assert!(!is_safe_repo_url("git@017700000001:repo.git"));
+        assert!(!is_safe_repo_url("git@01200000001:repo.git"));
+        assert!(!is_safe_repo_url("http://[fe80::1%25eth0]/repo.git"));
     }
 
     #[test]
