@@ -167,9 +167,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
 /// In-process rate limiter for sign-in link requests.
 ///
 /// Limits:
+/// Hard caps on tracked rate-limiter keys to prevent unbounded heap growth.
+const SIGN_IN_MAX_EMAIL_LEN: usize = 320;
+const SIGN_IN_MAX_TRACKED_IPS: usize = 4_096;
+const SIGN_IN_MAX_TRACKED_ADDRESSES: usize = 4_096;
+
+/// Rate limiter for magic sign-in links:
 /// - Per address: 3 requests per 15 minutes, 10 requests per 24 hours (caps mail bombs)
 /// - Per source IP: 10 requests per 15 minutes (caps enumeration sweeps)
-/// - Global: 100 requests per 1 hour (caps total outbound login mail)
+/// - Global: 100 eligible outbound requests per 1 hour (caps total outbound login mail)
 #[derive(Default)]
 pub struct SignInLinkRateLimiter {
     state: std::sync::Mutex<SignInLinkRateLimiterState>,
@@ -182,6 +188,29 @@ struct SignInLinkRateLimiterState {
     global: Vec<Instant>,
 }
 
+fn evict_bucket_map_if_full(
+    map: &mut std::collections::HashMap<String, Vec<Instant>>,
+    now: Instant,
+    window: Duration,
+    max_keys: usize,
+) {
+    if map.len() < max_keys {
+        return;
+    }
+    map.retain(|_, attempts| {
+        attempts.retain(|&t| now.saturating_duration_since(t) < window);
+        !attempts.is_empty()
+    });
+    if map.len() >= max_keys
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, attempts)| attempts.last().copied().unwrap_or(now))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
 impl SignInLinkRateLimiter {
     pub fn new() -> Self {
         Self {
@@ -189,34 +218,110 @@ impl SignInLinkRateLimiter {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SignInLinkRateLimiterState> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Checks and records the per-IP rate limit (10 per 15 minutes) without
+    /// charging the global or per-address outbound buckets.
+    pub fn check_and_record_ip(&self, client_ip: &str) -> bool {
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+            ip_attempts.push(now);
+            return true;
+        }
+
+        evict_bucket_map_if_full(&mut guard.per_ip, now, fifteen_mins, SIGN_IN_MAX_TRACKED_IPS);
+        guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        true
+    }
+
+    /// Checks and records per-address (3/15m, 10/day) and global (100/hr)
+    /// outbound email quotas. Must only be called for eligible addresses so
+    /// random unauthenticated inputs cannot exhaust the global sign-in quota.
+    pub fn check_and_record_outbound(&self, email: &str) -> bool {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.is_empty() || normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
+            return false;
+        }
+
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let one_hour = Duration::from_secs(60 * 60);
+        let one_day = Duration::from_secs(24 * 60 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
+            let in_15m = addr_attempts
+                .iter()
+                .filter(|&&t| now.saturating_duration_since(t) < fifteen_mins)
+                .count();
+            if in_15m >= 3 || addr_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
+        guard
+            .global
+            .retain(|&t| now.saturating_duration_since(t) < one_hour);
+        if guard.global.len() >= 100 {
+            return false;
+        }
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(
+                &mut guard.per_address,
+                now,
+                one_day,
+                SIGN_IN_MAX_TRACKED_ADDRESSES,
+            );
+            guard.per_address.insert(normalized_email, vec![now]);
+        }
+        guard.global.push(now);
+        true
+    }
+
     /// Checks if a request is allowed by all rate-limit buckets.
     /// If allowed, records the attempt in all buckets and returns true.
-    /// If any limit is exceeded, returns false without recording an outbound grant.
+    /// If any limit is exceeded, returns false without allocating or recording.
     pub fn check_and_record(&self, email: &str, client_ip: &str) -> bool {
         let now = Instant::now();
         let fifteen_mins = Duration::from_secs(15 * 60);
         let one_hour = Duration::from_secs(60 * 60);
         let one_day = Duration::from_secs(24 * 60 * 60);
 
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        // 1. Per client IP: 10 per 15 minutes
-        let ip_attempts = guard.per_ip.entry(client_ip.to_string()).or_default();
-        ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
-        if ip_attempts.len() >= 10 {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
             return false;
         }
 
+        let mut guard = self.lock_state();
+
+        // 1. Per client IP: 10 per 15 minutes (no insertion on rejection)
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
         // 2. Per address: 3 per 15 minutes, 10 per day
-        let normalized_email = email.trim().to_lowercase();
-        if !normalized_email.is_empty() {
-            let addr_attempts = guard
-                .per_address
-                .entry(normalized_email.clone())
-                .or_default();
+        if !normalized_email.is_empty()
+            && let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email)
+        {
             addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
             let in_15m = addr_attempts
                 .iter()
@@ -235,18 +340,25 @@ impl SignInLinkRateLimiter {
             return false;
         }
 
-        // Passed all limits; record the attempt
-        guard
-            .per_ip
-            .entry(client_ip.to_string())
-            .or_default()
-            .push(now);
+        // Passed all limits; record the attempt with bounded map eviction
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(&mut guard.per_ip, now, fifteen_mins, SIGN_IN_MAX_TRACKED_IPS);
+            guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        }
         if !normalized_email.is_empty() {
-            guard
-                .per_address
-                .entry(normalized_email)
-                .or_default()
-                .push(now);
+            if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+                addr_attempts.push(now);
+            } else {
+                evict_bucket_map_if_full(
+                    &mut guard.per_address,
+                    now,
+                    one_day,
+                    SIGN_IN_MAX_TRACKED_ADDRESSES,
+                );
+                guard.per_address.insert(normalized_email, vec![now]);
+            }
         }
         guard.global.push(now);
 
@@ -416,8 +528,8 @@ fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
 /// Resolves the rate-limit client key safely: remote clients cannot spoof
 /// `X-Forwarded-For` to bypass per-IP rate limiting because proxy headers are
 /// only consulted when the direct TCP peer is a loopback/private reverse proxy,
-/// and the rightmost valid `X-Forwarded-For` address (appended by the proxy)
-/// is preferred.
+/// and walking right-to-left skips internal proxy hops to pick the rightmost
+/// non-proxy client address appended by the edge proxy.
 fn stats_rate_limit_client_ip(peer: Option<SocketAddr>, headers: &axum::http::HeaderMap) -> String {
     let Some(sock) = peer else {
         return "local".to_string();
@@ -425,10 +537,17 @@ fn stats_rate_limit_client_ip(peer: Option<SocketAddr>, headers: &axum::http::He
     let peer_ip = sock.ip();
     if is_trusted_proxy_ip(peer_ip) {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let mut rightmost_valid = None;
             for part in xff.rsplit(',') {
                 if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
-                    return ip.to_string();
+                    if !is_trusted_proxy_ip(ip) {
+                        return ip.to_string();
+                    }
+                    rightmost_valid.get_or_insert(ip);
                 }
+            }
+            if let Some(ip) = rightmost_valid {
+                return ip.to_string();
             }
         }
         if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
@@ -6512,6 +6631,47 @@ mod tests {
         assert!(!global_limiter.check_and_record("overflow@example.org", "198.51.100.254"));
     }
 
+    #[test]
+    fn test_sign_in_link_ip_extraction_bounded_maps_and_global_isolation() {
+        // Untrusted public peer cannot spoof X-Forwarded-For / X-Real-Ip.
+        let public_peer: SocketAddr = "198.51.100.5:43210".parse().unwrap();
+        let mut spoofed = axum::http::HeaderMap::new();
+        spoofed.insert("x-forwarded-for", "203.0.113.9, 198.51.100.99".parse().unwrap());
+        spoofed.insert("x-real-ip", "203.0.113.7".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&public_peer, &spoofed),
+            Some("198.51.100.5".parse().unwrap())
+        );
+
+        // Trusted loopback proxy uses the rightmost valid XFF entry (appended
+        // by the proxy), ignoring spoofed leftmost entries.
+        let proxy_peer: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&proxy_peer, &spoofed),
+            Some("198.51.100.99".parse().unwrap())
+        );
+
+        // 150 ineligible per-IP checks do not touch the 100/hr global outbound
+        // quota, so a legitimate eligible user still succeeds.
+        let limiter = SignInLinkRateLimiter::new();
+        for i in 0..150 {
+            assert!(limiter.check_and_record_ip(&format!("203.0.113.{}", i % 250)));
+        }
+        assert!(limiter.check_and_record_outbound("maintainer@example.org"));
+
+        // Overlong emails are rejected without allocating a map entry.
+        let huge = format!("{}@example.org", "a".repeat(SIGN_IN_MAX_EMAIL_LEN));
+        assert!(!limiter.check_and_record_outbound(&huge));
+        assert!(!limiter.check_and_record(&huge, "203.0.113.250"));
+
+        // Map sizes stay bounded by SIGN_IN_MAX_TRACKED_IPS / ADDRESSES.
+        let bounded = SignInLinkRateLimiter::new();
+        for i in 0..(SIGN_IN_MAX_TRACKED_IPS + 25) {
+            assert!(bounded.check_and_record_ip(&format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255)));
+        }
+        assert!(bounded.lock_state().per_ip.len() <= SIGN_IN_MAX_TRACKED_IPS);
+    }
+
     #[tokio::test]
     async fn test_request_link_rate_limiting_suppresses_mail_but_returns_200() {
         let db_settings = crate::settings::DatabaseSettings {
@@ -10403,15 +10563,10 @@ fn extract_client_ip(
     addr: &std::net::SocketAddr,
     headers: &axum::http::HeaderMap,
 ) -> Option<std::net::IpAddr> {
-    for name in ["x-forwarded-for", "x-real-ip", "forwarded"] {
-        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let first = val.split(',').next().unwrap_or("").trim();
-            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    Some(addr.ip())
+    stats_rate_limit_client_ip(Some(*addr), headers)
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| Some(addr.ip()))
 }
 
 fn build_sign_in_link_email(
@@ -10495,20 +10650,28 @@ async fn request_link(
         let client_ip_str = client_ip
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| addr.ip().to_string());
-        let rate_ok = state
+        let ip_ok = state
             .sign_in_link_rate_limiter
-            .check_and_record(email, &client_ip_str);
+            .check_and_record_ip(&client_ip_str);
 
         let acl = &state.settings.server.acl;
         let maintainers = crate::maintainers::get_global_maintainers();
-        let is_eligible = is_sign_in_eligible_for_request(
-            email,
-            acl,
-            state.settings.smtp.as_ref(),
-            maintainers.as_deref(),
-            &state.db,
-        )
-        .await;
+        let is_eligible = ip_ok
+            && email.len() <= SIGN_IN_MAX_EMAIL_LEN
+            && is_sign_in_eligible_for_request(
+                email,
+                acl,
+                state.settings.smtp.as_ref(),
+                maintainers.as_deref(),
+                &state.db,
+            )
+            .await;
+
+        let rate_ok = ip_ok
+            && (!is_eligible
+                || state
+                    .sign_in_link_rate_limiter
+                    .check_and_record_outbound(email));
 
         if is_eligible && rate_ok {
             let token = crate::auth::create_token(
