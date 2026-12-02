@@ -1,3 +1,9 @@
+[workspace]
+members = [
+    ".",
+    "crates/sashiko-notes-pack",
+]
+
 [package]
 name = "sashiko"
 version = "0.9.6"
