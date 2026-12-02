@@ -1049,6 +1049,11 @@ pub struct ServerSettings {
     /// developer machine with no real users.
     #[serde(default)]
     pub log_sign_in_links: bool,
+    /// Optional Google Analytics measurement ID (for example `"G-..."`) loaded
+    /// on non-auth web UI pages when configured. Disabled by default so
+    /// self-hosted deployments never contact third-party analytics endpoints.
+    #[serde(default)]
+    pub analytics_id: Option<String>,
 
     #[serde(default)]
     pub acl: AclSettings,
@@ -1065,6 +1070,7 @@ impl std::fmt::Debug for ServerSettings {
             .field("jwt_secret", &self.jwt_secret.as_ref().map(|_| "***"))
             .field("metrics_token", &self.metrics_token.as_ref().map(|_| "***"))
             .field("log_sign_in_links", &self.log_sign_in_links)
+            .field("analytics_id", &self.analytics_id)
             .field("acl", &self.acl)
             .finish()
     }
@@ -1091,6 +1097,7 @@ impl Default for ServerSettings {
             jwt_secret: None,
             metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
         }
     }
@@ -2587,6 +2594,7 @@ mod tests {
             jwt_secret: None,
             metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
         };
         assert_eq!(server.sign_in_base_url(), "https://sashiko.example.org");
@@ -2608,6 +2616,7 @@ mod tests {
             jwt_secret: None,
             metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
         };
         assert_eq!(

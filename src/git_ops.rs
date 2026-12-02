@@ -42,6 +42,28 @@ pub const GIT_PROTOCOL_RESTRICTIONS: &[&str] = &[
     "protocol.file.allow=always",
 ];
 
+/// Strict protocol and redirect restrictions for untrusted remote fetches
+/// (submitted via API or forge webhooks): disables local `file://` and `ssh://`
+/// transports and disables HTTP redirects so a remote cannot redirect to
+/// internal or metadata addresses.
+#[cfg(feature = "server")]
+pub const GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS: &[&str] = &[
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.http.allow=always",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "protocol.git.allow=always",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "http.followRedirects=false",
+];
+
 #[allow(dead_code)]
 pub struct GitWorktree {
     pub dir: Option<TempDir>,

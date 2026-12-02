@@ -167,9 +167,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
 /// In-process rate limiter for sign-in link requests.
 ///
 /// Limits:
+/// Hard caps on tracked rate-limiter keys to prevent unbounded heap growth.
+const SIGN_IN_MAX_EMAIL_LEN: usize = 320;
+const SIGN_IN_MAX_TRACKED_IPS: usize = 4_096;
+const SIGN_IN_MAX_TRACKED_ADDRESSES: usize = 4_096;
+
+/// Rate limiter for magic sign-in links:
 /// - Per address: 3 requests per 15 minutes, 10 requests per 24 hours (caps mail bombs)
 /// - Per source IP: 10 requests per 15 minutes (caps enumeration sweeps)
-/// - Global: 100 requests per 1 hour (caps total outbound login mail)
+/// - Global: 100 eligible outbound requests per 1 hour (caps total outbound login mail)
 #[derive(Default)]
 pub struct SignInLinkRateLimiter {
     state: std::sync::Mutex<SignInLinkRateLimiterState>,
@@ -182,6 +188,29 @@ struct SignInLinkRateLimiterState {
     global: Vec<Instant>,
 }
 
+fn evict_bucket_map_if_full(
+    map: &mut std::collections::HashMap<String, Vec<Instant>>,
+    now: Instant,
+    window: Duration,
+    max_keys: usize,
+) {
+    if map.len() < max_keys {
+        return;
+    }
+    map.retain(|_, attempts| {
+        attempts.retain(|&t| now.saturating_duration_since(t) < window);
+        !attempts.is_empty()
+    });
+    if map.len() >= max_keys
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, attempts)| attempts.last().copied().unwrap_or(now))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
 impl SignInLinkRateLimiter {
     pub fn new() -> Self {
         Self {
@@ -189,34 +218,115 @@ impl SignInLinkRateLimiter {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SignInLinkRateLimiterState> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Checks and records the per-IP rate limit (10 per 15 minutes) without
+    /// charging the global or per-address outbound buckets.
+    pub fn check_and_record_ip(&self, client_ip: &str) -> bool {
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+            ip_attempts.push(now);
+            return true;
+        }
+
+        evict_bucket_map_if_full(
+            &mut guard.per_ip,
+            now,
+            fifteen_mins,
+            SIGN_IN_MAX_TRACKED_IPS,
+        );
+        guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        true
+    }
+
+    /// Checks and records per-address (3/15m, 10/day) and global (100/hr)
+    /// outbound email quotas. Must only be called for eligible addresses so
+    /// random unauthenticated inputs cannot exhaust the global sign-in quota.
+    pub fn check_and_record_outbound(&self, email: &str) -> bool {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.is_empty() || normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
+            return false;
+        }
+
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let one_hour = Duration::from_secs(60 * 60);
+        let one_day = Duration::from_secs(24 * 60 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
+            let in_15m = addr_attempts
+                .iter()
+                .filter(|&&t| now.saturating_duration_since(t) < fifteen_mins)
+                .count();
+            if in_15m >= 3 || addr_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
+        guard
+            .global
+            .retain(|&t| now.saturating_duration_since(t) < one_hour);
+        if guard.global.len() >= 100 {
+            return false;
+        }
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(
+                &mut guard.per_address,
+                now,
+                one_day,
+                SIGN_IN_MAX_TRACKED_ADDRESSES,
+            );
+            guard.per_address.insert(normalized_email, vec![now]);
+        }
+        guard.global.push(now);
+        true
+    }
+
     /// Checks if a request is allowed by all rate-limit buckets.
     /// If allowed, records the attempt in all buckets and returns true.
-    /// If any limit is exceeded, returns false without recording an outbound grant.
+    /// If any limit is exceeded, returns false without allocating or recording.
     pub fn check_and_record(&self, email: &str, client_ip: &str) -> bool {
         let now = Instant::now();
         let fifteen_mins = Duration::from_secs(15 * 60);
         let one_hour = Duration::from_secs(60 * 60);
         let one_day = Duration::from_secs(24 * 60 * 60);
 
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        // 1. Per client IP: 10 per 15 minutes
-        let ip_attempts = guard.per_ip.entry(client_ip.to_string()).or_default();
-        ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
-        if ip_attempts.len() >= 10 {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
             return false;
         }
 
+        let mut guard = self.lock_state();
+
+        // 1. Per client IP: 10 per 15 minutes (no insertion on rejection)
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
         // 2. Per address: 3 per 15 minutes, 10 per day
-        let normalized_email = email.trim().to_lowercase();
-        if !normalized_email.is_empty() {
-            let addr_attempts = guard
-                .per_address
-                .entry(normalized_email.clone())
-                .or_default();
+        if !normalized_email.is_empty()
+            && let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email)
+        {
             addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
             let in_15m = addr_attempts
                 .iter()
@@ -235,18 +345,30 @@ impl SignInLinkRateLimiter {
             return false;
         }
 
-        // Passed all limits; record the attempt
-        guard
-            .per_ip
-            .entry(client_ip.to_string())
-            .or_default()
-            .push(now);
+        // Passed all limits; record the attempt with bounded map eviction
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(
+                &mut guard.per_ip,
+                now,
+                fifteen_mins,
+                SIGN_IN_MAX_TRACKED_IPS,
+            );
+            guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        }
         if !normalized_email.is_empty() {
-            guard
-                .per_address
-                .entry(normalized_email)
-                .or_default()
-                .push(now);
+            if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+                addr_attempts.push(now);
+            } else {
+                evict_bucket_map_if_full(
+                    &mut guard.per_address,
+                    now,
+                    one_day,
+                    SIGN_IN_MAX_TRACKED_ADDRESSES,
+                );
+                guard.per_address.insert(normalized_email, vec![now]);
+            }
         }
         guard.global.push(now);
 
@@ -416,8 +538,8 @@ fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
 /// Resolves the rate-limit client key safely: remote clients cannot spoof
 /// `X-Forwarded-For` to bypass per-IP rate limiting because proxy headers are
 /// only consulted when the direct TCP peer is a loopback/private reverse proxy,
-/// and the rightmost valid `X-Forwarded-For` address (appended by the proxy)
-/// is preferred.
+/// and walking right-to-left skips internal proxy hops to pick the rightmost
+/// non-proxy client address appended by the edge proxy.
 fn stats_rate_limit_client_ip(peer: Option<SocketAddr>, headers: &axum::http::HeaderMap) -> String {
     let Some(sock) = peer else {
         return "local".to_string();
@@ -425,10 +547,17 @@ fn stats_rate_limit_client_ip(peer: Option<SocketAddr>, headers: &axum::http::He
     let peer_ip = sock.ip();
     if is_trusted_proxy_ip(peer_ip) {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let mut rightmost_valid = None;
             for part in xff.rsplit(',') {
                 if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
-                    return ip.to_string();
+                    if !is_trusted_proxy_ip(ip) {
+                        return ip.to_string();
+                    }
+                    rightmost_valid.get_or_insert(ip);
                 }
+            }
+            if let Some(ip) = rightmost_valid {
+                return ip.to_string();
             }
         }
         if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
@@ -971,7 +1100,12 @@ pub fn build_router(
             "/api/auth/request-link",
             post(request_link).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/api/auth/verify", get(verify_link))
+        .route(
+            "/api/auth/verify",
+            get(verify_link)
+                .post(verify_link_post)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/auth/refresh", post(refresh_token))
         .route(
             "/api/auth/token",
@@ -1002,17 +1136,45 @@ pub fn build_router(
         )
         .route("/", get_service(ServeFile::new("static/index.html")))
         .route("/robots.txt", get(robots_txt))
-        .route(
-            "/auth/verify",
-            get_service(ServeFile::new("static/index.html")),
-        )
+        .route("/auth/verify", get(serve_auth_verify_page))
         .nest_service("/static", ServeDir::new("static"))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             reject_invalid_authorization,
         ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            add_security_headers,
+        ))
         .layer(middleware::from_fn(redirect_www))
         .with_state(state)
+}
+
+async fn add_security_headers(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    headers
+        .entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    let csp = if state.settings.server.analytics_id.is_some() {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    };
+    headers
+        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(csp));
+    response
 }
 
 async fn reject_invalid_authorization(
@@ -1244,6 +1406,17 @@ async fn submit_patch(
             } else {
                 repo.clone()
             };
+
+            if let Some(ref repo_url) = effective_repo
+                && !crate::forge::is_safe_submit_repo_url(repo_url)
+            {
+                warn!(
+                    "Refused remote fetch request for {}: rejected unsafe repository URL {}",
+                    sha,
+                    crate::utils::redact_secret(repo_url)
+                );
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            }
 
             let repo_display = if already_local {
                 "local".to_string()
@@ -1966,6 +2139,7 @@ async fn get_patchset_summary(
                 false,
             )
             .await?;
+            redact_embedded_bugs(&state, &principal, &mut details).await?;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -2239,29 +2413,472 @@ async fn transcript_bug(
     Ok(bug)
 }
 
-/// Removes embedded bug summaries the caller may not read.
-///
-/// The patchset and review payloads carry each bug's problem statement,
-/// severity and inline review. That is bug data and answers to the same
-/// authority as `/api/bug`, so it is filtered here rather than being left to
-/// the single-bug endpoints to protect.
+/// Removes embedded bug summaries the caller may not read, and strips private
+/// pre-existing bug artifacts (dismissed related candidates, `preexisting: true`
+/// concerns, capability `bugid` slugs, and transcripts containing them) from
+/// review payloads when the caller does not hold global bug visibility.
 async fn redact_embedded_bugs(
     state: &AppState,
     principal: &Principal,
     payload: &mut serde_json::Value,
 ) -> Result<(), StatusCode> {
-    let Some(bugs) = payload.get("bugs").and_then(|b| b.as_array()) else {
-        return Ok(());
-    };
-    if bugs.is_empty() {
-        return Ok(());
-    };
-    let ids: Vec<i64> = bugs.iter().filter_map(|b| b["id"].as_i64()).collect();
-    let readable = readable_bug_ids(state, principal, &ids).await?;
-    if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
-        array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+    let had_bugs = payload
+        .get("bugs")
+        .and_then(|b| b.as_array())
+        .is_some_and(|b| !b.is_empty());
+
+    if had_bugs {
+        let ids: Vec<i64> = payload
+            .get("bugs")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["id"].as_i64())
+            .collect();
+        let readable = readable_bug_ids(state, principal, &ids).await?;
+        if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
+            array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+        }
     }
+
+    if !principal.has_global_bug_visibility() {
+        // Patchset endpoints embed an array under `reviews`; single-review
+        // endpoints place `output`/`logs`/`input` at the top level.
+        if let Some(reviews) = payload.get_mut("reviews").and_then(|r| r.as_array_mut()) {
+            for review in reviews.iter_mut() {
+                redact_review_private_preexisting(review, had_bugs);
+            }
+        } else {
+            redact_review_private_preexisting(payload, had_bugs);
+        }
+    }
+
     Ok(())
+}
+
+/// Strips private pre-existing bug details and capability `bugid` slugs from a
+/// single review JSON object (`output`, `logs`, `input`) for callers without
+/// global bug visibility.
+fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: bool) {
+    let Some(obj) = review.as_object_mut() else {
+        return;
+    };
+
+    let mut touched_private = false;
+    if let Some(output_str) = obj
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
+            if redact_review_output_json(&mut parsed) {
+                touched_private = true;
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    obj.insert("output".to_string(), serde_json::Value::String(serialized));
+                }
+            }
+        } else if raw_text_mentions_private_bug_data(&output_str) {
+            touched_private = true;
+            obj.insert("output".to_string(), serde_json::Value::Null);
+        }
+    }
+
+    let logs_sensitive = obj
+        .get("logs")
+        .is_some_and(logs_value_may_contain_private_bugs);
+    if had_bugs || touched_private || logs_sensitive {
+        if obj.contains_key("logs") {
+            obj.insert("logs".to_string(), serde_json::Value::Null);
+        }
+        if obj.contains_key("input") {
+            obj.insert("input".to_string(), serde_json::Value::Null);
+        }
+    }
+}
+
+/// Removes private pre-existing fields from parsed `ai_interactions.output_raw`.
+/// Returns `true` if any private field, `preexisting: true` item (or upstream
+/// concern/cluster linked to one), or `related-preexisting-*` stage was removed.
+fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
+    let Some(map) = output.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if let Some(removed) = map.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(failed) = map.get_mut("failed_stages").and_then(|v| v.as_array_mut()) {
+        let before = failed.len();
+        failed.retain(|entry| {
+            !entry.get("stage").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if failed.len() != before {
+            changed = true;
+        }
+    }
+
+    let private_ids = collect_private_preexisting_ids(map);
+
+    for key in ["concerns", "dismissed_concerns", "findings"] {
+        if let Some(arr) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_preexisting_and_bugids(arr, &private_ids);
+        }
+    }
+
+    if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
+        changed |= redact_review_map_json(rm, &private_ids);
+    }
+
+    changed
+}
+
+fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
+    item.get("preexisting")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || item.get("outcome").and_then(|v| v.as_str()) == Some("preexisting_concern")
+}
+
+const ITEM_SCALAR_ID_KEYS: [&str; 6] = [
+    "id",
+    "stage_item_id",
+    "verification_id",
+    "post_verification_id",
+    "inconclusive_id",
+    "cluster_id",
+];
+
+const ITEM_ARRAY_ID_KEYS: [&str; 6] = [
+    "source_ids",
+    "cluster_ids",
+    "raw_concern_ids",
+    "raw_dismissed_ids",
+    "verification_ids",
+    "concern_ids",
+];
+
+fn collect_item_reference_ids(
+    item: &serde_json::Value,
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for key in ITEM_SCALAR_ID_KEYS {
+        if let Some(s) = item.get(key).and_then(|v| v.as_str())
+            && !s.is_empty()
+        {
+            ids.insert(s.to_string());
+        }
+    }
+    for key in ITEM_ARRAY_ID_KEYS {
+        if let Some(arr) = item.get(key).and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !s.is_empty() {
+                    ids.insert(s.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn item_references_any_id(
+    item: &serde_json::Value,
+    ids: &std::collections::HashSet<String>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    for key in ITEM_SCALAR_ID_KEYS {
+        if let Some(s) = item.get(key).and_then(|v| v.as_str())
+            && ids.contains(s)
+        {
+            return true;
+        }
+    }
+    for key in ITEM_ARRAY_ID_KEYS {
+        if let Some(arr) = item.get(key).and_then(|v| v.as_array())
+            && arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| ids.contains(s))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_private_ids_from_array(
+    arr: &[serde_json::Value],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for item in arr {
+        if is_private_preexisting_item(item) || item_references_any_id(item, ids) {
+            collect_item_reference_ids(item, ids);
+        }
+    }
+}
+
+/// Collects concern, cluster, and verification IDs linked to any `preexisting: true`
+/// item across top-level outputs and `review_map` subfields so upstream items
+/// reclassified as pre-existing during verification are also stripped.
+fn collect_private_preexisting_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    // Iterate until fixpoint (bounded at 4 passes) so downstream -> cluster ->
+    // raw_concern chains propagate completely.
+    for _ in 0..4 {
+        let before = ids.len();
+        for key in ["concerns", "dismissed_concerns", "findings"] {
+            if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                collect_private_ids_from_array(arr, &mut ids);
+            }
+        }
+        if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
+            for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
+                if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+                    collect_private_ids_from_array(arr, &mut ids);
+                }
+            }
+            for (section, subkeys) in [
+                (
+                    "verification",
+                    &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
+                ),
+                ("post_verification", &["findings", "dismissed_concerns"][..]),
+            ] {
+                if let Some(sec) = rm.get(section).and_then(|v| v.as_object()) {
+                    for subkey in subkeys {
+                        if let Some(arr) = sec.get(*subkey).and_then(|v| v.as_array()) {
+                            collect_private_ids_from_array(arr, &mut ids);
+                        }
+                    }
+                }
+            }
+            if let Some(clusters) = rm.get("deduplicated_clusters").and_then(|v| v.as_array()) {
+                for cluster in clusters {
+                    let cluster_private = is_private_preexisting_item(cluster)
+                        || item_references_any_id(cluster, &ids);
+                    if cluster_private {
+                        collect_item_reference_ids(cluster, &mut ids);
+                    }
+                    if let Some(concerns) = cluster.get("concerns").and_then(|v| v.as_array()) {
+                        for c in concerns {
+                            if cluster_private
+                                || is_private_preexisting_item(c)
+                                || item_references_any_id(c, &ids)
+                            {
+                                collect_item_reference_ids(c, &mut ids);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    ids
+}
+
+fn redact_review_map_json(
+    rm: &mut serde_json::Map<String, serde_json::Value>,
+    private_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(removed) = rm.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(stages) = rm.get_mut("stages").and_then(|v| v.as_array_mut()) {
+        let before = stages.len();
+        stages.retain(|stage| {
+            !stage.get("name").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if stages.len() != before {
+            changed = true;
+        }
+    }
+
+    for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_preexisting_and_bugids(arr, private_ids);
+        }
+    }
+
+    for (section, subkeys) in [
+        (
+            "verification",
+            &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
+        ),
+        ("post_verification", &["findings", "dismissed_concerns"][..]),
+    ] {
+        if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
+            for subkey in subkeys {
+                if let Some(arr) = sec.get_mut(*subkey).and_then(|v| v.as_array_mut()) {
+                    changed |= strip_preexisting_and_bugids(arr, private_ids);
+                }
+            }
+        }
+    }
+
+    if let Some(clusters) = rm
+        .get_mut("deduplicated_clusters")
+        .and_then(|v| v.as_array_mut())
+    {
+        clusters.retain_mut(|cluster| {
+            if is_private_preexisting_item(cluster) || item_references_any_id(cluster, private_ids)
+            {
+                changed = true;
+                return false;
+            }
+            if let Some(obj) = cluster.as_object_mut() {
+                if obj.remove("bugid").is_some() {
+                    changed = true;
+                }
+                if let Some(concerns) = obj.get_mut("concerns").and_then(|v| v.as_array_mut()) {
+                    let had_concerns = !concerns.is_empty();
+                    if strip_preexisting_and_bugids(concerns, private_ids) {
+                        changed = true;
+                        if had_concerns && concerns.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    changed
+}
+
+fn strip_preexisting_and_bugids(
+    items: &mut Vec<serde_json::Value>,
+    private_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    items.retain_mut(|item| {
+        if is_private_preexisting_item(item) || item_references_any_id(item, private_ids) {
+            changed = true;
+            return false;
+        }
+        if let Some(obj) = item.as_object_mut()
+            && obj.remove("bugid").is_some()
+        {
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
+fn raw_text_mentions_private_bug_data(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("related_preexisting_dismissed")
+        || lower.contains("related-preexisting-")
+        || lower.contains("pick related pre-existing bugs")
+        || lower.contains("already-verified pre-existing bugs")
+        || lower.contains("security_sensitivity")
+        || lower.contains("securitysensitive")
+        || lower.contains("\"bugid\"")
+        || lower.contains("\\\"bugid\\\"")
+}
+
+fn assistant_text_has_preexisting_true(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"preexisting";
+    let mut pos = 0;
+    while let Some(idx) = text[pos..].find("preexisting") {
+        let mut i = pos + idx + needle.len();
+        // Skip optional closing quote/backslash before ':'
+        while i < bytes.len() && matches!(bytes[i], b'\\' | b'"' | b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if bytes[i..].starts_with(b"true") {
+                return true;
+            }
+        }
+        pos += idx + needle.len();
+    }
+    false
+}
+
+fn logs_value_may_contain_private_bugs(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                json_logs_contain_private_bugs(&parsed, false)
+            } else {
+                raw_text_mentions_private_bug_data(s)
+            }
+        }
+        other => json_logs_contain_private_bugs(other, false),
+    }
+}
+
+fn json_logs_contain_private_bugs(val: &serde_json::Value, in_assistant: bool) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            raw_text_mentions_private_bug_data(s)
+                || (in_assistant && assistant_text_has_preexisting_true(s))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_logs_contain_private_bugs(v, in_assistant)),
+        serde_json::Value::Object(map) => {
+            for name_key in ["stage", "stage_name", "name"] {
+                if let Some(stage) = map.get(name_key).and_then(|v| v.as_str())
+                    && crate::workflows::related_preexisting::is_related_preexisting_stage_name(
+                        stage,
+                    )
+                {
+                    return true;
+                }
+            }
+            if map.contains_key("related_preexisting_dismissed")
+                || map.contains_key("security_sensitivity")
+                || map.contains_key("security_reasoning")
+                || map.contains_key("bugid")
+            {
+                return true;
+            }
+            if in_assistant
+                && map
+                    .get("preexisting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            let next_assistant = in_assistant
+                || map.get("role").and_then(|v| v.as_str()).is_some_and(|r| {
+                    r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model")
+                });
+            map.values()
+                .any(|v| json_logs_contain_private_bugs(v, next_assistant))
+        }
+        _ => false,
+    }
 }
 
 fn attach_security_fields(
@@ -2841,6 +3458,14 @@ async fn get_bug_markdown(
     render_bug_markdown_response(principal, &state, &headers, &query).await
 }
 
+fn is_valid_bugid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 async fn bug_path_handler(
     OptionalPrincipal(principal): OptionalPrincipal,
     State(state): State<Arc<AppState>>,
@@ -2848,7 +3473,7 @@ async fn bug_path_handler(
     Path(bugid): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
     if let Some(stem) = bugid.strip_suffix(".md") {
-        if stem.trim().is_empty() {
+        if !is_valid_bugid_slug(stem) {
             return Err(StatusCode::NOT_FOUND);
         }
         let query = BugQuery {
@@ -2857,6 +3482,9 @@ async fn bug_path_handler(
             slug: None,
         };
         return render_bug_markdown_response(principal, &state, &headers, &query).await;
+    }
+    if !is_valid_bugid_slug(&bugid) {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Redirect::temporary(&format!("/#/bug/{}", bugid)).into_response())
 }
@@ -3243,6 +3871,7 @@ async fn get_config(
         "bugs_enabled": state.settings.linux_bug.enabled,
         "bug_fix_check_enabled": state.settings.linux_bug.fix_check_enabled,
         "read_only": state.read_only,
+        "analytics_id": state.settings.server.analytics_id,
         "permissions": {
             "review": can_review,
             "cancel": can_cancel,
@@ -5685,7 +6314,7 @@ mod tests {
         assert!(
             email
                 .body
-                .contains("https://sashiko.dev/auth/verify?token=")
+                .contains("https://sashiko.dev/auth/verify#token=")
         );
         assert!(email.body.contains("Requested from 198.51.100.24."));
         assert!(email.body.contains("Open this link within 30 minutes"));
@@ -6070,6 +6699,55 @@ mod tests {
         }
         // 101st request fails globally
         assert!(!global_limiter.check_and_record("overflow@example.org", "198.51.100.254"));
+    }
+
+    #[test]
+    fn test_sign_in_link_ip_extraction_bounded_maps_and_global_isolation() {
+        // Untrusted public peer cannot spoof X-Forwarded-For / X-Real-Ip.
+        let public_peer: SocketAddr = "198.51.100.5:43210".parse().unwrap();
+        let mut spoofed = axum::http::HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.99".parse().unwrap(),
+        );
+        spoofed.insert("x-real-ip", "203.0.113.7".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&public_peer, &spoofed),
+            Some("198.51.100.5".parse().unwrap())
+        );
+
+        // Trusted loopback proxy uses the rightmost valid XFF entry (appended
+        // by the proxy), ignoring spoofed leftmost entries.
+        let proxy_peer: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&proxy_peer, &spoofed),
+            Some("198.51.100.99".parse().unwrap())
+        );
+
+        // 150 ineligible per-IP checks do not touch the 100/hr global outbound
+        // quota, so a legitimate eligible user still succeeds.
+        let limiter = SignInLinkRateLimiter::new();
+        for i in 0..150 {
+            assert!(limiter.check_and_record_ip(&format!("203.0.113.{}", i % 250)));
+        }
+        assert!(limiter.check_and_record_outbound("maintainer@example.org"));
+
+        // Overlong emails are rejected without allocating a map entry.
+        let huge = format!("{}@example.org", "a".repeat(SIGN_IN_MAX_EMAIL_LEN));
+        assert!(!limiter.check_and_record_outbound(&huge));
+        assert!(!limiter.check_and_record(&huge, "203.0.113.250"));
+
+        // Map sizes stay bounded by SIGN_IN_MAX_TRACKED_IPS / ADDRESSES.
+        let bounded = SignInLinkRateLimiter::new();
+        for i in 0..(SIGN_IN_MAX_TRACKED_IPS + 25) {
+            assert!(bounded.check_and_record_ip(&format!(
+                "10.{}.{}.{}",
+                (i >> 16) & 255,
+                (i >> 8) & 255,
+                i & 255
+            )));
+        }
+        assert!(bounded.lock_state().per_ip.len() <= SIGN_IN_MAX_TRACKED_IPS);
     }
 
     #[tokio::test]
@@ -7682,6 +8360,552 @@ F:\tdrivers/custom/
             .await
             .unwrap();
         assert_eq!(revoked.status(), 404);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_public_review_endpoints_redact_private_preexisting_bugs_and_logs() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-redact".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let secret_bugid = "linux-00000000-0000-0000-0000-000000000042";
+        let output_raw = serde_json::json!({
+            "findings": [
+                {"id": "VF2", "description": "Patch-introduced null deref", "severity": "High", "preexisting": false}
+            ],
+            "concerns": [
+                {"id": "VF1", "description": "Private pre-existing UAF", "preexisting": true, "bugid": secret_bugid},
+                {"id": "C99", "description": "Patch concern", "preexisting": false}
+            ],
+            "related_preexisting_dismissed": [
+                {
+                    "bug_id": 1,
+                    "bugid": secret_bugid,
+                    "description": "Secret SecuritySensitive bug",
+                    "security_sensitivity": "SecuritySensitive",
+                    "security_reasoning": "Exploitable by unprivileged user"
+                }
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ],
+                "raw_concerns": [
+                    {"id": "C1", "description": "Private raw concern", "preexisting": true, "bugid": secret_bugid},
+                    {"id": "C2", "description": "Reclassified upstream raw concern", "preexisting": false},
+                    {"id": "C3", "description": "Public raw concern", "preexisting": false}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Private dismissed concern", "preexisting": true}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "source_ids": ["C2"],
+                        "concerns": [
+                            {"id": "C2", "description": "Reclassified cluster concern", "preexisting": false}
+                        ]
+                    },
+                    {
+                        "id": "G2",
+                        "source_ids": ["C3"],
+                        "concerns": [
+                            {"id": "C3", "description": "Public cluster concern", "preexisting": false}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "source_ids": ["C2"], "cluster_ids": ["G1"], "problem": "Private verified finding", "preexisting": true},
+                        {"id": "VF2", "source_ids": ["C3"], "cluster_ids": ["G2"], "problem": "Public verified finding", "preexisting": false}
+                    ],
+                    "inconclusive_concerns": [
+                        {"id": "H1", "problem": "Private inconclusive concern", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "problem": "Private verification dismissal", "preexisting": true}
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {"id": "PVF1", "problem": "Private post-verification finding", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "PVD1", "problem": "Private post-verification dismissal", "preexisting": true}
+                    ]
+                },
+                "threads": [
+                    {"outcome": "preexisting_concern", "title": "Private thread title", "preexisting": true, "raw_concern_ids": ["C2"], "verification_id": "VF1"},
+                    {"outcome": "finding", "title": "Public thread title", "preexisting": false, "raw_concern_ids": ["C3"], "verification_id": "VF2"}
+                ]
+            }
+        })
+        .to_string();
+        let logs_json = serde_json::json!([
+            {
+                "role": "user",
+                "content": format!("Candidate bugid {secret_bugid}")
+            }
+        ])
+        .to_string();
+        // Review 3 simulates a failed/aborted related-preexisting-selection stage
+        // where related_preexisting_dismissed is absent and reviews.logs is a
+        // production Vec<AiMessage> (no stage key, user message without bugid).
+        let output_selection_stage_only = serde_json::json!({
+            "findings": [],
+            "failed_stages": [
+                {"stage": "related-preexisting-selection", "error": "timeout"}
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ]
+            }
+        })
+        .to_string();
+        let selection_only_logs = serde_json::json!([
+            {
+                "role": "system",
+                "content": "You are a senior Linux kernel maintainer deciding which already-verified pre-existing bugs are worth mentioning"
+            },
+            {
+                "role": "user",
+                "content": "# Pick related pre-existing bugs worth telling the author about\n\nCandidates:\n[{\"id\":\"RP1\",\"bug_id\":77,\"description\":\"Unpublished open kernel UAF\"}]"
+            }
+        ])
+        .to_string();
+
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+             VALUES (1, 'qa-patch-1', 'Reviewed', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 1, 1),
+                    (2, 'qa-clean-2', 'Reviewed', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 1, 1),
+                    (3, 'qa-sel-3', 'Reviewed', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('<qa-1@example.org>', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 'body'),
+                    ('<qa-2@example.org>', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 'body'),
+                    ('<qa-3@example.org>', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 'body')",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index)
+             VALUES (1, 1, '<qa-1@example.org>', 1),
+                    (2, 2, '<qa-2@example.org>', 1),
+                    (3, 3, '<qa-3@example.org>', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ai_interactions (id, provider, model, input_context, output_raw, tokens_in, tokens_out, created_at)
+             VALUES ('ai-1', 'test', 'm', 'secret prompt input', ?1, 10, 5, 1000),
+                    ('ai-2', 'test', 'm', 'clean prompt input', '{\"findings\":[]}', 10, 5, 1001),
+                    ('ai-3', 'test', 'm', 'secret selection input', ?2, 10, 5, 1002)",
+            libsql::params![output_raw, output_selection_stage_only],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
+            libsql::params![logs_json, selection_only_logs],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // Anonymous callers must not receive dismissed related bugs,
+        // preexisting:true concerns, bugid slugs, or sensitive logs/inputs.
+        for path in [
+            "/api/patch?id=qa-patch-1",
+            "/api/patchset?id=qa-patch-1",
+            "/api/review?id=1",
+            "/api/review_log?id=1",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!text.contains(secret_bugid), "{path} leaked bugid");
+            assert!(
+                !text.contains("related_preexisting_dismissed"),
+                "{path} leaked related_preexisting_dismissed"
+            );
+            assert!(
+                !text.contains("SecuritySensitive"),
+                "{path} leaked SecuritySensitive"
+            );
+            assert!(
+                !text.contains("Private pre-existing UAF"),
+                "{path} leaked preexisting concern"
+            );
+            assert!(
+                !text.contains("Private raw concern"),
+                "{path} leaked preexisting raw_concern"
+            );
+            assert!(
+                !text.contains("Reclassified upstream raw concern"),
+                "{path} leaked upstream raw_concern reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Reclassified cluster concern"),
+                "{path} leaked deduplicated_clusters item reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Private verified finding"),
+                "{path} leaked review_map.verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private inconclusive concern"),
+                "{path} leaked review_map.verification.inconclusive_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private verification dismissal"),
+                "{path} leaked review_map.verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification finding"),
+                "{path} leaked review_map.post_verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification dismissal"),
+                "{path} leaked review_map.post_verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private thread title"),
+                "{path} leaked review_map.threads preexisting item"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked related-preexisting stage entry"
+            );
+            assert!(
+                !text.contains("secret prompt input"),
+                "{path} leaked sensitive input_context"
+            );
+            assert!(
+                text.contains("Patch-introduced null deref"),
+                "{path} must keep non-preexisting patch findings"
+            );
+            assert!(
+                text.contains("Public thread title"),
+                "{path} must keep non-preexisting review_map threads"
+            );
+        }
+
+        // Review 3: failed/aborted related-preexisting-selection with no
+        // related_preexisting_dismissed and standard Vec<AiMessage> logs must
+        // still withhold logs and input_context from anonymous callers.
+        for path in [
+            "/api/patch?id=qa-sel-3",
+            "/api/review?id=3",
+            "/api/review_log?id=3",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                !text.contains("Unpublished open kernel UAF"),
+                "{path} leaked related-preexisting-selection candidate log"
+            );
+            assert!(
+                !text.contains("secret selection input"),
+                "{path} leaked related-preexisting-selection input_context"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked failed/stage related-preexisting-selection metadata"
+            );
+        }
+
+        // Operators with global bug visibility still receive full output & logs.
+        let op_token = crate::auth::create_token(
+            "operator@example.org",
+            "test-jwt-secret-redact",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+        let op_text = client
+            .get(format!("http://{addr}/api/review?id=1"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(op_text.contains("related_preexisting_dismissed"));
+        assert!(op_text.contains(secret_bugid));
+
+        // Ordinary public reviews with no private pre-existing bug data keep
+        // their public logs readable.
+        let clean_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/review?id=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            clean_body["logs"]
+                .as_str()
+                .is_some_and(|s| s.contains("clean"))
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_auth_verify_page_isolation_and_single_use_sign_in_token() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-single-use".to_string());
+        settings.server.acl.admins = vec!["admin@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // /auth/verify serves a minimal page with strict security headers and
+        // no third-party scripts (no Google Analytics, no jsDelivr).
+        let page = client
+            .get(format!("http://{addr}/auth/verify?token=dummy-token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(
+            page.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            page.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            page.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(page.headers().get("content-security-policy").is_some());
+        let html = page.text().await.unwrap();
+        assert!(!html.contains("googletagmanager"));
+        assert!(!html.contains("G-MWD10CMTCP"));
+        assert!(!html.contains("jsdelivr"));
+        assert!(html.contains("sashiko_session_token"));
+        assert!(html.contains("sashiko_session_email"));
+        assert!(!html.contains("sashiko_api_token"));
+
+        // Sign-in link JWT is strictly single-use across both POST and GET.
+        let sign_in_jwt = crate::auth::create_token(
+            "admin@example.org",
+            "test-jwt-secret-single-use",
+            Some("sign_in_link".to_string()),
+            1800,
+        )
+        .unwrap();
+
+        let first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let first_body: serde_json::Value = first.json().await.unwrap();
+        assert!(first_body["token"].as_str().is_some());
+
+        // Replaying the same sign-in JWT via POST or GET must be rejected.
+        let replay_post = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_post.status(), 401);
+
+        let replay_get = client
+            .get(format!(
+                "http://{addr}/api/auth/verify?token={}",
+                sign_in_jwt
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_get.status(), 401);
+
+        // Even a token whose nominal `exp` is slightly in the past (still within
+        // jsonwebtoken's 60-second validation leeway) must remain single-use.
+        let now_secs = chrono::Utc::now().timestamp() as u64;
+        let leeway_claims = crate::auth::Claims {
+            sub: "admin@example.org".to_string(),
+            exp: now_secs.saturating_sub(10),
+            typ: Some("sign_in_link".to_string()),
+            iat: Some(now_secs.saturating_sub(100)),
+            sid: None,
+            max_bug_access: None,
+        };
+        let leeway_jwt = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &leeway_claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"test-jwt-secret-single-use").unwrap(),
+        )
+        .unwrap();
+        let leeway_first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_first.status(), 200);
+        let leeway_replay = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_replay.status(), 401);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_bug_path_rejects_control_chars_and_sets_security_headers() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Percent-encoded control chars must return 400 rather than panicking
+        // inside Redirect::temporary.
+        let bad = client
+            .get(format!("http://{addr}/bug/linux-123%0d%0aSet-Cookie:a=b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+
+        // Valid slug redirects cleanly and includes baseline security headers.
+        let ok = client
+            .get(format!("http://{addr}/bug/linux-abc_123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 307);
+        assert_eq!(
+            ok.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/#/bug/linux-abc_123")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(ok.headers().get("content-security-policy").is_some());
 
         server_handle.abort();
     }
@@ -9485,15 +10709,10 @@ fn extract_client_ip(
     addr: &std::net::SocketAddr,
     headers: &axum::http::HeaderMap,
 ) -> Option<std::net::IpAddr> {
-    for name in ["x-forwarded-for", "x-real-ip", "forwarded"] {
-        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let first = val.split(',').next().unwrap_or("").trim();
-            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    Some(addr.ip())
+    stats_rate_limit_client_ip(Some(*addr), headers)
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| Some(addr.ip()))
 }
 
 fn build_sign_in_link_email(
@@ -9577,20 +10796,28 @@ async fn request_link(
         let client_ip_str = client_ip
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| addr.ip().to_string());
-        let rate_ok = state
+        let ip_ok = state
             .sign_in_link_rate_limiter
-            .check_and_record(email, &client_ip_str);
+            .check_and_record_ip(&client_ip_str);
 
         let acl = &state.settings.server.acl;
         let maintainers = crate::maintainers::get_global_maintainers();
-        let is_eligible = is_sign_in_eligible_for_request(
-            email,
-            acl,
-            state.settings.smtp.as_ref(),
-            maintainers.as_deref(),
-            &state.db,
-        )
-        .await;
+        let is_eligible = ip_ok
+            && email.len() <= SIGN_IN_MAX_EMAIL_LEN
+            && is_sign_in_eligible_for_request(
+                email,
+                acl,
+                state.settings.smtp.as_ref(),
+                maintainers.as_deref(),
+                &state.db,
+            )
+            .await;
+
+        let rate_ok = ip_ok
+            && (!is_eligible
+                || state
+                    .sign_in_link_rate_limiter
+                    .check_and_record_outbound(email));
 
         if is_eligible && rate_ok {
             let token = crate::auth::create_token(
@@ -9601,7 +10828,7 @@ async fn request_link(
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let base_url = state.settings.server.sign_in_base_url();
-            let link = format!("{}/auth/verify?token={}", base_url, token);
+            let link = format!("{}/auth/verify#token={}", base_url, token);
 
             if state.settings.smtp.is_some() {
                 let body = build_sign_in_link_email(email, &link, &base_url, lifetime, client_ip);
@@ -9672,35 +10899,179 @@ async fn request_link(
 const SESSION_TOKEN_LIFETIME_SECONDS: u64 = 30 * 24 * 3600;
 const MAX_SESSION_LIFETIME_SECONDS: u64 = 365 * 24 * 3600;
 
+const AUTH_VERIFY_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>Signing in - Sashiko</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; margin: 3rem auto; max-width: 32rem; padding: 0 1rem; color: #24292f; }
+        .err { color: #b71c1c; }
+    </style>
+</head>
+<body>
+    <p id="status">Signing in to Sashiko...</p>
+    <script>
+        (async function () {
+            const statusEl = document.getElementById('status');
+            const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+            const queryParams = new URLSearchParams(window.location.search);
+            const token = hashParams.get('token') || queryParams.get('token');
+            window.history.replaceState({}, document.title, '/auth/verify');
+            if (!token) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Missing sign-in token.';
+                return;
+            }
+            try {
+                const res = await fetch('/api/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token }),
+                });
+                if (!res.ok) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = res.status === 403
+                        ? 'Sign-in rejected: this account is not authorized or is blocked.'
+                        : 'Sign-in link is invalid, already used, or has expired.';
+                    return;
+                }
+                const data = await res.json();
+                if (!data.token) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = 'Sign-in failed: no session token returned.';
+                    return;
+                }
+                let user = 'Authorized User';
+                try {
+                    const parts = data.token.split('.');
+                    if (parts.length === 3) {
+                        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                        const payload = JSON.parse(atob(b64));
+                        if (payload && payload.sub) user = payload.sub;
+                    }
+                } catch (_) {}
+                try {
+                    localStorage.setItem('sashiko_session_token', data.token);
+                    localStorage.setItem('sashiko_session_email', user);
+                } catch (_) {}
+                window.location.replace('/');
+            } catch (_) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Network error while completing sign-in.';
+            }
+        })();
+    </script>
+</body>
+</html>
+"#;
+
+async fn serve_auth_verify_page() -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/html; charset=utf-8",
+            ),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        AUTH_VERIFY_PAGE_HTML,
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct VerifyLinkBody {
+    token: String,
+}
+
+async fn verify_sign_in_token(
+    state: &Arc<AppState>,
+    token: &str,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    let Some(secret) = resolve_jwt_secret(state) else {
+        return Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"));
+    };
+    let claims = crate::auth::verify_token(token, &secret)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
+    if claims.typ.as_deref() != Some("sign_in_link") {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
+    }
+    if state.settings.server.acl.is_blocklisted(&claims.sub) {
+        return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
+    }
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let mut token_hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut token_hash, "{byte:02x}");
+    }
+    // Retain consumed token rows past jsonwebtoken's default 60-second `exp`
+    // validation leeway so a consumed JWT can never be replayed during leeway.
+    const JWT_EXP_LEEWAY_BUFFER_SECONDS: i64 = 120;
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = i64::try_from(claims.exp)
+        .unwrap_or(now + SIGN_IN_LINK_LIFETIME_SECONDS)
+        .saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS)
+        .max(now.saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS));
+    let first_use = state
+        .db
+        .consume_sign_in_token(&token_hash, expires_at, now)
+        .await
+        .map_err(|e| {
+            error!("Failed to record sign-in token consumption: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify sign-in link",
+            )
+        })?;
+    if !first_use {
+        return Err((StatusCode::UNAUTHORIZED, "Sign-in link already used"));
+    }
+
+    let session_token = crate::auth::create_token(
+        &claims.sub,
+        &secret,
+        Some("session".to_string()),
+        SESSION_TOKEN_LIFETIME_SECONDS,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to create session",
+        )
+    })?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "token": session_token })),
+    )
+        .into_response())
+}
+
 async fn verify_link(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<VerifyLinkQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
-    if let Some(secret) = resolve_jwt_secret(&state) {
-        let claims = crate::auth::verify_token(&query.token, &secret)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
-        if claims.typ.as_deref() != Some("sign_in_link") {
-            return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
-        }
-        if state.settings.server.acl.is_blocklisted(&claims.sub) {
-            return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
-        }
-        let session_token = crate::auth::create_token(
-            &claims.sub,
-            &secret,
-            Some("session".to_string()),
-            SESSION_TOKEN_LIFETIME_SECONDS,
-        )
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to create session",
-            )
-        })?;
-        Ok(Json(serde_json::json!({ "token": session_token })))
-    } else {
-        Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"))
-    }
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &query.token).await
+}
+
+async fn verify_link_post(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Json(body): Json<VerifyLinkBody>,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &body.token).await
 }
 
 async fn refresh_token(
