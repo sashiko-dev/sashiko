@@ -430,7 +430,7 @@ If you only want to run local reviews, the minimum configuration is:
 ```toml
 [ai]
 provider = "gemini"                    # or "claude", "claude-cli", etc.
-model = "gemini-4-argon"
+model = "gemini-4-neon"
 
 [git]
 repository_path = "/path/to/your/kernel/tree"

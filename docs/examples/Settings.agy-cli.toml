@@ -3,7 +3,7 @@
 
 [ai]
 provider = "agy-cli"
-model = "gemini-4-argon"
+model = "gemini-4-neon"
 max_input_tokens = 120000
 max_interactions = 100
 

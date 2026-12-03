@@ -4,7 +4,7 @@
 
 [ai]
 provider = "gemini"
-model = "gemini-4-argon"
+model = "gemini-4-neon"
 max_input_tokens = 900000
 
 [review]
