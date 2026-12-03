@@ -16,6 +16,10 @@ Before validating a finding, check these GCC-specific invariants and conventions
 4. **DejaGnu Testsuite Files (`gcc/testsuite/*`, `libstdc++-v3/testsuite/*`)**:
    - Never report undefined behavior, uninitialized variables, infinite loops, or syntax errors inside `testsuite/` files. Those files are compiler test inputs.
 
+5. **Verify the premise of an "incomplete fix" claim**:
+   - Before reporting that a fix is narrower than another analysis (IPA function summary, VRP, jump threading) and leaves the original failure reachable, name the exact condition that analysis uses and show that it keeps the reported failure reachable for the claimed shape. For example, an IPA function-summary claim can mean the predicate is proven false and the call edge is redirected so the callee is removed while the failing IR survives; different IPA consumers act differently, so name the specific condition rather than assuming one mechanism.
+   - If you cannot establish that, it is not a finding. A partial fix is a finding only when the original failure is demonstrably still reachable.
+
 ## 2. Invalid Dismissals (Real Bugs You Must NOT Dismiss)
 
 1. **Never Dismiss `wide_int` Precision Mismatches**:
