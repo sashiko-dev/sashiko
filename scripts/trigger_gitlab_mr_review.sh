@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Manually trigger a review for a specific GitLab MR
 # Usage: ./trigger_gitlab_mr_review.sh <MR_NUMBER> <GITLAB_PROJECT_PATH>
 #

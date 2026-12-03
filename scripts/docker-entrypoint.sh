@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Entrypoint of the Sashiko image, for every project it reviews.
 #
