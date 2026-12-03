@@ -55,32 +55,67 @@ const IDLE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// stops getting claude-cli requests still removes their transcripts
 const EXPIRY_TICK: Duration = Duration::from_secs(15 * 60);
 
-/// Working directories of sessions still alive, for removal on an exit that
-/// runs no destructor
+/// Directories of sessions still alive, for removal on an exit that runs no
+/// destructor
 static LIVE_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
-/// A working directory and the transcripts Claude Code keeps for it.
+/// A working directory, the lock that says its process is alive, and the
+/// transcripts Claude Code keeps for it.
 ///
 /// Claude Code files a session under the directory it ran in, and `--resume`
 /// looks it up there, so every turn of a conversation runs in the same one.
+/// The working directory is empty: the lock sits next to it, in a temporary
+/// directory that holds both.
 pub(super) struct SessionDir {
-    cwd: PathBuf,
+    root: PathBuf,
+    /// Held for as long as the session lives. The kernel releases it when the
+    /// process dies, however it dies, so a sweep that can take it knows the
+    /// directory was left behind
+    lock: Option<std::fs::File>,
 }
 
 impl SessionDir {
     pub(super) fn new() -> std::io::Result<Self> {
-        let cwd = tempfile::tempdir()?.keep();
-        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let root = tempfile::Builder::new()
+            .prefix(&dir_prefix(this_boot()))
+            .tempdir()?
+            .keep();
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
         LIVE_DIRS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(cwd.clone());
-        Ok(Self { cwd })
+            .insert(root.clone());
+        let mut dir = Self { root, lock: None };
+        // The lock only tells a sweep that this process is alive, so where
+        // the filesystem has no flock the directory goes after a reboot
+        // instead, and the request still runs
+        match take_lock(&dir.root) {
+            Ok(lock) => dir.lock = Some(lock),
+            Err(e) => warn!(
+                "{}Failed to lock claude-cli session directory {}: {e}",
+                crate::ai::get_log_prefix(),
+                dir.root.display()
+            ),
+        }
+        std::fs::create_dir(dir.path())?;
+        Ok(dir)
     }
 
-    pub(super) fn path(&self) -> &Path {
-        &self.cwd
+    pub(super) fn path(&self) -> PathBuf {
+        self.root.join("cwd")
     }
+}
+
+/// Takes the lock of a new session directory. It gets its name only once it
+/// is held, so a sweep never finds it free while this process takes it, and
+/// only once the directory is among the live ones, which a sweep that finds
+/// the lock checks before it opens it
+fn take_lock(root: &Path) -> std::io::Result<std::fs::File> {
+    let unnamed = root.join("lock.new");
+    let lock = std::fs::File::create(&unnamed)?;
+    lock.lock()?;
+    std::fs::rename(&unnamed, root.join(LOCK_FILE))?;
+    Ok(lock)
 }
 
 impl Drop for SessionDir {
@@ -89,13 +124,15 @@ impl Drop for SessionDir {
     /// the last reference on a worker. The directory stays among the live
     /// ones until it is gone, so an exit meanwhile still removes it
     fn drop(&mut self) {
-        let cwd = std::mem::take(&mut self.cwd);
+        let root = std::mem::take(&mut self.root);
+        let lock = self.lock.take();
         off_runtime(move || {
-            remove_dir_and_transcripts(&cwd);
+            remove_dir_and_transcripts(&root);
             LIVE_DIRS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&cwd);
+                .remove(&root);
+            drop(lock);
         });
     }
 }
@@ -148,20 +185,23 @@ async fn run_blocking(work: impl FnOnce() + Send + 'static) {
 /// signal meanwhile waits for them instead of finding the set empty
 pub fn remove_session_files() {
     let mut dirs = LIVE_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-    for cwd in dirs.drain() {
-        remove_dir_and_transcripts(&cwd);
+    for root in dirs.drain() {
+        remove_dir_and_transcripts(&root);
     }
 }
 
-fn remove_dir_and_transcripts(cwd: &Path) {
-    remove_files(cwd, projects_dir().as_deref());
+fn remove_dir_and_transcripts(root: &Path) {
+    remove_files(root, projects_dir().as_deref());
 }
 
-fn remove_files(cwd: &Path, projects: Option<&Path>) {
-    remove_logged(cwd);
-    if let Some(transcripts) = transcripts_dir(projects, cwd) {
+/// Removes the transcripts before the directory, so a process that dies in
+/// between leaves the directory, which a sweep finds, and not transcripts
+/// only an idle one from an earlier boot would let it remove
+fn remove_files(root: &Path, projects: Option<&Path>) {
+    if let Some(transcripts) = transcripts_dir(projects, &root.join("cwd")) {
         remove_logged(&transcripts);
     }
+    remove_logged(root);
 }
 
 /// Removes the transcript of a session taken out of the map while its
@@ -173,7 +213,7 @@ fn remove_transcript(projects: Option<&Path>, session: &Session) {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return;
     }
-    if let Some(transcripts) = transcripts_dir(projects, session.dir.path()) {
+    if let Some(transcripts) = transcripts_dir(projects, &session.dir.path()) {
         remove_logged(&transcripts.join(format!("{id}.jsonl")));
         remove_logged(&transcripts.join(id));
     }
@@ -235,15 +275,246 @@ fn projects_dir() -> Option<PathBuf> {
     Some(config.join("projects"))
 }
 
-/// The directory in projects for cwd: the path with every character other
-/// than an ASCII letter or digit replaced by a dash
+/// The directory in projects that holds the transcripts of sessions run in
+/// cwd
 fn transcripts_dir_in(projects: &Path, cwd: &Path) -> Option<PathBuf> {
-    let name: String = cwd
-        .to_str()?
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    Some(projects.join(name))
+    Some(projects.join(dashed(cwd)?))
+}
+
+/// The name Claude Code files a working directory's transcripts under: the
+/// path with every character other than an ASCII letter or digit replaced by
+/// a dash. Different paths can share one, so a name alone never proves whose
+/// transcripts a directory holds
+fn dashed(path: &Path) -> Option<String> {
+    Some(
+        path.to_str()?
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect(),
+    )
+}
+
+const DIR_MARK: &str = "sashiko-claude-";
+const LOCK_FILE: &str = "lock";
+
+/// Names the boot of a process that could not read the boot id. A directory
+/// it made, or a sweep it runs, never counts as from another boot
+const UNKNOWN_BOOT: &str = "00000000";
+
+/// The first eight hex digits of the kernel's boot id, the same in every
+/// namespace on this kernel and new on every boot, or UNKNOWN_BOOT
+fn this_boot() -> &'static str {
+    static BOOT: LazyLock<String> = LazyLock::new(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|id| id.chars().filter(char::is_ascii_hexdigit).take(8).collect())
+            .filter(|id: &String| id.len() == 8)
+            .unwrap_or_else(|| UNKNOWN_BOOT.to_string())
+    });
+    &BOOT
+}
+
+/// Starts the name of every session directory with the boot it was made in
+fn dir_prefix(boot: &str) -> String {
+    format!("{DIR_MARK}{boot}-")
+}
+
+/// The boot named at the start of a session directory's name, written by
+/// dir_prefix
+fn dir_boot(name: &str) -> Option<&str> {
+    let (boot, rest) = name.strip_prefix(DIR_MARK)?.split_once('-')?;
+    (boot.len() == 8 && boot.chars().all(|c| c.is_ascii_hexdigit()) && !rest.is_empty())
+        .then_some(boot)
+}
+
+/// Removes the session directories, and their transcripts, that sashiko
+/// processes left when they died.
+///
+/// No handler runs on SIGKILL, or when the kernel kills the process for
+/// memory, so the transcripts of the reviews it was running, untrusted patch
+/// text among them, would stay in Claude Code's config indefinitely. A
+/// directory is removed only when this user owns it and its owner is known
+/// to be gone: its lock is free, or it has no lock and was made in an
+/// earlier boot. Another review's directory, in this PID namespace or any
+/// other, keeps its lock.
+///
+/// Runs once per process, on a thread of its own, so a provider created on
+/// the runtime does not wait for the directory listings. Transcripts from an
+/// earlier boot that were written to too recently, as after a reboot and a
+/// prompt restart, get another sweep once they could be idle.
+pub fn remove_orphaned_session_files() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sweep = std::thread::Builder::new().spawn(|| {
+            let temp = std::env::temp_dir();
+            let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
+            let Some(projects) = projects_dir() else {
+                return;
+            };
+            while let Some(wait) = remove_orphans(&temp, &projects, this_boot()) {
+                std::thread::sleep(wait);
+            }
+        });
+        if let Err(e) = sweep {
+            warn!("Failed to start the claude-cli session sweep: {e}");
+        }
+    });
+}
+
+/// Returns how long until the transcripts it left only for not being idle
+/// yet could be
+fn remove_orphans(temp: &Path, projects: &Path, boot: &str) -> Option<Duration> {
+    for (root, name) in dir_entries(temp) {
+        let Some(made) = dir_boot(&name) else {
+            continue;
+        };
+        if !owned_by_us(&root) || in_use_here(&root) {
+            continue;
+        }
+        match lock_state(&root) {
+            // Held until the files are gone, so a second sweep leaves them
+            Lock::Free(lock) => {
+                remove_files(&root, Some(projects));
+                drop(lock);
+            }
+            Lock::Missing if earlier_boot(made, boot) => remove_files(&root, Some(projects)),
+            Lock::Missing | Lock::Held => {}
+        }
+    }
+    let prefix = dashed(&temp.join(DIR_MARK))?;
+    let mut retry: Option<Duration> = None;
+    for (transcripts, name) in dir_entries(projects) {
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let Some(root) = transcript_cwd(&transcripts)
+            .filter(|cwd| cwd.file_name().is_some_and(|name| name == "cwd"))
+            .and_then(|cwd| Some(cwd.parent()?.to_path_buf()))
+            .filter(|root| root.parent() == Some(temp))
+        else {
+            continue;
+        };
+        let made = root.file_name().and_then(|n| n.to_str()).and_then(dir_boot);
+        if !made.is_some_and(|made| earlier_boot(made, boot)) || root.exists() {
+            continue;
+        }
+        match time_to_idle(&transcripts) {
+            Some(Duration::ZERO) => remove_logged(&transcripts),
+            Some(wait) => retry = Some(retry.map_or(wait, |soonest| soonest.min(wait))),
+            None => {}
+        }
+    }
+    retry
+}
+
+/// How long until nothing in a transcripts directory has changed for as long
+/// as a session lives, zero once that holds, or None when it cannot be read.
+/// A Claude Code config shared with another host holds that host's sessions
+/// too, made under another boot id in a /tmp this one cannot see
+fn time_to_idle(transcripts: &Path) -> Option<Duration> {
+    let newest = std::fs::read_dir(transcripts)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .max();
+    Some(newest.map_or(Duration::ZERO, |newest| {
+        IDLE_LIFETIME.saturating_sub(newest.elapsed().unwrap_or_default())
+    }))
+}
+
+/// Whether a directory was made in a boot before this one. A process that
+/// could not read the boot id knows of no earlier boot, and its directories
+/// look like no other boot's
+fn earlier_boot(made: &str, boot: &str) -> bool {
+    made != boot && made != UNKNOWN_BOOT && boot != UNKNOWN_BOOT
+}
+
+enum Lock {
+    /// No process held it, and now the sweep does
+    Free(std::fs::File),
+    /// Not there yet, or gone: the directory is still being made, or its
+    /// process died before taking it
+    Missing,
+    /// Held, by another process or this one, or not a regular file, which
+    /// the sweep leaves alone
+    Held,
+}
+
+/// The state of a session directory's lock. Only called on a directory this
+/// user owns, which tempfile makes readable by no one else, so nobody else
+/// can have put a link or a FIFO in it
+fn lock_state(root: &Path) -> Lock {
+    let path = root.join(LOCK_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Lock::Missing,
+        Ok(meta) if meta.is_file() => {}
+        _ => return Lock::Held,
+    }
+    // Where flock is emulated with record locks, which belong to the
+    // process, closing a second descriptor would release this process's own
+    // lock. A lock that has its name belongs to a directory already among
+    // the live ones, so this check cannot come too early
+    if in_use_here(root) {
+        return Lock::Held;
+    }
+    // Opened for writing, since an exclusive record lock needs it
+    match std::fs::File::options().write(true).open(&path) {
+        Ok(lock) if lock.try_lock().is_ok() => Lock::Free(lock),
+        _ => Lock::Held,
+    }
+}
+
+/// Whether this process still uses a session directory. Its lock says so
+/// too, but only where flock tells two descriptors of one process apart
+fn in_use_here(root: &Path) -> bool {
+    LIVE_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(root)
+}
+
+/// Whether this user owns a directory, the only kind a sweep may remove from
+/// the shared temporary directory
+fn owned_by_us(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw())
+}
+
+/// The working directory a transcripts directory belongs to, as Claude Code
+/// recorded it in a transcript. Only the start of the file is read: the line
+/// that carries it can hold the whole patch, and a cwd not found there leaves
+/// the directory alone
+fn transcript_cwd(transcripts: &Path) -> Option<PathBuf> {
+    use std::io::{BufRead, Read};
+    const READ_LIMIT: u64 = 4 << 20;
+    let entries = std::fs::read_dir(transcripts).ok()?;
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find_map(|path| {
+            let file = std::fs::File::open(path).ok()?;
+            std::io::BufReader::new(file.take(READ_LIMIT))
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| {
+                    let record: serde_json::Value = serde_json::from_str(&line).ok()?;
+                    Some(PathBuf::from(record.get("cwd")?.as_str()?))
+                })
+        })
+}
+
+/// The directories in dir, by path and name. Unreadable entries are skipped:
+/// the sweep is best effort and runs again on the next start
+fn dir_entries(dir: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| Some((entry.path(), entry.file_name().into_string().ok()?)))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -684,6 +955,191 @@ mod tests {
         sessions.inner.lock().unwrap().by_key.contains_key(&key)
     }
 
+    const BOOT: &str = "1111aaaa";
+    const EARLIER_BOOT: &str = "2222bbbb";
+
+    /// A session directory under temp as SessionDir lays it out, with a
+    /// transcripts directory in projects whose transcript records its cwd
+    fn session_files(temp: &Path, projects: &Path, name: &str, lock: bool) -> (PathBuf, PathBuf) {
+        let root = temp.join(name);
+        std::fs::create_dir_all(root.join("cwd")).unwrap();
+        if lock {
+            std::fs::write(root.join(LOCK_FILE), "").unwrap();
+        }
+        (root.clone(), transcript(projects, &root.join("cwd")))
+    }
+
+    fn transcript(projects: &Path, cwd: &Path) -> PathBuf {
+        let dir = transcripts_dir_in(projects, cwd).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({"type": "user", "cwd": cwd});
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, format!("{{\"type\":\"mode\"}}\n{record}\n")).unwrap();
+        let written = std::time::SystemTime::now() - IDLE_LIFETIME * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_sweep_removes_only_what_a_dead_process_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = std::fs::canonicalize(temp.path()).unwrap();
+        let projects = tempfile::tempdir().unwrap();
+        let projects = projects.path();
+        let name = |boot: &str, rest: &str| format!("{}{rest}", dir_prefix(boot));
+
+        let (dead, dead_transcripts) = session_files(&temp, projects, &name(BOOT, "a"), true);
+        let (live, live_transcripts) = session_files(&temp, projects, &name(BOOT, "b"), true);
+        let held = std::fs::File::options()
+            .write(true)
+            .open(live.join(LOCK_FILE))
+            .unwrap();
+        held.lock().unwrap();
+        let (old, _) = session_files(&temp, projects, &name(EARLIER_BOOT, "c"), false);
+        let (unlocked, _) = session_files(&temp, projects, &name(BOOT, "d"), false);
+        std::fs::create_dir(temp.join("other-e")).unwrap();
+        let (old_live, old_live_transcripts) =
+            session_files(&temp, projects, &name(EARLIER_BOOT, "j"), true);
+        let old_held = std::fs::File::options()
+            .write(true)
+            .open(old_live.join(LOCK_FILE))
+            .unwrap();
+        old_held.lock().unwrap();
+        let (unknown, _) = session_files(&temp, projects, &name(UNKNOWN_BOOT, "k"), false);
+        let (odd_lock, _) = session_files(&temp, projects, &name(BOOT, "l"), false);
+        std::fs::create_dir(odd_lock.join(LOCK_FILE)).unwrap();
+
+        let gone_root = temp.join(name(EARLIER_BOOT, "f"));
+        let gone_transcripts = transcript(projects, &gone_root.join("cwd"));
+        let this_boot_gone = transcript(projects, &temp.join(name(BOOT, "g")).join("cwd"));
+        let other_host = transcript(projects, &temp.join(name(EARLIER_BOOT, "m")).join("cwd"));
+        std::fs::File::options()
+            .write(true)
+            .open(other_host.join("s.jsonl"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        let lookalike = temp.join(format!("sashiko_claude_{EARLIER_BOOT}_h"));
+        let lookalike_transcripts = transcript(projects, &lookalike.join("cwd"));
+        let unrecorded =
+            transcripts_dir_in(projects, &temp.join(name(EARLIER_BOOT, "i")).join("cwd")).unwrap();
+        std::fs::create_dir(&unrecorded).unwrap();
+
+        let retry = remove_orphans(&temp, projects, BOOT);
+
+        assert!(
+            retry.is_some_and(|wait| wait > IDLE_LIFETIME - Duration::from_secs(60)),
+            "transcripts still written to get another sweep once they could be idle"
+        );
+        assert!(!dead.exists());
+        assert!(!dead_transcripts.exists());
+        assert!(live.exists(), "a held lock means its process is alive");
+        assert!(live_transcripts.exists());
+        assert!(!old.exists(), "nothing from an earlier boot is alive");
+        assert!(
+            unlocked.exists(),
+            "a directory without a lock is still being made"
+        );
+        assert!(temp.join("other-e").exists());
+        assert!(
+            old_live.exists(),
+            "a held lock counts whatever boot the name gives"
+        );
+        assert!(
+            old_live_transcripts.exists(),
+            "transcripts whose directory is there are that directory's"
+        );
+        assert!(
+            unknown.exists(),
+            "a process that could not read the boot id may still be running"
+        );
+        assert!(odd_lock.exists(), "a lock that is no file is left alone");
+        assert!(!gone_transcripts.exists());
+        assert!(
+            other_host.exists(),
+            "transcripts still written to may be another host's live session"
+        );
+        assert!(
+            this_boot_gone.exists(),
+            "its directory may sit in another namespace's /tmp"
+        );
+        assert!(
+            lookalike_transcripts.exists(),
+            "a name that dashes the same is not ours"
+        );
+        assert!(unrecorded.exists());
+        drop(held);
+        drop(old_held);
+    }
+
+    #[test]
+    fn the_sweep_leaves_this_process_its_own_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = std::fs::canonicalize(temp.path()).unwrap();
+        let projects = tempfile::tempdir().unwrap();
+        let name = format!("{}own", dir_prefix(BOOT));
+        let (own, transcripts) = session_files(&temp, projects.path(), &name, true);
+        let live = || LIVE_DIRS.lock().unwrap();
+        live().insert(own.clone());
+
+        remove_orphans(&temp, projects.path(), BOOT);
+        live().remove(&own);
+        assert!(own.exists(), "a free lock in this process is still in use");
+        assert!(transcripts.exists());
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_read_the_boot_id_takes_only_free_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = std::fs::canonicalize(temp.path()).unwrap();
+        let projects = tempfile::tempdir().unwrap();
+        let projects = projects.path();
+        let name = |rest: &str| format!("{}{rest}", dir_prefix(EARLIER_BOOT));
+        let (unlocked, _) = session_files(&temp, projects, &name("a"), false);
+        let (free, _) = session_files(&temp, projects, &name("b"), true);
+
+        assert!(remove_orphans(&temp, projects, UNKNOWN_BOOT).is_none());
+
+        assert!(unlocked.exists());
+        assert!(!free.exists());
+    }
+
+    #[test]
+    fn a_session_directory_names_its_boot_and_holds_its_lock() {
+        let dir = SessionDir::new().unwrap();
+        let name = dir.root.file_name().unwrap().to_str().unwrap();
+        assert_eq!(dir_boot(name), Some(this_boot()));
+        let other = std::fs::File::options()
+            .write(true)
+            .open(dir.root.join(LOCK_FILE))
+            .unwrap();
+        assert!(
+            other.try_lock().is_err(),
+            "flock locks an open file description, so this one waits"
+        );
+        assert!(matches!(lock_state(&dir.root), Lock::Held));
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_name_without_a_boot_owns_nothing() {
+        for name in [
+            "sashiko-claude-1111aaaa",
+            "sashiko-claude-1111aaaa-",
+            "sashiko-claude-1111aaa-x",
+            "sashiko-claude-1111aaxz-x",
+            "other-1111aaaa-x",
+            "",
+        ] {
+            assert_eq!(dir_boot(name), None, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn a_request_continues_the_session_that_answered_its_history() {
         let sessions = Sessions::default();
@@ -865,7 +1321,7 @@ mod tests {
         let projects = tempfile::tempdir().unwrap();
         let first = request(vec![message(AiRole::User, "review")]);
         let kept_session = session("s1");
-        let transcripts = transcripts_dir_in(projects.path(), kept_session.dir.path()).unwrap();
+        let transcripts = transcripts_dir_in(projects.path(), &kept_session.dir.path()).unwrap();
         std::fs::create_dir_all(&transcripts).unwrap();
         std::fs::write(transcripts.join("s1.jsonl"), "{}").unwrap();
         std::fs::write(transcripts.join("s2.jsonl"), "{}").unwrap();
@@ -893,7 +1349,7 @@ mod tests {
         let projects = tempfile::tempdir().unwrap();
         let first = request(vec![message(AiRole::User, "review")]);
         let resumed = session("s1");
-        let transcripts = transcripts_dir_in(projects.path(), resumed.dir.path()).unwrap();
+        let transcripts = transcripts_dir_in(projects.path(), &resumed.dir.path()).unwrap();
         std::fs::create_dir_all(&transcripts).unwrap();
         let transcript = transcripts.join("s1.jsonl");
         std::fs::write(&transcript, "{}").unwrap();
@@ -1062,7 +1518,7 @@ mod tests {
         let projects = tempfile::tempdir().unwrap();
         let projects = projects.path();
         let dir = Arc::new(SessionDir::new().unwrap());
-        let transcripts = transcripts_dir_in(projects, dir.path()).unwrap();
+        let transcripts = transcripts_dir_in(projects, &dir.path()).unwrap();
         std::fs::create_dir_all(transcripts.join("s1")).unwrap();
         for id in ["s1", "s2"] {
             std::fs::write(transcripts.join(format!("{id}.jsonl")), "{}").unwrap();
@@ -1101,24 +1557,22 @@ mod tests {
     #[test]
     fn an_exit_finds_every_live_session_directory() {
         let dir = SessionDir::new().unwrap();
-        let cwd = dir.path().to_path_buf();
-        let live = || LIVE_DIRS.lock().unwrap().contains(&cwd);
+        let root = dir.root.clone();
+        let live = || LIVE_DIRS.lock().unwrap().contains(&root);
         assert!(live(), "remove_session_files reaches it on exit");
         drop(dir);
         assert!(!live());
-        assert!(!cwd.exists());
+        assert!(!root.exists());
     }
 
     #[test]
     fn removal_takes_the_transcripts_too() {
-        let cwd = tempfile::tempdir().unwrap().keep();
+        let temp = tempfile::tempdir().unwrap();
         let projects = tempfile::tempdir().unwrap();
-        let transcripts = transcripts_dir_in(projects.path(), &cwd).unwrap();
-        std::fs::create_dir(&transcripts).unwrap();
-        std::fs::write(transcripts.join("session.jsonl"), "{}").unwrap();
+        let (root, transcripts) = session_files(temp.path(), projects.path(), "s", true);
 
-        remove_files(&cwd, Some(projects.path()));
-        assert!(!cwd.exists());
+        remove_files(&root, Some(projects.path()));
+        assert!(!root.exists());
         assert!(!transcripts.exists());
     }
 

@@ -136,7 +136,12 @@ Context window sizes:
   hour, or when more than 256 sessions are kept. It also removes them all
   when it exits, when the daemon gets SIGINT or SIGTERM, and when the
   `review`, `scan` or `bugs evaluate-security` command gets SIGINT, SIGTERM
-  or SIGHUP.
+  or SIGHUP. What a process killed by any other signal left behind is
+  removed the next time Sashiko creates a claude-cli provider, while its
+  temporary directory is still there. Transcripts whose temporary directory
+  is gone, as when `/tmp` was cleared or belonged to a container since
+  recreated, are removed only after a reboot, once nothing has written to
+  them for an hour.
 - Requests that offer Sashiko tools also pass `--json-schema`, so the model
   replies with a `tool_calls` or `content` object through Claude Code's
   StructuredOutput tool instead of free text. This needs a Claude Code version
