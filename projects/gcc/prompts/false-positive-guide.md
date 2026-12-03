@@ -36,3 +36,8 @@ Before validating a finding, check these GCC-specific invariants and conventions
    - When a pass queries a function-wide property set to justify hoisting or sinking an operation out of a conditional block, verify that operations inside the conditional block itself did not populate that set.
 8. **Never Dismiss Silent Feature Bypass When a Patch Defeats Its Own Stated Goal**:
    - If a commit's purpose is to enable an optimization, section placement, or vectorization, and a mode/type/flag check in the callee causes the new path to silently bail out or do the wrong thing on the target inputs, do NOT dismiss it as a "safe fallback".
+
+9. **Never Dismiss an Incomplete Guard as "Sufficient"**:
+   - A new `continue`/`return`/bailout that tests predecessor counts, dominance, or a single-block shape does NOT cover reachability of a whole dominated region. Do not accept "the block has no predecessors" as proof that blocks inside the orphaned region cannot be processed later: joins and loop backedges keep them connected.
+   - If the patch releases SSA names (`release_defs`, `release_ssa_name`, `mark_virtual_operands_for_renaming`) and the affected region is not removed in the same step, verify that no surviving path, PHI argument, debug statement, or later loop iteration can still reference those names.
+   - When a previously reported ICE/use-after-free finding is downgraded in a later revision because a guard was added, re-derive whether the exact trigger path is now impossible; a guard that only narrows the trigger (e.g. from all nested switches to multi-block ones) is not a fix.
