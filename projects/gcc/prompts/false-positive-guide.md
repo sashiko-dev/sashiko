@@ -45,3 +45,34 @@ Before validating a finding, check these GCC-specific invariants and conventions
    - A new `continue`/`return`/bailout that tests predecessor counts, dominance, or a single-block shape does NOT cover reachability of a whole dominated region. Do not accept "the block has no predecessors" as proof that blocks inside the orphaned region cannot be processed later: joins and loop backedges keep them connected.
    - If the patch releases SSA names (`release_defs`, `release_ssa_name`, `mark_virtual_operands_for_renaming`) and the affected region is not removed in the same step, verify that no surviving path, PHI argument, debug statement, or later loop iteration can still reference those names.
    - When a previously reported ICE/use-after-free finding is downgraded in a later revision because a guard was added, re-derive whether the exact trigger path is now impossible; a guard that only narrows the trigger (e.g. from all nested switches to multi-block ones) is not a fix.
+
+## 3. Testsuite Codegen Checks and Alias Reasoning
+
+Testsuite findings are about whether a test still checks what it claims to
+check. You have only read-only git tools, so read the test files (and the code
+they exercise) with them; do not assume the result of a build you cannot run.
+
+1. **Scope to tests the patch touches, or that you can prove affected**: A
+   sibling test with a similar shape is not a finding. To report a test the
+   patch does not modify, show from the diff a code path the patch changes that
+   the test's generated code would exercise, or that the test's existing
+   directive (for example `scan-assembler*`, `check-function-bodies`, or
+   `scan-*-dump*`) can no longer match after the diff. If you cannot establish it, it is not a finding.
+2. **Name the base object before an alias/TBAA claim** (this applies to any
+   alias/TBAA finding, not only testsuite ones): For every relevant
+   access, identify the base object. Only if the bases can be the same storage
+   (for example two pointer parameters, or a local whose address escapes into
+   the other access) is there a possible alias to report; if the bases are
+   provably distinct, generic alias/points-to analysis already disambiguates
+   them and TBAA does not apply.
+3. **Counts are predictions, not observations**: A codegen finding (for
+   example `scan-assembler-times`, `check-function-bodies`, or `scan-*-dump*`)
+   must name the directive and its expected
+   value as written in the test file, and derive the predicted mismatch from
+   the changed codegen path in the diff. State that it is a prediction; do not
+   fabricate an observed count.
+4. **Do not turn "the test still passes" into a bug**: If the test's
+   directive and expected count are unchanged and still consistent with the
+   patch, a finding must explain which directive is nevertheless wrong and why.
+   A test whose contract still matches the patch is not an incomplete fix.
+
