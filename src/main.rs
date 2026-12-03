@@ -49,7 +49,12 @@ use tracing::{debug, info, warn};
 const DEFAULT_SETTINGS: &str = include_str!("../docs/examples/Settings.example.toml");
 
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(
+    author,
+    about,
+    long_about = None,
+    version = env!("SASHIKO_VERSION_STRING")
+)]
 struct Cli {
     /// Number of last messages to ingest
     #[arg(long)]
