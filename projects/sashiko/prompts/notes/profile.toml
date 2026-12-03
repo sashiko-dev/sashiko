@@ -6,7 +6,14 @@ source = "component_map"
 
 [units.components]
 "workflow-engine" = ["src/workflow/"]
-"workflows" = ["src/workflows/"]
+"workflows" = [
+    "src/workflows/",
+    "src/authority.rs",
+    "src/prior_context.rs",
+    "src/related_preexisting.rs",
+    "src/security_eval.rs",
+    "src/threat_model.rs",
+]
 "notes" = ["src/notes/"]
 "ai" = ["src/ai/"]
 "toolbox" = ["src/toolbox/"]
@@ -18,6 +25,8 @@ source = "component_map"
     "src/api.rs",
     "src/auth.rs",
     "src/access.rs",
+    "src/bugs_access.rs",
+    "src/bug_markdown.rs",
 ]
 "ingestion-forge" = [
     "src/ingestor.rs",
@@ -31,6 +40,7 @@ source = "component_map"
 "email-delivery" = [
     "src/email_policy.rs",
     "src/email_router.rs",
+    "src/email_text.rs",
     "src/patchwork.rs",
     "src/worker/email.rs",
     "src/worker/patchwork.rs",
@@ -39,6 +49,7 @@ source = "component_map"
 "review-runtime" = [
     "src/reviewer.rs",
     "src/local_review.rs",
+    "src/scan.rs",
     "src/worker/",
     "src/benchmark.rs",
 ]
