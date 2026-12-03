@@ -30,3 +30,21 @@ symbols = [
 - Tool execution errors (such as missing files, invalid regexes, or non-existent
   revisions) must return structured error descriptions to the model rather than
   panicking or aborting the entire review workflow.
+
+### Scoped exception: local_exec
+
+`LocalExecTool` (registered only by `ToolBox::new_with_local_exec`) is the one
+non-read-only tool. It runs an operator-allowlisted command in the checkout and
+is not confined to read-only access. It is permitted only under all of:
+
+- `[review] local_exec` is enabled, the review is a single-commit `sashiko
+  review HEAD`, and the checkout is the operator's own (`current_tree`);
+- an explicit exact-command allowlist is configured and none of the settings
+  came from a file inside the checkout;
+- the daemon never registers it.
+
+It is an allowlist, not a sandbox: the reviewed tree's build scripts run as the
+operator with a reduced environment, and whether the tree is trusted is the
+operator's responsibility. It still bounds output and wall-clock time and runs
+in its own process group, killed on timeout; see the generated code notes for
+the current constants and helpers.

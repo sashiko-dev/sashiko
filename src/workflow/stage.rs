@@ -337,7 +337,8 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
         let repeated = self
             .last_tool_call
             .as_ref()
-            .is_some_and(|last| last.0 == name && last.1 == args);
+            .is_some_and(|last| last.0 == name && last.1 == args)
+            && name != "local_exec";
         if repeated {
             tracing::warn!("Blocked duplicate tool call: {} with args {:?}", name, args);
             return Ok(json!({
@@ -359,7 +360,8 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             let repeated = self
                 .last_tool_call
                 .as_ref()
-                .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments);
+                .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments)
+                && call.function_name != "local_exec";
             if repeated {
                 tracing::warn!(
                     "Blocked duplicate tool call: {} with args {:?}",

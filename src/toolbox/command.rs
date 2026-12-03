@@ -50,6 +50,9 @@ pub struct CappedOutput {
     /// stopped. The status then reflects the signal used to stop it, not the
     /// result of the command.
     pub stdout_capped: bool,
+    /// Set when the command was killed after exceeding its wall-clock bound.
+    /// The captured stdout/stderr still hold whatever was read before the kill.
+    pub timed_out: bool,
 }
 
 impl CappedOutput {
@@ -71,15 +74,133 @@ pub const TOOL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 ///
 /// A capped capture is cut back to the last complete line so callers never
 /// have to reason about a partial one.
+struct LiveGroupGuard {
+    pgid: i32,
+    armed: bool,
+}
+
+impl LiveGroupGuard {
+    fn new(pgid: i32) -> Self {
+        crate::ai::cli_common::register_live_group(pgid);
+        Self { pgid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        if self.armed {
+            self.armed = false;
+            crate::ai::cli_common::unregister_live_group(self.pgid);
+        }
+    }
+}
+
+impl Drop for LiveGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pgid);
+            crate::ai::cli_common::unregister_live_group(self.pgid);
+        }
+    }
+}
+
+/// Marker error for a command that exceeded its wall-clock bound, so callers
+/// can recognise a timeout without matching on message text.
+#[derive(Debug)]
+pub struct TimedOut(pub Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command timed out after {:?}", self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+fn kill_process(pid: i32) {
+    if pid > 1
+        && let Some(pid) = rustix::process::Pid::from_raw(pid)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+}
+
+fn kill_process_group(pgid: i32) {
+    if pgid > 1
+        && let Some(pid) = rustix::process::Pid::from_raw(pgid)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
 pub async fn capped_output(cmd: &mut Command) -> Result<CappedOutput> {
     capped_output_within(cmd, TOOL_COMMAND_TIMEOUT).await
 }
 
-async fn capped_output_within(cmd: &mut Command, limit: Duration) -> Result<CappedOutput> {
+/// Runs a command and captures its output, killing it after `limit`.
+///
+/// Used by tools whose commands are expected to run for longer or shorter
+/// than the default, such as the local build tool.
+pub async fn capped_output_with_timeout(
+    cmd: &mut Command,
+    limit: Duration,
+) -> Result<CappedOutput> {
+    capped_output_with_timeout_and_limit(cmd, limit, MAX_CAPTURED_STDOUT, false, false).await
+}
+
+/// Runs a command and captures its output, killing it after `limit` and
+/// giving up on stdout beyond `max_stdout` bytes. When `keep_tail` is
+/// true the stderr capture keeps the trailing bytes instead of the head. When
+/// `group` is true the command runs in its own process group, which is killed
+/// whole on timeout or when the stdout bound is hit.
+pub async fn capped_output_with_timeout_and_limit(
+    cmd: &mut Command,
+    limit: Duration,
+    max_stdout: usize,
+    keep_tail: bool,
+    group: bool,
+) -> Result<CappedOutput> {
     cmd.kill_on_drop(true);
-    timeout(limit, capped_output_with_limit(cmd, MAX_CAPTURED_STDOUT))
-        .await
-        .with_context(|| format!("command timed out after {limit:?}"))?
+    if group {
+        cmd.process_group(0);
+    }
+    let pgid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let pgid_for_capture = Some(pgid.clone());
+    let capture =
+        capped_output_with_limit_inner(cmd, max_stdout, keep_tail, group, pgid_for_capture);
+    tokio::pin!(capture);
+    match tokio::time::timeout(limit, &mut capture).await {
+        Ok(res) => res,
+        Err(_) => {
+            let pg = pgid.load(std::sync::atomic::Ordering::Relaxed);
+            if pg > 1 {
+                if group {
+                    kill_process_group(pg);
+                } else {
+                    kill_process(pg);
+                }
+            }
+            if !group {
+                // A read-only tool that timed out must surface an error, not a
+                // partial capture: callers treat an unusable capture as "no
+                // matches", which would be a false negative.
+                return Err(anyhow::Error::new(TimedOut(limit)));
+            }
+            // Kill the process, then let the capture finish: the pipes close
+            // and the partial stdout/stderr are preserved for the model.
+            match tokio::time::timeout(Duration::from_secs(5), &mut capture).await {
+                Ok(Ok(mut out)) => {
+                    out.timed_out = true;
+                    Ok(out)
+                }
+                // The pipes never closed (a detached helper holds them); the
+                // partial buffers are unreachable, so report a bare timeout.
+                _ => Err(anyhow::Error::new(TimedOut(limit))),
+            }
+        }
+    }
+}
+
+async fn capped_output_within(cmd: &mut Command, limit: Duration) -> Result<CappedOutput> {
+    capped_output_with_timeout_and_limit(cmd, limit, MAX_CAPTURED_STDOUT, false, false).await
 }
 
 /// Runs a command and streams its stdout line by line to `on_line`, killing
@@ -111,10 +232,16 @@ where
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("failed to spawn git")?;
+            .context("failed to spawn command")?;
 
-        let mut out_pipe = child.stdout.take().context("git stdout was not captured")?;
-        let err_pipe = child.stderr.take().context("git stderr was not captured")?;
+        let mut out_pipe = child
+            .stdout
+            .take()
+            .context("command stdout was not captured")?;
+        let err_pipe = child
+            .stderr
+            .take()
+            .context("command stderr was not captured")?;
 
         let stderr_drain = tokio::spawn(drain_capped(err_pipe, MAX_CAPTURED_STDERR));
 
@@ -124,7 +251,7 @@ where
             let n = out_pipe
                 .read(&mut chunk)
                 .await
-                .context("failed to read git stdout")?;
+                .context("failed to read command stdout")?;
             if n == 0 {
                 if !line_buf.is_empty() {
                     emit_line(&line_buf, &mut on_line);
@@ -141,17 +268,18 @@ where
             append_capped(&mut line_buf, slice, MAX_LINE_BYTES);
         }
 
-        let status = child.wait().await.context("failed to wait for git")?;
+        let status = child.wait().await.context("failed to wait for command")?;
         let stderr = stderr_drain
             .await
             .context("stderr drain panicked")?
-            .context("failed to read git stderr")?;
+            .context("failed to read command stderr")?;
 
         Ok(CappedOutput {
             status,
             stdout: Vec::new(),
             stderr,
             stdout_capped: false,
+            timed_out: false,
         })
     })
     .await
@@ -178,56 +306,129 @@ pub async fn capped_output_with_limit(
     cmd: &mut Command,
     max_stdout: usize,
 ) -> Result<CappedOutput> {
+    capped_output_with_limit_inner(cmd, max_stdout, false, false, None).await
+}
+
+async fn capped_output_with_limit_inner(
+    cmd: &mut Command,
+    max_stdout: usize,
+    keep_tail: bool,
+    group: bool,
+    pgid_out: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
+) -> Result<CappedOutput> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn git")?;
+        .context("failed to spawn command")?;
+    if let Some(pgid_out) = &pgid_out {
+        pgid_out.store(
+            child.id().unwrap_or(0) as i32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let mut group_guard = if pgid_out.is_some() && group {
+        let pgid = child.id().unwrap_or(0) as i32;
+        Some(LiveGroupGuard::new(pgid))
+    } else {
+        None
+    };
 
-    let out_pipe = child.stdout.take().context("git stdout was not captured")?;
-    let err_pipe = child.stderr.take().context("git stderr was not captured")?;
+    let out_pipe = child
+        .stdout
+        .take()
+        .context("command stdout was not captured")?;
+    let err_pipe = child
+        .stderr
+        .take()
+        .context("command stderr was not captured")?;
 
     // stderr has to be drained for the whole life of the child even though
     // only the first part of it is worth keeping, because a child blocked
     // writing to a pipe nobody reads never exits.
-    let stderr_drain = tokio::spawn(drain_capped(err_pipe, MAX_CAPTURED_STDERR));
+    let stderr_drain = tokio::spawn(async move {
+        if keep_tail {
+            let (buf, _) = drain_capped_tail(err_pipe, MAX_CAPTURED_STDERR).await?;
+            Ok(buf)
+        } else {
+            drain_capped(err_pipe, MAX_CAPTURED_STDERR).await
+        }
+    });
 
-    // Read one byte past the limit so a capture that lands exactly on it is
-    // not mistaken for a truncated one.
+    // When keep_tail, drain to completion keeping only the tail; otherwise read
+    // one byte past the limit so a capture that lands exactly on it is not
+    // mistaken for a truncated one.
     let mut stdout = Vec::new();
-    let mut out_reader = out_pipe.take(max_stdout as u64 + 1);
-    out_reader
-        .read_to_end(&mut stdout)
-        .await
-        .context("failed to read git stdout")?;
-
-    let stdout_capped = stdout.len() > max_stdout;
-    if stdout_capped {
-        // Everything after the last newline is half a line of no use to anyone.
-        let end = stdout[..max_stdout]
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(max_stdout, |i| i + 1);
-        stdout.truncate(end);
-
-        // The command has nothing left to tell us, and it would otherwise sit
-        // blocked on a pipe nobody is reading. This is also what lets the
-        // stderr drain finish.
-        let _ = child.start_kill();
+    let mut tail_truncated = false;
+    if keep_tail {
+        let (tail, truncated) = drain_capped_tail(out_pipe, max_stdout).await?;
+        stdout = tail;
+        tail_truncated = truncated;
+    } else {
+        let mut out_reader = out_pipe.take(max_stdout as u64 + 1);
+        out_reader
+            .read_to_end(&mut stdout)
+            .await
+            .context("failed to read command stdout")?;
+        // Close the stdout read end before killing the child: a forked
+        // grandchild that inherits the pipe must get SIGPIPE/EPIPE, not block
+        // on an open, unread end that only this reader still holds.
+        drop(out_reader);
     }
 
-    let status = child.wait().await.context("failed to wait for git")?;
+    let stdout_capped = tail_truncated || stdout.len() > max_stdout;
+    if stdout_capped {
+        if !keep_tail {
+            // A head capture can end mid-line, so cut back to the last complete
+            // line. A tail capture already ends at the real end of the log.
+            let end = stdout[..max_stdout]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(max_stdout, |i| i + 1);
+            stdout.truncate(end);
+        }
+
+        // A head capture stopped reading early, so stop the command too. A tail
+        // capture already drained stdout to EOF and must not be killed here.
+        if !keep_tail
+            && let Some(pid) = child.id()
+            && pid > 1
+        {
+            if group {
+                kill_process_group(pid as i32);
+            } else {
+                // The child shares our process group; killing the group would
+                // kill sashiko itself.
+                kill_process(pid as i32);
+            }
+        }
+        if !keep_tail {
+            let _ = child.start_kill();
+        }
+    }
+
+    // Drain stderr first: it returns when the pipe closes, and only then is it
+    // safe to reap the leader and disarm the group. Reaping first would let the
+    // kernel reuse the pgid while a detached descendant still holds the pipe.
     let stderr = stderr_drain
         .await
         .context("stderr drain panicked")?
-        .context("failed to read git stderr")?;
+        .context("failed to read command stderr")?;
+    let status = child.wait().await.context("failed to wait for command")?;
+    if let Some(pgid_out) = &pgid_out {
+        pgid_out.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(g) = &mut group_guard {
+        g.disarm();
+    }
 
     Ok(CappedOutput {
         status,
         stdout,
         stderr,
         stdout_capped,
+        timed_out: false,
     })
 }
 
@@ -253,6 +454,36 @@ where
     }
 }
 
+/// Reads a pipe to its end, keeping only the last `keep` bytes.
+async fn drain_capped_tail<R>(mut reader: R, keep: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > keep * 2 {
+            let excess = buf.len() - keep;
+            buf.copy_within(excess.., 0);
+            buf.truncate(keep);
+            truncated = true;
+        }
+    }
+    if buf.len() > keep {
+        let excess = buf.len() - keep;
+        buf.copy_within(excess.., 0);
+        buf.truncate(keep);
+        truncated = true;
+    }
+    Ok((buf, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,11 +504,12 @@ mod tests {
         cmd.arg("30");
 
         let started = std::time::Instant::now();
+        // For a read-only capture a timeout is an error, not a partial result:
+        // "no matches" from a killed grep would be a false negative.
         let err = capped_output_within(&mut cmd, Duration::from_millis(200))
             .await
             .err()
             .expect("a command past its limit is an error");
-
         assert!(err.to_string().contains("timed out"), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -349,6 +581,23 @@ mod tests {
         assert!(!out.status.success());
         assert!(!out.stdout_capped);
         assert!(!out.is_usable());
+    }
+
+    #[tokio::test]
+    async fn tail_mode_reports_truncation_and_bounds_output() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 100000 /dev/zero | tr '\\0' 'a'");
+        let out = capped_output_with_timeout_and_limit(
+            &mut cmd,
+            Duration::from_secs(30),
+            1024,
+            true,
+            true,
+        )
+        .await
+        .expect("capture should succeed");
+        assert!(out.stdout_capped, "a 100 KB log should be marked truncated");
+        assert!(out.stdout.len() <= 1024);
     }
 
     #[tokio::test]
