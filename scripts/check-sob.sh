@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # check-sob.sh: Validates that all commits in a range have a matching Signed-off-by tag.
 # Usage: ./scripts/check-sob.sh [range]
 

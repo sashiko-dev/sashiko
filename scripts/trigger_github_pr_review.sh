@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Manually trigger a review for a specific GitHub PR
 # Usage: ./trigger_github_pr_review.sh <OWNER/REPO> <PR_NUMBER>
 # Example: ./trigger_github_pr_review.sh torvalds/linux 12345
