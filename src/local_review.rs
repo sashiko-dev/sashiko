@@ -50,6 +50,10 @@ pub struct WorkerOptions {
     pub custom_prompt: Option<String>,
     pub scratch_clone: bool,
     pub current_tree: bool,
+    /// Whether this local review is exactly `sashiko review HEAD` (a single
+    /// commit at the checked-out tip). local_exec is only offered here, never
+    /// for a range or a named branch.
+    pub reviewing_head: bool,
     pub agent: bool,
     pub report_preexisting: bool,
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
@@ -67,6 +71,7 @@ impl Default for WorkerOptions {
             custom_prompt: None,
             scratch_clone: false,
             current_tree: false,
+            reviewing_head: false,
             agent: false,
             report_preexisting: false,
             related_preexisting: Default::default(),
@@ -310,6 +315,7 @@ pub async fn run_git_review(
             prompts: options.prompts,
             custom_prompt: options.custom_prompt,
             current_tree: true,
+            reviewing_head: input.trim() == "HEAD",
             agent: options.agent,
             report_preexisting: options.report_preexisting,
             related_preexisting: options.related_preexisting,
@@ -553,6 +559,18 @@ fn is_safe_git_rev(rev: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
+/// Whether this review may offer `local_exec`: the operator opted in, the
+/// review runs against their own checkout, it reviews a single HEAD commit,
+/// and there is at least one non-empty allowlisted command.
+fn local_exec_enabled(
+    local_exec: bool,
+    commands: &[String],
+    current_tree: bool,
+    reviewing_head: bool,
+) -> bool {
+    local_exec && current_tree && reviewing_head && commands.iter().any(|c| !c.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn review_single_patch(
     worktree: &GitWorktree,
@@ -570,6 +588,7 @@ async fn review_single_patch(
     llm_semaphore: &Arc<Semaphore>,
     quota: &Arc<crate::ai::quota::QuotaManager>,
     timeout_seconds: u64,
+    local_exec_budget: &Arc<std::sync::atomic::AtomicUsize>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
     // The AI section and the stage list as this process resolved them, command
@@ -638,7 +657,21 @@ async fn review_single_patch(
             p.index, patch_files
         );
 
-        let mut tools = ToolBox::new(worktree.path.clone());
+        let mut tools = if local_exec_enabled(
+            settings.review.local_exec,
+            &settings.review.local_exec_commands,
+            options.current_tree,
+            options.reviewing_head,
+        ) {
+            ToolBox::new_with_local_exec(
+                worktree.path.clone(),
+                settings.review.local_exec_commands.clone(),
+                settings.review.local_exec_timeout_seconds,
+                Arc::clone(local_exec_budget),
+            )
+        } else {
+            ToolBox::new(worktree.path.clone())
+        };
         tools.set_active_patch_files(patch_files);
 
         if let Some(sha) = patch_shas.get(&p.index) {
@@ -1540,6 +1573,29 @@ async fn run_worker_in_worktree(
         settings.ai.max_rps,
         settings.ai.max_tpm,
     ));
+    // One build budget for the whole review, shared by every patch and retry.
+    let local_exec_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // These warnings depend only on the run, so emit them once rather than
+    // once per patch and retry. Daemon workers never set `current_tree` and
+    // Settings::validate_for_daemon already warned at startup.
+    if settings.review.local_exec && options.current_tree {
+        let has_allowlist = settings
+            .review
+            .local_exec_commands
+            .iter()
+            .any(|c| !c.trim().is_empty());
+        if !has_allowlist {
+            tracing::warn!(
+                "local_exec is enabled but local_exec_commands has no non-empty command; build/compile verification is disabled"
+            );
+        } else if !options.reviewing_head {
+            tracing::warn!(
+                "local_exec is enabled but not offered for this review: it requires a single-commit sashiko review HEAD against the operator's own checkout"
+            );
+        }
+    }
+
     // Execute patch reviews concurrently with a limit
     let review_futures: Vec<_> = patches_to_review
         .iter()
@@ -1551,6 +1607,7 @@ async fn run_worker_in_worktree(
             let all_patches = &patches;
             let llm_semaphore = &llm_semaphore;
             let quota = &quota;
+            let local_exec_budget = &local_exec_budget;
             async move {
                 let result = review_single_patch(
                     worktree,
@@ -1568,6 +1625,7 @@ async fn run_worker_in_worktree(
                     llm_semaphore,
                     quota,
                     timeout_seconds,
+                    local_exec_budget,
                     progress,
                 )
                 .await;
@@ -2231,6 +2289,17 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::sync::Arc;
+
+    #[test]
+    fn local_exec_is_offered_only_for_a_head_review_of_the_checkout_with_an_allowlist() {
+        let commands = vec!["make".to_string()];
+        assert!(local_exec_enabled(true, &commands, true, true));
+        assert!(!local_exec_enabled(false, &commands, true, true));
+        assert!(!local_exec_enabled(true, &commands, false, true));
+        assert!(!local_exec_enabled(true, &commands, true, false));
+        assert!(!local_exec_enabled(true, &["   ".to_string()], true, true));
+        assert!(!local_exec_enabled(true, &[], true, true));
+    }
 
     /// Callers may run a review on a multi-threaded executor, which needs
     /// the review futures to be Send. The compiler checks that when it

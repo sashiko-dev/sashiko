@@ -324,6 +324,25 @@ fn kill_group(pgid: i32) {
 /// The groups of every CLI still running, for a shutdown that never unwinds.
 static LIVE_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Register a process group so `kill_live_groups()` can kill it on shutdown.
+/// Used by the local_exec tool in addition to the AI CLI subprocesses.
+pub fn register_live_group(pgid: i32) {
+    if pgid > 1 {
+        LIVE_GROUPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pgid);
+    }
+}
+
+/// Remove a process group from LIVE_GROUPS once its leader has been reaped.
+pub fn unregister_live_group(pgid: i32) {
+    LIVE_GROUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|g| *g != pgid);
+}
+
 /// Kill every CLI group still running.
 ///
 /// For a signal handler that exits the process without dropping the futures

@@ -166,6 +166,11 @@ enum Commands {
         #[arg(long)]
         design: bool,
 
+        /// Allow the model to run build/compile commands in the review worktree
+        /// (off by default; only for trusted local reviews)
+        #[arg(long)]
+        allow_local_exec: bool,
+
         /// Verify and report pre-existing bugs in the touched code
         #[arg(long)]
         report_preexisting: bool,
@@ -545,6 +550,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             resume,
             cheap,
             design,
+            allow_local_exec,
             ai_provider,
             model,
             effort,
@@ -555,6 +561,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             resume: *resume,
             cheap: *cheap,
             design: *design,
+            allow_local_exec: *allow_local_exec,
             ai_provider: ai_provider.clone(),
             ai_model: model.clone(),
             effort: effort.or(cli.effort),
@@ -768,6 +775,27 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // known: the flags were parsed a few lines up and the file has just been
     // read. Nothing dispatched below sees two sources. Only the daemon reports
     // what changed, as it always has.
+    // A Settings.toml auto-discovered from the reviewed repository is not a
+    // trustworthy source for local_exec: an untrusted checkout could enable it
+    // and set a malicious allowlist, so `sashiko review` would run attacker
+    // chosen commands. Honour local_exec only from --settings, SASHIKO_CONFIG,
+    // or the user config. Strip the repo-local fields before layering CLI
+    // overrides, and only when the file actually set them.
+    if matches!(cli.command, Some(Commands::Review { .. }))
+        && Settings::resolved_repo_local(named_settings.as_deref())
+        && let Ok(settings) = settings_result.as_mut()
+    {
+        let had_local_exec = settings.review.local_exec;
+        let had_commands = !settings.review.local_exec_commands.is_empty();
+        let env_local_exec = std::env::var("SASHIKO__REVIEW__LOCAL_EXEC").is_ok();
+        settings.strip_untrusted_local_exec(env_local_exec);
+        if (had_local_exec && !env_local_exec) || had_commands {
+            tracing::warn!(
+                "ignoring [review] local_exec from a settings file inside the checkout; pass --settings <abs-path-outside-checkout> or set SASHIKO_CONFIG to one to enable it"
+            );
+        }
+    }
+
     let overridden = match settings_result.as_mut() {
         Ok(settings) => {
             if !matches!(
@@ -936,6 +964,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         custom_prompt: custom_prompt.clone(),
                         scratch_clone: false,
                         current_tree: false,
+                        reviewing_head: false,
                         agent: *agent,
                         report_preexisting: *report_preexisting,
                         related_preexisting: RelatedPreexistingMode::from_min_severity(
@@ -3091,7 +3120,7 @@ async fn handle_review_command(
     {
         eprint_colored(display.color, Color::Yellow, "WARNING:")?;
         eprintln!(
-            " Working directory is dirty. The review reads commits only, so uncommitted changes are not reviewed."
+            " Working directory is dirty. The review reads commits only, so uncommitted changes are not reviewed; local_exec (if enabled) builds the working tree and does see them."
         );
         if !agent && std::io::stdin().is_terminal() {
             eprint!("Do you want to proceed? [y/N]: ");
@@ -6797,11 +6826,13 @@ mod tests {
                 input,
                 report_preexisting,
                 agent,
+                allow_local_exec,
                 ..
             }) => {
                 assert_eq!(input, "HEAD");
                 assert!(!report_preexisting);
                 assert!(!agent);
+                assert!(!allow_local_exec);
             }
             _ => panic!("expected review command"),
         }
@@ -6818,6 +6849,7 @@ mod tests {
             "--format",
             "json",
             "--agent",
+            "--allow-local-exec",
             "--color",
             "never",
         ];
@@ -6832,6 +6864,7 @@ mod tests {
                 report_preexisting,
                 format,
                 agent,
+                allow_local_exec,
                 color,
                 ..
             }) => {
@@ -6843,6 +6876,7 @@ mod tests {
                 assert!(report_preexisting);
                 assert!(matches!(format, OutputFormat::Json));
                 assert!(agent);
+                assert!(allow_local_exec);
                 assert!(matches!(color, ColorMode::Never));
             }
             _ => panic!("expected review command"),
