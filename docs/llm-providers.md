@@ -25,14 +25,14 @@ export LLM_API_KEY="your-gemini-api-key"
 ```
 
 The example file sets `provider = "gemini"` and
-`model = "gemini-4-argon"`. Adjust the model name as needed.
+`model = "gemini-4-neon"`. Adjust the model name as needed.
 
 You can also set any config value via environment variables using the
 `SASHIKO` prefix with `__` (double underscore) as the separator:
 
 ```bash
 export SASHIKO__AI__PROVIDER=gemini
-export SASHIKO__AI__MODEL=gemini-4-argon
+export SASHIKO__AI__MODEL=gemini-4-neon
 ```
 
 ## Claude (API)
@@ -170,7 +170,7 @@ cp docs/examples/Settings.agy-cli.toml Settings.toml
 
 **Model and effort selection:**
 
-- Use a base model family identifier such as `gemini-4-argon`,
+- Use a base model family identifier such as `gemini-4-neon`,
   `gemini-4-carbon`, or `gemini-3.8-flash` so Sashiko can pass dynamic
   per-stage `--effort` (`low`, `medium`, `high`), or pin a fixed effort
   globally via `[ai.agy_cli] effort`.
