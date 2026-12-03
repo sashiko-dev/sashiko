@@ -416,7 +416,7 @@ reply_to = ["list"]
 positive_review = "all"
 
 ["ocfs2-devel@lists.linux.dev"]
-reply_to = ["author"]
+reply_to = ["author", "list", "recipients"]
 positive_review = "all"
 cc = [
     "Mark Fasheh <mark@fasheh.com>",
