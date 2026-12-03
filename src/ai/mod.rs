@@ -1199,6 +1199,12 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
         }
         "claude-cli" => {
             let cfg = ai.claude_cli.as_ref();
+            // Unit tests build providers from the example settings, and the
+            // sweep would run on the developer's own temp directory and
+            // Claude Code config
+            if !cfg!(test) {
+                claude_cli::remove_orphaned_session_files();
+            }
             Ok(Arc::new(claude_cli::ClaudeCliProvider::new(
                 ai.model.clone(),
                 cfg.and_then(|c| c.effort.clone()),
