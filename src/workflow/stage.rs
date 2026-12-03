@@ -337,7 +337,8 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
         let repeated = self
             .last_tool_call
             .as_ref()
-            .is_some_and(|last| last.0 == name && last.1 == args);
+            .is_some_and(|last| last.0 == name && last.1 == args)
+            && name != "local_exec";
         if repeated {
             tracing::warn!("Blocked duplicate tool call: {} with args {:?}", name, args);
             return Ok(json!({
@@ -359,7 +360,8 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             let repeated = self
                 .last_tool_call
                 .as_ref()
-                .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments);
+                .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments)
+                && call.function_name != "local_exec";
             if repeated {
                 tracing::warn!(
                     "Blocked duplicate tool call: {} with args {:?}",
@@ -617,6 +619,24 @@ mod tests {
             }
         }
 
+        /// `times` identical calls to local_exec, which the duplicate guard
+        /// must exempt so a build retry is not mistaken for a loop.
+        fn local_exec(times: usize) -> Self {
+            Self {
+                turn: Mutex::new(0),
+                seen: Mutex::new(Vec::new()),
+                calls: (0..times)
+                    .map(|i| ToolCall {
+                        id: format!("call_{i}"),
+                        function_name: "local_exec".to_string(),
+                        arguments: json!({ "command": "true" }),
+                        thought_signature: None,
+                    })
+                    .collect(),
+                calling_turns: 1,
+            }
+        }
+
         /// Emit the same batch again on the next turn, so a test can reach the
         /// duplicate guard across two call_tools invocations.
         fn repeated_next_turn(mut self) -> Self {
@@ -758,6 +778,96 @@ mod tests {
             replies[1].contains("Duplicate tool call blocked"),
             "the repeat is blocked: {}",
             replies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_consecutive_local_exec_calls_are_not_blocked() {
+        // A build tool may legitimately repeat the same command; the loop
+        // guard must not swallow the second call.
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ToolCallingProvider::local_exec(2));
+        let toolbox = ToolBox::new_with_local_exec(
+            tmp.path().to_path_buf(),
+            vec!["true".to_string()],
+            30,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let env = WorkflowEnv {
+            provider: provider.clone(),
+            tools: Arc::new(toolbox),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+
+        let stage: Stage<EmptyState, String> = Stage::builder("tool_dup_local_exec")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .reduce(|_: &mut EmptyState, _: String| {})
+            .build();
+
+        let (_outcome, _mutation) = stage
+            .execute_isolated(&env, &EmptyState, None)
+            .await
+            .expect("a repeated build must not end the stage");
+
+        let seen = provider.seen.lock().unwrap();
+        let replies: Vec<String> = seen[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == AiRole::Tool)
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(
+            replies
+                .iter()
+                .all(|r| !r.contains("Duplicate tool call blocked")),
+            "local_exec calls must be exempt from the duplicate guard: {replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_local_exec_repeat_is_not_blocked_across_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ToolCallingProvider::local_exec(1).repeated_next_turn());
+        let toolbox = ToolBox::new_with_local_exec(
+            tmp.path().to_path_buf(),
+            vec!["true".to_string()],
+            30,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let env = WorkflowEnv {
+            provider: provider.clone(),
+            tools: Arc::new(toolbox),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+
+        let stage: Stage<EmptyState, String> = Stage::builder("tool_dup_local_exec_turns")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .reduce(|_: &mut EmptyState, _: String| {})
+            .build();
+
+        let (_outcome, _mutation) = stage
+            .execute_isolated(&env, &EmptyState, None)
+            .await
+            .expect("a repeated build must not end the stage");
+
+        let seen = provider.seen.lock().unwrap();
+        let replies: Vec<String> = seen[2]
+            .messages
+            .iter()
+            .filter(|m| m.role == AiRole::Tool)
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(
+            replies
+                .iter()
+                .all(|r| !r.contains("Duplicate tool call blocked")),
+            "local_exec calls must be exempt across turns: {replies:?}"
         );
     }
 

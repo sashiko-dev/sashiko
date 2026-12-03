@@ -1248,6 +1248,10 @@ fn default_batch_window_secs() -> u64 {
     30
 }
 
+fn default_local_exec_timeout_seconds() -> u64 {
+    600
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
@@ -1327,6 +1331,18 @@ pub struct ReviewSettings {
     /// in local `sashiko review` runs. Ignored by the daemon.
     #[serde(default)]
     pub design: bool,
+    /// Allow the model to run build/compile commands in the review worktree
+    /// through a restricted local_exec tool. Off by default and only for
+    /// trusted local reviews; the daemon and shared deployments must keep it off.
+    #[serde(default)]
+    pub local_exec: bool,
+    /// Exact commands the local_exec tool may run, each executed in the review
+    /// worktree. An empty list means no command can run even with local_exec on.
+    #[serde(default)]
+    pub local_exec_commands: Vec<String>,
+    /// Seconds one local_exec command may run before it is killed.
+    #[serde(default = "default_local_exec_timeout_seconds")]
+    pub local_exec_timeout_seconds: u64,
     /// Skip the model run for a patch whose diff matches, modulo rebase
     /// noise, a patch already reviewed to completion with no findings.
     /// The patch gets a Skipped review that names the review it inherits
@@ -1573,6 +1589,7 @@ pub struct Overrides {
     pub resume: bool,
     pub cheap: bool,
     pub design: bool,
+    pub allow_local_exec: bool,
     pub ai_provider: Option<String>,
     pub ai_model: Option<String>,
     pub effort: Option<EffortMode>,
@@ -1604,6 +1621,7 @@ impl Settings {
         self.ai.resume |= overrides.resume;
         self.review.cheap |= overrides.cheap;
         self.review.design |= overrides.design;
+        self.review.local_exec |= overrides.allow_local_exec;
         let is_stdio_worker = overrides.ai_provider.as_deref().is_some_and(|p| {
             p.eq_ignore_ascii_case("stdio-gemini") || p.eq_ignore_ascii_case("stdio-claude")
         });
@@ -1750,6 +1768,14 @@ impl Settings {
         }
         if self.nntp.concurrency == 0 {
             return Err("[nntp] concurrency must be at least 1".to_string());
+        }
+        if self.review.local_exec {
+            // The daemon never sets current_tree or reviewing_head, so local_exec
+            // can never be reached there. Warn only; this method takes &self, and
+            // the flag is harmless for the daemon's whole lifetime.
+            tracing::warn!(
+                "ignoring [review] local_exec for the daemon; it only applies to local sashiko review HEAD"
+            );
         }
         #[cfg(feature = "server")]
         if let Err(e) = crate::email_policy::EmailPolicyConfig::load(&self.review.email_policy_path)
@@ -1936,6 +1962,111 @@ impl Settings {
         Self::user_config_path()
     }
 
+    /// Drop local_exec values that came from a settings file inside the
+    /// reviewed checkout. Commands can only come from a file, so they are
+    /// always cleared; the boolean is kept when the operator set it through
+    /// SASHIKO__REVIEW__LOCAL_EXEC (`env_local_exec`).
+    pub fn strip_untrusted_local_exec(&mut self, env_local_exec: bool) {
+        if !env_local_exec {
+            self.review.local_exec = false;
+        }
+        self.review.local_exec_commands.clear();
+    }
+
+    /// Whether the settings path resolved for this process lives inside the
+    /// checkout toplevel. Such a file is attacker-controlled on an untrusted
+    /// checkout and must not be trusted for `local_exec`. A tracked link to an
+    /// out-of-tree target is still repo-local, and an outside path that links
+    /// into the tree is repo-local too.
+    pub fn resolved_repo_local(named: Option<&Path>) -> bool {
+        // Decide trust from WHERE the settings path lives, not what a symlink
+        // points at: a tracked `Settings.toml -> ../../evil.toml` is still a
+        // file the checkout supplied.
+        let Ok(cwd) = std::env::current_dir() else {
+            return true;
+        };
+        let path = match named {
+            Some(path) => path.to_path_buf(),
+            None => Self::resolve_path(None),
+        };
+        Self::resolved_repo_local_with(&path, &cwd, Self::checkout_toplevel().as_deref())
+    }
+
+    /// Decides trust from an explicit cwd and checkout root, so the fallback
+    /// used when git cannot name a root is testable without touching the
+    /// process environment.
+    fn resolved_repo_local_with(path: &Path, cwd: &Path, toplevel: Option<&Path>) -> bool {
+        match toplevel {
+            Some(toplevel) => Self::config_path_is_repo_local(path, cwd, toplevel),
+            // Without a checkout root the path cannot be shown to be outside
+            // it, so keep the fail-closed answer: treat it as repo-local.
+            None => true,
+        }
+    }
+
+    /// Whether `path` names a file inside the reviewed checkout.
+    ///
+    /// Checks the path as given and the `.toml` spelling `config::File::from`
+    /// opens for an extensionless path, both lexically (no symlink following) and
+    /// through symlinks: a leaf link can point into the tree just as a tracked
+    /// link can point out of it, and either spelling makes the file repo-local.
+    fn config_path_is_repo_local(path: &Path, cwd: &Path, toplevel: &Path) -> bool {
+        let mut candidates = vec![path.to_path_buf()];
+        if path.extension().is_none() {
+            candidates.push(PathBuf::from(format!("{}.toml", path.display())));
+        }
+        for candidate in &candidates {
+            // A file discovered from this directory is inside the reviewed tree no
+            // matter what git reports (a core.worktree can point elsewhere).
+            let lexical = lexical_absolute(candidate, cwd);
+            if lexical.starts_with(cwd) || lexical.starts_with(toplevel) {
+                return true;
+            }
+            // Canonicalize the parent and re-append the file name: a symlinked
+            // parent is resolved, but a leaf symlink is not followed past it.
+            let parent_inside = candidate
+                .parent()
+                .and_then(|d| d.canonicalize().ok())
+                .zip(candidate.file_name())
+                .map(|(dir, name)| dir.join(name))
+                .is_some_and(|resolved| {
+                    resolved.starts_with(toplevel) || resolved.starts_with(cwd)
+                });
+            if parent_inside {
+                return true;
+            }
+            // A leaf symlink can point into the checkout as well: an
+            // outside-looking `~/.config/sashiko.toml -> checkout/Settings.toml`
+            // must still count as repo-local.
+            if candidate
+                .canonicalize()
+                .ok()
+                .is_some_and(|resolved| resolved.starts_with(toplevel) || resolved.starts_with(cwd))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The checkout root (git toplevel) of the working directory, falling back
+    /// to the working directory itself when git is unavailable.
+    fn checkout_toplevel() -> Option<PathBuf> {
+        let cwd = std::env::current_dir().ok()?;
+        Self::checkout_toplevel_in(&cwd)
+    }
+
+    /// The checkout root containing `cwd`, resolved by running git there.
+    fn checkout_toplevel_in(cwd: &Path) -> Option<PathBuf> {
+        let out = crate::git_cmd::in_dir(cwd)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .ok()?;
+        toplevel_from_git(cwd, out.status.success(), &out.stdout)
+            .canonicalize()
+            .ok()
+    }
+
     pub fn user_config_path() -> PathBuf {
         if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(config_home).join("sashiko.toml");
@@ -1991,6 +2122,40 @@ pub(crate) fn uncomment_examples(text: &str) -> String {
         });
         out.push_str(if is_key_or_table { &line[2..] } else { line });
         out.push('\n');
+    }
+    out
+}
+
+/// The checkout root named by `git rev-parse --show-toplevel`, or `cwd` when
+/// git failed or printed nothing usable.
+fn toplevel_from_git(cwd: &Path, success: bool, stdout: &[u8]) -> PathBuf {
+    if success
+        && let Ok(text) = std::str::from_utf8(stdout)
+        && !text.trim().is_empty()
+    {
+        return PathBuf::from(text.trim());
+    }
+    cwd.to_path_buf()
+}
+
+/// Absolute form of `path` with `.`/`..` resolved lexically, without following
+/// symlinks, so a link inside the tree cannot look like a path outside it.
+fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
     out
 }
@@ -2193,6 +2358,7 @@ mod tests {
         assert!(settings.review.stages.is_none());
         assert!(!settings.review.cheap);
         assert!(!settings.review.design);
+        assert!(!settings.review.local_exec);
 
         let changed = settings.apply_overrides(Overrides {
             repository_path: Some("from_flag".to_string()),
@@ -2205,6 +2371,7 @@ mod tests {
             stages: Some(vec!["pre-screen".to_string()]),
             cheap: true,
             design: true,
+            allow_local_exec: true,
             read_only: true,
             port: Some(9090),
         });
@@ -2231,6 +2398,7 @@ mod tests {
             Some(&["pre-screen".to_string()][..])
         );
         assert!(settings.review.cheap);
+        assert!(settings.review.local_exec);
         assert!(settings.server.read_only);
         assert_eq!(settings.server.port, 9090);
     }
@@ -3328,5 +3496,177 @@ concurrency = 4
         std::fs::write(&path, toml).unwrap();
         let settings = Settings::load(Some(&path)).unwrap();
         assert_eq!(settings.review.max_total_output_tokens, 2_000_000);
+    }
+
+    #[test]
+    fn test_daemon_ignores_local_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-4-argon\"\n[review]\nconcurrency = 2\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        // load(None) resolves the user/repo settings; force a daemon-shaped
+        // config so validate_for_daemon reaches the local_exec check.
+        settings.database.url = "postgres://localhost/sashiko".to_string();
+        settings.git.repository_path = "/srv/git/linux".to_string();
+        settings.review.worktree_dir = Some("/srv/worktrees".to_string());
+        settings.review.local_exec = true;
+        // The daemon cannot reach local_exec (it never sets current_tree or
+        // reviewing_head), so it warns rather than refusing to start.
+        assert!(settings.validate_for_daemon().is_ok());
+    }
+
+    #[test]
+    fn test_config_path_is_repo_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("Settings.toml"), "").unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+
+        // A file inside the checkout, however it is spelled.
+        assert!(Settings::config_path_is_repo_local(
+            &cwd.join("Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("./sub/../Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        // config::File::from appends `.toml` to an extensionless path.
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("Settings"),
+            &cwd,
+            &toplevel
+        ));
+
+        // A settings file OUTSIDE the checkout is not repo-local, whether it
+        // exists or not.
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("cfg.toml");
+        std::fs::write(&outside, "").unwrap();
+        assert!(!Settings::config_path_is_repo_local(
+            &outside, &cwd, &toplevel
+        ));
+        assert!(!Settings::config_path_is_repo_local(
+            Path::new("/nonexistent/x.toml"),
+            &cwd,
+            &toplevel
+        ));
+    }
+
+    #[test]
+    fn test_resolved_repo_local_with_an_explicit_toplevel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+        let inside = cwd.join("Settings.toml");
+        std::fs::write(&inside, "").unwrap();
+        assert!(Settings::resolved_repo_local_with(
+            &inside,
+            &cwd,
+            Some(&toplevel)
+        ));
+        // When git cannot name a checkout root, the file stays distrusted.
+        assert!(Settings::resolved_repo_local_with(&inside, &cwd, None));
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("cfg.toml");
+        std::fs::write(&outside, "").unwrap();
+        assert!(!Settings::resolved_repo_local_with(
+            &outside,
+            &cwd,
+            Some(&toplevel)
+        ));
+    }
+
+    #[test]
+    fn test_toplevel_from_git_output_falls_back_to_cwd() {
+        let cwd = Path::new("/tmp/example-checkout");
+        assert_eq!(
+            toplevel_from_git(cwd, true, b"/src/linux\n"),
+            PathBuf::from("/src/linux")
+        );
+        // git failed, printed only whitespace, or printed unusable bytes.
+        assert_eq!(toplevel_from_git(cwd, false, b"/src/linux\n"), cwd);
+        assert_eq!(toplevel_from_git(cwd, true, b"   \n"), cwd);
+        assert_eq!(toplevel_from_git(cwd, true, b"\xff\xfe"), cwd);
+    }
+
+    #[test]
+    fn test_checkout_toplevel_in_finds_a_fresh_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = crate::git_cmd::in_dir(tmp.path())
+            .args(["init", "-q"])
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            // git is not installed here; the fallback path is covered above.
+            return;
+        }
+        let top =
+            Settings::checkout_toplevel_in(tmp.path()).expect("a git repository has a toplevel");
+        assert_eq!(top, tmp.path().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_config_path_is_repo_local_follows_links_into_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("Settings.toml"), "").unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+
+        // An external-looking path that is a leaf symlink to an in-tree file.
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let leaf = outside_dir.join("mine.toml");
+        std::os::unix::fs::symlink(cwd.join("Settings.toml"), &leaf).unwrap();
+        assert!(Settings::config_path_is_repo_local(&leaf, &cwd, &toplevel));
+
+        // A symlinked parent directory that resolves into the tree.
+        let parent_link = tmp.path().join("checkout-link");
+        std::os::unix::fs::symlink(cwd.join("sub"), &parent_link).unwrap();
+        assert!(Settings::config_path_is_repo_local(
+            &parent_link.join("cfg.toml"),
+            &cwd,
+            &toplevel
+        ));
+    }
+
+    #[test]
+    fn test_strip_untrusted_local_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-4-argon\"\n[review]\nconcurrency = 2\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        settings.review.local_exec = true;
+        settings.review.local_exec_commands = vec!["make".to_string()];
+        settings.strip_untrusted_local_exec(false);
+        assert!(!settings.review.local_exec);
+        assert!(settings.review.local_exec_commands.is_empty());
+
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        settings.review.local_exec = true;
+        settings.review.local_exec_commands = vec!["make".to_string()];
+        // An env-provided boolean survives; commands never do.
+        settings.strip_untrusted_local_exec(true);
+        assert!(settings.review.local_exec);
+        assert!(settings.review.local_exec_commands.is_empty());
     }
 }
