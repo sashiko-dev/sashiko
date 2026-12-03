@@ -30,10 +30,23 @@ not rationalized away and non-bugs are not reported.
    HLSL, OpenCL, CUDA). Behaviour that differs from the ISO text only where
    the extension says so is not a bug.
 8. **Existing upstream behaviour**: a defect that predates the patch is not a
-   regression of this patch, so do not report it as one. Do not drop it either:
-   if the patch touches the code or its immediate callers and the defect is
-   real, report it with `"preexisting": true` so it is tracked separately from
-   the patch's own regressions.
+   regression of this patch, so do not report it as one. Do not drop it
+   either: report a real pre-existing defect with `"preexisting": true` so it
+   is tracked separately from the patch's own regressions. Reserve
+   `"preexisting": true` for a defect whose reachability, inputs, and behaviour
+   the patch does not affect. A defect in code or a branch the patch modifies,
+   or in an unmodified caller or callee that the patch makes reachable, is this
+   patch's finding and must use `"preexisting": false`; an incomplete
+   symmetric fix is also `"preexisting": false`.
+9. **`errorNYI()`/`error()` and null returns**: clang's CIRGen and CodeGen use
+   `cgm.errorNYI()` (or `error()`) for paths that are deliberately not
+   implemented. Verify in the tree under review how those helpers behave: they
+   normally emit an error diagnostic and return, and returning a null
+   `mlir::Value` or `nullptr` afterwards is the common error-recovery pattern.
+   Do not report the null return by itself. Report it only when a caller in the
+   target tree consumes the null result without a guard and the resulting
+   failure (crash, verifier error, or wrong code) can be demonstrated on that
+   path.
 
 ## 2. Real bugs you must NOT dismiss
 
