@@ -1,0 +1,60 @@
+# toolbox
+
+The `toolbox` unit provides the LLM tool execution framework (`LlmTool`, `ToolRegistry`, `ToolBox`, `SashikoToolContext`) and the concrete Git and filesystem inspection tools used during patch review and series design assessment. It handles JSON schema declaration generation, float-to-integer argument normalization, `HEAD` reference virtualization, per-session result caching, path traversal validation, bounded async `git` subprocess execution, and time-bounded/patch-blind tools (`design_tools`) that enforce baseline commit pinning, timestamp cutoffs, and series commit exclusion.
+
+## Architecture & Data Flow
+
+- `ToolBox::call` must check `self.registry.contains(&name_normalized)` before looking up `self.cache`, because `ToolBox::new_design_pair` shares one `Arc<RwLock<HashMap<String, Value>>>` cache between the full and blind toolboxes while omitting `read_series` from the blind registry. [F20]
+- `ToolBox::new` and `ToolBox::new_design_pair` share the same `Arc<RwLock<HashMap<String, Value>>>` between `ToolBox::cache` and `SashikoToolContext::cache`; internal entries in `SashikoToolContext::cache` (like `GitShowTool`'s `Value::String` under `git_show_raw:...`) must use a prefix distinct from registered tool names. [F22]
+- `DesignGitShowCommitTool::call` must resolve `sha` to a full canonical lowercase commit OID via `git rev-parse --verify --end-of-options <sha>^{commit}` and, when it is not an ancestor of `baseline_sha`, reject it if it is in `excluded_commits` or descends from any `series_roots` entry before checking `< cutoff_ts`. [F9]
+- `DesignMaintainerTreeLogTool::call` bounds `git log` to `--before` `cutoff_ts - 1` and `--since` `cutoff_ts - 150 * 86_400` and filters out any commit whose full lowercase OID (`%H`) is in `DesignToolState::excluded_commits`. [F77]
+- When `capped_output_with_limit` sees more than `max_stdout` bytes, it sets `stdout_capped = true`, truncates `stdout` to the last newline within `max_stdout` (or `max_stdout` if none), and kills the child; callers must check `CappedOutput::is_usable()` rather than `status.success()` because the killed child exits non-zero. [F10]
+- `format_git_grep_output` increments `FileGrepBlock.match_count` only for `":"` match lines (`sep1 == sep2`), while marking both `":"` match lines and `"="` function-header lines as anchors (`is_anchor = true`) so `cap_grep_hunk` preserves `keep[0]` and `±GREP_ANCHOR_RADIUS` lines around each anchor when a hunk exceeds `MAX_GREP_HUNK_LINES`. [F13]
+- When `execute_git_log` runs with a `pickaxe` flag (`-S` or `-G`), empty `paths`, and no `line_range` on a single-revision `range`, it must rewrite `range` to `{range}~{pickaxe_window}..{range}` via `bound_unscoped_pickaxe_range` (`UNSCOPED_PICKAXE_MAX_COMMITS = 10_000`) whenever that ancestor commit exists. [F59]
+- When `SashikoToolContext::virtual_head` is `Some(vhead)`, `SashikoToolContext::virtualize_ref` replaces only `HEAD` tokens matched by `(^|[^/])\bHEAD($|[~^:.@])` with `vhead`, leaving remote refs like `origin/HEAD` and hyphenated identifiers like `HEAD-fixes` unchanged. Broken by: plain string replacement or passing raw revisions/objects to `git` without `context.virtualize_ref`. [F97]
+- Every git tool passing a model-selected revision, range, object, or path to `git` must reject values starting with `'-'` after `virtualize_ref` (including both halves of `rev:path` in `GitReadFilesTool` and `GitShowTool`) so arguments are not parsed as `git` flags. [F82]
+- `GitGrepTool::call` and `DesignGitGrepTool::call` must pass the search pattern immediately after `'-e'`, and `parse_pickaxe_flag` in `git_log.rs` must format the pickaxe argument in attached form (`"-S{raw}"` or `"-G{raw}"`) after rejecting NUL bytes and lengths over 1024. [F104]
+- In `GitLogTool`, `parse_line_range` restricts `line_range.symbol` to at most 256 ASCII `[A-Za-z0-9_]` characters before formatting `-L:{sym}:{path}` and rejects requests combining `symbol` with `start_line` or `end_line`. [F84]
+- `sanitize_rel_tree_path` rejects paths that start with `'-'`, contain `'\0'`, `'\n'`, or `'\r'`, are absolute, or contain `ParentDir`, `RootDir`, or `Prefix` components, and rejects empty or `'.'` paths when `allow_dot` is `false`. Broken by: passing raw model `path` strings in `design_tools` to `git` without `sanitize_rel_tree_path`. [F79]
+- `DesignReadMaintainerNoteTool::call` rejects `name` arguments that are empty or contain `'/'` or `'\\'` and validates the filename against `maintainer_notes_dir` with `validate_path` before reading at most 20,000 UTF-8 bytes. [F80]
+
+## Synchronization
+
+- `ToolBox::call`, `GitShowTool::call`, and `GitGrepTool::call` must drop every `std::sync::RwLock` guard on `ToolBox::cache`, `SashikoToolContext::cache`, `active_patch_files`, and `virtual_head` before awaiting `ToolRegistry::call` or `capped_output`. [F16]
+- `for_each_line_within` and `capped_output_with_limit` must spawn `drain_capped` on `child.stderr` concurrently before reading `child.stdout` or awaiting `child.wait()`, and `drain_capped` must read the pipe until EOF even after `keep` (`MAX_CAPTURED_STDERR`) bytes are stored. [F17]
+
+## Object Lifetimes
+
+- When `capped_output_with_limit` stops reading `stdout` because `stdout.len() > max_stdout` (`stdout_capped` is true), it must call `child.start_kill()` before awaiting `child.wait()` and `stderr_drain`, or the child blocks on its unread stdout pipe. [F25]
+- `capped_output_within`, `for_each_line_within`, and any caller wrapping `capped_output_with_limit` in a timeout or cancellable future must call `cmd.kill_on_drop(true)` before spawning, because `capped_output_with_limit` does not set `kill_on_drop` and cancelling the future drops `Child` without reaching `child.wait()`. [F26]
+
+## API Contracts
+
+- Every git subprocess spawned in `src/toolbox/` must run through `capped_output` or `for_each_line` in `src/toolbox/command.rs` rather than `Command::output()` or `cmd.spawn()`, ensuring `Stdio::null()` stdin, `kill_on_drop(true)`, `TOOL_COMMAND_TIMEOUT`, concurrent stderr draining, and bounded output memory. [F28]
+- `for_each_line` streams stdout lines (each capped at `MAX_LINE_BYTES` with trailing `\r` stripped) to `on_line` without capping total stdout bytes and always returns `CappedOutput` with empty `stdout` and `stdout_capped: false`; callers (`GitFindFilesTool`, `GitLsTool`) must cap retained items in `on_line` and check `output.status.success()`. [F47]
+- `ToolBox::call` normalizes integral `f64` JSON arguments (e.g., `4475.0`) into `u64`/`i64` via `normalize_json_numbers`, computes the cache key via `ToolRegistry::normalize_tool_args`, and passes the un-normalized `args` to `LlmTool::call`, so every `LlmTool::normalize_args` default must match the fallback defaults inside its `call` method. [F40, F86]
+- `GitShowTool::call` caches the full, untruncated `git show` stdout in `context.cache` under `"git_show_raw:{object}:{suppress_diff}:{paths:?}"` (using the virtualized `object`) and slices line ranges from that raw entry before `ToolBox::call` caches the formatted slice under `"git_show:{normalized_args}"`. [F5]
+- `format_numbered_slice` returns `Err` when `start_line > end_line`, returns `Ok("=== {label} (empty, 0 lines) ===")` when `total_lines == 0` before computing 0-based `start`/`end` indices and calling `end.clamp(start, total_lines)`, returns `Ok("=== {label} (0 lines shown of {total_lines}) ===")` when `start >= total_lines`, and prepends 1-based `"{line_no}: "` prefixes before `Truncator::truncate_sequential` so truncation accounts for prefix bytes and `res.lines_kept` matches retained source lines. [F11, F37]
+- In `execute_git_log`, when `line_range` is `Some(lr)`, `paths` must be cleared if all entries equal `lr.path` and must return an error if any entry differs from `lr.path`, because `git log` forbids combining `-L` with pathspecs. [F14]
+- All review git tools (`GitBlameTool`, `GitDiffTool`, `GitFindFilesTool`, `GitGrepTool`, `GitLogTool`, `GitLsTool`, `GitReadFilesTool`, `GitShowTool`) must pass every non-`'.'` path argument—including the path portion of `rev:path` in `GitShowTool` and each whitespace token in `GitGrepTool`—to `validate_path` against `context.worktree_path`. [F102]
+- `DesignToolState::validate` requires `baseline_sha`, `excluded_commits`, and `series_roots` to be 4..=64 ASCII hex characters (`validate_hex_oid`), and `excluded_commits` must contain full canonical lowercase hex OIDs so `DesignGitShowCommitTool` and `DesignMaintainerTreeLogTool` match resolved commit SHAs. [F52]
+- `DesignReadSeriesTool::call` clamps byte offsets to UTF-8 character boundaries via `floor_utf8_boundary`, caps `length` to `1..=80_000` bytes (default 40,000), and passes the slice through `sanitize_untrusted_discussion_text` before returning it. [F54]
+- `DesignGitShowFileTool` must compute its default `end_line` relative to `start` (`start.saturating_add(399)`) and clamp any requested `end_line` to `start.saturating_add(599)` before slicing and truncating with `utf8_prefix(&buf, 30_000)`. [F64]
+- `strip_tool_line_numbers` strips 1-based line-number prefixes only when at least one numbered line is present and every non-empty, non-elision line starts with a strictly increasing 1-to-7-digit positive line number followed by `':'`, `'-'`, or `'='` (and not `"::"`, `"--"`, `"->"`, `"-="`, `"=="`, or `"=>"`), stripping a single space after `':'` only when no grep context separators appear. [F91]
+
+## Error Handling
+
+- `validate_path` allows `std::io::ErrorKind::NotFound` on trailing path components only when `current.symlink_metadata().is_ok()` is false, and walks parent components until an existing ancestor canonicalizes inside `canonical_base`, so historical deleted git paths succeed while dangling symlinks and paths under escaping symlinks return `Err`. [F36]
+- `GitGrepTool::call` (when `!output.is_usable()` and `stderr.is_empty()`) and `DesignGitGrepTool::call` (when stdout is empty and exit status is 0 or 1) return a normal no-match response, whereas a failing `git grep` exit with stderr (or status neither 0 nor 1 in `DesignGitGrepTool`) returns an in-band error response. [F32]
+- `DesignGitLogTool::call` and `DesignMaintainerTreeLogTool::call` must check `!out.is_usable()` and return `Ok(json!({ "error": ... }))` from `out.stderr` before checking whether `out.stdout` is empty, so an invalid `--grep` regex surfaces as `"error"` rather than `"result": "no commits"`. [F33]
+- `GitReadFilesTool::call` returns `Err` only when `revision` or `files` is missing or `files.len() > 10`; per-file failures in `read_single_file` or empty `path` entries must be formatted in-band as `"=== <path>: ERROR: <err> ==="` without aborting the batch via `?`. [F34]
+- In `DesignGitShowCommitTool::call`, for any commit not an ancestor of `baseline_sha`, failing to parse `%ct` from `git show -s --format=%ct` or a non-zero exit (`!ts_out.status.success() || ct.is_none_or(|t| t >= self.0.cutoff_ts)`) must reject the commit with `"not allowed"` rather than falling through to `git show`. [F35]
+- `bound_unscoped_pickaxe_range` in `src/toolbox/git_log.rs` probes `{range}~{window}^{commit}` with `git rev-parse --verify --quiet` and silently falls back to `(range.to_string(), false)` when `rev-parse` fails or exits non-zero, so repositories with fewer than `window` commits search full history without failing. [F39]
+
+## External Contracts
+
+- `ToolRegistry::declarations` must sort declarations by `LlmTool::name()` and emit JSON objects with string `"name"`, string `"description"`, and `"parameters"` fields, because `ToolBox::get_declarations_generic` unwraps `name` and `description` as strings and prompt caching requires deterministic order. [F44]
+
+## Known Pitfalls
+
+- `ToolBox::call` keys `self.cache` by tool name and pre-virtualized `normalized_args` without incorporating `virtual_head` or `active_patch_files`, and neither `set_virtual_head` nor `set_active_patch_files` clears `self.cache`, so both setters must be called before any `ToolBox::call` on that instance. [F3]
