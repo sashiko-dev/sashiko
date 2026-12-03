@@ -29,7 +29,9 @@ fn main() {
 
     track_git_changes();
 
-    let git_hash = std::process::Command::new("git")
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string());
+
+    let git_hash_opt = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
@@ -41,10 +43,20 @@ fn main() {
             }
         })
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string()));
+        .filter(|s| !s.is_empty());
 
+    // GIT_HASH keeps its existing fallback for the server and benchmark
+    // consumers that already read it.
+    let git_hash = git_hash_opt.clone().unwrap_or_else(|| pkg_version.clone());
     println!("cargo:rustc-env=GIT_HASH={}", git_hash);
+
+    // A human-facing version string that appends the git SHA only when git
+    // actually resolved one, so release source archives and `cargo install`
+    // do not print a bogus "(git <version>)".
+    let cli_version = git_hash_opt
+        .map(|sha| format!("{pkg_version} (git {sha})"))
+        .unwrap_or(pkg_version);
+    println!("cargo:rustc-env=SASHIKO_VERSION_STRING={cli_version}");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let projects_dir = manifest_dir.join("projects");
