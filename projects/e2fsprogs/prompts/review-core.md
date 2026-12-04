@@ -58,7 +58,7 @@ identify real bugs introduced or exposed by the patch:
    callee contracts, struct definitions, or `problem_table` entries are not
    fully visible in `<pre_fetched_context>`, inspect them with `git_read_files`
    and `git_grep` before concluding. Read 150–300 lines per call and batch
-   multiple lookups in a single turn. You only have read-only repository tools;
+   multiple lookups in a single turn. Unless a `local_exec` build tool is declared, you only have read-only repository tools;
    never assume or claim to run compilers or test suites.
 3. **Focus on Correctness Over Cosmetics**: Do not report pure formatting or
    subjective refactoring preferences unless they cause a real bug (such as

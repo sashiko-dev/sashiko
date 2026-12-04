@@ -50,6 +50,10 @@ pub struct WorkerOptions {
     pub custom_prompt: Option<String>,
     pub scratch_clone: bool,
     pub current_tree: bool,
+    /// Whether this local review is exactly `sashiko review HEAD` (a single
+    /// commit at the checked-out tip). local_exec is only offered here, never
+    /// for a range or a named branch.
+    pub reviewing_head: bool,
     pub agent: bool,
     pub report_preexisting: bool,
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
@@ -67,6 +71,7 @@ impl Default for WorkerOptions {
             custom_prompt: None,
             scratch_clone: false,
             current_tree: false,
+            reviewing_head: false,
             agent: false,
             report_preexisting: false,
             related_preexisting: Default::default(),
@@ -310,6 +315,7 @@ pub async fn run_git_review(
             prompts: options.prompts,
             custom_prompt: options.custom_prompt,
             current_tree: true,
+            reviewing_head: input.trim() == "HEAD",
             agent: options.agent,
             report_preexisting: options.report_preexisting,
             related_preexisting: options.related_preexisting,
@@ -638,7 +644,36 @@ async fn review_single_patch(
             p.index, patch_files
         );
 
-        let mut tools = ToolBox::new(worktree.path.clone());
+        let has_allowlist = settings
+            .review
+            .local_exec_commands
+            .iter()
+            .any(|c| !c.trim().is_empty());
+        if settings.review.local_exec && options.current_tree && !has_allowlist {
+            tracing::warn!(
+                "local_exec is enabled but local_exec_commands has no non-empty command; build/compile verification is disabled"
+            );
+        } else if settings.review.local_exec
+            && has_allowlist
+            && (!options.current_tree || !options.reviewing_head)
+        {
+            tracing::warn!(
+                "local_exec is enabled but not offered for this review: it requires a single-commit sashiko review HEAD against the operator's own checkout"
+            );
+        }
+        let mut tools = if settings.review.local_exec
+            && options.current_tree
+            && options.reviewing_head
+            && has_allowlist
+        {
+            ToolBox::new_with_local_exec(
+                worktree.path.clone(),
+                settings.review.local_exec_commands.clone(),
+                settings.review.local_exec_timeout_seconds,
+            )
+        } else {
+            ToolBox::new(worktree.path.clone())
+        };
         tools.set_active_patch_files(patch_files);
 
         if let Some(sha) = patch_shas.get(&p.index) {

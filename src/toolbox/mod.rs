@@ -32,6 +32,15 @@ pub mod git_log;
 pub mod git_ls;
 pub mod git_read_files;
 pub mod git_show;
+pub mod local_exec;
+
+/// A process-wide lock so local_exec builds never run concurrently, even across
+/// the per-patch ToolBox instances that share a worktree. local_exec is an
+/// opt-in, rare operation, so global serialization is fine.
+fn local_exec_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 /// The Sashiko-specific context passed to LLM tools.
 ///
@@ -67,6 +76,10 @@ pub struct ToolBox {
     /// Thread-safe cache of tool invocation results.
     /// Shared with the execution context so that tools can access it internally.
     pub(crate) cache: Arc<RwLock<std::collections::HashMap<String, Value>>>,
+    /// The local_exec allowlist, or None when the tool is not registered.
+    /// The allowlist is also encoded in the tool's JSON-schema enum, so the
+    /// model sees exactly which commands it may run.
+    local_exec_commands: Option<Vec<String>>,
 }
 
 impl ToolBox {
@@ -95,7 +108,45 @@ impl ToolBox {
             context,
             registry,
             cache,
+            local_exec_commands: None,
         }
+    }
+
+    /// Creates a `ToolBox` for the given worktree plus a restricted
+    /// `local_exec` tool that may run only the listed commands.
+    ///
+    /// Intended for trusted local reviews that opted in via
+    /// `[review] local_exec = true`; the daemon and shared deployments must
+    /// not call this.
+    pub fn new_with_local_exec(
+        worktree_path: PathBuf,
+        commands: Vec<String>,
+        timeout_seconds: u64,
+    ) -> Self {
+        let commands: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            commands
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .filter(|c| seen.insert(c.clone()))
+                .collect()
+        };
+        if commands.is_empty() {
+            return Self::new(worktree_path);
+        }
+        let mut toolbox = Self::new(worktree_path);
+        toolbox.registry.register(local_exec::LocalExecTool::new(
+            commands.clone(),
+            timeout_seconds,
+        ));
+        toolbox.local_exec_commands = Some(commands);
+        toolbox
+    }
+
+    /// The local_exec allowlist when the tool is registered, else None.
+    pub fn local_exec_commands(&self) -> Option<&[String]> {
+        self.local_exec_commands.as_deref()
     }
 
     /// Creates `(full_toolbox, blind_toolbox)` for a series design assessment,
@@ -118,6 +169,7 @@ impl ToolBox {
                 context,
                 registry,
                 cache: Arc::clone(&shared_cache),
+                local_exec_commands: None,
             }
         };
 
@@ -192,6 +244,15 @@ impl ToolBox {
             name_normalized,
             serde_json::to_string(&normalized_args)?
         );
+        if name_normalized == "local_exec" {
+            // Serialize builds, but never cache: an earlier allowlisted command
+            // may have changed the tree, so any cached result would be stale.
+            let _guard = local_exec_lock().lock().await;
+            return self
+                .registry
+                .call(&name_normalized, args, &self.context)
+                .await;
+        }
         {
             let cache = self.cache.read().unwrap();
             if let Some(val) = cache.get(&key) {
