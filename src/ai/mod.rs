@@ -157,7 +157,8 @@ impl ReasoningEffort {
 }
 
 /// Configurable reasoning effort mode for Gemini models that support
-/// per-stage `thinkingConfig.thinkingLevel`.
+/// per-stage `thinkingConfig.thinkingLevel`, and for the claude-cli provider,
+/// which passes the stage effort to `claude --effort`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum EffortMode {
@@ -292,13 +293,16 @@ pub fn model_supports_effort(model: &str) -> bool {
 ///
 /// Note: `stdio-gemini` is the daemon's generic worker IPC transport shared by
 /// OpenAI, Bedrock, Vertex, Ollama, vLLM, and Gemini, so it gates on
-/// [`is_gemini_model_name`] just like `vertex`.
+/// [`is_gemini_model_name`] just like `vertex`. `claude-cli` maps the stage
+/// effort to `claude --effort`.
 pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => !model.trim().is_empty(),
         "vertex" | "stdio-gemini" | "agy-cli" => {
             is_gemini_model_name(model) && !agy_cli::model_has_effort_suffix(model)
         }
+        // `claude --effort` takes the level per call, whatever the model.
+        "claude-cli" => !model.trim().is_empty(),
         _ => false,
     }
 }
