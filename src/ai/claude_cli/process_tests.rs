@@ -843,3 +843,53 @@ async fn a_request_without_a_system_prompt_passes_no_file() {
     let captured = std::fs::read_to_string(fixture.path().join("args")).unwrap();
     assert!(!captured.contains("--append-system-prompt-file"));
 }
+
+#[tokio::test]
+async fn cli_passes_the_stage_effort() {
+    for (stage, configured, expected) in [
+        (Some(ReasoningEffort::Low), Some("high"), Some("low")),
+        (Some(ReasoningEffort::Medium), Some("max"), Some("medium")),
+        (Some(ReasoningEffort::High), Some("xhigh"), Some("xhigh")),
+        (Some(ReasoningEffort::High), Some("high"), Some("high")),
+        // A high stage never runs below the stages at medium.
+        (Some(ReasoningEffort::High), Some("low"), Some("high")),
+        (Some(ReasoningEffort::High), Some("medium"), Some("high")),
+        (Some(ReasoningEffort::High), Some("Medium"), Some("high")),
+        (Some(ReasoningEffort::High), Some(" LOW "), Some("high")),
+        (Some(ReasoningEffort::High), None, Some("high")),
+        (None, Some("max"), Some("max")),
+        // A padded or blank configured effort is trimmed or dropped.
+        (Some(ReasoningEffort::High), Some(" max "), Some("max")),
+        (Some(ReasoningEffort::High), Some(""), Some("high")),
+        (None, Some(""), None),
+        (None, None, None),
+    ] {
+        let fixture = fake_cli(r#"{"result":"OK","is_error":false}"#, 0);
+        let provider = ClaudeCliProvider {
+            model: "test-model".to_string(),
+            effort: configured.map(str::to_string),
+            ..Default::default()
+        };
+        let mut request = request();
+        request.reasoning_effort = stage;
+        provider
+            .generate_content_with_binary(
+                request,
+                fixture.path().join("claude").as_os_str(),
+                Duration::from_secs(600),
+            )
+            .await
+            .unwrap();
+
+        let captured = std::fs::read_to_string(fixture.path().join("args")).unwrap();
+        let args: Vec<_> = captured.lines().skip(1).collect();
+        let effort = args
+            .iter()
+            .position(|arg| *arg == "--effort")
+            .map(|index| args[index + 1]);
+        assert_eq!(
+            effort, expected,
+            "stage {stage:?}, configured {configured:?}"
+        );
+    }
+}
