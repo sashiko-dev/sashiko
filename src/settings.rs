@@ -1307,9 +1307,9 @@ pub struct ReviewSettings {
     #[serde(default = "default_max_total_output_tokens")]
     pub max_total_output_tokens: usize,
     /// Reasoning effort mode (`"low"`, `"mid"` or its alias `"medium"`,
-    /// `"high"`, or `"dynamic"`) for Gemini models. Defaults to `"mid"` on
-    /// Gemini 4+ models when unset, and is always honored on Gemini when
-    /// explicitly set.
+    /// `"high"`, or `"dynamic"`) for Gemini models and the claude-cli
+    /// provider. Defaults to `"mid"` on Gemini 4+ models when unset, and is
+    /// always honored on Gemini and claude-cli when explicitly set.
     #[serde(default)]
     pub effort: Option<EffortMode>,
     /// Default queue dispatch priority for patchsets without matching priority rules.
@@ -1657,11 +1657,11 @@ impl Settings {
     /// Resolves the effective reasoning effort mode for this configuration.
     ///
     /// When `[review] effort` (or `--effort`) is explicitly configured, honors
-    /// it for any Gemini provider/model. When unset, returns `None` unless the
-    /// configured provider and model default to per-stage effort (Gemini 4+ and
-    /// non-legacy aliases on `provider = "gemini"`), falling back to
-    /// [`EffortMode::Low`] if the provider's global thinking level is set to
-    /// `"low"` and otherwise defaulting to [`EffortMode::Mid`].
+    /// it for any Gemini provider/model and for claude-cli. When unset, returns
+    /// `None` unless the configured provider and model default to per-stage
+    /// effort (Gemini 4+ and non-legacy aliases on `provider = "gemini"`),
+    /// falling back to [`EffortMode::Low`] if the provider's global thinking
+    /// level is set to `"low"` and otherwise defaulting to [`EffortMode::Mid`].
     pub fn effective_effort(&self) -> Option<EffortMode> {
         if self.review.stdio_worker_authoritative {
             return self.review.effort;
@@ -3081,6 +3081,13 @@ mod tests {
         settings.ai.provider = "claude".to_string();
         settings.ai.model = "claude-sonnet-4-6".to_string();
         assert_eq!(settings.effective_effort(), None);
+        // The claude CLI takes --effort per call, so an explicit mode is
+        // honored there; unset, every stage keeps [ai.claude_cli] effort.
+        settings.ai.provider = "claude-cli".to_string();
+        assert_eq!(settings.effective_effort(), Some(EffortMode::Low));
+        settings.review.effort = None;
+        assert_eq!(settings.effective_effort(), None);
+        settings.review.effort = Some(EffortMode::Low);
         settings.ai.provider = "stdio-gemini".to_string();
         settings.ai.model = "gpt-5.4".to_string();
         assert_eq!(settings.effective_effort(), None);
