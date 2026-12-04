@@ -507,3 +507,11 @@ reply_to = ["author", "list", "recipients"]
 
 ["google-soc@lists.linux.dev"]
 reply_to = ["author", "list"]
+
+["exfat@lists.linux.dev"]
+reply_to = ["author", "list"]
+positive_review = "all"
+
+["ntfs@lists.linux.dev"]
+reply_to = ["author", "list"]
+positive_review = "all"
