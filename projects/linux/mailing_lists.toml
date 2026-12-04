@@ -67,7 +67,6 @@ report_preexisting_bugs = true
 ["linux-arm-msm@vger.kernel.org"]
 ["linux-block@vger.kernel.org"]
 ["linux-bluetooth@vger.kernel.org"]
-["linux-cifs@vger.kernel.org"]
 ["linux-erofs@lists.ozlabs.org"]
 ["linux-f2fs-devel@lists.sourceforge.net"]
 ["linux-hardening@vger.kernel.org"]
@@ -513,5 +512,9 @@ reply_to = ["author", "list"]
 positive_review = "all"
 
 ["ntfs@lists.linux.dev"]
+reply_to = ["author", "list"]
+positive_review = "all"
+
+["linux-cifs@vger.kernel.org"]
 reply_to = ["author", "list"]
 positive_review = "all"
