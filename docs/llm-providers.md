@@ -94,8 +94,10 @@ Uses a local [Claude Code](https://claude.com/claude-code) installation as
 the completion backend. This uses your Claude Code subscription -- no
 per-token charge, no API key.
 
-**Prerequisites:** Install Claude Code and sign in. Verify with
-`claude --version`.
+**Prerequisites:** Install Claude Code 2.1.325 or later and sign in.
+Verify with `claude --version`. Sashiko asks for the version before its
+first call and stops with an error naming both versions when the installed
+one is older. Update with `claude update`.
 
 **Apply the example config:**
 
@@ -121,15 +123,39 @@ Context window sizes:
 **What you get:**
 
 - No API key needed -- uses Claude Code's subscription auth.
-- Stateless: spawns `claude --print --output-format json` per request.
-  Built-in tools and user/project customizations (MCP servers, skills, hooks,
-  instruction files and automatic memory) are disabled explicitly. Each call
-  runs in a fresh temporary working directory with no session reuse.
-  This invocation was validated with Claude Code 2.1.170.
+- Spawns `claude --print --output-format json` per request. Built-in tools
+  and user/project customizations (MCP servers, skills, hooks, instruction
+  files and automatic memory) are disabled explicitly. This invocation was
+  validated with Claude Code 2.1.170.
+- A conversation runs in a temporary working directory of its own. Its later
+  turns resume the Claude Code session with `--resume --fork-session` and send
+  only the new messages, so the prompt cache holds the earlier turns.
+- Claude Code writes the transcripts of these sessions, patch text included,
+  under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). A session's
+  transcript goes once no later turn can resume it. Sashiko removes the rest
+  with the working directory when a session has gone unused for an hour, the
+  prompt cache's lifetime, checked on every claude-cli call and every quarter
+  hour, or when more than 256 sessions are kept. It also removes them all
+  when it exits, when the daemon gets SIGINT or SIGTERM, and when the
+  `review`, `scan` or `bugs evaluate-security` command gets SIGINT, SIGTERM
+  or SIGHUP. What a process killed by any other signal left behind is
+  removed the next time Sashiko creates a claude-cli provider, while its
+  temporary directory is still there. Transcripts whose temporary directory
+  is gone, as when `/tmp` was cleared or belonged to a container since
+  recreated, are removed only after a reboot, once nothing has written to
+  them for an hour.
 - Requests that offer Sashiko tools also pass `--json-schema`, so the model
   replies with a `tool_calls` or `content` object through Claude Code's
   StructuredOutput tool instead of free text. This needs a Claude Code version
   with `--json-schema`; it was validated with 2.1.308.
+- Claude Code is run with `--exclude-dynamic-system-prompt-sections`, which
+  moves the working directory, environment and date out of its system
+  prompt. Conversations in different directories then share that prompt in
+  the cache. The flag was validated with 2.1.323.
+- Sashiko's system prompt goes in a file next to the working directory,
+  passed with `--append-system-prompt-file`, so conversations that share it
+  share its place in the cache too. The flag was validated with 2.1.325,
+  which sets the minimum version above.
 - Earlier claude-cli response-cache entries are not reused with this restricted
   completion profile; responses are regenerated on the next request.
 - User/project settings are not loaded. CLI subscription credentials and
