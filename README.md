@@ -77,6 +77,12 @@ sashiko review HEAD~3..HEAD --resume
 
 # Combine all exploratory analysis stages into a single pass to save tokens
 sashiko review --cheap
+
+# Supply external documentation (directory of .md/.txt/.rst files or JSON corpus)
+sashiko review --docs /path/to/datasheets HEAD
+
+# Pre-index large PDF datasheets or doc trees into a JSON corpus with git grep code bridges
+sashiko docs build --pdf "Device Spec:drivers/crypto/:/path/to/spec.pdf" --repo /path/to/linux -o specs.json
 ```
 
 A local review records each request and the model's response under `$XDG_DATA_HOME/sashiko/`. `--resume` replays them, so the run sends the model only the requests the interrupted one never had answered. Without it, and without `[ai] response_cache`, every run sends every request to the model.

@@ -135,6 +135,12 @@ enum Commands {
         prompts: Option<PathBuf>,
     },
 
+    /// Build offline external documentation and hardware specification JSON corpora
+    Docs {
+        #[command(subcommand)]
+        command: sashiko::toolbox::spec_builder::DocsCommand,
+    },
+
     /// Review a local commit or commit range without starting the daemon
     Review {
         /// Git commit or range, for example HEAD or HEAD~3..HEAD
@@ -677,6 +683,8 @@ fn cli_overrides(cli: &Cli) -> Overrides {
         Some(Commands::Init { .. }) => Overrides::default(),
         // Planning reads no settings either.
         Some(Commands::Notes { .. }) => Overrides::default(),
+        // Offline corpus building reads no settings.
+        Some(Commands::Docs { .. }) => Overrides::default(),
         // Reads only the repository path, which no flag here shadows.
         Some(Commands::Repo { .. }) => Overrides::default(),
     }
@@ -868,7 +876,7 @@ fn uses_checkout_codex_settings(
     let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
     let in_worktree = |dir: &Path| Settings::config_in_worktree(path, dir);
     let in_target = match command {
-        Commands::Init { .. } | Commands::Repo { .. } => return false,
+        Commands::Init { .. } | Commands::Docs { .. } | Commands::Repo { .. } => return false,
         Commands::Review { .. } | Commands::Notes { .. } => return in_repository(cwd),
         Commands::Scan { repo, .. } => scan_repository(repo.as_deref(), settings)
             .as_deref()
@@ -924,6 +932,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         Some(
             Commands::Review { .. }
             | Commands::Notes { .. }
+            | Commands::Docs { .. }
             | Commands::Scan { .. }
             | Commands::Bugs { .. },
         ) => sashiko::logging::LogCommandKind::InteractiveCli,
@@ -1065,6 +1074,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     settings_result.as_ref().ok(),
                 )
                 .await?;
+                return Ok(());
+            }
+            Commands::Docs { command } => {
+                sashiko::toolbox::spec_builder::run(command).await?;
                 return Ok(());
             }
             // What this arm passes down, and no more: --settings was read above,
