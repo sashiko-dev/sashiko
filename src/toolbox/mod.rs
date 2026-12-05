@@ -33,6 +33,7 @@ pub mod git_ls;
 pub mod git_read_files;
 pub mod git_show;
 pub mod local_exec;
+pub mod spec_builder;
 pub mod spec_tools;
 
 /// A process-wide lock so local_exec builds never run concurrently, even across

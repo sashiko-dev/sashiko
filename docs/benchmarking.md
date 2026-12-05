@@ -250,6 +250,7 @@ sashiko [--project <PROJECT>] benchmark [OPTIONS] <FILE>
 | `--report-preexisting` | Include pre-existing bugs in verification and report generation (`benchmark_preexisting.json` enables this automatically). |
 | `--settings <PATH>` | Settings file override. |
 | `--prompts <PATH>` | Prompt directory override. |
+| `--docs <PATH>` | External documentation directory, file, or indexed JSON corpus (repeatable). |
 | `--format <FORMAT>` | Output format: `text` (default) or `json`. |
 | `--color <COLOR>` | Color mode: `auto` (default), `always`, or `never`. |
 

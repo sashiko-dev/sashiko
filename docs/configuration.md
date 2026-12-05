@@ -456,6 +456,43 @@ pass.
 | `batch_window_secs` | integer | `30` | Sliding window duration in seconds for author batch submission deprioritization. Set to 0 to disable sliding-window deprioritization. |
 | `batch_tiers` | list | `[]` | Sliding-window batch thresholds (`[[review.batch_tiers]]`) that demote queue priority for bulk submissions. Fields: `min_size` (integer), `priority` (integer). |
 | `priority_rules` | list | `[]` | Regex rules matching subject prefixes (`[[review.priority_rules]]`) to assign elevated queue priority tiers. Fields: `regex` (string), `priority` (integer). |
+| `docs` | list | `[]` | Stage-scoped external documentation sources (`[[review.docs]]`). Each entry accepts `name` (required identifier; `"builtin_notes"` is reserved), `path` (required path to a directory of `.md`/`.txt`/`.rst`/`.adoc` files, a single text/Markdown file, or a JSON corpus from `sashiko docs build`), `stages` (list or comma-separated string, default `["all"]`; scope to specific stages such as `["hardware"]` or `["security"]` as needed), optional `prompt_hint`, and optional `paths` repository path filters. Supports indexed environment variables (`SASHIKO__REVIEW__DOCS__0__NAME`, `SASHIKO__REVIEW__DOCS__0__PATH`, `SASHIKO__REVIEW__DOCS__0__STAGES`, `SASHIKO__REVIEW__DOCS__0__PROMPT_HINT`, `SASHIKO__REVIEW__DOCS__0__PATHS`) and repeatable `--docs <PATH>` CLI flags on `sashiko review`, `sashiko benchmark`, and `sashiko scan`. On local `review`, `scan`, `benchmark`, and `sashiko-cli local` / non-daemon `worker` runs, `[[review.docs]]` entries from a repo-local `Settings.toml` inside the checkout (or a relative fallback config) are ignored as untrusted; configure them in `~/.config/sashiko.toml`, an absolute out-of-tree `--settings`/`SASHIKO_CONFIG` file, `SASHIKO__REVIEW__DOCS__*`, or `--docs`. |
+
+#### External Documentation Example (`[[review.docs]]`)
+
+```toml
+[[review.docs]]
+name = "hw_specs"
+path = "/srv/specs/hardware_datasheets"   # directory of .md/.txt/.rst files or JSON corpus
+stages = ["hardware"]
+prompt_hint = "Hardware datasheets and errata for driver register and behavior checks."
+paths = ["drivers/"]
+
+[[review.docs]]
+name = "threat_model"
+path = "/srv/security/threat-model.md"
+stages = ["security"]
+prompt_hint = "Custom threat model and trust boundaries."
+```
+
+For large multi-hundred-page PDF datasheets, pre-index them once into a compact JSON corpus with optional C-driver register bridges:
+
+```bash
+sashiko docs build \
+  --pdf "Device Reference:drivers/crypto/:/path/to/datasheet.pdf" \
+  --repo /path/to/linux \
+  --output specs_corpus.json
+```
+
+> **Confidentiality warning for public daemons:** Review transcripts (`reviews.logs`,
+> served without authentication by `/api/review` and `/api/review_log` for non-embargoed
+> reviews) store seeded `<external_docs>` excerpts and verbatim `spec_*` tool outputs, and
+> review reports may quote retrieved text. Public or unauthenticated daemon deployments
+> must **only** configure public, redistributable documents in `[[review.docs]]`. Restrict
+> NDA datasheets and internal threat models to private/authenticated deployments or local
+> CLI runs (`sashiko review --docs`, `sashiko scan --docs`).
+
+See [designs/DESIGN_EXTERNAL_DOCS.md](../designs/DESIGN_EXTERNAL_DOCS.md) for the full retrieval and trust-boundary design.
 
 ### `[linux_bug]`
 
