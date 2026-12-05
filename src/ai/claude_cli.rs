@@ -44,7 +44,7 @@ use super::cli_common::{
 };
 use crate::ai::{
     AiErrorClass, AiProvider, AiRequest, AiResponse, AiUsage, ClassifyAiError,
-    ProviderCapabilities, cache_identity_with,
+    ProviderCapabilities, ReasoningEffort, cache_identity_with,
 };
 use crate::utils::{redact_secret, utf8_prefix};
 
@@ -183,6 +183,28 @@ fn build_prompt(request: &AiRequest) -> String {
     build_prompt_with(request, STRUCTURED_OUTPUT_REPLY)
 }
 
+/// The `--effort` value for a per-stage effort. A stage that asks for high
+/// gets the configured effort when that is higher still (xhigh, max) and
+/// high otherwise, so that no mode runs its high stages below its others.
+fn stage_effort(configured: Option<&str>, stage: Option<ReasoningEffort>) -> Option<String> {
+    let configured = configured
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty());
+    match stage {
+        Some(ReasoningEffort::Low) => Some("low".to_string()),
+        Some(ReasoningEffort::Medium) => Some("medium".to_string()),
+        Some(ReasoningEffort::High) => Some(
+            configured
+                .filter(|effort| {
+                    !effort.eq_ignore_ascii_case("low") && !effort.eq_ignore_ascii_case("medium")
+                })
+                .unwrap_or("high")
+                .to_string(),
+        ),
+        None => configured.map(str::to_string),
+    }
+}
+
 /// Returns the argv passed to `claude` (the prompt goes on stdin). Extracted
 /// so tests can assert that no tool survives.
 pub fn build_claude_args(model: &str, effort: Option<&str>, has_tools: bool) -> Vec<String> {
@@ -245,7 +267,7 @@ impl ClaudeCliProvider {
         command
             .args(build_claude_args(
                 &self.model,
-                self.effort.as_deref(),
+                stage_effort(self.effort.as_deref(), request.reasoning_effort).as_deref(),
                 has_tools,
             ))
             .current_dir(working_directory.path())

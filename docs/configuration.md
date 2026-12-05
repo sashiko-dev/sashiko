@@ -177,7 +177,7 @@ Settings for the Claude Code CLI provider (`provider = "claude-cli"`).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `effort` | string | -- | Thinking effort: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. |
+| `effort` | string | -- | Thinking effort: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. With `[review] effort` set, the stages that mode runs at low or medium use that level whatever is set here, and the stages it runs at high use this level when it is `"xhigh"` or `"max"` and `"high"` otherwise. |
 
 #### `[ai.agy_cli]`
 
@@ -446,7 +446,7 @@ pass.
 | `skip_unchanged_clean_max_age_days` | integer | `90` | Only a clean review completed within this many days is reused. |
 | `skip_unchanged_clean_any_model` | bool | `false` | Reuse a clean review produced by a different model or prompt set. Off by default so a model or prompt change re-reviews everything. Does not extend to a `cheap` or `--stages` review. |
 | `skip_unchanged_clean_require_same_baseline` | bool | `false` | Reuse a clean review only when it ran against the same tree: the same baseline commit, with the patches ahead of it in the series unchanged as well. Off by default because a reposted series nearly always lands on a newer tip. |
-| `effort` | string | `"mid"` (Gemini 4+) | Reasoning effort mode for Gemini models (defaults to `"mid"` on Gemini 4+ when unset, always honored on Gemini when explicitly set, and ignored on non-Gemini providers). Options: `"low"` (uniform `Low` effort across all stages), `"mid"` (alias `"medium"`; uniform `Medium` effort across all stages, default), `"high"` (`High` effort across screening, planning, analysis, and verification stages; `Medium` for report formatting), or `"dynamic"` (`Low` for screening/planning/summary, planned `Medium` or `High` per analysis stage, `High` for verification stages, `Medium` for report formatting). Can also be set via `--effort`. |
+| `effort` | string | `"mid"` (Gemini 4+) | Reasoning effort mode for Gemini models and the `claude-cli` provider (defaults to `"mid"` on Gemini 4+ when unset, always honored on Gemini and `claude-cli` when explicitly set, and ignored on other providers). Options: `"low"` (uniform `Low` effort across all stages), `"mid"` (alias `"medium"`; uniform `Medium` effort across all stages, default), `"high"` (`High` effort across screening, planning, analysis, and verification stages; `Medium` for report formatting), or `"dynamic"` (`Low` for screening/planning/summary, planned `Medium` or `High` per analysis stage, `High` for verification stages, `Medium` for report formatting). Can also be set via `--effort`. |
 | `cheap` | bool | `false` | Combine all exploratory analysis stages into a single `"analysis"` pass (skipping `planning`) while keeping consolidation and ground-truth verification intact. Reduces prompt-prefix token usage at some cost in deep specialist recall. Can also be enabled per run via `--cheap`. |
 | `design` | bool | `false` | Experimental (`sashiko review` only; ignored by the daemon). Run the four-stage series design assessment alongside bug review and append a separate Design Assessment section / `design_assessment` JSON field. Can also be enabled per run via `--design`. |
 | `default_priority` | integer | `500` | Default queue dispatch priority for patchsets without matching priority rules. |
