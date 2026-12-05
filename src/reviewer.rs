@@ -47,6 +47,15 @@ pub struct WorkerSubprocessOverrides {
     pub prompts: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
     pub report_preexisting: bool,
+    /// Drop file-sourced `[[review.docs]]` inside the worker because the
+    /// parent resolved a repo-local settings file (e.g. `sashiko benchmark`
+    /// inside a checkout); env vars and CLI `--docs` flags are preserved.
+    pub ignore_file_docs: bool,
+    /// Set exclusively by the daemon `Reviewer` when its config file lives
+    /// outside `git.repository_path`, allowing workers to keep the daemon's
+    /// working-directory `Settings.toml` `[[review.docs]]` while still
+    /// rejecting any settings file located inside `--repo`.
+    pub trust_daemon_file_docs: bool,
     pub skip_patch_ids: std::collections::HashSet<i64>,
     /// Set per patchset by the related pre-existing bug gate, never daemon-wide.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
@@ -4395,23 +4404,17 @@ async fn run_review_tool_with_cmd(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_review_tool_with_cmd_and_overrides(
-    mut cmd: Command,
-    patchset_id: i64,
-    input_payload: &serde_json::Value,
+/// Configures worker CLI arguments and sanitized environment variables for a
+/// review subprocess before spawning.
+fn configure_worker_command(
+    cmd: &mut Command,
     settings: &Settings,
-    db: Arc<Database>,
     baseline: &str,
     review_index: Option<i64>,
-    review_commit: Option<String>,
-    quota_manager: Arc<QuotaManager>,
-    review_id: i64,
+    review_commit: Option<&str>,
     worktree_path: Option<&Path>,
-    provider: Arc<dyn AiProvider>,
-    llm_semaphore: Arc<Semaphore>,
     worker_overrides: &WorkerSubprocessOverrides,
-) -> Result<serde_json::Value> {
+) {
     // Always, in practice: the daemon is required to name one. Without the flag
     // a worker puts its worktree under the system temporary directory.
     if !settings.git.repository_path.trim().is_empty() {
@@ -4524,9 +4527,47 @@ async fn run_review_tool_with_cmd_and_overrides(
         cmd.arg("--cheap");
     }
 
+    if worker_overrides.ignore_file_docs {
+        cmd.arg("--ignore-file-docs");
+    } else if worker_overrides.trust_daemon_file_docs {
+        cmd.arg("--trust-daemon-file-docs");
+    }
+
+    for doc_path in &settings.review.cli_docs {
+        cmd.arg("--docs").arg(doc_path);
+    }
+
     if let Some(effort) = settings.effective_effort() {
         cmd.arg("--effort").arg(effort.as_str());
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_review_tool_with_cmd_and_overrides(
+    mut cmd: Command,
+    patchset_id: i64,
+    input_payload: &serde_json::Value,
+    settings: &Settings,
+    db: Arc<Database>,
+    baseline: &str,
+    review_index: Option<i64>,
+    review_commit: Option<String>,
+    quota_manager: Arc<QuotaManager>,
+    review_id: i64,
+    worktree_path: Option<&Path>,
+    provider: Arc<dyn AiProvider>,
+    llm_semaphore: Arc<Semaphore>,
+    worker_overrides: &WorkerSubprocessOverrides,
+) -> Result<serde_json::Value> {
+    configure_worker_command(
+        &mut cmd,
+        settings,
+        baseline,
+        review_index,
+        review_commit.as_deref(),
+        worktree_path,
+        worker_overrides,
+    );
 
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -11815,5 +11856,101 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             "{emb_sum_body}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_configure_worker_command_forwards_docs_flags_and_settings_path() {
+        let mut settings = Settings::new().unwrap();
+        settings.review.cli_docs = vec![
+            "/srv/specs/hw.json".to_string(),
+            "/srv/specs/threat-model.md".to_string(),
+        ];
+
+        let args_of = |cmd: &Command| -> Vec<String> {
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let env_of = |cmd: &Command, key: &str| -> Option<String> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
+        };
+
+        // 1. ignore_file_docs takes precedence over trust_daemon_file_docs and forwards repeatable --docs.
+        let mut cmd_ignore = Command::new("sashiko");
+        configure_worker_command(
+            &mut cmd_ignore,
+            &settings,
+            "HEAD",
+            Some(1),
+            None,
+            None,
+            &WorkerSubprocessOverrides {
+                settings_path: Some(PathBuf::from("/etc/sashiko/daemon.toml")),
+                ignore_file_docs: true,
+                trust_daemon_file_docs: true,
+                ..Default::default()
+            },
+        );
+        let args = args_of(&cmd_ignore);
+        assert!(args.iter().any(|a| a == "--ignore-file-docs"));
+        assert!(!args.iter().any(|a| a == "--trust-daemon-file-docs"));
+        let forwarded_docs: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--docs")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(
+            forwarded_docs,
+            vec!["/srv/specs/hw.json", "/srv/specs/threat-model.md"]
+        );
+        assert_eq!(
+            env_of(&cmd_ignore, "SASHIKO_CONFIG").as_deref(),
+            Some("/etc/sashiko/daemon.toml")
+        );
+
+        // 2. trust_daemon_file_docs forwards --trust-daemon-file-docs when ignore_file_docs is false.
+        let mut cmd_trust = Command::new("sashiko");
+        configure_worker_command(
+            &mut cmd_trust,
+            &settings,
+            "HEAD",
+            None,
+            None,
+            None,
+            &WorkerSubprocessOverrides {
+                settings_path: Some(PathBuf::from("/xdg/sashiko.toml")),
+                ignore_file_docs: false,
+                trust_daemon_file_docs: true,
+                ..Default::default()
+            },
+        );
+        let trust_args = args_of(&cmd_trust);
+        assert!(trust_args.iter().any(|a| a == "--trust-daemon-file-docs"));
+        assert!(!trust_args.iter().any(|a| a == "--ignore-file-docs"));
+        assert_eq!(
+            env_of(&cmd_trust, "SASHIKO_CONFIG").as_deref(),
+            Some("/xdg/sashiko.toml")
+        );
+
+        // 3. Default overrides emit neither doc-trust flag and no --docs when cli_docs is empty.
+        let default_settings = Settings::new().unwrap();
+        let mut cmd_default = Command::new("sashiko");
+        configure_worker_command(
+            &mut cmd_default,
+            &default_settings,
+            "HEAD",
+            None,
+            None,
+            None,
+            &WorkerSubprocessOverrides::default(),
+        );
+        let default_args = args_of(&cmd_default);
+        assert!(!default_args.iter().any(|a| a == "--ignore-file-docs"));
+        assert!(!default_args.iter().any(|a| a == "--trust-daemon-file-docs"));
+        assert!(!default_args.iter().any(|a| a == "--docs"));
     }
 }
