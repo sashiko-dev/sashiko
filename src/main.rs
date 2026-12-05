@@ -210,6 +210,10 @@ enum Commands {
         #[arg(long)]
         prompts: Option<PathBuf>,
 
+        /// External documentation directory, file, or indexed JSON corpus (repeatable)
+        #[arg(long = "docs", value_name = "PATH")]
+        docs: Vec<PathBuf>,
+
         /// Output format
         #[arg(long, default_value = "text")]
         format: OutputFormat,
@@ -249,6 +253,21 @@ enum Commands {
         /// Prompt directory
         #[arg(long)]
         prompts: Option<PathBuf>,
+
+        /// External documentation directory, file, or indexed JSON corpus (repeatable)
+        #[arg(long = "docs", value_name = "PATH")]
+        docs: Vec<PathBuf>,
+
+        /// Drop file-sourced `[[review.docs]]` entries (set by parent when
+        /// settings came from a repo-local checkout; env and `--docs` survive)
+        #[arg(long, hide = true)]
+        ignore_file_docs: bool,
+
+        /// Set exclusively by the daemon `Reviewer` so workers may keep the
+        /// daemon's working-directory `Settings.toml` `[[review.docs]]` while
+        /// still rejecting any settings file located inside `--repo`
+        #[arg(long, hide = true, conflicts_with = "ignore_file_docs")]
+        trust_daemon_file_docs: bool,
 
         /// Review only this patch index
         #[arg(long)]
@@ -365,6 +384,10 @@ enum Commands {
         #[arg(long)]
         prompts: Option<PathBuf>,
 
+        /// External documentation directory, file, or indexed JSON corpus (repeatable)
+        #[arg(long = "docs", value_name = "PATH")]
+        docs: Vec<PathBuf>,
+
         /// Output format
         #[arg(long, default_value = "text")]
         format: OutputFormat,
@@ -435,6 +458,10 @@ enum Commands {
         /// Prompt directory
         #[arg(long)]
         prompts: Option<PathBuf>,
+
+        /// External documentation directory, file, or indexed JSON corpus (repeatable)
+        #[arg(long = "docs", value_name = "PATH")]
+        docs: Vec<PathBuf>,
 
         /// Output format
         #[arg(long, default_value = "text")]
@@ -555,6 +582,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             model,
             effort,
             stages,
+            docs,
             ..
         }) => Overrides {
             no_ai: *no_ai,
@@ -566,6 +594,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             ai_model: model.clone(),
             effort: effort.or(cli.effort),
             stages: stages.clone(),
+            docs: docs.iter().map(|p| path_string(p)).collect(),
             ..Default::default()
         },
         Some(Commands::Scan {
@@ -574,6 +603,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             model,
             effort,
             stages,
+            docs,
             ..
         }) => Overrides {
             repository_path: repo.as_deref().map(path_string),
@@ -581,6 +611,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             ai_model: model.clone(),
             effort: effort.or(cli.effort),
             stages: stages.clone(),
+            docs: docs.iter().map(|p| path_string(p)).collect(),
             ..Default::default()
         },
         Some(Commands::Worker {
@@ -592,6 +623,7 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             model,
             effort,
             stages,
+            docs,
             ..
         }) => Overrides {
             repository_path: repo.as_deref().map(path_string),
@@ -602,15 +634,18 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             ai_model: model.clone(),
             effort: effort.or(cli.effort),
             stages: stages.clone(),
+            docs: docs.iter().map(|p| path_string(p)).collect(),
             ..Default::default()
         },
         Some(Commands::Benchmark {
             ai_provider,
             effort,
+            docs,
             ..
         }) => Overrides {
             ai_provider: ai_provider.clone(),
             effort: effort.or(cli.effort),
+            docs: docs.iter().map(|p| path_string(p)).collect(),
             ..Default::default()
         },
         Some(Commands::Bugs {
@@ -705,6 +740,20 @@ fn format_daemon_startup_error(settings_path: &Path, reason: &str) -> String {
     }
 }
 
+fn benchmark_target_repo_for_docs(
+    repo: Option<&str>,
+    configured_repo: Option<&str>,
+) -> Option<PathBuf> {
+    repo.filter(|r| !r.trim().is_empty() && Path::new(r).exists())
+        .map(PathBuf::from)
+        .or_else(|| {
+            configured_repo.and_then(|raw| {
+                let p = raw.trim();
+                (!p.is_empty() && Path::new(p).exists()).then(|| PathBuf::from(p))
+            })
+        })
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = try_main().await {
@@ -776,15 +825,16 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // read. Nothing dispatched below sees two sources. Only the daemon reports
     // what changed, as it always has.
     // A Settings.toml auto-discovered from the reviewed repository is not a
-    // trustworthy source for local_exec: an untrusted checkout could enable it
-    // and set a malicious allowlist, so `sashiko review` would run attacker
-    // chosen commands. Honour local_exec only from --settings, SASHIKO_CONFIG,
-    // or the user config. Strip the repo-local fields before layering CLI
-    // overrides, and only when the file actually set them.
-    if matches!(cli.command, Some(Commands::Review { .. }))
-        && Settings::resolved_repo_local(named_settings.as_deref())
-        && let Ok(settings) = settings_result.as_mut()
-    {
+    // trustworthy source for local_exec or review.docs: an untrusted checkout
+    // could enable local_exec with a malicious allowlist, or point
+    // [[review.docs]] at local files or prompt-injection payloads. Honour them
+    // only from an out-of-tree --settings / SASHIKO_CONFIG / user config (or
+    // SASHIKO__REVIEW__DOCS__* env vars / --docs CLI flags). Strip the
+    // repo-local fields before layering CLI overrides, and only warn when the
+    // file actually set them.
+    let review_repo_local = matches!(cli.command, Some(Commands::Review { .. }))
+        && Settings::resolved_repo_local(named_settings.as_deref());
+    if review_repo_local && let Ok(settings) = settings_result.as_mut() {
         let had_local_exec = settings.review.local_exec;
         let had_commands = !settings.review.local_exec_commands.is_empty();
         let env_local_exec = std::env::var("SASHIKO__REVIEW__LOCAL_EXEC").is_ok();
@@ -792,6 +842,72 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         if (had_local_exec && !env_local_exec) || had_commands {
             tracing::warn!(
                 "ignoring [review] local_exec from a settings file inside the checkout; pass --settings <abs-path-outside-checkout> or set SASHIKO_CONFIG to one to enable it"
+            );
+        }
+    }
+
+    let target_repo_for_docs: Option<PathBuf> = match &cli.command {
+        Some(Commands::Scan { repo, .. }) => repo
+            .clone()
+            .or_else(|| current_git_toplevel().ok())
+            .or_else(|| {
+                settings_result.as_ref().ok().and_then(|s| {
+                    let p = s.git.repository_path.trim();
+                    (!p.is_empty() && Path::new(p).exists()).then(|| PathBuf::from(p))
+                })
+            }),
+        Some(Commands::Worker { repo, .. }) => repo.clone().or_else(|| {
+            settings_result.as_ref().ok().and_then(|s| {
+                let p = s.git.repository_path.trim();
+                (!p.is_empty() && Path::new(p).exists()).then(|| PathBuf::from(p))
+            })
+        }),
+        Some(Commands::Benchmark { repo, .. }) => benchmark_target_repo_for_docs(
+            repo.as_deref(),
+            settings_result
+                .as_ref()
+                .ok()
+                .map(|s| s.git.repository_path.as_str()),
+        ),
+        _ => None,
+    };
+    let strip_repo_local_docs = match &cli.command {
+        Some(Commands::Review { .. }) => review_repo_local,
+        Some(Commands::Scan { .. } | Commands::Benchmark { .. }) => {
+            Settings::resolved_repo_local_for_target(
+                named_settings.as_deref(),
+                target_repo_for_docs.as_deref(),
+            )
+        }
+        Some(Commands::Worker {
+            ignore_file_docs,
+            trust_daemon_file_docs,
+            ..
+        }) => {
+            if *ignore_file_docs {
+                true
+            } else if *trust_daemon_file_docs {
+                target_repo_for_docs
+                    .as_deref()
+                    .is_none_or(|r| Settings::resolved_in_target_repo(None, r))
+            } else {
+                Settings::resolved_repo_local_for_target(None, target_repo_for_docs.as_deref())
+            }
+        }
+        _ => false,
+    };
+    let suppress_worker_warn = matches!(
+        cli.command,
+        Some(Commands::Worker {
+            ignore_file_docs: true,
+            ..
+        })
+    );
+    if strip_repo_local_docs && let Ok(settings) = settings_result.as_mut() {
+        let stripped = settings.strip_untrusted_docs(Settings::env_review_docs());
+        if stripped && !suppress_worker_warn {
+            tracing::warn!(
+                "ignoring [[review.docs]] from a settings file inside the checkout; pass --settings <abs-path-outside-checkout>, set SASHIKO_CONFIG or SASHIKO__REVIEW__DOCS__*, or pass --docs <PATH> to enable it"
             );
         }
     }
@@ -1039,6 +1155,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         *report_preexisting,
                         resolve_prompts_path(prompts.clone(), project)?,
                         Some(settings_path),
+                        strip_repo_local_docs,
                         settings,
                         *format,
                         *color,
@@ -1057,6 +1174,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         concurrency,
                         report_preexisting,
                         prompts,
+                        strip_repo_local_docs,
                         settings,
                         format,
                         color,
@@ -1181,6 +1299,17 @@ async fn run_daemon(
 
     if let Err(reason) = settings.validate_sign_in_delivery() {
         return Err(format_daemon_startup_error(settings_path, &reason).into());
+    }
+
+    let daemon_settings_in_target_repo =
+        Settings::resolved_in_target_repo(Some(settings_path), &repository_path);
+    if daemon_settings_in_target_repo && settings.strip_untrusted_docs(Settings::env_review_docs())
+    {
+        warn!(
+            "ignoring [[review.docs]] from {} because it lives inside git.repository_path ({}); move Settings.toml outside the reviewed tree or use SASHIKO__REVIEW__DOCS__*",
+            settings_path.display(),
+            repository_path.display(),
+        );
     }
 
     if let Some(Err(reason)) = settings
@@ -1944,7 +2073,15 @@ async fn run_daemon(
     };
 
     // Start Reviewer Service
-    let reviewer = Arc::new(Reviewer::new(db.clone(), settings.clone()).await);
+    let reviewer = Arc::new(
+        Reviewer::new(db.clone(), settings.clone())
+            .await
+            .with_worker_overrides(sashiko::reviewer::WorkerSubprocessOverrides {
+                ignore_file_docs: daemon_settings_in_target_repo,
+                trust_daemon_file_docs: !daemon_settings_in_target_repo,
+                ..Default::default()
+            }),
+    );
     let reviewer_handle = spawn_supervised_worker("Reviewer", move || {
         let reviewer = Arc::clone(&reviewer);
         async move {
@@ -3453,6 +3590,7 @@ async fn handle_benchmark_command(
     report_preexisting: bool,
     prompts: PathBuf,
     settings_path: Option<PathBuf>,
+    ignore_file_docs: bool,
     settings: Settings,
     format: OutputFormat,
     color: ColorMode,
@@ -3472,6 +3610,7 @@ async fn handle_benchmark_command(
             report_preexisting,
             prompts,
             settings_path,
+            ignore_file_docs,
         },
         settings,
     )
@@ -7016,6 +7155,49 @@ mod tests {
     }
 
     #[test]
+    fn test_benchmark_target_repo_for_docs_ignores_urls_and_empty_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_cli_repo = tmp.path().join("cli_repo");
+        let local_cfg_repo = tmp.path().join("cfg_repo");
+        std::fs::create_dir_all(&local_cli_repo).unwrap();
+        std::fs::create_dir_all(&local_cfg_repo).unwrap();
+        let cli_str = local_cli_repo.to_str().unwrap();
+        let cfg_str = local_cfg_repo.to_str().unwrap();
+
+        // Existing local --repo wins over configured repository_path.
+        assert_eq!(
+            benchmark_target_repo_for_docs(Some(cli_str), Some(cfg_str)),
+            Some(local_cli_repo)
+        );
+        // SCP-style URLs, scheme URLs, and blank --repo fall back to configured local repo.
+        for remote_or_empty in [
+            "user@host:linux.git",
+            "mirror:linux.git",
+            "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+            "git@github.com:org/repo.git",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                benchmark_target_repo_for_docs(Some(remote_or_empty), Some(cfg_str)),
+                Some(local_cfg_repo.clone()),
+                "failed for --repo={remote_or_empty:?}"
+            );
+            assert_eq!(
+                benchmark_target_repo_for_docs(Some(remote_or_empty), None),
+                None,
+                "expected None without configured repo for --repo={remote_or_empty:?}"
+            );
+        }
+        // Non-existent configured repository_path returns None.
+        let missing = tmp.path().join("does_not_exist");
+        assert_eq!(
+            benchmark_target_repo_for_docs(Some("mirror:linux.git"), missing.to_str()),
+            None
+        );
+    }
+
+    #[test]
     fn test_cli_worker_hidden_command() {
         let args = vec![
             "sashiko",
@@ -7026,6 +7208,7 @@ mod tests {
             "2",
             "--no-ai",
             "--agent",
+            "--ignore-file-docs",
         ];
         let cli = Cli::parse_from(args);
         match cli.command {
@@ -7034,12 +7217,29 @@ mod tests {
                 review_patch_index,
                 no_ai,
                 agent,
+                ignore_file_docs,
+                trust_daemon_file_docs,
                 ..
             }) => {
                 assert_eq!(baseline.as_deref(), Some("HEAD~1"));
                 assert_eq!(review_patch_index, Some(2));
                 assert!(no_ai);
                 assert!(agent);
+                assert!(ignore_file_docs);
+                assert!(!trust_daemon_file_docs);
+            }
+            _ => panic!("expected worker command"),
+        }
+
+        let trusted = Cli::parse_from(["sashiko", "worker", "--trust-daemon-file-docs"]);
+        match trusted.command {
+            Some(Commands::Worker {
+                ignore_file_docs,
+                trust_daemon_file_docs,
+                ..
+            }) => {
+                assert!(!ignore_file_docs);
+                assert!(trust_daemon_file_docs);
             }
             _ => panic!("expected worker command"),
         }
@@ -7676,6 +7876,8 @@ mod tests {
             "20",
             "--exclude",
             "trace.h",
+            "--docs",
+            "/srv/specs/hw.json",
             "--submit-bugs",
             "--format",
             "json",
@@ -7684,6 +7886,7 @@ mod tests {
         let overrides = cli_overrides(&cli);
         assert_eq!(overrides.effort, None);
         assert_eq!(overrides.ai_model.as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(overrides.docs, vec!["/srv/specs/hw.json".to_string()]);
         match cli.command {
             Some(Commands::Scan {
                 paths,
@@ -7695,6 +7898,7 @@ mod tests {
                 exclude,
                 min_severity,
                 submit_bugs,
+                docs,
                 format,
                 ..
             }) => {
@@ -7711,6 +7915,7 @@ mod tests {
                 assert_eq!(max_files, 50);
                 assert_eq!(max_chunks, Some(20));
                 assert_eq!(exclude, vec!["trace.h".to_string()]);
+                assert_eq!(docs, vec![PathBuf::from("/srv/specs/hw.json")]);
                 assert_eq!(min_severity, sashiko::db::SeverityFloor::Medium);
                 assert!(submit_bugs);
                 assert!(matches!(format, OutputFormat::Json));

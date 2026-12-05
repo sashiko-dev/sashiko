@@ -47,6 +47,15 @@ pub struct WorkerSubprocessOverrides {
     pub prompts: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
     pub report_preexisting: bool,
+    /// Drop file-sourced `[[review.docs]]` inside the worker because the
+    /// parent resolved a repo-local settings file (e.g. `sashiko benchmark`
+    /// inside a checkout); env vars and CLI `--docs` flags are preserved.
+    pub ignore_file_docs: bool,
+    /// Set exclusively by the daemon `Reviewer` when its config file lives
+    /// outside `git.repository_path`, allowing workers to keep the daemon's
+    /// working-directory `Settings.toml` `[[review.docs]]` while still
+    /// rejecting any settings file located inside `--repo`.
+    pub trust_daemon_file_docs: bool,
     pub skip_patch_ids: std::collections::HashSet<i64>,
     /// Set per patchset by the related pre-existing bug gate, never daemon-wide.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
@@ -4474,6 +4483,16 @@ async fn run_review_tool_with_cmd_and_overrides(
 
     if settings.review.cheap {
         cmd.arg("--cheap");
+    }
+
+    if worker_overrides.ignore_file_docs {
+        cmd.arg("--ignore-file-docs");
+    } else if worker_overrides.trust_daemon_file_docs {
+        cmd.arg("--trust-daemon-file-docs");
+    }
+
+    for doc_path in &settings.review.cli_docs {
+        cmd.arg("--docs").arg(doc_path);
     }
 
     if let Some(effort) = settings.effective_effort() {
