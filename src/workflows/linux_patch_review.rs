@@ -59,6 +59,8 @@ pub struct LinuxPatchReviewState {
     pub code_notes: String,
     /// Rendered `<maintainer_notes>` block for the system prompt, or empty.
     pub maintainer_notes: String,
+    /// Rendered `<external_docs>` block for seeded operator reference docs, or empty.
+    pub external_docs: String,
     /// Upstream Linux kernel threat model loaded from the mainline ref, when available.
     pub kernel_threat_model: Option<crate::threat_model::KernelThreatModel>,
     /// Stages selected by dynamic planning (or overridden by manual_stages).
@@ -293,7 +295,7 @@ If tool output is truncated, page only if directly relevant to your active conce
 <global_review_guidelines>
 The following documents and any accompanying <maintainer_notes> blocks contain the technical patterns, architectural rules, and subsystem-specific guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed kernel snapshot to help you understand surrounding subsystem contracts, callers, and known pitfalls. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at Target Commit SHA (and Baseline SHA) is always authoritative: actively check modified functions, structs, locks, lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
 @includes
-</global_review_guidelines>{{{{maintainer_notes}}}}{{{{code_notes}}}}
+</global_review_guidelines>{{{{maintainer_notes}}}}{{{{external_docs}}}}{{{{code_notes}}}}
 
 === Active Git Metadata ===
 Target Commit SHA: {{{{target_commit_sha}}}}
@@ -309,6 +311,9 @@ Target Commit:
     .with_var("code_notes", |s: &LinuxPatchReviewState| s.code_notes.clone())
     .with_var("maintainer_notes", |s: &LinuxPatchReviewState| {
         s.maintainer_notes.clone()
+    })
+    .with_var("external_docs", |s: &LinuxPatchReviewState| {
+        s.external_docs.clone()
     })
     .with_var("target_commit_diff", |s: &LinuxPatchReviewState| s.target_commit_diff.clone())
     .with_var("target_commit_diff_only", |s: &LinuxPatchReviewState| s.target_commit_diff_only.clone())
@@ -5380,13 +5385,15 @@ mod tests {
     fn test_maintainer_notes_render_before_code_notes() {
         let rendered = linux_system_prompt(true).render_for_log(&LinuxPatchReviewState {
             maintainer_notes: "\n\n<maintainer_notes>M</maintainer_notes>".to_string(),
+            external_docs: "\n\n<external_docs>E</external_docs>".to_string(),
             code_notes: "\n\n<code_notes>C</code_notes>".to_string(),
             ..Default::default()
         });
         let m = rendered.find("<maintainer_notes>M").unwrap();
+        let e = rendered.find("<external_docs>E").unwrap();
         let c = rendered.find("<code_notes>C").unwrap();
         let guidelines = rendered.find("</global_review_guidelines>").unwrap();
-        assert!(guidelines < m && m < c);
+        assert!(guidelines < m && m < e && e < c);
         assert!(
             !rendered.contains("absolute source of truth"),
             "system prompt must not call code_notes the absolute source of truth"

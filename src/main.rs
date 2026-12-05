@@ -1956,6 +1956,25 @@ async fn run_daemon(
     let bug_worker_handle = if settings.linux_bug.enabled {
         let provider =
             sashiko::ai::create_provider(&settings).expect("Provider setup failed for bug worker");
+        let doc_sources = settings.review.docs.clone();
+        let prompts_for_docs = match resolve_prompts_path(None, project) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                warn!("Could not resolve prompts directory for BugWorker external docs: {err}");
+                None
+            }
+        };
+        let spec_corpus = tokio::task::spawn_blocking(move || {
+            sashiko::toolbox::spec_tools::IndexedSpecCorpus::load_sources(
+                &doc_sources,
+                prompts_for_docs.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            warn!("BugWorker external docs loader task panicked: {err}");
+            None
+        });
         let bug_worker = Arc::new(
             sashiko::worker::bug_worker::BugWorker::new(
                 db.clone(),
@@ -1965,7 +1984,8 @@ async fn run_daemon(
             .with_project(project)
             .with_settings(settings.linux_bug.clone())
             .with_effort(settings.effective_effort())
-            .with_max_interactions(settings.ai.max_interactions),
+            .with_max_interactions(settings.ai.max_interactions)
+            .with_spec_corpus(spec_corpus),
         );
         Some(spawn_supervised_worker("BugWorker", move || {
             let worker = Arc::clone(&bug_worker);

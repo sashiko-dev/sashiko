@@ -587,6 +587,7 @@ async fn review_single_patch(
     baseline_sha: &str,
     llm_semaphore: &Arc<Semaphore>,
     quota: &Arc<crate::ai::quota::QuotaManager>,
+    spec_corpus: Option<&Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
     timeout_seconds: u64,
     local_exec_budget: &Arc<std::sync::atomic::AtomicUsize>,
     progress: Option<&ProgressCallback<'_>>,
@@ -673,6 +674,9 @@ async fn review_single_patch(
             ToolBox::new(worktree.path.clone())
         };
         tools.set_active_patch_files(patch_files);
+        if let Some(corpus) = spec_corpus {
+            tools.enable_spec_tools(Arc::clone(corpus));
+        }
 
         if let Some(sha) = patch_shas.get(&p.index) {
             debug!("Setting virtual HEAD to {} for patch {}", sha, p.index);
@@ -1596,6 +1600,22 @@ async fn run_worker_in_worktree(
         }
     }
 
+    // Load configured external documentation sources and sliced specification notes once
+    // before fanning out patches, off the async runtime thread.
+    let doc_sources = settings.review.docs.clone();
+    let prompts_for_docs = options.prompts.clone();
+    let spec_corpus = tokio::task::spawn_blocking(move || {
+        crate::toolbox::spec_tools::IndexedSpecCorpus::load_sources(
+            &doc_sources,
+            Some(&prompts_for_docs),
+        )
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!("External documentation loader task failed: {err}");
+        None
+    });
+
     // Execute patch reviews concurrently with a limit
     let review_futures: Vec<_> = patches_to_review
         .iter()
@@ -1608,6 +1628,7 @@ async fn run_worker_in_worktree(
             let llm_semaphore = &llm_semaphore;
             let quota = &quota;
             let local_exec_budget = &local_exec_budget;
+            let spec_corpus = spec_corpus.as_ref();
             async move {
                 let result = review_single_patch(
                     worktree,
@@ -1624,6 +1645,7 @@ async fn run_worker_in_worktree(
                     baseline_sha,
                     llm_semaphore,
                     quota,
+                    spec_corpus,
                     timeout_seconds,
                     local_exec_budget,
                     progress,

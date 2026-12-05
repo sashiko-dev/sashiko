@@ -26,7 +26,8 @@ symbols = [
 ## Maintainer Notes (`projects/*/prompts/maintainers/*.md`)
 
 - Every maintainer note file must begin with a valid `+++` TOML front matter
-  block containing only `title`, `paths`, and `symbols` (`deny_unknown_fields`).
+  block containing `title`, `paths`, and `symbols`, plus optional slicing bounds
+  `max_sections` and `max_chars` (`deny_unknown_fields`).
 - **Scope discipline:** Only `general.md` may use `paths = ["*"]`. Every other
   maintainer note must scope `paths` to specific subsystem directory prefixes
   (ending with `/`), exact file paths, or narrow file globs, and must keep
