@@ -14,3 +14,10 @@ concurrency = 4
 # Reasoning effort on Gemini models: "low", "mid" (default on Gemini 4+),
 # "high", or "dynamic". Ignored on non-Gemini providers.
 # effort = "mid"
+# Optional stage-scoped external documentation (directory of .md/.txt/.rst/.adoc
+# files, single file, or JSON corpus from `sashiko docs build`).
+# [[review.docs]]
+# name = "hw_specs"
+# path = "/path/to/hardware_specs"
+# stages = ["hardware"]
+# prompt_hint = "Hardware datasheets and errata for driver verification."
