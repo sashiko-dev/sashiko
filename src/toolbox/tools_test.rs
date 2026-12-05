@@ -1000,4 +1000,76 @@ mod tests {
         assert_eq!(first, sorted, "declarations are not in name order");
         assert_eq!(first, names(&ToolBox::new(repo)));
     }
+
+    #[test]
+    fn test_scoped_for_target_isolates_git_grep_proximity_cache() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_path = temp_dir.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = crate::git_cmd::in_dir(&repo_path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        std::fs::create_dir_all(repo_path.join("dir_a")).unwrap();
+        std::fs::create_dir_all(repo_path.join("dir_b")).unwrap();
+        std::fs::write(
+            repo_path.join("dir_a/target.c"),
+            "int SHARED_PROXIMITY_SYMBOL = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_path.join("dir_b/target.c"),
+            "int SHARED_PROXIMITY_SYMBOL = 2;\n",
+        )
+        .unwrap();
+        run_git(&["add", "dir_a/target.c", "dir_b/target.c"]);
+        run_git(&["commit", "-m", "Add dir_a and dir_b files"]);
+
+        let parent = ToolBox::new(repo_path);
+        let tb_a = parent.scoped_for_target(
+            vec!["dir_a/target.c".to_string()],
+            std::collections::HashSet::new(),
+            None,
+        );
+        let tb_b = parent.scoped_for_target(
+            vec!["dir_b/target.c".to_string()],
+            std::collections::HashSet::new(),
+            None,
+        );
+        assert!(std::sync::Arc::ptr_eq(&tb_a.cache, &tb_b.cache));
+
+        let rt = Runtime::new().unwrap();
+        let query_args = json!({ "revision": "HEAD", "pattern": "SHARED_PROXIMITY_SYMBOL" });
+        let res_a = rt
+            .block_on(tb_a.call("git_grep", query_args.clone()))
+            .unwrap();
+        let res_b = rt
+            .block_on(tb_b.call("git_grep", query_args.clone()))
+            .unwrap();
+
+        let first_a = res_a.as_str().unwrap().lines().next().unwrap_or("");
+        let first_b = res_b.as_str().unwrap().lines().next().unwrap_or("");
+        assert!(
+            first_a.contains("dir_a/target.c"),
+            "expected dir_a first for tb_a, got: {first_a}"
+        );
+        assert!(
+            first_b.contains("dir_b/target.c"),
+            "expected dir_b first for tb_b, got: {first_b}"
+        );
+        assert_eq!(parent.cache.read().unwrap().len(), 2);
+
+        // Repeat call on tb_a hits the shared cache without adding a third entry.
+        let res_a2 = rt.block_on(tb_a.call("git_grep", query_args)).unwrap();
+        assert_eq!(res_a2, res_a);
+        assert_eq!(parent.cache.read().unwrap().len(), 2);
+    }
 }

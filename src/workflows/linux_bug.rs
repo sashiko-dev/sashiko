@@ -3359,6 +3359,42 @@ pub async fn run_standalone_bug_pipeline_with_min_severity(
     .await
 }
 
+fn bug_git_only_tools(tools: Option<&Arc<ToolBox>>) -> Option<Arc<ToolBox>> {
+    tools.map(|tb| {
+        if tb.has_spec_tools() {
+            Arc::new(tb.without_spec_tools())
+        } else {
+            Arc::clone(tb)
+        }
+    })
+}
+
+fn bug_verification_tools(
+    tools: Option<&Arc<ToolBox>>,
+    input: &BugInput,
+    norm: &NormalizationJson,
+    verified_files: &[String],
+) -> Option<Arc<ToolBox>> {
+    tools.map(|tb| {
+        if tb.has_spec_tools() {
+            let mut bug_idents = crate::scan::candidate_bug_identifiers(input);
+            bug_idents.extend(crate::notes::maintainer_notes::source_identifiers_all(
+                &norm.canonical_title,
+            ));
+            bug_idents.extend(crate::notes::maintainer_notes::source_identifiers_all(
+                &norm.canonical_description,
+            ));
+            Arc::new(tb.scoped_for_target(
+                verified_files.to_vec(),
+                bug_idents,
+                Some("verification"),
+            ))
+        } else {
+            Arc::clone(tb)
+        }
+    })
+}
+
 /// Runs the standalone bug pipeline with explicit [`StandaloneBugPipelineOptions`].
 pub async fn run_standalone_bug_pipeline_with_options(
     provider: &dyn AiProvider,
@@ -3484,6 +3520,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
         .next()
         .unwrap_or(input.reasoning.as_str())
         .trim();
+    let git_only_tools = bug_git_only_tools(tools.as_ref());
     let norm = if opts.reuse_canonical_input
         && !effective_source_files.is_empty()
         && crate::workflows::linux_scan::validate_canonical_bug_title(&input.problem).is_ok()
@@ -3505,7 +3542,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
             locations: &raw_locations_str,
             master_sha: &master_sha,
             maintainers_hint,
-            tools: tools.clone(),
+            tools: git_only_tools.clone(),
             context_tag: context_tag.map(str::to_string),
             project,
         };
@@ -3553,6 +3590,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
     let title_prefix = extract_title_prefix(&norm.canonical_title);
 
     debug!("--- {} ---", BugStage::Verification.title());
+    let verify_tools = bug_verification_tools(tools.as_ref(), &input, &norm, &verified_files);
     let mut prefetched_context =
         prefetch_bug_locations(tools.as_ref(), &master_sha, &effective_locations).await;
     if let Some(ref extra) = opts.extra_context
@@ -3563,6 +3601,16 @@ pub async fn run_standalone_bug_pipeline_with_options(
         }
         prefetched_context.push_str(extra.trim());
     }
+    let mut verify_context = prefetched_context.clone();
+    if let Some(guidance) = verify_tools
+        .as_ref()
+        .and_then(|tb| tb.doc_prompt_hint_for_stage("verification"))
+    {
+        if !verify_context.is_empty() {
+            verify_context.push_str("\n\n");
+        }
+        verify_context.push_str(&guidance);
+    }
     let mut verify_session = VerifySession {
         title: &norm.canonical_title,
         description: &norm.canonical_description,
@@ -3570,9 +3618,9 @@ pub async fn run_standalone_bug_pipeline_with_options(
         affected_files: &verified_files,
         locations: effective_locations.as_ref(),
         master_sha: master_sha.clone(),
-        tools: tools.clone(),
+        tools: verify_tools.clone(),
         context_tag: context_tag.map(str::to_string),
-        prefetched_context: prefetched_context.clone(),
+        prefetched_context: verify_context,
         project,
     };
 
@@ -3617,7 +3665,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
             master_sha: master_sha.clone(),
             verification_reasoning: verification.verification_reasoning.clone(),
             relevant_locations: verified_locations_str.clone(),
-            tools: tools.clone(),
+            tools: git_only_tools,
             context_tag: context_tag.map(str::to_string),
             project,
         };
@@ -3675,7 +3723,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
         prefetched_context: &effective_prefetched,
         master_sha: &master_sha,
         kernel_threat_model: kernel_threat_model.as_ref(),
-        tools: tools.clone(),
+        tools: verify_tools,
         context_tag: context_tag.map(str::to_string),
         project,
     };
@@ -4079,13 +4127,15 @@ pub async fn process_issue_worker_with_min_severity(
         .and_then(|v| serde_json::to_string_pretty(v).ok())
         .unwrap_or_else(|| "[]".to_string());
 
+    let git_only_tools = bug_git_only_tools(tools.as_ref());
+
     let mut norm_session = NormalizeSession {
         problem: &input.problem,
         reasoning: &input.reasoning,
         locations: &raw_locations_str,
         master_sha: &master_sha,
         maintainers_hint,
-        tools: tools.clone(),
+        tools: git_only_tools.clone(),
         context_tag: context_tag.map(|s| s.to_string()),
         project,
     };
@@ -4136,9 +4186,22 @@ pub async fn process_issue_worker_with_min_severity(
     );
 
     // Verification and ground-truth confirmation.
+    // Re-scope external docs now that stack-trace paths, file renames, and
+    // normalization have produced the final `verified_files` set.
     debug!("--- {} ---", BugStage::Verification.title());
+    let verify_tools = bug_verification_tools(tools.as_ref(), &input, &norm, &verified_files);
     let prefetched_context =
         prefetch_bug_locations(tools.as_ref(), &master_sha, &effective_locations).await;
+    let mut verify_context = prefetched_context.clone();
+    if let Some(guidance) = verify_tools
+        .as_ref()
+        .and_then(|tb| tb.doc_prompt_hint_for_stage("verification"))
+    {
+        if !verify_context.is_empty() {
+            verify_context.push_str("\n\n");
+        }
+        verify_context.push_str(&guidance);
+    }
     let mut verify_session = VerifySession {
         title: &norm.canonical_title,
         description: &norm.canonical_description,
@@ -4146,9 +4209,9 @@ pub async fn process_issue_worker_with_min_severity(
         affected_files: &verified_files,
         locations: effective_locations.as_ref(),
         master_sha: master_sha.clone(),
-        tools: tools.clone(),
+        tools: verify_tools.clone(),
         context_tag: context_tag.map(|s| s.to_string()),
-        prefetched_context: prefetched_context.clone(),
+        prefetched_context: verify_context,
         project,
     };
 
@@ -4255,7 +4318,7 @@ pub async fn process_issue_worker_with_min_severity(
         master_sha: master_sha.clone(),
         verification_reasoning: verification.verification_reasoning.clone(),
         relevant_locations: verified_locations_str.clone(),
-        tools: tools.clone(),
+        tools: git_only_tools.clone(),
         context_tag: context_tag.map(|s| s.to_string()),
         project,
     };
@@ -4297,7 +4360,7 @@ pub async fn process_issue_worker_with_min_severity(
         prefetched_context: &effective_prefetched,
         master_sha: &master_sha,
         kernel_threat_model: kernel_threat_model.as_ref(),
-        tools: tools.clone(),
+        tools: verify_tools,
         context_tag: context_tag.map(|s| s.to_string()),
         project,
     };
@@ -4363,7 +4426,7 @@ pub async fn process_issue_worker_with_min_severity(
         severity_explanation: &severity_output.severity_explanation,
         locations: verified_locations.as_ref(),
         introduced_in_commit: introduced_in_commit.as_deref(),
-        tools: tools.clone(),
+        tools: git_only_tools,
         context_tag: context_tag.map(|s| s.to_string()),
         prefetched_context: effective_prefetched,
         project,
@@ -10229,6 +10292,219 @@ F:	drivers/net/ethernet/intel/e1000/
             StandaloneBugOutcome::Verified(_)
         ));
         assert_eq!(fallback_provider.captured_requests().len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bug_pipelines_isolate_spec_tools_and_rescope_after_normalization() -> Result<()> {
+        use crate::toolbox::spec_tools::{IndexedSpecCorpus, LoadedDocSource, SpecChunkRecord};
+
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        let run_git = |args: &[&str]| -> String {
+            let out = crate::git_cmd::in_dir(repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(repo.join("arch/arm64/kvm"))?;
+        std::fs::write(
+            repo.join("arch/arm64/kvm/nested.c"),
+            "u8 pgshift_level_to_ttl(s8 level)\n{\n\treturn level & 3;\n}\n",
+        )?;
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "kvm: arm64: add nested ttl helper"]);
+        let sha = run_git(&["rev-parse", "HEAD"]);
+
+        let corpus = IndexedSpecCorpus::from_chunks_and_sources(
+            vec![SpecChunkRecord {
+                chunk_id: "kvm-1".to_string(),
+                subsystem: "ARM64 KVM".to_string(),
+                source_file: "arm64.md".to_string(),
+                section_title: "TTL Field".to_string(),
+                page_range: "p.1".to_string(),
+                paths: vec!["arch/arm64/kvm/".to_string()],
+                symbols: Vec::new(),
+                anchors: vec!["S1_MMU_DISABLED".to_string()],
+                bridged_files: Vec::new(),
+                bridged_symbols: Vec::new(),
+                tokens: 20,
+                body: "TTL must not encode S1_MMU_DISABLED.".to_string(),
+                doc_source: "kvm_spec".to_string(),
+                is_builtin_note: false,
+            }],
+            vec![LoadedDocSource {
+                name: "kvm_spec".to_string(),
+                stages: vec!["hardware".to_string()],
+                prompt_hint: Some("ARM64 virtualization spec".to_string()),
+                paths: vec!["arch/arm64/kvm/".to_string()],
+                is_builtin_note: false,
+                skipped_toc_lines: 0,
+            }],
+        )
+        .unwrap();
+
+        let mut base_tb = ToolBox::new(repo.to_path_buf());
+        base_tb.set_virtual_head(sha.clone());
+        base_tb.enable_spec_tools(corpus);
+        let tools = Some(Arc::new(base_tb));
+
+        let has_spec_decl = |req: &crate::ai::AiRequest| {
+            req.tools.as_ref().is_some_and(|decls| {
+                decls
+                    .iter()
+                    .any(|t| crate::toolbox::spec_tools::is_spec_tool_name(&t.name))
+            })
+        };
+
+        let norm_json = json!({
+            "canonical_title": "KVM: arm64: nv: unhandled S1_MMU_DISABLED in pgshift_level_to_ttl()",
+            "canonical_description": "In pgshift_level_to_ttl(), S1_MMU_DISABLED is masked to 1.",
+            "affected_source_files": ["arch/arm64/kvm/nested.c"]
+        })
+        .to_string();
+        let verify_json = json!({
+            "verification_reasoning": "Confirmed against kvm_spec.",
+            "is_false_positive": false,
+            "refutation_evidence": null,
+            "impact_severity": "High",
+            "relevant_code_locations": [{"file": "arch/arm64/kvm/nested.c", "line": 3}]
+        })
+        .to_string();
+        let trace_json = json!({
+            "introducing_commit_sha": sha,
+            "tracing_reasoning": "Introduced in initial commit."
+        })
+        .to_string();
+        let severity_json = json!({
+            "severity": "High",
+            "severity_explanation": "Wrong TLB level encoding."
+        })
+        .to_string();
+        let report_text = "KVM: arm64: nv: unhandled S1_MMU_DISABLED in pgshift_level_to_ttl()\n\n    return level & 3;\n\nMasks S1_MMU_DISABLED.\n".to_string();
+
+        // Empty initial source_files exercises post-normalization re-scoping.
+        let input = BugInput {
+            problem: "unprefixed bug report".to_string(),
+            reasoning: "pgshift_level_to_ttl() masks S1_MMU_DISABLED".to_string(),
+            locations: None,
+            subsystems: Vec::new(),
+            source_files: Vec::new(),
+            commit_sha: Some(sha.clone()),
+            patchset_id: None,
+            patch_id: None,
+            baseline_sha: Some(sha.clone()),
+            review_id: None,
+            min_severity: None,
+        };
+
+        // 1. Standalone pipeline: Normalize(no) -> Verify(yes + hint) -> Trace(no) -> Severity(yes).
+        let standalone_provider = RecordingQueuedMockProvider::new(vec![
+            norm_json.clone(),
+            verify_json.clone(),
+            trace_json.clone(),
+            severity_json.clone(),
+        ]);
+        let standalone_out = run_standalone_bug_pipeline_with_options(
+            &standalone_provider,
+            tools.clone(),
+            input.clone(),
+            None,
+            ProjectId::Linux,
+            StandaloneBugPipelineOptions {
+                min_severity: crate::db::SeverityFloor::Medium,
+                fast_origin_tracing: false,
+                reuse_canonical_input: false,
+                extra_context: None,
+                max_session_turns: 4,
+            },
+        )
+        .await?;
+        assert!(matches!(standalone_out, StandaloneBugOutcome::Verified(_)));
+        let s_reqs = standalone_provider.captured_requests();
+        assert_eq!(s_reqs.len(), 4);
+        assert!(
+            !has_spec_decl(&s_reqs[0]),
+            "NormalizeSession must not get spec_*"
+        );
+        assert!(
+            has_spec_decl(&s_reqs[1]),
+            "VerifySession must get re-scoped spec_*"
+        );
+        assert!(
+            format!("{:?}", s_reqs[1]).contains("<external_documentation_tools>"),
+            "VerifySession must receive verification doc prompt hint"
+        );
+        assert!(
+            !has_spec_decl(&s_reqs[2]),
+            "TracingSession must not get spec_*"
+        );
+        assert!(
+            has_spec_decl(&s_reqs[3]),
+            "SeveritySession must get re-scoped spec_*"
+        );
+
+        // 2. Worker pipeline: Normalize(no) -> Verify(yes + hint) -> Trace(no) -> Severity(yes) -> Report(no).
+        let db = Database::new(&crate::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        })
+        .await?;
+        db.migrate().await?;
+        let worker_provider = RecordingQueuedMockProvider::new(vec![
+            norm_json,
+            verify_json,
+            trace_json,
+            severity_json,
+            report_text,
+        ]);
+        let initial =
+            process_issue(&worker_provider, tools.clone(), &db, input.clone(), None).await?;
+        let bug_row = match initial {
+            BugOutcome::NewlyDiscovered { bug } => bug,
+            other => panic!("expected NewlyDiscovered pending bug, got {other:?}"),
+        };
+        let final_out = process_issue_worker_with_min_severity(
+            &worker_provider,
+            tools,
+            &db,
+            &bug_row,
+            input,
+            None,
+            ProjectId::Linux,
+            Some(crate::db::SeverityFloor::Medium),
+        )
+        .await?;
+        assert!(matches!(final_out, BugOutcome::NewlyDiscovered { .. }));
+        let w_reqs = worker_provider.captured_requests();
+        assert_eq!(w_reqs.len(), 5);
+        assert!(
+            !has_spec_decl(&w_reqs[0]),
+            "worker NormalizeSession must not get spec_*"
+        );
+        assert!(
+            has_spec_decl(&w_reqs[1]),
+            "worker VerifySession must get re-scoped spec_*"
+        );
+        assert!(
+            format!("{:?}", w_reqs[1]).contains("<external_documentation_tools>"),
+            "worker VerifySession must receive verification doc prompt hint"
+        );
+        assert!(
+            !has_spec_decl(&w_reqs[2]),
+            "worker TracingSession must not get spec_*"
+        );
+        assert!(
+            has_spec_decl(&w_reqs[3]),
+            "worker SeveritySession must get re-scoped spec_*"
+        );
+        assert!(
+            !has_spec_decl(&w_reqs[4]),
+            "worker ReportSession must not get spec_*"
+        );
+
         Ok(())
     }
 }
