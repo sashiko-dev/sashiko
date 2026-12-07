@@ -99,159 +99,63 @@ pub fn is_counted_stage(project: ProjectId, name: &str) -> bool {
 /// Resolves the ordered list of stages a review will run (analysis fan-out
 /// followed by consolidation stages).
 pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> Vec<String> {
-    let is_combined = |n: &str| {
-        guard::normalize_stage_name(n) == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME
+    type StageLookup = fn(&str) -> Option<&'static linux_patch_review::AnalysisStage>;
+    let (lookup, consolidation, prior_feedback): (StageLookup, _, _) = match project {
+        ProjectId::Linux => (
+            linux_patch_review::analysis_stage_by_name,
+            linux_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ProjectId::Sashiko => (
+            sashiko_patch_review::analysis_stage_by_name,
+            sashiko_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ProjectId::Gcc => (
+            gcc_patch_review::analysis_stage_by_name,
+            gcc_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ProjectId::Qemu => (
+            qemu_patch_review::analysis_stage_by_name,
+            qemu_patch_review::CONSOLIDATION_STAGES,
+            false,
+        ),
+        ProjectId::Zephyr => (
+            zephyr_patch_review::analysis_stage_by_name,
+            zephyr_patch_review::CONSOLIDATION_STAGES,
+            false,
+        ),
+        ProjectId::E2fsprogs => (
+            e2fsprogs_patch_review::analysis_stage_by_name,
+            e2fsprogs_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ProjectId::Llvm => (
+            llvm_patch_review::analysis_stage_by_name,
+            llvm_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ProjectId::BinutilsGdb => (
+            binutils_gdb_patch_review::analysis_stage_by_name,
+            binutils_gdb_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
     };
-    match project {
-        ProjectId::Linux => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    linux_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    linux_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::Sashiko => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    sashiko_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    sashiko_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::Gcc => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    gcc_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    gcc_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::Qemu => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    qemu_patch_review::analysis_stage_by_name(n).is_some() || is_combined(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    qemu_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::Zephyr => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    zephyr_patch_review::analysis_stage_by_name(n).is_some() || is_combined(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    zephyr_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::E2fsprogs => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    e2fsprogs_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    e2fsprogs_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::Llvm => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    llvm_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    llvm_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
-        ProjectId::BinutilsGdb => {
-            let mut planned: Vec<String> = stage_names
-                .iter()
-                .filter(|n| {
-                    binutils_gdb_patch_review::analysis_stage_by_name(n).is_some()
-                        || is_combined(n)
-                        || prior_feedback::is_prior_feedback_stage_name(n)
-                })
-                .map(|n| n.to_string())
-                .collect();
-            if !planned.is_empty() {
-                planned.extend(
-                    binutils_gdb_patch_review::CONSOLIDATION_STAGES
-                        .iter()
-                        .map(|s| s.name.to_string()),
-                );
-            }
-            planned
-        }
+    let mut planned: Vec<_> = stage_names
+        .iter()
+        .filter(|name| {
+            lookup(name).is_some()
+                || guard::normalize_stage_name(name)
+                    == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME
+                || (prior_feedback && prior_feedback::is_prior_feedback_stage_name(name))
+        })
+        .map(|name| name.to_string())
+        .collect();
+    if !planned.is_empty() {
+        planned.extend(consolidation.iter().map(|stage| stage.name.to_string()));
     }
+    planned
 }
 
 /// Replaces a dynamic consolidation placeholder (`"verification"` or
