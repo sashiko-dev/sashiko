@@ -2526,14 +2526,75 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
 
     let private_ids = collect_private_preexisting_ids(map);
 
-    for key in ["concerns", "dismissed_concerns", "findings"] {
-        if let Some(arr) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
-            changed |= strip_preexisting_and_bugids(arr, &private_ids);
+    let mut top_concerns_removed_count = 0usize;
+    if let Some(arr) = map.get_mut("concerns").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, &private_ids));
+        top_concerns_removed_count = before.saturating_sub(arr.len());
+    }
+
+    let mut top_dismissed_removed = false;
+    if let Some(arr) = map
+        .get_mut("dismissed_concerns")
+        .and_then(|v| v.as_array_mut())
+    {
+        let before = arr.len();
+        changed |=
+            strip_items_and_bugids(arr, |item| is_private_dismissal(item, false, &private_ids));
+        top_dismissed_removed = arr.len() != before;
+    }
+
+    if let Some(arr) = map.get_mut("findings").and_then(|v| v.as_array_mut()) {
+        changed |=
+            strip_items_and_bugids(arr, |item| is_private_verified_finding(item, &private_ids));
+    }
+
+    let mut raw_concerns_after: Option<usize> = None;
+    let mut raw_concerns_removed = false;
+    if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
+        let before_raw = rm
+            .get("raw_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        changed |= redact_review_map_json(rm, &private_ids);
+        let after_raw = rm
+            .get("raw_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        if let (Some(b), Some(a)) = (before_raw, after_raw)
+            && a != b
+        {
+            raw_concerns_removed = true;
+            raw_concerns_after = Some(a);
         }
     }
 
-    if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
-        changed |= redact_review_map_json(rm, &private_ids);
+    if map.contains_key("concerns_count") {
+        if raw_concerns_removed && let Some(count) = raw_concerns_after {
+            map.insert("concerns_count".to_string(), serde_json::json!(count));
+        } else if top_concerns_removed_count > 0
+            && !map.contains_key("review_map")
+            && let Some(prev) = map.get("concerns_count").and_then(|v| v.as_u64())
+        {
+            // Pre-review_map rows store total raw concerns in concerns_count while
+            // top-level concerns holds only preexisting: true items, so decrement by
+            // the removed count rather than overwriting with concerns.len().
+            let updated = prev.saturating_sub(top_concerns_removed_count as u64);
+            map.insert("concerns_count".to_string(), serde_json::json!(updated));
+        }
+    }
+
+    if top_dismissed_removed
+        && map.contains_key("dismissed_concerns_count")
+        && let Some(count) = map
+            .get("dismissed_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+    {
+        map.insert(
+            "dismissed_concerns_count".to_string(),
+            serde_json::json!(count),
+        );
     }
 
     changed
@@ -2546,37 +2607,61 @@ fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
         || item.get("outcome").and_then(|v| v.as_str()) == Some("preexisting_concern")
 }
 
-const ITEM_SCALAR_ID_KEYS: [&str; 6] = [
-    "id",
-    "stage_item_id",
-    "verification_id",
-    "post_verification_id",
-    "inconclusive_id",
-    "cluster_id",
-];
+/// Partitioned sets of IDs associated with private `preexisting: true` items.
+///
+/// Keeping verdict, inconclusive, raw-concern, and cluster IDs separate lets
+/// redaction propagate strictly upstream without letting a private finding
+/// poison a sibling `preexisting: false` finding that shares the same
+/// deduplication cluster, inconclusive candidate, or raw concern.
+#[derive(Default)]
+struct PrivatePreexistingIds {
+    verdict_ids: std::collections::HashSet<String>,
+    inconclusive_ids: std::collections::HashSet<String>,
+    raw_ids: std::collections::HashSet<String>,
+    cluster_ids: std::collections::HashSet<String>,
+}
 
-const ITEM_ARRAY_ID_KEYS: [&str; 6] = [
+impl PrivatePreexistingIds {
+    fn total_len(&self) -> usize {
+        self.verdict_ids.len()
+            + self.inconclusive_ids.len()
+            + self.raw_ids.len()
+            + self.cluster_ids.len()
+    }
+}
+
+const OWN_ID_KEYS: [&str; 2] = ["id", "stage_item_id"];
+const CLUSTER_SCALAR_KEYS: [&str; 1] = ["cluster_id"];
+const CLUSTER_ARRAY_KEYS: [&str; 1] = ["cluster_ids"];
+const RAW_REF_ARRAY_KEYS: [&str; 5] = [
     "source_ids",
-    "cluster_ids",
+    "raw_source_ids",
     "raw_concern_ids",
     "raw_dismissed_ids",
-    "verification_ids",
     "concern_ids",
 ];
 
-fn collect_item_reference_ids(
+fn insert_str_keys(
     item: &serde_json::Value,
+    keys: &[&str],
     ids: &mut std::collections::HashSet<String>,
 ) {
-    for key in ITEM_SCALAR_ID_KEYS {
-        if let Some(s) = item.get(key).and_then(|v| v.as_str())
+    for key in keys {
+        if let Some(s) = item.get(*key).and_then(|v| v.as_str())
             && !s.is_empty()
         {
             ids.insert(s.to_string());
         }
     }
-    for key in ITEM_ARRAY_ID_KEYS {
-        if let Some(arr) = item.get(key).and_then(|v| v.as_array()) {
+}
+
+fn insert_array_keys(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for key in keys {
+        if let Some(arr) = item.get(*key).and_then(|v| v.as_array()) {
             for s in arr.iter().filter_map(|v| v.as_str()) {
                 if !s.is_empty() {
                     ids.insert(s.to_string());
@@ -2586,26 +2671,245 @@ fn collect_item_reference_ids(
     }
 }
 
-fn item_references_any_id(
+fn has_any_str_key(
     item: &serde_json::Value,
+    keys: &[&str],
     ids: &std::collections::HashSet<String>,
 ) -> bool {
     if ids.is_empty() {
         return false;
     }
-    for key in ITEM_SCALAR_ID_KEYS {
-        if let Some(s) = item.get(key).and_then(|v| v.as_str())
-            && ids.contains(s)
-        {
-            return true;
-        }
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| ids.contains(s))
+    })
+}
+
+fn has_any_array_key(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &std::collections::HashSet<String>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
     }
-    for key in ITEM_ARRAY_ID_KEYS {
-        if let Some(arr) = item.get(key).and_then(|v| v.as_array())
-            && arr
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|s| ids.contains(s))
+            })
+    })
+}
+
+fn has_own_id_in(item: &serde_json::Value, ids: &std::collections::HashSet<String>) -> bool {
+    has_any_str_key(item, &OWN_ID_KEYS, ids)
+}
+
+fn has_any_non_empty_array_key(item: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|s| !s.is_empty()))
+    })
+}
+
+/// Verified findings are redacted only when marked `preexisting: true` or when
+/// their own verdict ID (`id`/`stage_item_id`) belongs to a private verdict.
+/// Shared `cluster_ids` or `source_ids` never redact a public finding.
+fn is_private_verified_finding(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    is_private_preexisting_item(item) || has_own_id_in(item, &private.verdict_ids)
+}
+
+fn record_private_finding_refs(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &mut PrivatePreexistingIds,
+) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if is_post_verification
+        || item
+            .get("post_verification_stage")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        || item
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("post-verification"))
+    {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_inconclusive(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    if is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.inconclusive_ids)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+    {
+        return true;
+    }
+    !has_any_non_empty_array_key(item, &RAW_REF_ARRAY_KEYS)
+        && (has_any_str_key(item, &CLUSTER_SCALAR_KEYS, &private.cluster_ids)
+            || has_any_array_key(item, &CLUSTER_ARRAY_KEYS, &private.cluster_ids))
+}
+
+fn record_private_inconclusive_refs(item: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.inconclusive_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_dismissal(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &PrivatePreexistingIds,
+) -> bool {
+    is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_own_id_in(item, &private.raw_ids)
+        || has_any_str_key(item, &["inconclusive_id"], &private.inconclusive_ids)
+        || (is_post_verification
+            && has_any_array_key(item, &["source_ids"], &private.inconclusive_ids))
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+}
+
+fn record_private_dismissal_refs(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &mut PrivatePreexistingIds,
+) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if is_post_verification {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_raw_item(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.raw_ids)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_any_str_key(item, &["inconclusive_id"], &private.inconclusive_ids)
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+}
+
+fn record_private_raw_refs(item: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.raw_ids);
+    if is_private_preexisting_item(item) {
+        insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    }
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if item
+        .get("post_verification_stage")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+        || item
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("post-verification"))
+    {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_thread(thread: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    if is_private_preexisting_item(thread) {
+        return true;
+    }
+    // A verified public finding thread (`outcome == "finding"`, not marked
+    // preexisting) is redacted only if its own verdict ID is private, never
+    // because it shares raw concerns or an inconclusive candidate with a
+    // pre-existing sibling.
+    if thread.get("outcome").and_then(|v| v.as_str()) == Some("finding") {
+        if let Some(pvid) = thread
+            .get("post_verification_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return private.verdict_ids.contains(pvid);
+        }
+        return has_any_str_key(
+            thread,
+            &["verification_id", "id", "stage_item_id"],
+            &private.verdict_ids,
+        ) || has_any_array_key(thread, &["verification_ids"], &private.verdict_ids);
+    }
+    has_any_str_key(
+        thread,
+        &[
+            "post_verification_id",
+            "verification_id",
+            "id",
+            "stage_item_id",
+        ],
+        &private.verdict_ids,
+    ) || has_any_array_key(thread, &["verification_ids"], &private.verdict_ids)
+        || has_any_str_key(
+            thread,
+            &["verification_id", "inconclusive_id", "id"],
+            &private.inconclusive_ids,
+        )
+        || has_any_array_key(thread, &["verification_ids"], &private.inconclusive_ids)
+        || has_any_array_key(thread, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+        || has_any_str_key(thread, &CLUSTER_SCALAR_KEYS, &private.cluster_ids)
+        || has_any_array_key(thread, &CLUSTER_ARRAY_KEYS, &private.cluster_ids)
+}
+
+fn record_private_thread_refs(thread: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    let has_pv_id = thread
+        .get("post_verification_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    insert_str_keys(thread, &["post_verification_id"], &mut private.verdict_ids);
+    let verif_is_inconclusive = has_pv_id
+        || matches!(
+            thread.get("verification_kind").and_then(|v| v.as_str()),
+            Some("inconclusive" | "hard_case")
+        );
+    if verif_is_inconclusive {
+        insert_str_keys(
+            thread,
+            &["verification_id", "inconclusive_id"],
+            &mut private.inconclusive_ids,
+        );
+        insert_array_keys(thread, &["verification_ids"], &mut private.inconclusive_ids);
+    } else {
+        insert_str_keys(
+            thread,
+            &["verification_id", "id", "stage_item_id"],
+            &mut private.verdict_ids,
+        );
+        insert_array_keys(thread, &["verification_ids"], &mut private.verdict_ids);
+    }
+    insert_str_keys(thread, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(thread, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_array_keys(thread, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn cluster_has_private_nested_item(
+    cluster: &serde_json::Value,
+    private: &PrivatePreexistingIds,
+) -> bool {
+    for key in ["concerns", "dismissed_concerns"] {
+        if let Some(items) = cluster.get(key).and_then(|v| v.as_array())
+            && items
                 .iter()
-                .filter_map(|v| v.as_str())
-                .any(|s| ids.contains(s))
+                .any(|c| is_private_preexisting_item(c) || has_own_id_in(c, &private.raw_ids))
         {
             return true;
         }
@@ -2613,84 +2917,227 @@ fn item_references_any_id(
     false
 }
 
-fn collect_private_ids_from_array(
-    arr: &[serde_json::Value],
-    ids: &mut std::collections::HashSet<String>,
+fn collect_public_finding_raw_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+    private: &PrivatePreexistingIds,
+) -> std::collections::HashSet<String> {
+    let mut public_raw = std::collections::HashSet::new();
+    let mut visit_findings = |arr: &[serde_json::Value]| {
+        for item in arr {
+            if !is_private_verified_finding(item, private) {
+                insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut public_raw);
+            }
+        }
+    };
+    if let Some(arr) = map.get("findings").and_then(|v| v.as_array()) {
+        visit_findings(arr);
+    }
+    if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
+        for key in ["verification_findings", "post_verification_findings"] {
+            if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+                visit_findings(arr);
+            }
+        }
+        for section in ["verification", "post_verification"] {
+            if let Some(arr) = rm
+                .get(section)
+                .and_then(|v| v.get("findings"))
+                .and_then(|v| v.as_array())
+            {
+                visit_findings(arr);
+            }
+        }
+        if let Some(threads) = rm.get("threads").and_then(|v| v.as_array()) {
+            for t in threads {
+                if t.get("outcome").and_then(|v| v.as_str()) == Some("finding")
+                    && !is_private_thread(t, private)
+                {
+                    insert_array_keys(t, &RAW_REF_ARRAY_KEYS, &mut public_raw);
+                }
+            }
+        }
+    }
+    public_raw
+}
+
+fn collect_private_from_clusters(
+    clusters: &[serde_json::Value],
+    public_raw_ids: &std::collections::HashSet<String>,
+    private: &mut PrivatePreexistingIds,
 ) {
-    for item in arr {
-        if is_private_preexisting_item(item) || item_references_any_id(item, ids) {
-            collect_item_reference_ids(item, ids);
+    for cluster in clusters {
+        let cluster_directly_private = is_private_preexisting_item(cluster)
+            || has_own_id_in(cluster, &private.cluster_ids)
+            || has_own_id_in(cluster, &private.raw_ids);
+        let has_private_member = has_any_array_key(cluster, &["source_ids"], &private.raw_ids)
+            || cluster_has_private_nested_item(cluster, private);
+        if !cluster_directly_private && !has_private_member {
+            continue;
+        }
+        // Any cluster touching a private item is stripped so its LLM-generated
+        // title cannot leak the pre-existing bug, while sibling raw concerns
+        // explicitly referenced by a public finding remain intact.
+        insert_str_keys(cluster, &OWN_ID_KEYS, &mut private.cluster_ids);
+        if cluster_directly_private
+            && let Some(sids) = cluster.get("source_ids").and_then(|v| v.as_array())
+        {
+            for sid in sids.iter().filter_map(|v| v.as_str()) {
+                if !sid.is_empty() && !public_raw_ids.contains(sid) {
+                    private.raw_ids.insert(sid.to_string());
+                }
+            }
+        }
+        for key in ["concerns", "dismissed_concerns"] {
+            if let Some(items) = cluster.get(key).and_then(|v| v.as_array()) {
+                for c in items {
+                    if is_private_preexisting_item(c)
+                        || has_own_id_in(c, &private.raw_ids)
+                        || (cluster_directly_private && !has_own_id_in(c, public_raw_ids))
+                    {
+                        insert_str_keys(c, &OWN_ID_KEYS, &mut private.raw_ids);
+                    }
+                }
+            }
         }
     }
 }
 
-/// Collects concern, cluster, and verification IDs linked to any `preexisting: true`
-/// item across top-level outputs and `review_map` subfields so upstream items
-/// reclassified as pre-existing during verification are also stripped.
+/// Collects verdict, inconclusive, raw-concern, and cluster IDs linked to any
+/// `preexisting: true` item across top-level outputs and `review_map` subfields
+/// so upstream items reclassified as pre-existing during verification are
+/// stripped without poisoning sibling `preexisting: false` findings.
 fn collect_private_preexisting_ids(
     map: &serde_json::Map<String, serde_json::Value>,
-) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    // Iterate until fixpoint (bounded at 4 passes) so downstream -> cluster ->
-    // raw_concern chains propagate completely.
+) -> PrivatePreexistingIds {
+    let mut private = PrivatePreexistingIds::default();
+    // Iterate until fixpoint (bounded at 4 passes) so downstream -> inconclusive
+    // -> cluster -> raw_concern chains propagate completely.
     for _ in 0..4 {
-        let before = ids.len();
-        for key in ["concerns", "dismissed_concerns", "findings"] {
-            if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
-                collect_private_ids_from_array(arr, &mut ids);
+        let before = private.total_len();
+        if let Some(arr) = map.get("findings").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_verified_finding(item, &private) {
+                    record_private_finding_refs(item, false, &mut private);
+                }
+            }
+        }
+        if let Some(arr) = map.get("concerns").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_raw_item(item, &private) {
+                    record_private_raw_refs(item, &mut private);
+                }
+            }
+        }
+        if let Some(arr) = map.get("dismissed_concerns").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_dismissal(item, false, &private) {
+                    record_private_dismissal_refs(item, false, &mut private);
+                }
             }
         }
         if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
-            for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
-                if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
-                    collect_private_ids_from_array(arr, &mut ids);
-                }
-            }
-            for (section, subkeys) in [
-                (
-                    "verification",
-                    &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
-                ),
-                ("post_verification", &["findings", "dismissed_concerns"][..]),
-            ] {
-                if let Some(sec) = rm.get(section).and_then(|v| v.as_object()) {
-                    for subkey in subkeys {
-                        if let Some(arr) = sec.get(*subkey).and_then(|v| v.as_array()) {
-                            collect_private_ids_from_array(arr, &mut ids);
-                        }
+            collect_private_ids_from_review_map(rm, map, &mut private);
+        }
+        if private.total_len() == before {
+            break;
+        }
+    }
+    private
+}
+
+fn collect_private_ids_from_review_map(
+    rm: &serde_json::Map<String, serde_json::Value>,
+    root: &serde_json::Map<String, serde_json::Value>,
+    private: &mut PrivatePreexistingIds,
+) {
+    for (section, is_post_verification) in [("post_verification", true), ("verification", false)] {
+        if let Some(sec) = rm.get(section).and_then(|v| v.as_object()) {
+            if let Some(arr) = sec.get("findings").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if is_private_verified_finding(item, private) {
+                        record_private_finding_refs(item, is_post_verification, private);
                     }
                 }
             }
-            if let Some(clusters) = rm.get("deduplicated_clusters").and_then(|v| v.as_array()) {
-                for cluster in clusters {
-                    let cluster_private = is_private_preexisting_item(cluster)
-                        || item_references_any_id(cluster, &ids);
-                    if cluster_private {
-                        collect_item_reference_ids(cluster, &mut ids);
-                    }
-                    if let Some(concerns) = cluster.get("concerns").and_then(|v| v.as_array()) {
-                        for c in concerns {
-                            if cluster_private
-                                || is_private_preexisting_item(c)
-                                || item_references_any_id(c, &ids)
-                            {
-                                collect_item_reference_ids(c, &mut ids);
+            if !is_post_verification {
+                for ic_key in ["inconclusive_concerns", "hard_cases"] {
+                    if let Some(arr) = sec.get(ic_key).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if is_private_inconclusive(item, private) {
+                                record_private_inconclusive_refs(item, private);
                             }
                         }
                     }
                 }
             }
-        }
-        if ids.len() == before {
-            break;
+            if let Some(arr) = sec.get("dismissed_concerns").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if is_private_dismissal(item, is_post_verification, private) {
+                        record_private_dismissal_refs(item, is_post_verification, private);
+                    }
+                }
+            }
         }
     }
-    ids
+    // Legacy flat review_map aliases supported by the web UI.
+    for (key, is_post_verification) in [
+        ("post_verification_findings", true),
+        ("verification_findings", false),
+    ] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_verified_finding(item, private) {
+                    record_private_finding_refs(item, is_post_verification, private);
+                }
+            }
+        }
+    }
+    for key in ["inconclusive_concerns", "hard_cases"] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_inconclusive(item, private) {
+                    record_private_inconclusive_refs(item, private);
+                }
+            }
+        }
+    }
+    for (key, is_post_verification) in [
+        ("post_verification_dismissed", true),
+        ("verification_dismissed", false),
+    ] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_dismissal(item, is_post_verification, private) {
+                    record_private_dismissal_refs(item, is_post_verification, private);
+                }
+            }
+        }
+    }
+    if let Some(threads) = rm.get("threads").and_then(|v| v.as_array()) {
+        for thread in threads {
+            if is_private_thread(thread, private) {
+                record_private_thread_refs(thread, private);
+            }
+        }
+    }
+    for key in ["raw_concerns", "raw_dismissed_concerns"] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_raw_item(item, private) {
+                    record_private_raw_refs(item, private);
+                }
+            }
+        }
+    }
+    if let Some(clusters) = rm.get("deduplicated_clusters").and_then(|v| v.as_array()) {
+        let public_raw_ids = collect_public_finding_raw_ids(root, private);
+        collect_private_from_clusters(clusters, &public_raw_ids, private);
+    }
 }
 
 fn redact_review_map_json(
     rm: &mut serde_json::Map<String, serde_json::Value>,
-    private_ids: &std::collections::HashSet<String>,
+    private_ids: &PrivatePreexistingIds,
 ) -> bool {
     let mut changed = false;
 
@@ -2713,25 +3160,62 @@ fn redact_review_map_json(
         }
     }
 
-    for key in ["raw_concerns", "raw_dismissed_concerns", "threads"] {
+    for key in ["raw_concerns", "raw_dismissed_concerns"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
-            changed |= strip_preexisting_and_bugids(arr, private_ids);
+            changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, private_ids));
+        }
+    }
+    if let Some(arr) = rm.get_mut("threads").and_then(|v| v.as_array_mut()) {
+        changed |= strip_items_and_bugids(arr, |item| is_private_thread(item, private_ids));
+    }
+
+    for (section, is_post_verification) in [("verification", false), ("post_verification", true)] {
+        if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
+            if let Some(arr) = sec.get_mut("findings").and_then(|v| v.as_array_mut()) {
+                changed |= strip_items_and_bugids(arr, |item| {
+                    is_private_verified_finding(item, private_ids)
+                });
+            }
+            if !is_post_verification {
+                for ic_key in ["inconclusive_concerns", "hard_cases"] {
+                    if let Some(arr) = sec.get_mut(ic_key).and_then(|v| v.as_array_mut()) {
+                        changed |= strip_items_and_bugids(arr, |item| {
+                            is_private_inconclusive(item, private_ids)
+                        });
+                    }
+                }
+            }
+            if let Some(arr) = sec
+                .get_mut("dismissed_concerns")
+                .and_then(|v| v.as_array_mut())
+            {
+                changed |= strip_items_and_bugids(arr, |item| {
+                    is_private_dismissal(item, is_post_verification, private_ids)
+                });
+            }
         }
     }
 
-    for (section, subkeys) in [
-        (
-            "verification",
-            &["findings", "inconclusive_concerns", "dismissed_concerns"][..],
-        ),
-        ("post_verification", &["findings", "dismissed_concerns"][..]),
+    for key in ["verification_findings", "post_verification_findings"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |=
+                strip_items_and_bugids(arr, |item| is_private_verified_finding(item, private_ids));
+        }
+    }
+    for key in ["inconclusive_concerns", "hard_cases"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |=
+                strip_items_and_bugids(arr, |item| is_private_inconclusive(item, private_ids));
+        }
+    }
+    for (key, is_post_verification) in [
+        ("verification_dismissed", false),
+        ("post_verification_dismissed", true),
     ] {
-        if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
-            for subkey in subkeys {
-                if let Some(arr) = sec.get_mut(*subkey).and_then(|v| v.as_array_mut()) {
-                    changed |= strip_preexisting_and_bugids(arr, private_ids);
-                }
-            }
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_items_and_bugids(arr, |item| {
+                is_private_dismissal(item, is_post_verification, private_ids)
+            });
         }
     }
 
@@ -2740,7 +3224,11 @@ fn redact_review_map_json(
         .and_then(|v| v.as_array_mut())
     {
         clusters.retain_mut(|cluster| {
-            if is_private_preexisting_item(cluster) || item_references_any_id(cluster, private_ids)
+            if is_private_preexisting_item(cluster)
+                || has_own_id_in(cluster, &private_ids.cluster_ids)
+                || has_own_id_in(cluster, &private_ids.raw_ids)
+                || has_any_array_key(cluster, &["source_ids"], &private_ids.raw_ids)
+                || cluster_has_private_nested_item(cluster, private_ids)
             {
                 changed = true;
                 return false;
@@ -2749,13 +3237,11 @@ fn redact_review_map_json(
                 if obj.remove("bugid").is_some() {
                     changed = true;
                 }
-                if let Some(concerns) = obj.get_mut("concerns").and_then(|v| v.as_array_mut()) {
-                    let had_concerns = !concerns.is_empty();
-                    if strip_preexisting_and_bugids(concerns, private_ids) {
-                        changed = true;
-                        if had_concerns && concerns.is_empty() {
-                            return false;
-                        }
+                for key in ["concerns", "dismissed_concerns"] {
+                    if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                        changed |= strip_items_and_bugids(items, |item| {
+                            is_private_raw_item(item, private_ids)
+                        });
                     }
                 }
             }
@@ -2763,16 +3249,189 @@ fn redact_review_map_json(
         });
     }
 
+    if changed {
+        recompute_redacted_stage_counts(rm);
+    }
+
     changed
 }
 
-fn strip_preexisting_and_bugids(
+fn collect_rm_section_items(
+    rm: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    subkey: &str,
+    legacy_key: &str,
+) -> (bool, Vec<serde_json::Value>) {
+    let mut present = false;
+    let mut items = Vec::new();
+    if let Some(arr) = rm
+        .get(section)
+        .and_then(|v| v.get(subkey))
+        .and_then(|v| v.as_array())
+    {
+        present = true;
+        items.extend(arr.iter().cloned());
+    }
+    if let Some(arr) = rm.get(legacy_key).and_then(|v| v.as_array()) {
+        present = true;
+        items.extend(arr.iter().cloned());
+    }
+    (present, items)
+}
+
+fn matches_verification_stage(item: &serde_json::Value, stage_name: &str) -> bool {
+    let origin = item
+        .get("verification_stage")
+        .or_else(|| item.get("origin"))
+        .and_then(|v| v.as_str());
+    match origin {
+        Some(s) => s == stage_name,
+        None => stage_name == "verification",
+    }
+}
+
+fn matches_post_verification_stage(item: &serde_json::Value, stage_name: &str) -> bool {
+    item.get("post_verification_stage")
+        .or_else(|| item.get("origin"))
+        .and_then(|v| v.as_str())
+        == Some(stage_name)
+}
+
+/// Recomputes `review_map.stages[*].concerns_count` and `dismissed_count` from
+/// the surviving redacted arrays so redacted pre-existing items do not leak
+/// through per-stage telemetry counts.
+fn recompute_redacted_stage_counts(rm: &mut serde_json::Map<String, serde_json::Value>) {
+    let clusters_len = rm
+        .get("deduplicated_clusters")
+        .and_then(|v| v.as_array())
+        .map(Vec::len);
+    let has_raw_concerns = rm.get("raw_concerns").is_some_and(|v| v.is_array());
+    let raw_concerns = rm
+        .get("raw_concerns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_raw_dismissed = rm
+        .get("raw_dismissed_concerns")
+        .is_some_and(|v| v.is_array());
+    let raw_dismissed = rm
+        .get("raw_dismissed_concerns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let (has_vf, vf_items) =
+        collect_rm_section_items(rm, "verification", "findings", "verification_findings");
+    let (has_ic_a, mut ic_items) = collect_rm_section_items(
+        rm,
+        "verification",
+        "inconclusive_concerns",
+        "inconclusive_concerns",
+    );
+    let (has_ic_b, hc_items) =
+        collect_rm_section_items(rm, "verification", "hard_cases", "hard_cases");
+    ic_items.extend(hc_items);
+    let has_verif_kept = has_vf || has_ic_a || has_ic_b;
+    let (has_vd, vd_items) = collect_rm_section_items(
+        rm,
+        "verification",
+        "dismissed_concerns",
+        "verification_dismissed",
+    );
+    let (has_pvf, pvf_items) = collect_rm_section_items(
+        rm,
+        "post_verification",
+        "findings",
+        "post_verification_findings",
+    );
+    let (has_pvd, pvd_items) = collect_rm_section_items(
+        rm,
+        "post_verification",
+        "dismissed_concerns",
+        "post_verification_dismissed",
+    );
+
+    let Some(stages) = rm.get_mut("stages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for stage in stages.iter_mut() {
+        let Some(obj) = stage.as_object_mut() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let (next_c, next_d) = if name == "deduplication" {
+            (clusters_len, None)
+        } else if name == "verification" || name.starts_with("verification-") {
+            let kept = has_verif_kept.then(|| {
+                vf_items
+                    .iter()
+                    .filter(|f| matches_verification_stage(f, &name))
+                    .count()
+                    .saturating_add(
+                        ic_items
+                            .iter()
+                            .filter(|h| matches_verification_stage(h, &name))
+                            .count(),
+                    )
+            });
+            let dismissed = has_vd.then(|| {
+                vd_items
+                    .iter()
+                    .filter(|d| matches_verification_stage(d, &name))
+                    .count()
+            });
+            (kept, dismissed)
+        } else if name.starts_with("post-verification") {
+            let confirmed = has_pvf.then(|| {
+                pvf_items
+                    .iter()
+                    .filter(|f| matches_post_verification_stage(f, &name))
+                    .count()
+            });
+            let dismissed = has_pvd.then(|| {
+                pvd_items
+                    .iter()
+                    .filter(|d| matches_post_verification_stage(d, &name))
+                    .count()
+            });
+            (confirmed, dismissed)
+        } else {
+            let concerns = has_raw_concerns.then(|| {
+                raw_concerns
+                    .iter()
+                    .filter(|c| c.get("stage").and_then(|v| v.as_str()) == Some(name.as_str()))
+                    .count()
+            });
+            let dismissed = has_raw_dismissed.then(|| {
+                raw_dismissed
+                    .iter()
+                    .filter(|d| d.get("stage").and_then(|v| v.as_str()) == Some(name.as_str()))
+                    .count()
+            });
+            (concerns, dismissed)
+        };
+        if let Some(count) = next_c
+            && obj.contains_key("concerns_count")
+        {
+            obj.insert("concerns_count".to_string(), serde_json::json!(count));
+        }
+        if let Some(count) = next_d
+            && obj.contains_key("dismissed_count")
+        {
+            obj.insert("dismissed_count".to_string(), serde_json::json!(count));
+        }
+    }
+}
+
+fn strip_items_and_bugids(
     items: &mut Vec<serde_json::Value>,
-    private_ids: &std::collections::HashSet<String>,
+    should_remove: impl Fn(&serde_json::Value) -> bool,
 ) -> bool {
     let mut changed = false;
     items.retain_mut(|item| {
-        if is_private_preexisting_item(item) || item_references_any_id(item, private_ids) {
+        if should_remove(item) {
             changed = true;
             return false;
         }
@@ -8695,6 +9354,833 @@ F:\tdrivers/custom/
                 .as_str()
                 .is_some_and(|s| s.contains("clean"))
         );
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_redact_preserves_public_findings_in_mixed_clusters_and_shared_concerns() {
+        // Case 1: Mixed deduplication cluster G1 split into VF1 (preexisting: false, Medium)
+        // and VF2 (preexisting: true), plus separate private cluster G2 (VF3) and public
+        // dismissal cluster G3 (VD1 / D1).
+        let mut mixed_cluster = serde_json::json!({
+            "concerns_count": 3,
+            "dismissed_concerns_count": 1,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Private preexisting null deref in __hist_entry__get_data_type",
+                    "severity": "Medium",
+                    "preexisting": true,
+                    "source_ids": ["C2"],
+                    "cluster_ids": ["G1"]
+                },
+                {
+                    "id": "VF3",
+                    "stage_item_id": "VF3",
+                    "description": "Private preexisting leak in unrelated caller",
+                    "severity": "Low",
+                    "preexisting": true,
+                    "source_ids": ["C3"],
+                    "cluster_ids": ["G2"]
+                }
+            ],
+            "dismissed_concerns": [
+                {"id": "D1", "description": "Public dismissed concern", "preexisting": false}
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public cache poisoning concern"},
+                    {"id": "C2", "description": "Private preexisting NULL sym concern"},
+                    {"id": "C3", "description": "Private preexisting caller leak concern"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Public dismissed concern"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Mixed cluster mentioning secret preexisting NULL sym bug",
+                        "source_ids": ["C1", "C2"],
+                        "concerns": [
+                            {"id": "C1", "description": "Public cache poisoning concern"},
+                            {"id": "C2", "description": "Private preexisting NULL sym concern"}
+                        ]
+                    },
+                    {
+                        "id": "G2",
+                        "title": "Private cluster G2 title",
+                        "source_ids": ["C3"],
+                        "concerns": [
+                            {"id": "C3", "description": "Private preexisting caller leak concern"}
+                        ]
+                    },
+                    {
+                        "id": "G3",
+                        "title": "Public dismissed cluster G3",
+                        "source_ids": ["D1"],
+                        "dismissed_concerns": [
+                            {"id": "D1", "description": "Public dismissed concern"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "stage_item_id": "VF1",
+                            "problem": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "stage_item_id": "VF2",
+                            "problem": "Private preexisting null deref in __hist_entry__get_data_type",
+                            "severity": "Medium",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF3",
+                            "stage_item_id": "VF3",
+                            "problem": "Private preexisting leak in unrelated caller",
+                            "severity": "Low",
+                            "preexisting": true,
+                            "source_ids": ["C3"],
+                            "cluster_ids": ["G2"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "source_ids": ["D1"], "cluster_ids": ["G3"], "description": "Public dismissal"}
+                    ]
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "verification_ids": ["VF1"],
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting null deref in __hist_entry__get_data_type",
+                        "severity": "Medium",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "verification_ids": ["VF2"],
+                        "raw_concern_ids": ["C2"]
+                    },
+                    {
+                        "thread_id": "T3",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting leak in unrelated caller",
+                        "severity": "Low",
+                        "preexisting": true,
+                        "verification_id": "VF3",
+                        "verification_ids": ["VF3"],
+                        "raw_concern_ids": ["C3"]
+                    },
+                    {
+                        "thread_id": "T4",
+                        "outcome": "dismissed_1b",
+                        "title": "Public dismissal",
+                        "preexisting": false,
+                        "verification_id": "VD1",
+                        "verification_ids": ["VD1"],
+                        "raw_dismissed_ids": ["D1"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut mixed_cluster));
+        let serialized = mixed_cluster.to_string();
+
+        // Public finding, its public raw concern C1, its thread, and public dismissal survive.
+        assert_eq!(mixed_cluster["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed_cluster["findings"][0]["id"], "VF1");
+        assert_eq!(mixed_cluster["findings"][0]["severity"], "Medium");
+        assert_eq!(
+            mixed_cluster["review_map"]["verification"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["verification"]["findings"][0]["id"],
+            "VF1"
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(mixed_cluster["review_map"]["raw_concerns"][0]["id"], "C1");
+        assert_eq!(mixed_cluster["concerns_count"], 1);
+        assert_eq!(mixed_cluster["dismissed_concerns_count"], 1);
+        assert_eq!(
+            mixed_cluster["review_map"]["deduplicated_clusters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["deduplicated_clusters"][0]["id"],
+            "G3"
+        );
+        let thread_ids: Vec<&str> = mixed_cluster["review_map"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["thread_id"].as_str())
+            .collect();
+        assert_eq!(thread_ids, vec!["T1", "T4"]);
+
+        // Private findings, private concerns, and mixed/private cluster titles are gone.
+        assert!(!serialized.contains("Private preexisting null deref"));
+        assert!(!serialized.contains("Private preexisting leak"));
+        assert!(!serialized.contains("Private preexisting NULL sym concern"));
+        assert!(!serialized.contains("Private preexisting caller leak concern"));
+        assert!(!serialized.contains("secret preexisting NULL sym bug"));
+        assert!(!serialized.contains("Private cluster G2 title"));
+
+        // Case 2: Single raw concern C1 spawning BOTH VF1 (preexisting: false) and VF2
+        // (preexisting: true). C1 and G1 must be redacted (C1 may discuss the private bug),
+        // while VF1 and its public thread must survive.
+        let mut shared_concern = serde_json::json!({
+            "concerns_count": 1,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: new regression from shared concern",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Private bug from shared concern",
+                    "severity": "High",
+                    "preexisting": true,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Raw concern discussing both new and secret preexisting bug"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Cluster G1 secret title",
+                        "source_ids": ["C1"],
+                        "concerns": [
+                            {"id": "C1", "description": "Raw concern discussing both new and secret preexisting bug"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "problem": "perf: new regression from shared concern",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "problem": "Private bug from shared concern",
+                            "severity": "High",
+                            "preexisting": true,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: new regression from shared concern",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "verification_ids": ["VF1"],
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private bug from shared concern",
+                        "severity": "High",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "verification_ids": ["VF2"],
+                        "raw_concern_ids": ["C1"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut shared_concern));
+        let shared_str = shared_concern.to_string();
+        assert_eq!(shared_concern["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(shared_concern["findings"][0]["id"], "VF1");
+        assert_eq!(
+            shared_concern["review_map"]["verification"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            shared_concern["review_map"]["threads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            shared_concern["review_map"]["threads"][0]["thread_id"],
+            "T1"
+        );
+        assert!(
+            shared_concern["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            shared_concern["review_map"]["deduplicated_clusters"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(shared_concern["concerns_count"], 0);
+        assert!(!shared_str.contains("Private bug from shared concern"));
+        assert!(!shared_str.contains("secret preexisting bug"));
+        assert!(!shared_str.contains("Cluster G1 secret title"));
+
+        // Case 3: Historical pre-review_map row (no review_map) where concerns_count holds
+        // total raw concerns (3) while top-level concerns only holds preexisting: true items (1).
+        // Redacting the preexisting item must decrement concerns_count to 2, not zero it.
+        let mut legacy_no_map = serde_json::json!({
+            "concerns_count": 3,
+            "findings": [
+                {"problem": "mm: public regression", "severity": "Medium", "preexisting": false}
+            ],
+            "concerns": [
+                {"description": "Private preexisting bug", "severity": "High", "preexisting": true}
+            ]
+        });
+        assert!(redact_review_output_json(&mut legacy_no_map));
+        assert_eq!(legacy_no_map["findings"].as_array().unwrap().len(), 1);
+        assert!(legacy_no_map["concerns"].as_array().unwrap().is_empty());
+        assert_eq!(legacy_no_map["concerns_count"], 2);
+
+        // Case 4: review_map.stages per-stage counts are recomputed after redaction so
+        // hidden pre-existing items do not leak via stage counts.
+        let mut with_stages = serde_json::json!({
+            "concerns_count": 2,
+            "findings": [
+                {"id": "VF1", "problem": "Public bug", "severity": "Medium", "preexisting": false, "source_ids": ["C1"], "cluster_ids": ["G1"]}
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "concerns_count": 1, "dismissed_count": 0},
+                    {"name": "security", "concerns_count": 1, "dismissed_count": 1},
+                    {"name": "deduplication", "concerns_count": 2, "dismissed_count": 0},
+                    {"name": "verification-1", "concerns_count": 2, "dismissed_count": 1},
+                    {"name": "post-verification-1", "concerns_count": 1, "dismissed_count": 0}
+                ],
+                "raw_concerns": [
+                    {"id": "C1", "stage": "goal", "description": "Public concern"},
+                    {"id": "C2", "stage": "security", "description": "Private preexisting concern"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "stage": "security", "description": "Public dismissal"}
+                ],
+                "deduplicated_clusters": [
+                    {"id": "G1", "source_ids": ["C1", "C2"], "concerns": [{"id": "C1"}, {"id": "C2"}]},
+                    {"id": "G2", "source_ids": ["D1"], "dismissed_concerns": [{"id": "D1"}]}
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "verification_stage": "verification-1", "preexisting": false, "source_ids": ["C1"], "cluster_ids": ["G1"]},
+                        {"id": "VF2", "verification_stage": "verification-1", "preexisting": true, "source_ids": ["C2"], "cluster_ids": ["G1"]}
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "verification_stage": "verification-1", "source_ids": ["D1"], "cluster_ids": ["G2"]}
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {"id": "PVF1", "post_verification_stage": "post-verification-1", "preexisting": true, "source_ids": ["C2"]}
+                    ],
+                    "dismissed_concerns": []
+                },
+                "threads": []
+            }
+        });
+        assert!(redact_review_output_json(&mut with_stages));
+        let stages = with_stages["review_map"]["stages"].as_array().unwrap();
+        assert_eq!(stages[0]["concerns_count"], 1);
+        assert_eq!(stages[1]["concerns_count"], 0);
+        assert_eq!(stages[1]["dismissed_count"], 1);
+        assert_eq!(stages[2]["concerns_count"], 1);
+        assert_eq!(stages[3]["concerns_count"], 1);
+        assert_eq!(stages[3]["dismissed_count"], 1);
+        assert_eq!(stages[4]["concerns_count"], 0);
+    }
+
+    #[test]
+    fn test_redact_post_verification_splits_reclassifications_and_legacy_aliases() {
+        let mut payload = serde_json::json!({
+            "findings": [
+                {
+                    "id": "PVF1",
+                    "problem": "mm: public regression split from I1",
+                    "severity": "High",
+                    "preexisting": false,
+                    "source_ids": ["I1"],
+                    "raw_source_ids": ["C1"]
+                },
+                {
+                    "id": "PVF3",
+                    "problem": "mm: public regression reclassified from preexisting I2",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["I2"],
+                    "raw_source_ids": ["C2"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Raw C1 feeding split I1"},
+                    {"id": "C2", "description": "Raw C2 feeding preexisting I2"},
+                    {"id": "C3", "description": "Raw C3 feeding dismissed preexisting I3"}
+                ],
+                "verification": {
+                    "findings": [],
+                    "inconclusive_concerns": [
+                        {"id": "I1", "description": "Inconclusive I1 split into pub+priv", "preexisting": false, "source_ids": ["C1"]},
+                        {"id": "I2", "description": "Inconclusive I2 thought preexisting", "preexisting": true, "source_ids": ["C2"]},
+                        {"id": "I3", "description": "Inconclusive I3 preexisting later dismissed", "preexisting": true, "source_ids": ["C3"]}
+                    ],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {
+                    "findings": [
+                        {
+                            "id": "PVF1",
+                            "problem": "mm: public regression split from I1",
+                            "severity": "High",
+                            "preexisting": false,
+                            "source_ids": ["I1"],
+                            "raw_source_ids": ["C1"]
+                        },
+                        {
+                            "id": "PVF2",
+                            "problem": "Private preexisting bug split from I1",
+                            "severity": "High",
+                            "preexisting": true,
+                            "source_ids": ["I1"],
+                            "raw_source_ids": ["C1"]
+                        },
+                        {
+                            "id": "PVF3",
+                            "problem": "mm: public regression reclassified from preexisting I2",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["I2"],
+                            "raw_source_ids": ["C2"]
+                        }
+                    ],
+                    "dismissed_concerns": [
+                        {
+                            "id": "PVD1",
+                            "description": "Dismissal discussing preexisting I3",
+                            "source_ids": ["I3"],
+                            "raw_source_ids": ["C3"]
+                        }
+                    ]
+                },
+                "verification_findings": [
+                    {"id": "VF_PUB", "problem": "Legacy public finding", "preexisting": false, "source_ids": ["C1"]},
+                    {"id": "VF_PRIV", "problem": "Legacy private finding", "preexisting": true, "source_ids": ["C1"]}
+                ],
+                "hard_cases": [
+                    {"id": "H_PRIV", "description": "Legacy private hard case", "preexisting": true}
+                ],
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "mm: public regression split from I1",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I1",
+                        "post_verification_id": "PVF1",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting bug split from I1",
+                        "preexisting": true,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I1",
+                        "post_verification_id": "PVF2",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T3",
+                        "outcome": "finding",
+                        "title": "mm: public regression reclassified from preexisting I2",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I2",
+                        "post_verification_id": "PVF3",
+                        "raw_concern_ids": ["C2"]
+                    },
+                    {
+                        "thread_id": "T4",
+                        "outcome": "dismissed_post_verification",
+                        "title": "Dismissal discussing preexisting I3",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I3",
+                        "post_verification_id": "PVD1",
+                        "raw_concern_ids": ["C3"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut payload));
+        let text = payload.to_string();
+
+        // Public post-verification findings PVF1 and PVF3 + legacy VF_PUB survive.
+        let top_ids: Vec<&str> = payload["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert_eq!(top_ids, vec!["PVF1", "PVF3"]);
+        let pv_ids: Vec<&str> = payload["review_map"]["post_verification"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert_eq!(pv_ids, vec!["PVF1", "PVF3"]);
+        let thread_ids: Vec<&str> = payload["review_map"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["thread_id"].as_str())
+            .collect();
+        assert_eq!(thread_ids, vec!["T1", "T3"]);
+        assert_eq!(
+            payload["review_map"]["verification_findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            payload["review_map"]["verification_findings"][0]["id"],
+            "VF_PUB"
+        );
+
+        // Private PVF2, I1/I2/I3, PVD1, raw concerns C1/C2/C3, and legacy private items are redacted.
+        assert!(!text.contains("Private preexisting bug split from I1"));
+        assert!(!text.contains("Inconclusive I1 split into pub+priv"));
+        assert!(!text.contains("Inconclusive I2 thought preexisting"));
+        assert!(!text.contains("Inconclusive I3 preexisting later dismissed"));
+        assert!(!text.contains("Dismissal discussing preexisting I3"));
+        assert!(!text.contains("Raw C1 feeding split I1"));
+        assert!(!text.contains("Raw C2 feeding preexisting I2"));
+        assert!(!text.contains("Raw C3 feeding dismissed preexisting I3"));
+        assert!(!text.contains("Legacy private finding"));
+        assert!(!text.contains("Legacy private hard case"));
+    }
+
+    #[tokio::test]
+    async fn test_public_patchset_endpoints_keep_medium_finding_from_mixed_cluster() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-mixed".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let output_raw = serde_json::json!({
+            "concerns_count": 2,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Secret preexisting NULL deref",
+                    "severity": "Medium",
+                    "preexisting": true,
+                    "source_ids": ["C2"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public cache poisoning concern"},
+                    {"id": "C2", "description": "Secret preexisting NULL deref concern"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Secret mixed cluster title",
+                        "source_ids": ["C1", "C2"],
+                        "concerns": [
+                            {"id": "C1", "description": "Public cache poisoning concern"},
+                            {"id": "C2", "description": "Secret preexisting NULL deref concern"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "problem": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "problem": "Secret preexisting NULL deref",
+                            "severity": "Medium",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G1"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Secret preexisting NULL deref",
+                        "severity": "Medium",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "raw_concern_ids": ["C2"]
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+             VALUES (1, 'mixed-cluster-1', 'Reviewed', '[PATCH] perf: cache dtype', 'Dev <dev@example.org>', 1000, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('<mixed-1@example.org>', '[PATCH] perf: cache dtype', 'Dev <dev@example.org>', 1000, 'body')",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index)
+             VALUES (1, 1, '<mixed-1@example.org>', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ai_interactions (id, provider, model, input_context, output_raw, tokens_in, tokens_out, created_at)
+             VALUES ('ai-mixed', 'test', 'm', 'secret prompt', ?1, 10, 5, 1000)",
+            libsql::params![output_raw],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, inline_review, logs, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-mixed', '[Severity: Medium]\nCache poisoning', '[{\"role\":\"assistant\",\"content\":\"preexisting: true\"}]', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (review_id, severity, problem, preexisting)
+             VALUES (1, 2, 'perf: dtype_cache uses he->ms instead of annotated symbol', 0),
+                    (1, 2, 'Secret preexisting NULL deref', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // /api/patchsets reports findings_medium = 1 from SQL.
+        let list_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/patchsets"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_body["items"][0]["findings_medium"], 1);
+
+        // /api/patchset, /api/patch, and /api/review all preserve the 1 Medium public
+        // finding while still redacting the private preexisting sibling and logs.
+        for path in [
+            "/api/patchset?id=mixed-cluster-1",
+            "/api/patch?id=mixed-cluster-1",
+            "/api/review?id=1",
+        ] {
+            let body: serde_json::Value = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let review = if body.get("reviews").is_some() {
+                &body["reviews"][0]
+            } else {
+                &body
+            };
+            let output_str = review["output"].as_str().expect("redacted output JSON");
+            let output: serde_json::Value = serde_json::from_str(output_str).unwrap();
+            assert_eq!(
+                output["findings"].as_array().unwrap().len(),
+                1,
+                "{path} must preserve the public Medium finding"
+            );
+            assert_eq!(output["findings"][0]["severity"], "Medium");
+            assert_eq!(output["concerns_count"], 1);
+            assert!(
+                review.get("logs").is_none_or(|v| v.is_null()),
+                "{path} must withhold logs when private preexisting items were redacted"
+            );
+            assert!(
+                review.get("input").is_none_or(|v| v.is_null()),
+                "{path} must withhold input when private preexisting items were redacted"
+            );
+            assert!(!output_str.contains("Secret preexisting NULL deref"));
+            assert!(!output_str.contains("Secret mixed cluster title"));
+        }
+
+        // Operators with global bug visibility still receive full unredacted output and logs.
+        let op_token = crate::auth::create_token(
+            "operator@example.org",
+            "test-jwt-secret-mixed",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+        let op_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/review?id=1"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            op_body["output"]
+                .as_str()
+                .unwrap()
+                .contains("Secret preexisting NULL deref")
+        );
+        assert!(op_body["logs"].as_str().is_some());
 
         server_handle.abort();
     }
