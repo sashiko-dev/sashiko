@@ -40,7 +40,7 @@ use tracing::{debug, error, info};
 /// merges those onto the settings it read, so there is one answer to read.
 #[derive(Clone, Debug)]
 pub struct WorkerOptions {
-    pub project: crate::project::ProjectId,
+    pub project: crate::project::ReviewProfile,
     pub baseline: Option<String>,
     pub prompts: PathBuf,
     pub review_patch_index: Option<i64>,
@@ -60,7 +60,7 @@ pub struct WorkerOptions {
 impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
-            project: crate::project::ProjectId::Linux,
+            project: crate::project::ProjectId::Linux.into(),
             baseline: None,
             prompts: PathBuf::from("projects/linux/prompts"),
             review_patch_index: None,
@@ -80,7 +80,7 @@ impl Default for WorkerOptions {
 /// What a local review is asked to do. The settings it works from arrive
 /// separately, already read by the process that starts it.
 pub struct ReviewOptions {
-    pub project: crate::project::ProjectId,
+    pub project: crate::project::ReviewProfile,
     pub baseline: Option<String>,
     pub prompts: PathBuf,
     pub custom_prompt: Option<String>,
@@ -92,7 +92,7 @@ pub struct ReviewOptions {
 impl Default for ReviewOptions {
     fn default() -> Self {
         Self {
-            project: crate::project::ProjectId::Linux,
+            project: crate::project::ProjectId::Linux.into(),
             baseline: None,
             prompts: PathBuf::from("projects/linux/prompts"),
             custom_prompt: None,
@@ -330,6 +330,11 @@ pub async fn run_worker(
     settings: &Settings,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
+    if options.project == crate::project::ReviewProfile::Gnome
+        && let Some(stages) = &settings.review.stages
+    {
+        crate::workflows::gnome_patch_review::validate_manual_stages(stages)?;
+    }
     // Handed in, because the process read them once already: nothing here opens
     // the settings file, and nothing here merges an override onto it.
     let concurrency = settings.review.concurrency;
@@ -539,16 +544,36 @@ fn is_safe_git_rev(rev: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
-/// Whether this review may offer `local_exec`: the operator opted in, the
-/// review runs against their own checkout, it reviews a single HEAD commit,
-/// and there is at least one non-empty allowlisted command.
 fn local_exec_enabled(
+    profile: crate::project::ReviewProfile,
     local_exec: bool,
     commands: &[String],
     current_tree: bool,
     reviewing_head: bool,
 ) -> bool {
-    local_exec && current_tree && reviewing_head && commands.iter().any(|c| !c.trim().is_empty())
+    local_exec
+        && current_tree
+        && local_exec_restriction(profile, commands, reviewing_head).is_none()
+}
+
+fn local_exec_restriction(
+    profile: crate::project::ReviewProfile,
+    commands: &[String],
+    reviewing_head: bool,
+) -> Option<&'static str> {
+    if profile == crate::project::ReviewProfile::Gnome {
+        Some("GNOME reviews are read-only. Ignoring local_exec.")
+    } else if !commands.iter().any(|c| !c.trim().is_empty()) {
+        Some(
+            "local_exec is enabled but local_exec_commands has no non-empty command; build/compile verification is disabled",
+        )
+    } else if !reviewing_head {
+        Some(
+            "local_exec is enabled but not offered for this review: it requires a single-commit sashiko review HEAD against the operator's own checkout",
+        )
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,6 +666,7 @@ async fn review_single_patch(
         );
 
         let mut tools = if local_exec_enabled(
+            options.project,
             settings.review.local_exec,
             &settings.review.local_exec_commands,
             options.current_tree,
@@ -947,7 +973,7 @@ async fn run_local_design_assessment(
         .unwrap_or_else(|| cutoff_ts.to_string());
 
     let touched_files = collect_touched_files_from_patches(patches);
-    let sections = if options.project.uses_maintainers()
+    let sections = if matches!(options.project, crate::project::ReviewProfile::Project(project) if project.uses_maintainers())
         && let Some(maint) = crate::maintainers::get_global_maintainers()
     {
         maint.match_files(&touched_files)
@@ -1155,6 +1181,15 @@ fn attach_patch_review_map(patches: &mut [Value], patch_index: i64, review_map: 
     {
         fields.insert("review_map".into(), review_map);
     }
+}
+
+fn collect_unverified(results: &[Value]) -> Vec<Value> {
+    results
+        .iter()
+        .filter_map(|r| r["review"]["unverified"].as_array())
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// Appends a single patch's inline review to `combined_inline`, prefixing a
@@ -1597,21 +1632,15 @@ async fn run_worker_in_worktree(
     // These warnings depend only on the run, so emit them once rather than
     // once per patch and retry. Daemon workers never set `current_tree` and
     // Settings::validate_for_daemon already warned at startup.
-    if settings.review.local_exec && options.current_tree {
-        let has_allowlist = settings
-            .review
-            .local_exec_commands
-            .iter()
-            .any(|c| !c.trim().is_empty());
-        if !has_allowlist {
-            tracing::warn!(
-                "local_exec is enabled but local_exec_commands has no non-empty command; build/compile verification is disabled"
-            );
-        } else if !options.reviewing_head {
-            tracing::warn!(
-                "local_exec is enabled but not offered for this review: it requires a single-commit sashiko review HEAD against the operator's own checkout"
-            );
-        }
+    if settings.review.local_exec
+        && options.current_tree
+        && let Some(reason) = local_exec_restriction(
+            options.project,
+            &settings.review.local_exec_commands,
+            options.reviewing_head,
+        )
+    {
+        tracing::warn!("{reason}");
     }
 
     // Load configured external documentation sources and sliced specification notes once
@@ -1747,6 +1776,7 @@ async fn run_worker_in_worktree(
     let mut combined_summary = String::new();
     let mut combined_findings = Vec::new();
     let mut combined_concerns = Vec::new();
+    let unverified = collect_unverified(&results);
     let mut combined_dismissed_concerns = Vec::new();
     let mut combined_failed_stages = Vec::new();
     let mut combined_related = Vec::new();
@@ -1899,6 +1929,9 @@ async fn run_worker_in_worktree(
     // The daemon reserves and mails the related bugs from here, so they must
     // survive the merge of the per-patch outputs.
     if let Some(obj) = review_output.as_object_mut() {
+        if !unverified.is_empty() {
+            obj.insert("unverified".into(), json!(unverified));
+        }
         obj.insert("related_preexisting".to_string(), json!(combined_related));
         obj.insert(
             "related_preexisting_dismissed".to_string(),
@@ -1921,7 +1954,7 @@ async fn run_worker_in_worktree(
         "baseline": baseline_arg,
         "patches": patch_results,
         "review": review_output,
-        "inline_review": if options.agent {
+        "inline_review": if options.agent || (combined_inline.is_empty() && review_output.get("unverified").is_some()) {
             String::new()
         } else if combined_inline.is_empty() && review_errors.is_empty() {
             "No issues found.".to_string()
@@ -2086,12 +2119,17 @@ pub fn format_agent_review_output(result: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
 
+    let unverified = result["review"]["unverified"]
+        .as_array()
+        .filter(|items| !items.is_empty());
     let status = if result_has_error(result) {
         "error"
     } else if result_is_incomplete(result) {
         "incomplete"
     } else if !findings.is_empty() {
         "issues_found"
+    } else if unverified.is_some() {
+        "unverified"
     } else {
         "clean"
     };
@@ -2124,6 +2162,9 @@ pub fn format_agent_review_output(result: &Value) -> Value {
     });
 
     if let Some(obj) = out.as_object_mut() {
+        if let Some(items) = unverified {
+            obj.insert("unverified".into(), json!(items));
+        }
         if let Some(related) = result
             .get("review")
             .and_then(|r| r.get("related_preexisting"))
@@ -2403,14 +2444,42 @@ mod tests {
     }
 
     #[test]
+    fn gnome_read_only_warning_takes_precedence_over_allowlist_and_range() {
+        let commands = ["make".to_string()];
+        for (list, head) in [
+            (&commands[..], true),
+            (&commands[..], false),
+            (&[][..], true),
+        ] {
+            let reason =
+                local_exec_restriction(crate::project::ReviewProfile::Gnome, list, head).unwrap();
+            assert!(reason.contains("GNOME reviews are read-only"));
+        }
+    }
+
+    #[test]
     fn local_exec_is_offered_only_for_a_head_review_of_the_checkout_with_an_allowlist() {
         let commands = vec!["make".to_string()];
-        assert!(local_exec_enabled(true, &commands, true, true));
-        assert!(!local_exec_enabled(false, &commands, true, true));
-        assert!(!local_exec_enabled(true, &commands, false, true));
-        assert!(!local_exec_enabled(true, &commands, true, false));
-        assert!(!local_exec_enabled(true, &["   ".to_string()], true, true));
-        assert!(!local_exec_enabled(true, &[], true, true));
+        let linux = crate::project::ProjectId::Linux.into();
+        assert!(!local_exec_enabled(
+            crate::project::ReviewProfile::Gnome,
+            true,
+            &commands,
+            true,
+            true
+        ));
+        assert!(local_exec_enabled(linux, true, &commands, true, true));
+        assert!(!local_exec_enabled(linux, false, &commands, true, true));
+        assert!(!local_exec_enabled(linux, true, &commands, false, true));
+        assert!(!local_exec_enabled(linux, true, &commands, true, false));
+        assert!(!local_exec_enabled(
+            linux,
+            true,
+            &["   ".to_string()],
+            true,
+            true
+        ));
+        assert!(!local_exec_enabled(linux, true, &[], true, true));
     }
 
     /// Callers may run a review on a multi-threaded executor, which needs
@@ -3058,6 +3127,18 @@ mod tests {
     }
 
     #[test]
+    fn unverified_observations_keep_their_patch_numbers() {
+        let first = json!({"patch_index":1, "description":"Focus"});
+        let third = json!({"patch_index":3, "description":"Scrolling"});
+        let results = [
+            json!({"review":{"unverified":[first]}}),
+            json!({"review":{}}),
+            json!({"review":{"unverified":[third]}}),
+        ];
+        assert_eq!(collect_unverified(&results), [first, third]);
+    }
+
+    #[test]
     fn test_inline_review_aggregation_single_and_multi_patch() {
         let mut combined_single = String::new();
         append_patch_inline_review(
@@ -3285,6 +3366,19 @@ mod tests {
         assert!(formatted_clean.get("inline_review").is_none());
         assert!(formatted_clean.get("dismissed_concerns").is_none());
         assert!(formatted_clean.get("error").is_none());
+
+        let mut unverified = clean.clone();
+        unverified["review"]["unverified"] = json!([]);
+        let empty = format_agent_review_output(&unverified);
+        assert_eq!(empty["status"], "clean");
+        assert!(empty.get("unverified").is_none());
+        unverified["review"]["unverified"] = json!([{
+            "patch_index": 1, "description": "Focus after closing",
+            "evidence_needed": "Compare the focused actor on both revisions."
+        }]);
+        let formatted = format_agent_review_output(&unverified);
+        assert_eq!(formatted["status"], "unverified");
+        assert_eq!(formatted["unverified"], unverified["review"]["unverified"]);
 
         let issues = json!({
             "baseline": "abc1234",

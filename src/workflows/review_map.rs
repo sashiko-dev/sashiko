@@ -21,11 +21,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::project::ProjectId;
+use crate::project::{ProjectId, ReviewProfile};
 use crate::workflow::StageRunRecord;
 use crate::workflows::binutils_gdb_patch_review;
 use crate::workflows::e2fsprogs_patch_review;
 use crate::workflows::gcc_patch_review;
+use crate::workflows::gnome_patch_review;
 use crate::workflows::guard::sanitize_prompt_relpath;
 use crate::workflows::linux_patch_review::{self, LinuxPatchReviewState};
 use crate::workflows::llvm_patch_review;
@@ -275,18 +276,21 @@ fn item_locations(item: &Value, state: &LinuxPatchReviewState) -> Vec<Value> {
     Vec::new()
 }
 
-fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
+fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> {
     let mut guides = Vec::new();
     if stage_name == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME {
         let all_defs = match project {
-            ProjectId::Linux => linux_patch_review::ANALYSIS_STAGES,
-            ProjectId::Sashiko => sashiko_patch_review::ANALYSIS_STAGES,
-            ProjectId::Gcc => gcc_patch_review::ANALYSIS_STAGES,
-            ProjectId::Qemu => qemu_patch_review::ANALYSIS_STAGES,
-            ProjectId::Zephyr => zephyr_patch_review::ANALYSIS_STAGES,
-            ProjectId::E2fsprogs => e2fsprogs_patch_review::ANALYSIS_STAGES,
-            ProjectId::Llvm => llvm_patch_review::ANALYSIS_STAGES,
-            ProjectId::BinutilsGdb => binutils_gdb_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Linux) => linux_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Sashiko) => sashiko_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Gcc) => gcc_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Qemu) => qemu_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Gnome => gnome_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Zephyr) => zephyr_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::E2fsprogs) => e2fsprogs_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Llvm) => llvm_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::BinutilsGdb) => {
+                binutils_gdb_patch_review::ANALYSIS_STAGES
+            }
         };
         for def in all_defs {
             for g in def.guides {
@@ -299,14 +303,31 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
         return guides;
     }
     let analysis_def = match project {
-        ProjectId::Linux => linux_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::Sashiko => sashiko_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::Gcc => gcc_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::Qemu => qemu_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::Zephyr => zephyr_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::E2fsprogs => e2fsprogs_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::Llvm => llvm_patch_review::analysis_stage_by_name(stage_name),
-        ProjectId::BinutilsGdb => binutils_gdb_patch_review::analysis_stage_by_name(stage_name),
+        ReviewProfile::Project(ProjectId::Linux) => {
+            linux_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::Sashiko) => {
+            sashiko_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::Gcc) => {
+            gcc_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::Qemu) => {
+            qemu_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Gnome => gnome_patch_review::analysis_stage_by_name(stage_name),
+        ReviewProfile::Project(ProjectId::Zephyr) => {
+            zephyr_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
+            e2fsprogs_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::Llvm) => {
+            llvm_patch_review::analysis_stage_by_name(stage_name)
+        }
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
+            binutils_gdb_patch_review::analysis_stage_by_name(stage_name)
+        }
     };
     if let Some(def) = analysis_def {
         for g in def.guides {
@@ -329,15 +350,21 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
             push_unique(&mut guides, "severity.md");
         }
         "report" => match project {
-            ProjectId::Linux
-            | ProjectId::Gcc
-            | ProjectId::E2fsprogs
-            | ProjectId::Llvm
-            | ProjectId::BinutilsGdb => {
+            ReviewProfile::Project(ProjectId::Linux)
+            | ReviewProfile::Project(ProjectId::Gcc)
+            | ReviewProfile::Project(ProjectId::E2fsprogs)
+            | ReviewProfile::Project(ProjectId::Llvm)
+            | ReviewProfile::Project(ProjectId::BinutilsGdb) => {
                 push_unique(&mut guides, "inline-template.md");
             }
-            ProjectId::Sashiko => push_unique(&mut guides, "github-summary-template.md"),
-            ProjectId::Qemu | ProjectId::Zephyr => push_unique(&mut guides, "report-template.md"),
+            ReviewProfile::Project(ProjectId::Sashiko) => {
+                push_unique(&mut guides, "github-summary-template.md")
+            }
+            ReviewProfile::Gnome
+            | ReviewProfile::Project(ProjectId::Qemu)
+            | ReviewProfile::Project(ProjectId::Zephyr) => {
+                push_unique(&mut guides, "report-template.md")
+            }
         },
         _ => {}
     }
@@ -383,25 +410,28 @@ fn extract_code_notes(block: &str) -> (Option<String>, Vec<String>) {
 }
 
 fn build_prompts_manifest(
-    project: ProjectId,
+    project: ReviewProfile,
     state: &LinuxPatchReviewState,
     stage_runs: &[StageRunRecord],
 ) -> Value {
     let base: Vec<String> = match project {
-        ProjectId::Linux => vec![
+        ReviewProfile::Project(ProjectId::Linux) => vec![
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
         ],
-        ProjectId::Sashiko | ProjectId::Gcc => vec![
-            "review-core.md".to_string(),
-            "false-positive-guide.md".to_string(),
-            "severity.md".to_string(),
-        ],
-        ProjectId::Qemu
-        | ProjectId::Zephyr
-        | ProjectId::E2fsprogs
-        | ProjectId::Llvm
-        | ProjectId::BinutilsGdb => vec![
+        ReviewProfile::Project(ProjectId::Sashiko) | ReviewProfile::Project(ProjectId::Gcc) => {
+            vec![
+                "review-core.md".to_string(),
+                "false-positive-guide.md".to_string(),
+                "severity.md".to_string(),
+            ]
+        }
+        ReviewProfile::Project(ProjectId::Qemu)
+        | ReviewProfile::Gnome
+        | ReviewProfile::Project(ProjectId::Zephyr)
+        | ReviewProfile::Project(ProjectId::E2fsprogs)
+        | ReviewProfile::Project(ProjectId::Llvm)
+        | ReviewProfile::Project(ProjectId::BinutilsGdb) => vec![
             "review-core.md".to_string(),
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
@@ -1132,11 +1162,12 @@ pub fn enrich_prior_resolutions(state: &mut LinuxPatchReviewState) {
 
 /// Builds the complete `review_map` JSON object for persistence in `reviews.result_json`.
 pub fn build_review_map(
-    project: ProjectId,
+    profile: impl Into<ReviewProfile>,
     state: &LinuxPatchReviewState,
     stage_runs: &[StageRunRecord],
     history_offset: usize,
 ) -> Value {
+    let project = profile.into();
     let prompts = build_prompts_manifest(project, state, stage_runs);
 
     let stages: Vec<Value> = stage_runs
@@ -1192,7 +1223,6 @@ mod tests {
     #[test]
     fn test_build_review_map_sorts_threads_and_computes_stage_bounds() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             selected_guides: vec!["networking.md".to_string()],
             all_concerns: vec![
                 json!({
@@ -1326,7 +1356,6 @@ mod tests {
     #[test]
     fn test_build_review_map_tracks_prior_feedback_lineage_and_resolutions() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "PF1",
@@ -1405,7 +1434,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_marks_missed_vs_also_found_by_sashiko() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1489,7 +1517,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_preserves_addressed_outcome_and_matches_pf() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1565,7 +1592,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_dedups_sashiko_hm_and_matches_fix_phrased_hm() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1618,7 +1644,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_marks_cleared_attribution_as_dismissed_in_verification() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "HM1",
@@ -1652,7 +1677,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_keeps_sashiko_only_linkage_confirmed() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "PF1",
@@ -1698,7 +1722,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_contested_pc_with_fresh_dismissal_not_also_found_by_sashiko() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "HM1",
@@ -1749,7 +1772,6 @@ mod tests {
     #[test]
     fn test_build_prompts_manifest_extracts_maintainer_and_code_notes() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             maintainer_notes: "\n\n<maintainer_notes>\n<maintainer_note subsystem=\"General\">\n- rule\n</maintainer_note>\n<maintainer_note subsystem=\"Networking Drivers\">\n- net rule\n</maintainer_note>\n</maintainer_notes>".to_string(),
             code_notes: "\n\n<code_notes set=\"7.3\" revision=\"v6.18\">\n<unit_note unit=\"NETWORKING DRIVERS — drivers/net (part 3)\" reason=\"touched_files\">\n- note\n</unit_note>\n</code_notes>".to_string(),
             ..Default::default()

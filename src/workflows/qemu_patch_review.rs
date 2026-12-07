@@ -33,15 +33,13 @@ use crate::workflows::linux_patch_review::{
     AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME, ConsolidationStage,
     LinuxPatchReviewState, POST_VERIFICATION_STAGE_NAMES, PlanningOutput, PostVerificationOutput,
     SERIES_CONTEXT_PLACEHOLDER, StageConcernsOutput, VerificationOutput,
-    append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
     apply_planning_stage_output, apply_post_verification_stage_output,
     apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
-    build_combined_analysis_stage, build_stage_efforts_schema, collect_stage_prompts,
-    extra_prompt_paths_for_items, extra_prompt_paths_for_state, format_planning_feedback,
-    format_post_verification_feedback, format_verification_stage_feedback,
-    has_valid_proof_location, resolve_combined_stage_effort, resolve_stage_effort,
-    validate_locations_side, validate_planning_stage_efforts,
-    validate_post_verification_batch_items, validate_verification_stage_output,
+    build_stage_efforts_schema, extra_prompt_paths_for_items, extra_prompt_paths_for_state,
+    format_planning_feedback, format_post_verification_feedback,
+    format_verification_stage_feedback, has_valid_proof_location, validate_locations_side,
+    validate_planning_stage_efforts, validate_post_verification_batch_items,
+    validate_verification_stage_output,
 };
 
 /// State container for a QEMU patch review run.
@@ -742,126 +740,22 @@ pub fn planning_stage_with_effort(
         .build()
 }
 
-fn analysis_stage(
-    def: &'static AnalysisStage,
-    max_turns: usize,
-    temperature: f32,
-    reasoning_effort: Option<crate::ai::ReasoningEffort>,
-) -> Box<dyn ExecutableStage<QemuPatchReviewState>> {
-    let series_context = series_context_placeholder(def.wants_series_context);
-    let mut user_template = PromptTemplate::<QemuPatchReviewState>::new(format!(
-        "{}{}\n\n{}",
-        def.instruction, series_context, CONCERN_JSON_SCHEMA_EXAMPLE
-    ));
-
-    for guide in def.guides {
-        user_template = user_template.include_file(*guide);
-    }
-
-    let user_template = with_series_context(user_template, def.wants_series_context);
-
-    Box::new(
-        Stage::builder(def.name)
-            .system_prompt(qemu_system_prompt(def.uses_commit_log))
-            .user_prompt(user_template)
-            .output_format(
-                OutputFormat::json()
-                    .with_validator(validate_concerns_output)
-                    .with_feedback_formatter(format_concerns_feedback),
-            )
-            .policy(StagePolicy {
-                tools: ToolScope::All,
-                max_turns,
-                temperature,
-                reasoning_effort,
-                ..Default::default()
-            })
-            .reduce(
-                move |state: &mut QemuPatchReviewState, out: StageConcernsOutput| {
-                    let prompts = collect_stage_prompts(&state.selected_guides, def.guides);
-                    append_stage_items_with_prompts(
-                        &mut state.all_concerns,
-                        &out.concerns,
-                        def.name,
-                        "General",
-                        &prompts,
-                    );
-                    append_stage_dismissed_concerns_with_prompts(
-                        &mut state.all_dismissed_concerns,
-                        &out.dismissed_concerns,
-                        def.name,
-                        &prompts,
-                    );
-                },
-            )
-            .build(),
-    )
-}
-
 pub fn resolve_analysis_stages_with_options(
     state: &QemuPatchReviewState,
     max_turns: usize,
     temperature: f32,
 ) -> Vec<Box<dyn ExecutableStage<QemuPatchReviewState>>> {
-    let selected_stages: Vec<String> = if let Some(ref manual) = state.manual_stages {
-        manual.clone()
-    } else if !state.planned_stages.is_empty() {
-        state.planned_stages.clone()
-    } else {
-        ANALYSIS_STAGES.iter().map(|d| d.name.to_string()).collect()
-    };
-
-    let mut use_combined = state.cheap_mode;
-    let mut selected_defs = Vec::new();
-    for name in selected_stages {
-        if normalize_stage_name(&name) == COMBINED_ANALYSIS_STAGE_NAME {
-            use_combined = true;
-            for def in ANALYSIS_STAGES {
-                if !selected_defs
-                    .iter()
-                    .any(|d: &&AnalysisStage| d.name == def.name)
-                {
-                    selected_defs.push(def);
-                }
-            }
-            continue;
-        }
-        match analysis_stage_by_name(&name) {
-            Some(def) => {
-                if !selected_defs
-                    .iter()
-                    .any(|d: &&AnalysisStage| d.name == def.name)
-                {
-                    selected_defs.push(def);
-                }
-            }
-            None => tracing::warn!("Ignoring unknown QEMU review stage {:?}", name),
-        }
-    }
-
-    let mut stages = Vec::new();
-    if use_combined {
-        if !selected_defs.is_empty() {
-            let effort = resolve_combined_stage_effort(state);
-            stages.push(build_combined_analysis_stage(
-                selected_defs,
-                qemu_system_prompt,
-                CONCERN_JSON_SCHEMA_EXAMPLE,
-                false,
-                validate_concerns_output,
-                format_concerns_feedback,
-                max_turns,
-                temperature,
-                effort,
-            ));
-        }
-    } else {
-        for def in selected_defs {
-            let effort = resolve_stage_effort(state, def.name);
-            stages.push(analysis_stage(def, max_turns, temperature, effort));
-        }
-    }
-    stages
+    super::patch_analysis::resolve(
+        &super::patch_analysis::AnalysisProfile {
+            stages: ANALYSIS_STAGES,
+            concern_schema: CONCERN_JSON_SCHEMA_EXAMPLE,
+            system_prompt: qemu_system_prompt,
+            required: false,
+        },
+        state,
+        max_turns,
+        temperature,
+    )
 }
 
 pub fn verification_stage(

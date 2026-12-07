@@ -255,6 +255,61 @@ impl ProjectId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewProfile {
+    Project(ProjectId),
+    Gnome,
+}
+
+impl Default for ReviewProfile {
+    fn default() -> Self {
+        ProjectId::default().into()
+    }
+}
+
+impl From<ProjectId> for ReviewProfile {
+    fn from(project: ProjectId) -> Self {
+        Self::Project(project)
+    }
+}
+
+impl FromStr for ReviewProfile {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name.trim().eq_ignore_ascii_case("gnome") {
+            return Ok(Self::Gnome);
+        }
+        name.parse::<ProjectId>()
+            .map(Self::Project)
+            .map_err(|e| format!("{e}, gnome"))
+    }
+}
+
+impl fmt::Display for ReviewProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ReviewProfile {
+    pub(crate) fn normalizes_commit_trailers(self) -> bool {
+        !matches!(self, Self::Project(ProjectId::Gcc) | Self::Gnome)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project(project) => project.as_str(),
+            Self::Gnome => "gnome",
+        }
+    }
+    pub fn prompt_dir(self) -> &'static str {
+        match self {
+            Self::Project(project) => project.prompt_dir(),
+            Self::Gnome => "gnome",
+        }
+    }
+}
+
 /// The repository a project's tree is cloned from and kept up to date with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Upstream {
@@ -348,6 +403,20 @@ impl ProjectId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gnome_is_a_local_review_profile() {
+        let profile = " GNOME ".parse::<ReviewProfile>().unwrap();
+        assert_eq!(profile, ReviewProfile::Gnome);
+        assert_eq!(profile.to_string(), "gnome");
+        assert_eq!(profile.prompt_dir(), "gnome");
+        assert!(!profile.normalizes_commit_trailers());
+        assert!("gnome".parse::<ProjectId>().is_err());
+        assert!(
+            crate::prompt_namespaces::PROJECT_PROMPT_NAMESPACES
+                .contains(&("gnome", profile.prompt_dir()))
+        );
+    }
 
     #[test]
     fn test_prompt_namespaces_match_prompt_dirs() {

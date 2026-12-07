@@ -78,8 +78,7 @@ pub struct LinuxPatchReviewState {
     /// that pass the selection and disclosure checks.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
 
-    /// Target project identifier (e.g. "linux" or "sashiko") used for finding UUID prefixes.
-    pub project: String,
+    pub project: crate::project::ReviewProfile,
 
     /// Transport-agnostic prior-version context (`v1..v(N-1)`) audited by `prior-feedback` shards.
     pub prior_version_context: Option<crate::prior_context::PriorVersionContext>,
@@ -1422,8 +1421,27 @@ pub fn validate_verification_stage_output(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
+    verify_candidates(output, state, VerificationPass::Initial)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerificationPass {
+    Initial,
+    Final,
+}
+
+pub(super) fn verify_candidates(
+    output: &VerificationOutput,
+    state: &LinuxPatchReviewState,
+    pass: VerificationPass,
+) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
         validate_finding_object(finding, idx)?;
+        if pass == VerificationPass::Final && !has_valid_proof_location(finding) {
+            return Err(format!(
+                "findings[{idx}] needs a source location with a file, function_or_symbol, side, and code_snippet proving the defect. If the source cannot establish it, record an inconclusive concern and the evidence needed."
+            ));
+        }
     }
 
     for (idx, inconclusive_concern) in output.inconclusive_concerns.iter().enumerate() {
@@ -1431,7 +1449,10 @@ pub fn validate_verification_stage_output(
     }
 
     let total_dismissed_out = output.dismissed_concerns.len() + output.dismissed_ids.len();
-    if state.all_dismissed_concerns.is_empty() && total_dismissed_out > 0 {
+    if pass == VerificationPass::Initial
+        && state.all_dismissed_concerns.is_empty()
+        && total_dismissed_out > 0
+    {
         return Err(format!(
             "dismissed_concerns/dismissed_ids contains {total_dismissed_out} entries, but input dismissed_concerns is empty. Raised concerns from all_concerns must never be placed into dismissed_concerns in verification; route any disputed, speculative, or questionable concern to inconclusive_concerns.",
         ));
@@ -1473,14 +1494,15 @@ pub fn validate_verification_stage_output(
                 .and_then(Value::as_str)
                 .is_some_and(|cd| cd.trim().eq_ignore_ascii_case(desc))
         });
-        if matches_raised_concern {
+        if pass == VerificationPass::Initial && matches_raised_concern {
             return Err(format!(
                 "dismissed_concerns[{idx}] matches a raised concern in all_concerns. Raised or contested concerns must be classified into 'findings' or 'inconclusive_concerns', never 'dismissed_concerns'."
             ));
         }
     }
 
-    if !state.all_concerns.is_empty()
+    if pass == VerificationPass::Initial
+        && !state.all_concerns.is_empty()
         && output.findings.is_empty()
         && output.inconclusive_concerns.is_empty()
     {
@@ -1490,7 +1512,8 @@ pub fn validate_verification_stage_output(
         );
     }
 
-    if !state.all_dismissed_concerns.is_empty()
+    if pass == VerificationPass::Initial
+        && !state.all_dismissed_concerns.is_empty()
         && total_dismissed_out == 0
         && output.inconclusive_concerns.is_empty()
     {
@@ -1500,7 +1523,7 @@ pub fn validate_verification_stage_output(
         );
     }
 
-    validate_verification_source_ids(output, state)?;
+    validate_verification_source_ids(output, state, pass)?;
 
     Ok(())
 }
@@ -1533,6 +1556,7 @@ fn extract_non_empty_source_ids<'a>(
 fn validate_verification_source_ids(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
+    pass: VerificationPass,
 ) -> Result<(), String> {
     let concern_ids: Vec<&str> = state
         .all_concerns
@@ -1560,7 +1584,12 @@ fn validate_verification_source_ids(
     let mut accounted = std::collections::BTreeSet::new();
 
     for (collection_name, items, allow_concerns, allow_dismissed) in [
-        ("findings", &output.findings, true, false),
+        (
+            "findings",
+            &output.findings,
+            true,
+            pass == VerificationPass::Final,
+        ),
         (
             "inconclusive_concerns",
             &output.inconclusive_concerns,
@@ -1570,7 +1599,7 @@ fn validate_verification_source_ids(
         (
             "dismissed_concerns",
             &output.dismissed_concerns,
-            false,
+            pass == VerificationPass::Final,
             true,
         ),
     ] {
@@ -1604,6 +1633,11 @@ fn validate_verification_source_ids(
                 "dismissed_ids[{idx}] contains unknown ID '{sid}'. Valid input IDs are: {valid_label}."
             ));
         }
+        if pass == VerificationPass::Final {
+            return Err(format!(
+                "dismissed_ids[{idx}] cannot stand for a source-backed dismissal. To dismiss {sid}, include it in dismissed_concerns with source_ids [\"{sid}\"], reasoning and a disproving source excerpt. Use inconclusive_concerns if the evidence does not settle it."
+            ));
+        }
         if concern_ids.contains(&sid) {
             return Err(format!(
                 "dismissed_ids[{idx}] references raised concern ID '{sid}'. Raised concerns (C*) must never be dismissed in verification; classify any contested or questionable concern into 'inconclusive_concerns'."
@@ -1617,6 +1651,12 @@ fn validate_verification_source_ids(
         .filter(|id| !accounted.contains(id))
         .collect();
     if !missing.is_empty() {
+        if pass == VerificationPass::Final {
+            return Err(format!(
+                "Missing input IDs: {}. Include each ID in the source_ids of a finding, inconclusive concern or source-backed dismissal.",
+                missing.join(", ")
+            ));
+        }
         return Err(format!(
             "Verification output failed to account for input ID(s): {}. Every input concern (C*) and dismissed_concern (D*) ID must appear in 'source_ids' or 'dismissed_ids'.",
             missing.join(", ")
@@ -2400,12 +2440,21 @@ pub fn enrich_verification_output_for_stage(
     out: &mut VerificationOutput,
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
+    enrich_verification_evidence(state, stage_name, out, stage_lookup);
+    assign_inconclusive_concerns_stages(&mut out.inconclusive_concerns);
+}
+
+fn enrich_verification_evidence(
+    state: &LinuxPatchReviewState,
+    stage_name: &str,
+    out: &mut VerificationOutput,
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+) {
     for finding in &mut out.findings {
-        // Category 1a findings originate strictly from C* / PC* concerns.
         enrich_item_provenance(
             finding,
             &state.all_concerns,
-            &[],
+            &state.all_dismissed_concerns,
             &state.selected_guides,
             stage_lookup,
         );
@@ -2426,7 +2475,7 @@ pub fn enrich_verification_output_for_stage(
             map.remove("prior_discussion_context");
         }
     }
-    if state.project != "gcc" {
+    if state.project.normalizes_commit_trailers() {
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
@@ -2469,7 +2518,7 @@ pub fn enrich_verification_output_for_stage(
             map.insert("verification_stage".to_string(), json!(stage_name));
         }
     }
-    assign_inconclusive_concerns_stages(&mut out.inconclusive_concerns);
+
     let vd_base = state.verification_dismissed.len();
     for (idx, dismissed) in out.dismissed_concerns.iter_mut().enumerate() {
         if let Some(map) = dismissed.as_object_mut() {
@@ -3030,7 +3079,7 @@ pub fn kernel_threat_model_severity_section(state: &LinuxPatchReviewState) -> St
     }
 }
 
-fn series_context_placeholder(wants: bool) -> &'static str {
+pub(super) fn series_context_placeholder(wants: bool) -> &'static str {
     if wants {
         SERIES_CONTEXT_PLACEHOLDER
     } else {
@@ -3038,7 +3087,7 @@ fn series_context_placeholder(wants: bool) -> &'static str {
     }
 }
 
-fn with_series_context(
+pub(super) fn with_series_context(
     template: PromptTemplate<LinuxPatchReviewState>,
     wants: bool,
 ) -> PromptTemplate<LinuxPatchReviewState> {
@@ -3116,6 +3165,42 @@ pub fn is_stage_exclusive_guide(name: &str) -> bool {
         .iter()
         .flat_map(|def| def.guides)
         .any(|guide| guide.rsplit('/').next() == Some(name))
+}
+
+pub(super) fn select_analysis_stages(
+    state: &LinuxPatchReviewState,
+    definitions: &'static [AnalysisStage],
+) -> (bool, Vec<&'static AnalysisStage>) {
+    let names = state
+        .manual_stages
+        .as_deref()
+        .unwrap_or(&state.planned_stages);
+    if names.is_empty() && state.manual_stages.is_none() {
+        return (state.cheap_mode, definitions.iter().collect());
+    }
+    let mut combined = state.cheap_mode;
+    let mut selected = Vec::new();
+    for name in names {
+        let name = normalize_stage_name(name);
+        if name == COMBINED_ANALYSIS_STAGE_NAME {
+            combined = true;
+        } else if !definitions.iter().any(|stage| stage.name == name) {
+            tracing::warn!("Ignoring unknown review stage {:?}", name);
+            continue;
+        }
+        for stage in definitions
+            .iter()
+            .filter(|stage| name == COMBINED_ANALYSIS_STAGE_NAME || name == stage.name)
+        {
+            if !selected
+                .iter()
+                .any(|s: &&AnalysisStage| s.name == stage.name)
+            {
+                selected.push(stage);
+            }
+        }
+    }
+    (combined, selected)
 }
 
 pub fn analysis_stage_by_name(name: &str) -> Option<&'static AnalysisStage> {
@@ -4245,11 +4330,21 @@ pub fn apply_verification_stage_output(
 pub fn apply_verification_stage_output_for_stage(
     state: &mut LinuxPatchReviewState,
     stage_name: &str,
+    out: VerificationOutput,
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+) {
+    record_verification_output(state, stage_name, out, stage_lookup);
+    assign_inconclusive_concerns_stages(&mut state.inconclusive_concerns);
+}
+
+pub(super) fn record_verification_output(
+    state: &mut LinuxPatchReviewState,
+    stage_name: &str,
     mut out: VerificationOutput,
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
     expand_direct_dismissed_ids(state, &mut out);
-    enrich_verification_output_for_stage(state, stage_name, &mut out, stage_lookup);
+    enrich_verification_evidence(state, stage_name, &mut out, stage_lookup);
     state.verification_findings.extend(out.findings.clone());
     state
         .verification_dismissed
@@ -4258,7 +4353,6 @@ pub fn apply_verification_stage_output_for_stage(
     state
         .inconclusive_concerns
         .extend(out.inconclusive_concerns);
-    assign_inconclusive_concerns_stages(&mut state.inconclusive_concerns);
     state
         .deduplicated_dismissed_concerns
         .extend(out.dismissed_concerns);
@@ -4283,7 +4377,7 @@ pub fn apply_post_verification_stage_output(
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
     enrich_post_verification_output(&state.selected_guides, batch, &mut out, stage_lookup);
-    if state.project != "gcc" {
+    if state.project.normalizes_commit_trailers() {
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
@@ -6572,10 +6666,7 @@ mod tests {
 
     #[test]
     fn test_lineage_ids_validators_and_uuid_minting() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         append_stage_items_with_prompts(
             &mut state.all_concerns,
             &[
@@ -7005,10 +7096,7 @@ mod tests {
 
     #[test]
     fn test_sharded_verification_batches_validators_and_multi_shard_reduction() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         let mut concerns = Vec::new();
         for idx in 1..=12 {
             concerns.push(json!({
@@ -7416,10 +7504,7 @@ mod tests {
 
     #[test]
     fn test_enrich_item_provenance_strips_spoofed_llm_prior_attribution() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         append_stage_items_with_prompts(
             &mut state.all_concerns,
             &[json!({
@@ -7474,13 +7559,11 @@ mod tests {
             git_ref: "linus/master".to_string(),
         };
         let state_with_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: Some(threat_model),
             all_concerns: vec![json!({"id": "C1", "description": "bug"})],
             ..Default::default()
         };
         let state_without_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: None,
             all_concerns: vec![json!({"id": "C1", "description": "bug"})],
             ..Default::default()
@@ -7549,7 +7632,6 @@ mod tests {
     async fn test_security_stage_renders_kernel_threat_model_without_bloating_other_stages() {
         let prompts_dir = std::path::Path::new("projects/linux/prompts");
         let state_with_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: Some(crate::threat_model::KernelThreatModel {
                 text: "Remote network peer boundary.".to_string(),
                 commit: "05441d697f7fdeadbeefcafebabe1234567890ab".to_string(),
@@ -7558,7 +7640,6 @@ mod tests {
             ..Default::default()
         };
         let state_without_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: None,
             ..Default::default()
         };
@@ -7621,7 +7702,6 @@ mod tests {
     #[tokio::test]
     async fn test_cheap_mode_combines_exploratory_stages_and_preserves_provenance() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             cheap_mode: true,
             kernel_threat_model: Some(crate::threat_model::KernelThreatModel {
                 text: "Remote network peer boundary.".to_string(),
@@ -7656,7 +7736,6 @@ mod tests {
 
         // Verify subsetting via --stages + --cheap combines only the requested domains.
         let subset_state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             cheap_mode: true,
             manual_stages: Some(vec!["goal".to_string(), "locking".to_string()]),
             ..Default::default()
@@ -7774,7 +7853,6 @@ mod tests {
         );
 
         let manual_state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             manual_stages: Some(vec!["performance".to_string()]),
             ..Default::default()
         };
@@ -8331,7 +8409,7 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         let temp = tempfile::tempdir().unwrap();
         let board = Arc::new(crate::toolbox::swarm_board::SwarmBoard::new());
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
+            project: crate::project::ProjectId::Linux.into(),
             review_date: "Wednesday, December 09, 2026".to_string(),
             target_commit_diff:
                 "diff --git a/mm/slub.c b/mm/slub.c\n@@ -1,1 +1,2 @@\n+spin_lock(&krcp->lock);\n"
@@ -9147,7 +9225,7 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
 
         // Non-sharded apply_verification_stage_output strips forged cluster metadata.
         let mut non_sharded = LinuxPatchReviewState {
-            project: "qemu".to_string(),
+            project: crate::project::ProjectId::Qemu.into(),
             ..Default::default()
         };
         non_sharded.all_concerns = vec![
@@ -9550,7 +9628,7 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         );
 
         let mut non_sharded = LinuxPatchReviewState {
-            project: "qemu".to_string(),
+            project: crate::project::ProjectId::Qemu.into(),
             all_concerns: vec![json!({"id": "C1"}), json!({"id": "C2"})],
             all_dismissed_concerns: vec![json!({"id": "D1"})],
             ..Default::default()
