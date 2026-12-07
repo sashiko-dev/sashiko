@@ -30,6 +30,7 @@ pub const PROJECT_PROMPT_NAMESPACES: &[(&str, &str)] = &[
     ("sashiko", "sashiko"),
     ("gcc", "gcc"),
     ("qemu", "qemu"),
+    ("gnome", "gnome"),
     ("zephyr", "zephyr"),
     ("e2fsprogs", "e2fsprogs"),
     ("llvm", "llvm"),

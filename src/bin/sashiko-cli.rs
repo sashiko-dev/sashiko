@@ -19,7 +19,7 @@ use reqwest::Client;
 use sashiko::api::{PatchsetsResponse, SubmitRequest, SubmitResponse};
 use sashiko::auth::LocalToken;
 use sashiko::patch::parse_email;
-use sashiko::project::ProjectId;
+use sashiko::project::ReviewProfile;
 use sashiko::settings::Settings;
 use sashiko::utils::utf8_prefix;
 use serde_json::{Value, from_str};
@@ -35,11 +35,11 @@ static COLOR_CHOICE: OnceLock<ColorChoice> = OnceLock::new();
 /// Held the way `COLOR_CHOICE` is, for the same reason: it comes from a global
 /// flag and is read far from where it is parsed, and threading it through every
 /// intervening signature would say nothing the flag does not already say.
-static PROJECT: OnceLock<ProjectId> = OnceLock::new();
+static PROJECT: OnceLock<ReviewProfile> = OnceLock::new();
 
 /// The resolved project. Defaults rather than panicking, because a command that
 /// never touches a project should not depend on `main` having set it.
-fn project() -> ProjectId {
+fn project() -> ReviewProfile {
     PROJECT.get().copied().unwrap_or_default()
 }
 
@@ -65,7 +65,7 @@ struct Cli {
 
     /// The codebase to review (default: the configured project, else linux)
     #[arg(long, global = true, env = "SASHIKO_PROJECT")]
-    project: Option<ProjectId>,
+    project: Option<ReviewProfile>,
 
     /// Bearer token for authenticating API requests
     #[arg(long, global = true, env = "SASHIKO_API_TOKEN", hide_env_values = true)]
@@ -384,7 +384,11 @@ async fn main() -> Result<()> {
     // is not fatal here, since most commands only talk to a running server.
     let configured_project = Settings::new().ok().and_then(|s| s.project.kind);
     PROJECT
-        .set(cli.project.or(configured_project).unwrap_or_default())
+        .set(
+            cli.project
+                .or(configured_project.map(ReviewProfile::from))
+                .unwrap_or_default(),
+        )
         .expect("project is set exactly once, here");
 
     let client = build_client(cli.token.as_deref())?;
@@ -2142,6 +2146,9 @@ async fn handle_local(
     agent: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let ReviewProfile::Project(project) = project() else {
+        anyhow::bail!("For a GNOME review, run sashiko review --project gnome in the checkout.");
+    };
     // Determine repository path
     let repo_path = if let Some(r) = repo {
         r
@@ -2249,7 +2256,7 @@ async fn handle_local(
             // The worker resolves its own prompts, and without being told the
             // project it resolves the default one's.
             "--project".to_string(),
-            project().as_str().to_string(),
+            project.as_str().to_string(),
         ];
 
         if no_ai {
@@ -2765,6 +2772,12 @@ fn format_timestamp(ts: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn server_commands_accept_the_gnome_profile() {
+        let cli = Cli::try_parse_from(["sashiko-cli", "--project", "gnome", "status"]).unwrap();
+        assert_eq!(cli.project, Some(ReviewProfile::Gnome));
+    }
 
     #[test]
     fn test_format_subject_handles_multibyte_cutoff() {

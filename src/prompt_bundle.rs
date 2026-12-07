@@ -74,7 +74,8 @@ pub fn prompt_bundle_revision() -> &'static str {
 /// file is absent, which is deliberate for an optional guide but would turn a
 /// project with no prompts at all into a review that runs with an empty system
 /// prompt and reports nothing.
-pub fn project_prompts_path(project: ProjectId) -> Result<PathBuf> {
+pub fn project_prompts_path(profile: impl Into<crate::project::ReviewProfile>) -> Result<PathBuf> {
+    let project = profile.into();
     let root = install_prompt_bundle(false)?;
     let path = root.join(project.prompt_dir());
     if !path.is_dir() {
@@ -442,6 +443,21 @@ mod tests {
             assert!(
                 PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
                 "missing GCC framing file in bundle: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn gnome_prompt_bundle_includes_all_guides() {
+        for path in [
+            "gnome/review-core.md",
+            "gnome/false-positive-guide.md",
+            "gnome/severity.md",
+            "gnome/report-template.md",
+        ] {
+            assert!(
+                PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
+                "missing {path}"
             );
         }
     }

@@ -1710,7 +1710,6 @@ mod tests {
 
         let shards = shard_prior_version_context(&ctx);
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_version_context: Some(ctx),
             ..Default::default()
         };

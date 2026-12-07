@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::project::ProjectId;
+use crate::project::{ProjectId, ReviewProfile};
 
 // ACP enables serde_json's preserve_order feature across the workspace.
 // Once embedded in a prompt, objects are opaque to cache canonicalization.
@@ -28,6 +28,7 @@ pub mod connected_verification;
 pub mod design_assessment;
 pub mod e2fsprogs_patch_review;
 pub mod gcc_patch_review;
+pub mod gnome_patch_review;
 pub mod guard;
 pub mod linux_bug;
 pub mod linux_patch_review;
@@ -35,6 +36,7 @@ pub mod linux_scan;
 pub mod llvm_patch_review;
 pub mod notes_agenda;
 pub mod notes_corpus;
+mod patch_analysis;
 pub mod prior_attribution;
 pub mod prior_feedback;
 pub mod qemu_patch_review;
@@ -45,49 +47,62 @@ pub mod verification_shards;
 pub mod zephyr_patch_review;
 
 /// Returns the short UI label for a review stage belonging to `project`.
-pub fn stage_short_label(project: ProjectId, stage: &str) -> Option<&'static str> {
+pub fn stage_short_label(profile: impl Into<ReviewProfile>, stage: &str) -> Option<&'static str> {
+    let project = profile.into();
     match project {
-        ProjectId::Linux => linux_patch_review::stage_short_label(stage),
-        ProjectId::Sashiko => sashiko_patch_review::stage_short_label(stage),
-        ProjectId::Gcc => gcc_patch_review::stage_short_label(stage),
-        ProjectId::Qemu => qemu_patch_review::stage_short_label(stage),
-        ProjectId::Zephyr => zephyr_patch_review::stage_short_label(stage),
-        ProjectId::E2fsprogs => e2fsprogs_patch_review::stage_short_label(stage),
-        ProjectId::Llvm => llvm_patch_review::stage_short_label(stage),
-        ProjectId::BinutilsGdb => binutils_gdb_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Linux) => linux_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Sashiko) => {
+            sashiko_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Gcc) => gcc_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Qemu) => qemu_patch_review::stage_short_label(stage),
+        ReviewProfile::Gnome => gnome_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Zephyr) => zephyr_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
+            e2fsprogs_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Llvm) => llvm_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
+            binutils_gdb_patch_review::stage_short_label(stage)
+        }
     }
 }
 
 /// Returns the default total stage count (all analysis + consolidation stages)
 /// when dynamic planning has not yet narrowed the fan-out.
-pub fn default_stage_count(project: ProjectId) -> usize {
+pub fn default_stage_count(profile: impl Into<ReviewProfile>) -> usize {
+    let project = profile.into();
     match project {
-        ProjectId::Linux => {
+        ReviewProfile::Project(ProjectId::Linux) => {
             linux_patch_review::ANALYSIS_STAGES.len()
                 + linux_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Sashiko => {
+        ReviewProfile::Project(ProjectId::Sashiko) => {
             sashiko_patch_review::ANALYSIS_STAGES.len()
                 + sashiko_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Gcc => {
+        ReviewProfile::Project(ProjectId::Gcc) => {
             gcc_patch_review::ANALYSIS_STAGES.len() + gcc_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Qemu => {
+        ReviewProfile::Project(ProjectId::Qemu) => {
             qemu_patch_review::ANALYSIS_STAGES.len() + qemu_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Zephyr => {
+        ReviewProfile::Gnome => {
+            gnome_patch_review::ANALYSIS_STAGES.len()
+                + gnome_patch_review::CONSOLIDATION_STAGES.len()
+        }
+        ReviewProfile::Project(ProjectId::Zephyr) => {
             zephyr_patch_review::ANALYSIS_STAGES.len()
                 + zephyr_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::E2fsprogs => {
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
             e2fsprogs_patch_review::ANALYSIS_STAGES.len()
                 + e2fsprogs_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Llvm => {
+        ReviewProfile::Project(ProjectId::Llvm) => {
             llvm_patch_review::ANALYSIS_STAGES.len() + llvm_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::BinutilsGdb => {
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
             binutils_gdb_patch_review::ANALYSIS_STAGES.len()
                 + binutils_gdb_patch_review::CONSOLIDATION_STAGES.len()
         }
@@ -101,52 +116,60 @@ pub fn default_stage_count(project: ProjectId) -> usize {
 /// way, because whether either runs depends on `--stages`, so the display counts
 /// them as it sees them start instead. Either way a stage that finishes has to
 /// say so, or the bar stops short of the work it did.
-pub fn is_counted_stage(project: ProjectId, name: &str) -> bool {
+pub fn is_counted_stage(project: impl Into<ReviewProfile>, name: &str) -> bool {
     stage_short_label(project, name).is_some()
         || matches!(name, "pre-screen" | "planning" | "coordinator")
 }
 
 /// Resolves the ordered list of stages a review will run (analysis fan-out
 /// followed by consolidation stages).
-pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> Vec<String> {
+pub fn planned_stages_from(
+    profile: impl Into<ReviewProfile>,
+    stage_names: &[&'static str],
+) -> Vec<String> {
     type StageLookup = fn(&str) -> Option<&'static linux_patch_review::AnalysisStage>;
-    let (lookup, consolidation, prior_feedback): (StageLookup, _, _) = match project {
-        ProjectId::Linux => (
+    let (lookup, consolidation, prior_feedback): (StageLookup, _, _) = match profile.into() {
+        ReviewProfile::Project(ProjectId::Linux) => (
             linux_patch_review::analysis_stage_by_name,
             linux_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
-        ProjectId::Sashiko => (
+        ReviewProfile::Project(ProjectId::Sashiko) => (
             sashiko_patch_review::analysis_stage_by_name,
             sashiko_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
-        ProjectId::Gcc => (
+        ReviewProfile::Project(ProjectId::Gcc) => (
             gcc_patch_review::analysis_stage_by_name,
             gcc_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
-        ProjectId::Qemu => (
+        ReviewProfile::Project(ProjectId::Qemu) => (
             qemu_patch_review::analysis_stage_by_name,
             qemu_patch_review::CONSOLIDATION_STAGES,
             false,
         ),
-        ProjectId::Zephyr => (
+        ReviewProfile::Gnome => (
+            gnome_patch_review::analysis_stage_by_name,
+            gnome_patch_review::CONSOLIDATION_STAGES,
+            false,
+        ),
+        ReviewProfile::Project(ProjectId::Zephyr) => (
             zephyr_patch_review::analysis_stage_by_name,
             zephyr_patch_review::CONSOLIDATION_STAGES,
             false,
         ),
-        ProjectId::E2fsprogs => (
+        ReviewProfile::Project(ProjectId::E2fsprogs) => (
             e2fsprogs_patch_review::analysis_stage_by_name,
             e2fsprogs_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
-        ProjectId::Llvm => (
+        ReviewProfile::Project(ProjectId::Llvm) => (
             llvm_patch_review::analysis_stage_by_name,
             llvm_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
-        ProjectId::BinutilsGdb => (
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => (
             binutils_gdb_patch_review::analysis_stage_by_name,
             binutils_gdb_patch_review::CONSOLIDATION_STAGES,
             true,
