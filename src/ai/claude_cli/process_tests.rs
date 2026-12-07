@@ -26,6 +26,7 @@ fn fake_cli(response: &str, status: u8) -> tempfile::TempDir {
         r#"#!/bin/sh
 fixture_dir=${0%/*}
 printf '%s\n' "$PWD" "$@" > "$fixture_dir/args"
+printf '%s' "${FORCE_PROMPT_CACHING_5M-unset}" > "$fixture_dir/cache-ttl-env"
 ls -A > "$fixture_dir/cwd-entries"
 cat > "$fixture_dir/stdin"
 cat "$fixture_dir/response"
@@ -108,6 +109,11 @@ async fn cli_disables_native_tools_and_configuration_in_an_empty_directory() {
     assert_eq!(settings["disableAllHooks"], true);
     assert_eq!(settings["autoMemoryEnabled"], false);
     assert_eq!(settings["claudeMdExcludes"], serde_json::json!(["**"]));
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("cache-ttl-env")).unwrap(),
+        "1",
+        "the five-minute prompt cache must be forced"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.path().join("cwd-entries")).unwrap(),
         ""

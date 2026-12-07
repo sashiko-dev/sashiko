@@ -535,6 +535,10 @@ impl ClaudeCliProvider {
                 has_tools,
             ))
             .current_dir(turn.dir.path())
+            // A subscription login gets the one-hour cache, whose writes cost
+            // twice the input rate against 1.25 times for five minutes, and a
+            // conversation's next turn comes well within five minutes
+            .env("FORCE_PROMPT_CACHING_5M", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
