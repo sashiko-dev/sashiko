@@ -76,7 +76,6 @@ report_preexisting_bugs = true
 ["linux-kselftest@vger.kernel.org"]
 ["linux-omap@vger.kernel.org"]
 ["linux-pm@vger.kernel.org"]
-["linux-pwm@vger.kernel.org"]
 ["linux-remoteproc@vger.kernel.org"]
 ["linux-riscv@lists.infradead.org"]
 ["linux-unionfs@vger.kernel.org"]
@@ -166,6 +165,10 @@ branches = ["dev"]
 reply_to = ["author", "list", "recipients"]
 cc = ["nathan@kernel.org", "nsc@kernel.org"]
 embargo_hours = 24
+
+["linux-pwm@vger.kernel.org"]
+reply_to = ["author", "list"]
+positive_review = "all"
 
 ["netdev@vger.kernel.org"]
 embargo_hours = 24
