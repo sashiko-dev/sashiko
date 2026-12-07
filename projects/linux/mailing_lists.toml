@@ -471,6 +471,19 @@ positive_review = "all"
 ["linux-nvme@lists.infradead.org"]
 reply_to = ["author", "list"]
 
+# linux-nvme also carries blktests and userspace NVMe tool patches,
+# which never apply to a kernel tree.
+["linux-nvme@lists.infradead.org".ingest_filter]
+ignored_subject_prefixes = ["blktests", "nvme-cli", "libnvme", "nvme-stas", "nvmetcli"]
+
+# git.infradead.org/nvme.git leaves HEAD on a stale master branch while
+# active development rotates across nvme-<ver> branches (current and next
+# merge window).
+[["linux-nvme@lists.infradead.org".baselines]]
+url = "git://git.infradead.org/nvme.git"
+branch_patterns = ["nvme-*"]
+max_branches = 2
+
 ["linux-mm@kvack.org"]
 reply_to = ["author", "list", "recipients"]
 embargo_hours = 24
