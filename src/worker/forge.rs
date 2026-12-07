@@ -14,39 +14,48 @@
 
 use crate::db::Database;
 use crate::fetcher::FetchRequest;
+use crate::forge::{DeliveryFailure, ForgeClient, ForgeRegistry};
 use crate::settings::ForgeSettings;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
-const GITHUB_API_BASE: &str = "https://api.github.com";
-const MAX_GITHUB_POLL_PAGES: u32 = 5;
-const GITHUB_POLL_PER_PAGE: u32 = 50;
+const MAX_POLL_PAGES: u32 = 5;
+const POLL_PER_PAGE: u32 = 50;
 
 pub struct ForgeWorker {
     db: Arc<Database>,
     settings: ForgeSettings,
     max_retries: u32,
-    cached_token: Mutex<Option<(String, i64)>>,
+    provider_id: String,
+    client: Option<Box<dyn ForgeClient>>,
     fetch_sender: Option<mpsc::Sender<FetchRequest>>,
     repo_path: Option<PathBuf>,
-    api_base: String,
 }
 
 impl ForgeWorker {
     pub fn new(db: Arc<Database>, settings: ForgeSettings, max_retries: u32) -> Self {
+        let provider_id = settings
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("github")
+            .to_ascii_lowercase();
+        let client = ForgeRegistry::builtins()
+            .get(&provider_id)
+            .and_then(|provider| provider.client(&settings, None));
         Self {
             db,
+            provider_id,
+            client,
             settings,
             max_retries,
-            cached_token: Mutex::new(None),
             fetch_sender: None,
             repo_path: None,
-            api_base: GITHUB_API_BASE.to_string(),
         }
     }
 
@@ -61,105 +70,32 @@ impl ForgeWorker {
     }
 
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
-        self.api_base = api_base.into();
+        self.client = ForgeRegistry::builtins()
+            .get(&self.provider_id)
+            .and_then(|provider| provider.client(&self.settings, Some(&api_base.into())));
         self
     }
 
-    fn load_private_key(&self) -> Result<String, String> {
-        if let Some(ref pem) = self.settings.app_private_key
-            && !pem.trim().is_empty()
-        {
-            return Ok(pem.clone());
-        }
-        if let Some(ref path) = self.settings.app_private_key_path
-            && !path.trim().is_empty()
-        {
-            return std::fs::read_to_string(path).map_err(|e| {
-                format!("failed to read GitHub App private key from {}: {}", path, e)
-            });
-        }
-        Err("no GitHub App private key configured".to_string())
-    }
-
-    async fn invalidate_cached_token(&self) {
-        let mut guard = self.cached_token.lock().await;
-        *guard = None;
-    }
-
-    async fn resolve_token(&self, client: &reqwest::Client) -> Result<String, String> {
-        if let (Some(app_id), Some(installation_id)) =
-            (self.settings.app_id, self.settings.installation_id)
-        {
-            let now = chrono::Utc::now().timestamp();
-            {
-                let guard = self.cached_token.lock().await;
-                if let Some((ref token, expires_at)) = *guard
-                    && now + 300 < expires_at
-                {
-                    return Ok(token.clone());
-                }
-            }
-
-            let pem = self.load_private_key()?;
-            let jwt = crate::forge::mint_github_app_jwt(app_id, &pem)?;
-            let token = crate::forge::exchange_github_installation_token(
-                client,
-                &self.api_base,
-                installation_id,
-                &jwt,
-            )
-            .await?;
-
-            let mut guard = self.cached_token.lock().await;
-            *guard = Some((token.clone(), now + 3600));
-            return Ok(token);
-        }
-
-        if let Some(ref token) = self.settings.api_token
-            && !token.trim().is_empty()
-        {
-            return Ok(token.clone());
-        }
-
-        Err("neither GitHub App credentials nor api_token configured".to_string())
-    }
-
-    async fn resolve_optional_token(&self, client: &reqwest::Client) -> Option<String> {
-        if self.settings.app_id.is_some() && self.settings.installation_id.is_some() {
-            match self.resolve_token(client).await {
-                Ok(token) => return Some(token),
-                Err(e) => {
-                    warn!(
-                        "Failed to resolve GitHub App token for PR polling (falling back to api_token/unauthenticated): {}",
-                        e
-                    );
-                }
-            }
-        }
-        self.settings
-            .api_token
-            .as_ref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    /// Fetches GitHub PR reviews, inline review comments, and issue comments
+    /// Fetches forge request reviews, inline review comments, and issue comments
     /// for `(repo, pr_number)` and upserts them into `forge_comments`.
-    pub async fn sync_pr_feedback(&self, repo: &str, pr_number: i64) -> Result<usize, String> {
+    pub async fn sync_pr_feedback(
+        &self,
+        provider: &str,
+        repo: &str,
+        pr_number: i64,
+    ) -> Result<usize, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        let token = self.resolve_optional_token(&client).await;
-        let comments = crate::forge::fetch_github_pr_feedback(
-            &client,
-            &self.api_base,
-            repo,
-            pr_number,
-            token.as_deref(),
-            self.settings.bot_login.as_deref(),
-        )
-        .await?;
+        let Some(adapter) = self
+            .client
+            .as_deref()
+            .filter(|_| provider == self.provider_id)
+        else {
+            return Err(format!("no configured feedback client for {provider}"));
+        };
+        let comments = adapter.feedback(&client, repo, pr_number).await?;
         let count = comments.len();
         self.db
             .upsert_forge_comments(&comments)
@@ -168,55 +104,21 @@ impl ForgeWorker {
         Ok(count)
     }
 
-    pub async fn resolve_polled_github_repos(&self) -> Vec<String> {
-        if self
-            .settings
-            .provider
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty() && !p.trim().eq_ignore_ascii_case("github"))
-        {
-            return Vec::new();
+    pub async fn resolve_polled_repos(&self) -> Vec<String> {
+        match self.client.as_deref() {
+            Some(adapter) => adapter.repositories(self.repo_path.as_deref()).await,
+            None => Vec::new(),
         }
-
-        if !self.settings.repos.is_empty() {
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(self.settings.repos.len());
-            for raw in &self.settings.repos {
-                match crate::forge::normalize_github_repo_slug(raw) {
-                    Some(slug) => {
-                        if seen.insert(slug.to_ascii_lowercase()) {
-                            out.push(slug);
-                        }
-                    }
-                    None => {
-                        warn!(
-                            "Ignoring invalid forge.repos entry: {}",
-                            crate::forge::loggable(raw)
-                        );
-                    }
-                }
-            }
-            return out;
-        }
-
-        if let Some(ref repo_path) = self.repo_path
-            && let Some(detected) = crate::forge::detect_github_repo_from_git_dir(repo_path).await
-        {
-            return vec![detected];
-        }
-
-        Vec::new()
     }
 
-    pub async fn poll_github_repos_once(&self, client: &reqwest::Client) -> usize {
+    pub async fn poll_repos_once(&self, client: &reqwest::Client) -> usize {
         let Some(ref fetch_sender) = self.fetch_sender else {
             return 0;
         };
-        let repos = self.resolve_polled_github_repos().await;
-        if repos.is_empty() {
+        let Some(adapter) = self.client.as_deref() else {
             return 0;
-        }
-
+        };
+        let repos = adapter.repositories(self.repo_path.as_deref()).await;
         let mut total_ingested = 0;
         for repo in repos {
             let now = chrono::Utc::now().timestamp();
@@ -227,7 +129,7 @@ impl ForgeWorker {
             {
                 Ok(ts) => ts,
                 Err(e) => {
-                    error!("Failed to load GitHub poll watermark for {}: {}", repo, e);
+                    error!("Failed to load forge poll watermark for {}: {}", repo, e);
                     continue;
                 }
             };
@@ -239,58 +141,15 @@ impl ForgeWorker {
             let mut reached_watermark = false;
             let mut saw_last_page = false;
 
-            for page in 1..=MAX_GITHUB_POLL_PAGES {
-                let mut token = self.resolve_optional_token(client).await;
-                let mut result = crate::forge::list_github_open_pull_requests(
-                    client,
-                    &self.api_base,
-                    &repo,
-                    token.as_deref(),
-                    page,
-                    GITHUB_POLL_PER_PAGE,
-                )
-                .await;
-
-                if let Err(ref e) = result
-                    && e.contains("401 Unauthorized")
-                    && token.is_some()
-                {
-                    warn!(
-                        "GitHub pulls API returned 401 for {}; invalidating cached token and retrying",
-                        repo
-                    );
-                    self.invalidate_cached_token().await;
-                    token = self.resolve_optional_token(client).await;
-                    result = crate::forge::list_github_open_pull_requests(
-                        client,
-                        &self.api_base,
-                        &repo,
-                        token.as_deref(),
-                        page,
-                        GITHUB_POLL_PER_PAGE,
-                    )
+            for page in 1..=MAX_POLL_PAGES {
+                let result = adapter
+                    .open_requests(client, &repo, page, POLL_PER_PAGE)
                     .await;
-                    if let Err(ref e2) = result
-                        && e2.contains("401 Unauthorized")
-                        && token.is_some()
-                    {
-                        result = crate::forge::list_github_open_pull_requests(
-                            client,
-                            &self.api_base,
-                            &repo,
-                            None,
-                            page,
-                            GITHUB_POLL_PER_PAGE,
-                        )
-                        .await;
-                    }
-                }
-
                 let pulls_page = match result {
                     Ok(p) => p,
                     Err(e) => {
                         warn!(
-                            "Failed to poll open GitHub pull requests for {} (page {}): {}",
+                            "Failed to poll open forge requests for {} (page {}): {}",
                             repo, page, e
                         );
                         had_poll_error = true;
@@ -299,7 +158,7 @@ impl ForgeWorker {
                 };
 
                 had_skipped_item |= pulls_page.skipped_count > 0;
-                if (pulls_page.raw_count as u32) < GITHUB_POLL_PER_PAGE {
+                if (pulls_page.raw_count as u32) < POLL_PER_PAGE {
                     saw_last_page = true;
                 }
                 for pr in pulls_page.items {
@@ -324,7 +183,7 @@ impl ForgeWorker {
                         Ok(false) => {}
                         Err(e) => {
                             error!(
-                                "Failed to check ingestion state for polled GitHub PR {}#{}: {}",
+                                "Failed to check ingestion state for polled forge request {}#{}: {}",
                                 repo, pr_number, e
                             );
                             had_ingest_error = true;
@@ -336,14 +195,14 @@ impl ForgeWorker {
                     match crate::server::ingest_forge_pull_request(
                         &self.db,
                         fetch_sender,
-                        "GitHub",
+                        adapter.name(),
                         pr.metadata.clone(),
                     )
                     .await
                     {
                         Ok(true) => {
                             info!(
-                                "Polled and queued GitHub PR {}#{} (head {}) for review",
+                                "Polled and queued forge request {}#{} (head {}) for review",
                                 repo, pr_number, head_short
                             );
                             total_ingested += 1;
@@ -351,7 +210,7 @@ impl ForgeWorker {
                         Ok(false) => {}
                         Err(e) => {
                             error!(
-                                "Failed to ingest polled GitHub PR {}#{}: {}",
+                                "Failed to ingest polled forge request {}#{}: {}",
                                 repo, pr_number, e
                             );
                             had_ingest_error = true;
@@ -373,7 +232,7 @@ impl ForgeWorker {
                     .set_forge_poll_watermark(&repo, max_updated_at.max(watermark))
                     .await
             {
-                error!("Failed to update GitHub poll watermark for {}: {}", repo, e);
+                error!("Failed to update forge poll watermark for {}: {}", repo, e);
             }
         }
 
@@ -392,16 +251,16 @@ impl ForgeWorker {
                 return;
             }
         };
-        let repos = self.resolve_polled_github_repos().await;
+        let repos = self.resolve_polled_repos().await;
         info!(
             "Starting Forge PR Poller (interval: {}s, repos: {:?})...",
             self.settings.poll_interval_secs, repos
         );
-        self.poll_github_repos_once(&client).await;
+        self.poll_repos_once(&client).await;
         let delay = Duration::from_secs(self.settings.poll_interval_secs.max(10));
         loop {
             sleep(delay).await;
-            self.poll_github_repos_once(&client).await;
+            self.poll_repos_once(&client).await;
         }
     }
 
@@ -413,13 +272,9 @@ impl ForgeWorker {
         }
     }
 
-    fn is_permanent_failure(err: &str) -> bool {
-        err.contains("404 Not Found") || err.contains("422 Unprocessable")
-    }
-
     pub async fn run(&self) {
         info!("Starting Forge Worker...");
-        // Every GitHub call below (token exchange and comment posting) is
+        // Every forge call below (token exchange and comment posting) is
         // awaited inline by this sequential loop, so the client must bound
         // each request or a silent remote stalls the whole outbox.
         let client = match crate::worker::outbox_client() {
@@ -435,80 +290,7 @@ impl ForgeWorker {
             }
 
             match self.db.lock_pending_forge_outbox().await {
-                Ok(Some(entry)) => {
-                    if entry.provider != "github" {
-                        let msg = format!("unsupported forge provider: {}", entry.provider);
-                        error!("Forge outbox ID {}: {}", entry.id, msg);
-                        if let Err(db_err) = self.db.mark_forge_outbox_failed(entry.id, &msg).await
-                        {
-                            error!(
-                                "Failed to mark forge outbox {} as failed: {}",
-                                entry.id, db_err
-                            );
-                        } else {
-                            crate::metrics::inc_outbox_event(
-                                crate::metrics::OutboxChannel::Forge,
-                                crate::metrics::OutboxOutcome::Failed,
-                            );
-                        }
-                        continue;
-                    }
-
-                    debug!(
-                        "Processing forge outbox ID {} for {}#{}",
-                        entry.id, entry.repo, entry.pr_number
-                    );
-
-                    let token = match self.resolve_token(&client).await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            error!(
-                                "Failed to resolve GitHub token for outbox ID {}: {}",
-                                entry.id, e
-                            );
-                            self.handle_failure(entry.id, entry.retry_count, &e).await;
-                            continue;
-                        }
-                    };
-
-                    match crate::forge::post_github_pr_comment(
-                        &client,
-                        &self.api_base,
-                        &entry.repo,
-                        entry.pr_number,
-                        &token,
-                        &entry.body,
-                    )
-                    .await
-                    {
-                        Ok(status) => {
-                            info!(
-                                "Posted GitHub PR comment for {}#{} (outbox ID {}, HTTP {})",
-                                entry.repo, entry.pr_number, entry.id, status
-                            );
-                            crate::metrics::inc_outbox_event(
-                                crate::metrics::OutboxChannel::Forge,
-                                crate::metrics::OutboxOutcome::Sent,
-                            );
-                            if let Err(e) = self.db.mark_forge_outbox_sent(entry.id).await {
-                                error!("Failed to mark forge outbox {} as sent: {}", entry.id, e);
-                            }
-                        }
-                        Err(e) => {
-                            if e.contains("401 Unauthorized") {
-                                warn!(
-                                    "GitHub returned 401; invalidating cached installation token"
-                                );
-                                self.invalidate_cached_token().await;
-                            }
-                            error!(
-                                "Failed to post GitHub PR comment for outbox ID {}: {}",
-                                entry.id, e
-                            );
-                            self.handle_failure(entry.id, entry.retry_count, &e).await;
-                        }
-                    }
-                }
+                Ok(Some(entry)) => self.deliver(&client, entry).await,
                 Ok(None) => {
                     sleep(Duration::from_secs(5)).await;
                 }
@@ -520,19 +302,75 @@ impl ForgeWorker {
         }
     }
 
-    async fn handle_failure(&self, id: i64, retry_count: i64, err: &str) {
-        if Self::is_permanent_failure(err) || retry_count + 1 >= self.max_retries as i64 {
+    async fn deliver(&self, client: &reqwest::Client, entry: crate::db::ForgeOutboxRow) {
+        let adapter = self
+            .client
+            .as_deref()
+            .filter(|_| entry.provider == self.provider_id);
+        let Some(adapter) = adapter else {
+            let msg = format!("unsupported or mismatched forge target: {}", entry.provider);
+            error!("Forge outbox ID {}: {}", entry.id, msg);
+            if let Err(db_err) = self.db.mark_forge_outbox_failed(entry.id, &msg).await {
+                error!(
+                    "Failed to mark forge outbox {} as failed: {}",
+                    entry.id, db_err
+                );
+            } else {
+                crate::metrics::inc_outbox_event(
+                    crate::metrics::OutboxChannel::Forge,
+                    crate::metrics::OutboxOutcome::Failed,
+                );
+            }
+            return;
+        };
+
+        debug!(
+            "Processing forge outbox ID {} for {}#{}",
+            entry.id, entry.repo, entry.pr_number
+        );
+
+        match adapter
+            .post_summary(client, &entry.repo, entry.pr_number, &entry.body)
+            .await
+        {
+            Ok(status) => {
+                info!(
+                    "Posted forge request comment for {}#{} (outbox ID {}, HTTP {})",
+                    entry.repo, entry.pr_number, entry.id, status
+                );
+                crate::metrics::inc_outbox_event(
+                    crate::metrics::OutboxChannel::Forge,
+                    crate::metrics::OutboxOutcome::Sent,
+                );
+                if let Err(e) = self.db.mark_forge_outbox_sent(entry.id).await {
+                    error!("Failed to mark forge outbox {} as sent: {}", entry.id, e);
+                }
+            }
+            Err(error) => {
+                self.handle_failure(entry.id, entry.retry_count, error)
+                    .await
+            }
+        }
+    }
+
+    async fn handle_failure(&self, id: i64, retry_count: i64, failure: DeliveryFailure) {
+        let (terminal, err) = match failure {
+            DeliveryFailure::Permanent(err) => (true, err),
+            DeliveryFailure::Retryable(err) => (retry_count + 1 >= self.max_retries as i64, err),
+        };
+        error!("Failed to deliver forge outbox ID {}: {}", id, err);
+        if terminal {
             crate::metrics::inc_outbox_event(
                 crate::metrics::OutboxChannel::Forge,
                 crate::metrics::OutboxOutcome::Failed,
             );
-            if let Err(db_err) = self.db.mark_forge_outbox_failed(id, err).await {
+            if let Err(db_err) = self.db.mark_forge_outbox_failed(id, &err).await {
                 error!("Failed to mark forge outbox {} as failed: {}", id, db_err);
             }
         } else {
             let delay = Self::backoff_seconds(retry_count);
             let retry_at = chrono::Utc::now().timestamp() + delay;
-            if let Err(db_err) = self.db.set_forge_outbox_retry_at(id, retry_at, err).await {
+            if let Err(db_err) = self.db.set_forge_outbox_retry_at(id, retry_at, &err).await {
                 error!(
                     "Failed to schedule retry for forge outbox {}: {}",
                     id, db_err
@@ -552,6 +390,115 @@ mod tests {
         routing::get,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn delivers_queued_github_summary_with_app_or_token() {
+        for use_app in [false, true] {
+            let db = Arc::new(
+                Database::new(&crate::settings::DatabaseSettings {
+                    url: ":memory:".into(),
+                    token: String::new(),
+                })
+                .await
+                .unwrap(),
+            );
+            db.migrate().await.unwrap();
+            let repo = "org/gitlab-tools";
+            let registry = ForgeRegistry::builtins();
+            let provider = registry.get("github").unwrap();
+            let request_url = "https://github.com/org/gitlab-tools/pull/42";
+            let payload = serde_json::json!({
+                "action": "synchronize",
+                "pull_request": {
+                    "number": 42, "title": "Test review", "html_url": request_url,
+                    "base": {"sha": "1".repeat(40)}, "head": {"sha": "2".repeat(40)}
+                },
+                "repository": {"clone_url": "https://github.com/org/gitlab-tools.git"}
+            });
+            let (_, metadata) = provider.parse_payload(&payload.to_string().into()).unwrap();
+            let (sender, _receiver) = mpsc::channel(1);
+            assert!(
+                crate::server::ingest_forge_pull_request(&db, &sender, provider.name(), metadata,)
+                    .await
+                    .unwrap()
+            );
+            let fetch = db.lock_pending_fetch_queue().await.unwrap().unwrap();
+            let patchset = db
+                .find_patchset_id_by_msgid(&fetch.article_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let summary = "### Sashiko review\n\nNo issues found.";
+            db.insert_forge_outbox(
+                patchset,
+                "github",
+                repo,
+                42,
+                None,
+                summary,
+                "https://example.org/#/patchset/42",
+                "Pending",
+            )
+            .await
+            .unwrap();
+
+            let mut settings = crate::settings::Settings::new().unwrap().forge;
+            settings.api_token = Some("personal-token".into());
+            let mut app = Router::new();
+            let expected = if use_app {
+                settings.app_id = Some(7);
+                settings.installation_id = Some(21);
+                settings.app_private_key =
+                    Some(include_str!("../../tests/fixtures/github-app-test.pem").into());
+                app = app.route(
+                    "/app/installations/21/access_tokens",
+                    axum::routing::post(|headers: HeaderMap| async move {
+                        let jwt = headers["authorization"]
+                            .to_str()
+                            .unwrap()
+                            .strip_prefix("Bearer ")
+                            .unwrap();
+                        assert_eq!(jwt.split('.').count(), 3);
+                        Json(serde_json::json!({"token": "installation-token"}))
+                    }),
+                );
+                "Bearer installation-token"
+            } else {
+                "Bearer personal-token"
+            };
+            let app = app.route(
+                "/repos/org/gitlab-tools/issues/42/comments",
+                axum::routing::post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(headers["authorization"], expected);
+                        assert_eq!(body["body"], summary);
+                        StatusCode::CREATED
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let worker =
+                ForgeWorker::new(db.clone(), settings, 3).with_api_base(format!("http://{addr}"));
+            let row = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+            worker
+                .deliver(&crate::worker::outbox_client().unwrap(), row)
+                .await;
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT status FROM forge_outbox WHERE patchset_id = ?",
+                    [patchset],
+                )
+                .await
+                .unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "Sent");
+            server.abort();
+        }
+    }
 
     #[derive(Clone)]
     struct MockGitHubState {
@@ -657,7 +604,7 @@ mod tests {
 
         // 1. First poll recovers from initial 401 via unauthenticated fallback,
         // ingests #735 and draft #736, and skips Dependabot #737.
-        let count1 = worker.poll_github_repos_once(&client).await;
+        let count1 = worker.poll_repos_once(&client).await;
         assert_eq!(count1, 2);
 
         let f1 = db.lock_pending_fetch_queue().await.unwrap().unwrap();
@@ -700,7 +647,7 @@ mod tests {
                 }
             }
         ]);
-        let count2 = worker.poll_github_repos_once(&client).await;
+        let count2 = worker.poll_repos_once(&client).await;
         assert_eq!(count2, 0);
         assert!(db.lock_pending_fetch_queue().await.unwrap().is_none());
 
@@ -721,7 +668,7 @@ mod tests {
                 }
             }
         ]);
-        let count3 = worker.poll_github_repos_once(&client).await;
+        let count3 = worker.poll_repos_once(&client).await;
         assert_eq!(count3, 1);
         let f3 = db.lock_pending_fetch_queue().await.unwrap().unwrap();
         assert_eq!(f3.mr_number, Some(735));
@@ -779,7 +726,7 @@ mod tests {
                 "base": { "sha": base2 }
             }
         ]);
-        let count4 = worker.poll_github_repos_once(&client).await;
+        let count4 = worker.poll_repos_once(&client).await;
         assert_eq!(count4, 1);
         let wm_after_v3 = db
             .bootstrap_or_get_forge_poll_watermark("sashiko-dev/sashiko", 999_999)

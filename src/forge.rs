@@ -380,10 +380,51 @@ pub enum ReviewIntent {
     Skip,
 }
 
+mod github;
+
+pub enum DeliveryFailure {
+    Retryable(String),
+    Permanent(String),
+}
+
+#[async_trait::async_trait]
+pub trait ForgeClient: Send + Sync {
+    fn name(&self) -> &str;
+    async fn repositories(&self, checkout: Option<&std::path::Path>) -> Vec<String>;
+    async fn open_requests(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<ForgeRequestsPage, String>;
+    async fn feedback(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+    ) -> Result<Vec<ForgeFetchedComment>, String>;
+    async fn post_summary(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+        body: &str,
+    ) -> Result<u16, DeliveryFailure>;
+}
+
 /// Trait for forge provider implementations
 pub trait ForgeProvider: Send + Sync {
     /// Provider name (e.g., "GitHub", "GitLab")
     fn name(&self) -> &str;
+
+    fn client(
+        &self,
+        _settings: &crate::settings::ForgeSettings,
+        _base: Option<&str>,
+    ) -> Option<Box<dyn ForgeClient>> {
+        None
+    }
 
     /// Validate webhook event type and verify signature when a secret is
     /// configured. When `secret` is `None`, only event-type validation is
@@ -411,6 +452,13 @@ pub trait ForgeProvider: Send + Sync {
 pub struct GitHubForge;
 
 impl ForgeProvider for GitHubForge {
+    fn client(
+        &self,
+        settings: &crate::settings::ForgeSettings,
+        base: Option<&str>,
+    ) -> Option<Box<dyn ForgeClient>> {
+        Some(Box::new(github::GitHubClient::new(settings.clone(), base)))
+    }
     fn name(&self) -> &str {
         "GitHub"
     }
@@ -783,15 +831,15 @@ pub async fn detect_github_repo_from_git_dir(repo_path: &std::path::Path) -> Opt
 
 /// Open pull request metadata returned by the GitHub Pulls REST API.
 #[derive(Debug, Clone)]
-pub struct GitHubPolledPullRequest {
+pub struct PolledRequest {
     pub metadata: ForgeMetadata,
     pub updated_at: i64,
 }
 
 /// One page of open pull requests returned by the GitHub Pulls REST API.
 #[derive(Debug, Clone)]
-pub struct GitHubPullsPage {
-    pub items: Vec<GitHubPolledPullRequest>,
+pub struct ForgeRequestsPage {
+    pub items: Vec<PolledRequest>,
     pub raw_count: usize,
     pub skipped_count: usize,
 }
@@ -806,7 +854,7 @@ pub async fn list_github_open_pull_requests(
     token: Option<&str>,
     page: u32,
     per_page: u32,
-) -> Result<GitHubPullsPage, String> {
+) -> Result<ForgeRequestsPage, String> {
     let repo = normalize_github_repo_slug(repo)
         .ok_or_else(|| format!("invalid GitHub repository slug: {}", loggable(repo)))?;
     let per_page = per_page.clamp(1, 100);
@@ -921,7 +969,7 @@ pub async fn list_github_open_pull_requests(
             .or_else(|| Some(format!("https://github.com/{}/pull/{}", repo, pr_number)));
         let author = pr["user"]["login"].as_str().map(str::to_string);
 
-        out.push(GitHubPolledPullRequest {
+        out.push(PolledRequest {
             metadata: ForgeMetadata {
                 repo_url: Some(clone_url),
                 base_sha,
@@ -935,7 +983,7 @@ pub async fn list_github_open_pull_requests(
         });
     }
 
-    Ok(GitHubPullsPage {
+    Ok(ForgeRequestsPage {
         items: out,
         raw_count,
         skipped_count,
@@ -1477,6 +1525,12 @@ pub struct ForgeRegistry {
 }
 
 impl ForgeRegistry {
+    pub fn builtins() -> &'static Self {
+        static REGISTRY: std::sync::LazyLock<ForgeRegistry> =
+            std::sync::LazyLock::new(ForgeRegistry::new);
+        &REGISTRY
+    }
+
     pub fn new() -> Self {
         let mut registry = Self {
             providers: HashMap::new(),
@@ -2533,34 +2587,7 @@ mod tests {
 
     #[test]
     fn test_mint_github_app_jwt_valid_rsa_key() {
-        let test_pem = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDpmekVGfs9pOaJ\n\
-Fwiha1czG7AKrJOV3vMY5TOTpUdS78e9K0x5aq7GiVesTQE+SWpL6Z+YJ34kfP7F\n\
-IMYJdyWe2i8nZIunMsZixNr9ljiGC19FZZeUelgWf5YyocJ3JfJfuqYnif0gZuUL\n\
-HevyBwEItFXMmj6ZGVCTvHHeo8g4eSqvwCcD7c1TfcRgHc/hy82+nALsuifyvxjo\n\
-vkXNKsJCm+W/FEhsXNxQ0Ros4H8BcDpJw1HI2XHJHcX+ouonEjTzMX7lzxdvbNp6\n\
-XbPf1ANJJPtq/KVjNFTUrrMeLdph0J0KDJtDK3bK/Uls+2VS12YKQHJs0ylq05l8\n\
-Bavic5wZAgMBAAECggEAGDKYkaur+h9iFK1NeDsVlfZg7pogfOkn/ATcqjH4CL/3\n\
-IWyiHVRPCm3LpnjLj4Isqp8RUxeJhN9rHKG1IeHfrxbMGk6F+38noa+L57IZ5M4P\n\
-blwvBB2wO5Ride2KUVadnAufjn+dYtqFu028KnP4nXLguF2kl638ShwTx4uQ/+21\n\
-M3SYoKl+FQCUs4kts1pYgzGa3NpV0LCJnfGz1eGwajO2saYLCBaimrX/hprexzmm\n\
-Th2ITsZab75tDaMKbpyVZIfN3wOCxthV9byXOIFndVaDmzrghzPBL1iGKWcMCnMT\n\
-onlB27jVXnrGlTGkVLH9qKQ7Z6Lyj9GV6xddx9oQSQKBgQD2ayKONlQGwzLUB8s5\n\
-eKRT6d/uhTl9WeNX0KXAsiYjDH8vXZqDR2YUPs3hSqABpQuH+EEeF8h/5BMmq/da\n\
-M9+sZyqsH/B27N5JbnhseOnYccd+4PsfRISEwkLa9DkKS2tQZy2A1lnLWo6TAe37\n\
-8bq2LXAPZiOeEEc7GCt0yVDpfwKBgQDyrzEDrQPJr/6MvHWi4qDumSYK2+fXNP1B\n\
-FqnP3L09C0TTvj1Ia5HLHJ/CeiHq6suC8D+QrDbiu01DbyACBeNq9y2fzv5cixZx\n\
-V58aNZd7w45SqmSieYgnCi+z/YN6VDkTNVp6Pyn4ZK/I8oxWAkWm1q8ZjAoxBaua\n\
-OQQKVAtWZwKBgQCSB8+Eo6GMGGWoza2bs2j+6ZxxR7ZYGMrnoZh455o+Lwu4UCpf\n\
-HhLacJWlq4nDL8HzpCVC5ilF0S2gP0zowdEN5F2ff5YLhDf/IF5xOf6q7FKjWES5\n\
-tOsrmcvw4cZj2WoRTfPjZCP2pQXVDNGx+wEBMVA1b/wvkcoEtUAbh6pRlQKBgQDe\n\
-uK2xA+4AAYcJvkPv0zGDCAaD3MHvHfB29ceuvpTmGxt1gJhZiG9rCsAMCW5rXESd\n\
-zMNpkMNmXiNQigHEGYdXObYjfiKu5+8W4iVgNmLp8NUDROHKwuKTgaO5+iXZ9MXU\n\
-vRhmLOXl0vII56CnpropnclhFsabquqMRVtR50PobQKBgBhRj6Wi9QDQ/6/kk5VG\n\
-2evCz2SRP0Mua25y3+gNDNcjfIVaiQdCd5lJMG3G9esdc3SJ2lbz+QQUbk1U5Jcz\n\
-NS77VgBQLugIAhcS11DAtF4vd29/Jc1kDsQQ30Or5ONNGjMe0x0WN+uGRzrmLI6U\n\
-bfBnKqGjJguuHd5ta5Vh5B51\n\
------END PRIVATE KEY-----";
+        let test_pem = include_str!("../tests/fixtures/github-app-test.pem");
 
         let jwt = mint_github_app_jwt(4982337, test_pem).expect("should sign JWT");
         assert_eq!(jwt.split('.').count(), 3);

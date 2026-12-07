@@ -1193,7 +1193,7 @@ impl Reviewer {
                         ctx.settings.forge.clone(),
                         1,
                     );
-                    if let Err(e) = fw.sync_pr_feedback(&repo, pr_number).await {
+                    if let Err(e) = fw.sync_pr_feedback("github", &repo, pr_number).await {
                         warn!(
                             "Best-effort GitHub PR feedback sync failed for {}#{}: {}",
                             repo, pr_number, e
