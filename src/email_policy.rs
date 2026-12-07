@@ -1232,6 +1232,11 @@ mod tests {
                 .lists
                 .contains_key("devicetree@vger.kernel.org")
         );
+        let nvme_baselines = &linux_config.lists["linux-nvme@lists.infradead.org"].baselines;
+        assert_eq!(nvme_baselines.len(), 1);
+        assert_eq!(nvme_baselines[0].url, "git://git.infradead.org/nvme.git");
+        assert_eq!(nvme_baselines[0].branch_patterns, vec!["nvme-*"]);
+        assert_eq!(nvme_baselines[0].max_branches, Some(2));
         assert!(crate::email_router::EmailRouter::is_ignored_author(
             &linux_config,
             "\"tip-bot2 for Peter Zijlstra\" <tip-bot2@linutronix.de>"
@@ -1274,6 +1279,7 @@ mod tests {
             .expect("Production projects/linux/mailing_lists.toml failed to parse");
         let (kvm, kvmarm) = ("kvm@vger.kernel.org", "kvmarm@lists.linux.dev");
         let netdev = "netdev@vger.kernel.org";
+        let nvme = "linux-nvme@lists.infradead.org";
         let ovpn = "openvpn-devel@lists.sourceforge.net";
         // (list, subject, touched path or "" for none, allowed)
         let cases = [
@@ -1286,6 +1292,26 @@ mod tests {
             (netdev, "[PATCH iproute2-next] x", "bridge/vni.c", false),
             (netdev, "[PATCH iproute2] x", "ip/ip.c", false),
             (netdev, "[PATCH net-next] x", "net/bridge/br.c", true),
+            (
+                nvme,
+                "[PATCH blktests v2 0/9] nvme: test",
+                "tests/nvme/077",
+                false,
+            ),
+            (nvme, "[blktests] nvme/077: test", "tests/nvme/077", false),
+            (nvme, "[PATCH nvme-cli] nvme: fix", "nvme.c", false),
+            (
+                nvme,
+                "[PATCH libnvme] fabrics: fix",
+                "src/nvme/fabrics.c",
+                false,
+            ),
+            (
+                nvme,
+                "[PATCH] nvme: fix race",
+                "drivers/nvme/host/core.c",
+                true,
+            ),
             (ovpn, "[Openvpn-devel] [PATCH v2] x", "src/ssl.c", false),
             (
                 ovpn,
