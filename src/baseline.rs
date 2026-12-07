@@ -395,9 +395,13 @@ impl BaselineRegistry {
         policy: Option<&crate::email_policy::EmailPolicyConfig>,
         recipients: &[String],
     ) -> Vec<BaselineResolution> {
-        let configured = policy
-            .map(|p| self.resolve_mailing_list_baselines(p, recipients, files, subject))
-            .unwrap_or_default();
+        let configured = match policy {
+            Some(p) => {
+                self.resolve_mailing_list_baselines(p, recipients, files, subject)
+                    .await
+            }
+            None => Vec::new(),
+        };
         self.resolve_candidates_inner(files, subject, body, configured)
             .await
     }
@@ -454,7 +458,7 @@ impl BaselineRegistry {
         candidates.extend(configured_list_candidates);
 
         // 2. Subsystem Heuristic
-        let heuristic_candidates = self.resolve_subsystem_heuristic(files, subject);
+        let heuristic_candidates = self.resolve_subsystem_heuristic(files, subject).await;
         candidates.extend(heuristic_candidates);
 
         // 3. Custom Remotes
@@ -624,7 +628,7 @@ impl BaselineRegistry {
     /// sibling fallback) while excluding rules whose explicit `paths` filter
     /// does not match any touched file.
     #[cfg(feature = "server")]
-    fn resolve_mailing_list_baselines(
+    async fn resolve_mailing_list_baselines(
         &self,
         policy: &crate::email_policy::EmailPolicyConfig,
         recipients: &[String],
@@ -702,18 +706,124 @@ impl BaselineRegistry {
         let mut resolved = Vec::new();
         for (_, _, _, rule) in ranked {
             let url = rule.url.trim();
-            if rule.branches.is_empty() {
+            if rule.branches.is_empty() && rule.branch_patterns.is_empty() {
                 resolved.push(self.resolve_url(url, None));
-            } else {
-                for branch in &rule.branches {
-                    resolved.push(self.resolve_url(url, Some(branch.trim().to_string())));
-                }
+                continue;
+            }
+            for branch in &rule.branches {
+                resolved.push(self.resolve_url(url, Some(branch.trim().to_string())));
+            }
+            if !rule.branch_patterns.is_empty() {
+                let patterns: Vec<&str> = rule.branch_patterns.iter().map(String::as_str).collect();
+                resolved.extend(
+                    self.expand_remote_branch_patterns(
+                        url,
+                        &patterns,
+                        rule.effective_max_branches(),
+                    )
+                    .await,
+                );
             }
         }
         resolved
     }
 
-    fn resolve_subsystem_heuristic(
+    /// Expands remote tracking branches matching `patterns` for `url`, bounded
+    /// to at most `max_branches` results ordered by most recent committer date
+    /// first and descending version refname second.
+    ///
+    /// Bootstraps the remote with `ensure_remote_if_missing` when absent so the
+    /// first review targeting a dynamic-branch tree populates local refs, and
+    /// skips network I/O once local refs exist.
+    async fn expand_remote_branch_patterns(
+        &self,
+        url: &str,
+        patterns: &[&str],
+        max_branches: usize,
+    ) -> Vec<BaselineResolution> {
+        if patterns.is_empty() || max_branches == 0 {
+            return Vec::new();
+        }
+        let BaselineResolution::RemoteTarget {
+            url: resolved_url,
+            name: remote_name,
+            ..
+        } = self.resolve_url(url, None)
+        else {
+            return Vec::new();
+        };
+        if remote_name.is_empty()
+            || remote_name.starts_with('-')
+            || remote_name.contains('/')
+            || remote_name.contains("..")
+        {
+            return Vec::new();
+        }
+
+        if let Err(e) = crate::git_ops::ensure_remote_if_missing(
+            &self.repo_path,
+            &remote_name,
+            &resolved_url,
+            None,
+        )
+        .await
+        {
+            warn!(
+                "Failed to ensure baseline remote {} ({}): {}. Using local refs.",
+                remote_name,
+                crate::git_ops::sanitize_git_remote_url(&resolved_url),
+                e
+            );
+        }
+
+        let ref_patterns: Vec<String> = patterns
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.starts_with('-') && crate::git_ops::is_valid_refspec_pattern(p))
+            .map(|p| format!("refs/remotes/{remote_name}/{p}"))
+            .collect();
+        if ref_patterns.is_empty() {
+            return Vec::new();
+        }
+
+        // `git for-each-ref` applies `--sort` keys in reverse order, so
+        // `-committerdate` is the primary sort key and `-version:refname`
+        // breaks equal-timestamp ties. Request one extra ref so skipping
+        // `refs/remotes/<remote>/HEAD` still leaves up to `max_branches` real
+        // branches.
+        let count_arg = format!("--count={}", max_branches.saturating_add(1));
+        let mut args: Vec<&str> = vec![
+            "for-each-ref",
+            "--sort=-version:refname",
+            "--sort=-committerdate",
+            &count_arg,
+            "--format=%(refname)",
+            "--",
+        ];
+        args.extend(ref_patterns.iter().map(String::as_str));
+
+        let Some(output) = run_offline_git(&self.repo_path, &args).await else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+
+        let prefix = format!("refs/remotes/{remote_name}/");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(&prefix))
+            .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+            .take(max_branches)
+            .map(|branch| BaselineResolution::RemoteTarget {
+                url: resolved_url.clone(),
+                name: remote_name.clone(),
+                branch: Some(branch.to_string()),
+            })
+            .collect()
+    }
+
+    async fn resolve_subsystem_heuristic(
         &self,
         files: &[String],
         subject: &str,
@@ -926,6 +1036,7 @@ impl BaselineRegistry {
         let prefer_urgent = subject_lower.contains("urgent");
         let mut unique_filtered = Vec::new();
         let mut tip_master_urls: Vec<String> = Vec::new();
+        let mut expanded_nvme_remotes: Vec<String> = Vec::new();
         let push_unique = |list: &mut Vec<BaselineResolution>, item: BaselineResolution| {
             if !list.contains(&item) {
                 list.push(item);
@@ -933,6 +1044,30 @@ impl BaselineRegistry {
         };
 
         for (_, res) in scored_candidates {
+            // git.infradead.org/nvme.git leaves HEAD on a stale master branch
+            // while active development rotates across nvme-<ver> branches
+            // (current and next merge window). Expand any default-HEAD nvme
+            // candidate after scoring so cross-subsystem patches and subject
+            // prefix boosts also resolve active nvme-* branches instead of
+            // emitting stale nvme/HEAD.
+            if let BaselineResolution::RemoteTarget {
+                ref url,
+                ref name,
+                branch: None,
+            } = res
+                && is_infradead_nvme_url(url)
+            {
+                if !expanded_nvme_remotes.contains(name) {
+                    expanded_nvme_remotes.push(name.clone());
+                    for expanded in self
+                        .expand_remote_branch_patterns(url, &["nvme-*"], 2)
+                        .await
+                    {
+                        push_unique(&mut unique_filtered, expanded);
+                    }
+                }
+                continue;
+            }
             if let BaselineResolution::RemoteTarget {
                 ref url,
                 branch: Some(ref branch),
@@ -1137,6 +1272,12 @@ fn mainline_branch(project: Option<ProjectId>) -> &'static str {
 fn is_tip_tree_url(url: &str) -> bool {
     let lower = url.trim_end_matches('/').to_ascii_lowercase();
     lower.ends_with("/tip/tip.git") || lower.ends_with("/tip.git")
+}
+
+fn is_infradead_nvme_url(url: &str) -> bool {
+    let lower = url.trim_end_matches('/').to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".git").unwrap_or(&lower);
+    trimmed.ends_with(".infradead.org/nvme") || trimmed.ends_with("/infradead.org/nvme")
 }
 
 fn is_objtool_file(file: &str) -> bool {
@@ -3323,5 +3464,348 @@ index 1111111..2222222 100644
             BaselineResolution::Commit(CommitId::parse(sha).unwrap())
         );
         assert_eq!(base_cands[1].as_str(), "mm/mm-new");
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_resolve_mailing_list_baselines_branch_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("nvme.git");
+        let local = dir.path().join("local");
+        std::fs::create_dir_all(&upstream).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+
+        git(&upstream, &["init", "--quiet", "-b", "master"]).await;
+        git(&upstream, &["config", "user.email", "test@example.com"]).await;
+        git(&upstream, &["config", "user.name", "Test User"]).await;
+
+        let make_branch = |branch: &'static str, date: &'static str| {
+            let upstream = upstream.clone();
+            async move {
+                let out = crate::git_cmd::in_dir_async(&upstream)
+                    .env("GIT_AUTHOR_DATE", date)
+                    .env("GIT_COMMITTER_DATE", date)
+                    .args(["commit", "--quiet", "--allow-empty", "-m", branch])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(out.status.success(), "git commit failed: {:?}", out);
+                let sha = git(&upstream, &["rev-parse", "HEAD"]).await;
+                git(
+                    &upstream,
+                    &["update-ref", &format!("refs/heads/{branch}"), &sha],
+                )
+                .await;
+                sha
+            }
+        };
+
+        // Mirror git.infradead.org/nvme.git: stale master HEAD plus old topic,
+        // stale nvme-next/pre-rebase branches, and two active release branches.
+        // Detach HEAD after creating master so subsequent branch commits leave
+        // refs/heads/master pinned at its stale 2024 timestamp.
+        let stale_master = make_branch("master", "2024-02-13T08:38:57Z").await;
+        git(
+            &upstream,
+            &["checkout", "--quiet", "--detach", &stale_master],
+        )
+        .await;
+        make_branch("nvme-fdp", "2024-07-08T10:00:00Z").await;
+        make_branch("nvme-6.18", "2025-11-17T10:00:00Z").await;
+        make_branch("nvme-next", "2026-03-02T12:08:03Z").await;
+        make_branch("nvme-7.1-pre-rebase", "2026-03-27T10:00:00Z").await;
+        make_branch("nvme-7.3", "2026-10-05T10:00:00Z").await;
+        // Equal timestamps verify `-version:refname` tie-breaking (7.5 > 7.4).
+        make_branch("nvme-7.4", "2026-12-01T10:00:00Z").await;
+        make_branch("nvme-7.5", "2026-12-01T10:00:00Z").await;
+        // Restore upstream HEAD symref to refs/heads/master so `remote set-head --auto`
+        // points refs/remotes/nvme/HEAD at the stale master branch.
+        git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/master"]).await;
+
+        git(&local, &["init", "--quiet", "-b", "master"]).await;
+        git(&local, &["config", "user.email", "test@example.com"]).await;
+        git(&local, &["config", "user.name", "Test User"]).await;
+        git(
+            &local,
+            &["commit", "--quiet", "--allow-empty", "-m", "base"],
+        )
+        .await;
+
+        let upstream_url = format!("file://{}", upstream.display());
+        let policy = crate::email_policy::EmailPolicyConfig::parse_content(&format!(
+            r#"
+            ["linux-nvme@lists.infradead.org"]
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "{upstream_url}"
+            branch_patterns = ["nvme-*"]
+            max_branches = 2
+            "#
+        ))
+        .unwrap();
+
+        let registry = BaselineRegistry {
+            entries: Vec::new(),
+            remote_map: HashMap::new(),
+            custom_remotes: None,
+            repo_path: local.clone(),
+            project: Some(ProjectId::Linux),
+            fetch_remotes: Vec::new(),
+            mainline_remote: None,
+        };
+
+        // 1. Bootstraps the missing remote and expands only the 2 newest active
+        //    nvme-* branches, tie-broken by version (nvme-7.5 before nvme-7.4).
+        let cands = registry
+            .resolve_candidates_with_policy(
+                &["drivers/nvme/host/core.c".to_string()],
+                "[PATCH] nvme: fix race",
+                None,
+                Some(&policy),
+                &["linux-nvme@lists.infradead.org".to_string()],
+            )
+            .await;
+        let refs: Vec<String> = cands.iter().map(BaselineResolution::as_str).collect();
+        assert_eq!(&refs[0..2], &["nvme/nvme-7.5", "nvme/nvme-7.4"]);
+        assert!(
+            !refs.iter().any(|r| r.contains("nvme-next")
+                || r.contains("nvme-fdp")
+                || r.contains("nvme-7.1-pre-rebase")
+                || r.contains("nvme-7.3")
+                || r == "nvme/HEAD"),
+            "unexpected stale nvme candidates: {refs:?}"
+        );
+
+        // 2. When nvme-7.4 receives a newer commit, committerdate ordering
+        //    moves nvme-7.4 ahead of nvme-7.5 while keeping the cap at 2.
+        git(
+            &upstream,
+            &["checkout", "--quiet", "--detach", &stale_master],
+        )
+        .await;
+        make_branch("nvme-7.4", "2026-12-05T12:00:00Z").await;
+        git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/master"]).await;
+        git(&local, &["fetch", "--quiet", "nvme"]).await;
+        let updated = registry
+            .resolve_candidates_with_policy(
+                &["drivers/nvme/host/core.c".to_string()],
+                "[PATCH] nvme: fix race",
+                None,
+                Some(&policy),
+                &["linux-nvme@lists.infradead.org".to_string()],
+            )
+            .await;
+        let updated_refs: Vec<String> = updated.iter().map(BaselineResolution::as_str).collect();
+        assert_eq!(&updated_refs[0..2], &["nvme/nvme-7.4", "nvme/nvme-7.5"]);
+        assert!(!updated_refs.iter().any(|r| r == "nvme/nvme-7.3"));
+
+        // 3. Explicit branches run ahead of branch_patterns; wildcard '*' skips
+        //    refs/remotes/nvme/HEAD even when HEAD points at the newest branch
+        //    and still honors max_branches.
+        git(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/nvme/HEAD",
+                "refs/remotes/nvme/nvme-7.4",
+            ],
+        )
+        .await;
+        let combo_policy = crate::email_policy::EmailPolicyConfig::parse_content(&format!(
+            r#"
+            ["linux-nvme@lists.infradead.org"]
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "{upstream_url}"
+            branches = ["master"]
+            branch_patterns = ["*"]
+            max_branches = 2
+            "#
+        ))
+        .unwrap();
+        let combo = registry
+            .resolve_candidates_with_policy(
+                &["drivers/nvme/host/core.c".to_string()],
+                "[PATCH] nvme: fix race",
+                None,
+                Some(&combo_policy),
+                &["linux-nvme@lists.infradead.org".to_string()],
+            )
+            .await;
+        let combo_refs: Vec<String> = combo.iter().map(BaselineResolution::as_str).collect();
+        assert_eq!(
+            &combo_refs[0..3],
+            &["nvme/master", "nvme/nvme-7.4", "nvme/nvme-7.5"]
+        );
+        assert!(!combo_refs.iter().any(|r| r == "nvme/HEAD"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_subsystem_heuristic_nvme_skips_stale_master_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).await;
+        git(repo, &["config", "user.email", "test@example.com"]).await;
+        git(repo, &["config", "user.name", "Test User"]).await;
+
+        let commit_at = |msg: &'static str, date: &'static str| async move {
+            let out = crate::git_cmd::in_dir_async(repo)
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .args(["commit", "--quiet", "--allow-empty", "-m", msg])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "git commit failed: {:?}", out);
+            git(repo, &["rev-parse", "HEAD"]).await
+        };
+
+        let stale = commit_at("stale master", "2024-02-13T08:38:57Z").await;
+        git(repo, &["update-ref", "refs/remotes/nvme/master", &stale]).await;
+        git(
+            repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/nvme/HEAD",
+                "refs/remotes/nvme/master",
+            ],
+        )
+        .await;
+        let nvme_next = commit_at("nvme-next", "2026-03-02T12:08:03Z").await;
+        git(
+            repo,
+            &["update-ref", "refs/remotes/nvme/nvme-next", &nvme_next],
+        )
+        .await;
+        let nvme_74 = commit_at("nvme-7.4", "2026-12-01T10:00:00Z").await;
+        git(
+            repo,
+            &["update-ref", "refs/remotes/nvme/nvme-7.4", &nvme_74],
+        )
+        .await;
+        let nvme_75 = commit_at("nvme-7.5", "2026-12-02T10:00:00Z").await;
+        git(
+            repo,
+            &["update-ref", "refs/remotes/nvme/nvme-7.5", &nvme_75],
+        )
+        .await;
+        git(
+            repo,
+            &["remote", "add", "nvme", "git://git.infradead.org/nvme.git"],
+        )
+        .await;
+
+        let nvme_url = "git://git.infradead.org/nvme.git".to_string();
+        let block_url = "git://git.kernel.dk/linux.git".to_string();
+        let registry = BaselineRegistry {
+            entries: vec![
+                MaintainersEntry {
+                    subsystem: "NVM EXPRESS DRIVER".to_string(),
+                    trees: vec![(nvme_url.clone(), None)],
+                    patterns: vec!["drivers/nvme/host/".to_string()],
+                },
+                MaintainersEntry {
+                    subsystem: "BLOCK LAYER".to_string(),
+                    trees: vec![(block_url.clone(), Some("for-linus".to_string()))],
+                    patterns: vec!["block/".to_string()],
+                },
+            ],
+            remote_map: HashMap::from([
+                (nvme_url.clone(), "nvme".to_string()),
+                (block_url.clone(), "block".to_string()),
+            ]),
+            fetch_remotes: vec![
+                (nvme_url.clone(), "nvme".to_string()),
+                (block_url, "block".to_string()),
+            ],
+            custom_remotes: None,
+            repo_path: repo.to_path_buf(),
+            project: Some(ProjectId::Linux),
+            mainline_remote: None,
+        };
+
+        // Single-subsystem NVMe patch expands active nvme-* branches.
+        let cands = registry
+            .resolve_candidates(
+                &["drivers/nvme/host/pci.c".to_string()],
+                "[PATCH] nvme-pci: fix queue setup",
+                None,
+            )
+            .await;
+        let refs: Vec<String> = cands.iter().map(BaselineResolution::as_str).collect();
+        assert_eq!(&refs[0..2], &["nvme/nvme-7.5", "nvme/nvme-7.4"]);
+        assert!(
+            !refs.iter().any(|r| r == "nvme/HEAD" || r == "nvme/master"),
+            "stale nvme HEAD/master must not be emitted: {refs:?}"
+        );
+
+        // Cross-subsystem patch where another tree has more touched files
+        // still expands nvme-* instead of emitting stale nvme/HEAD.
+        let cross_files = vec![
+            "block/blk-core.c".to_string(),
+            "block/blk-mq.c".to_string(),
+            "drivers/nvme/host/pci.c".to_string(),
+        ];
+        let cross_cands = registry
+            .resolve_candidates(&cross_files, "[PATCH] block, nvme: refactor tagset", None)
+            .await;
+        let cross_refs: Vec<String> = cross_cands.iter().map(BaselineResolution::as_str).collect();
+        assert_eq!(
+            &cross_refs[0..3],
+            &["block/for-linus", "nvme/nvme-7.5", "nvme/nvme-7.4"]
+        );
+        assert!(
+            !cross_refs
+                .iter()
+                .any(|r| r == "nvme/HEAD" || r == "nvme/master"),
+            "cross-subsystem patch must not emit stale nvme HEAD/master: {cross_refs:?}"
+        );
+
+        // Cross-subsystem patch with a [PATCH nvme] subject prefix ranks active
+        // nvme-* branches ahead of the majority tree rather than nvme/HEAD.
+        let prefix_cands = registry
+            .resolve_candidates(&cross_files, "[PATCH nvme] nvme: adjust block helper", None)
+            .await;
+        let prefix_refs: Vec<String> = prefix_cands
+            .iter()
+            .map(BaselineResolution::as_str)
+            .collect();
+        assert_eq!(
+            &prefix_refs[0..3],
+            &["nvme/nvme-7.5", "nvme/nvme-7.4", "block/for-linus"]
+        );
+        assert!(
+            !prefix_refs
+                .iter()
+                .any(|r| r == "nvme/HEAD" || r == "nvme/master"),
+            "[PATCH nvme] cross-subsystem patch must not emit stale nvme HEAD/master: {prefix_refs:?}"
+        );
+
+        // Explicit branch on infradead.org/nvme.git is preserved rather than
+        // rewritten into nvme-* expansion.
+        let explicit_registry = BaselineRegistry {
+            entries: vec![MaintainersEntry {
+                subsystem: "NVM EXPRESS DRIVER".to_string(),
+                trees: vec![(nvme_url.clone(), Some("nvme-6.12".to_string()))],
+                patterns: vec!["drivers/nvme/host/".to_string()],
+            }],
+            remote_map: HashMap::from([(nvme_url.clone(), "nvme".to_string())]),
+            fetch_remotes: vec![(nvme_url, "nvme".to_string())],
+            custom_remotes: None,
+            repo_path: repo.to_path_buf(),
+            project: Some(ProjectId::Linux),
+            mainline_remote: None,
+        };
+        let explicit_cands = explicit_registry
+            .resolve_candidates(
+                &["drivers/nvme/host/pci.c".to_string()],
+                "[PATCH] nvme-pci: backport fix",
+                None,
+            )
+            .await;
+        let explicit_refs: Vec<String> = explicit_cands
+            .iter()
+            .map(BaselineResolution::as_str)
+            .collect();
+        assert_eq!(explicit_refs[0], "nvme/nvme-6.12");
+        assert!(!explicit_refs.iter().any(|r| r == "nvme/HEAD"));
     }
 }

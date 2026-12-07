@@ -361,6 +361,14 @@ impl IngestFilterPolicy {
     }
 }
 
+/// Default cap on the number of remote branches expanded from a
+/// [`BaselineRule::branch_patterns`] entry when `max_branches` is omitted.
+pub const DEFAULT_BASELINE_PATTERN_MAX_BRANCHES: usize = 3;
+
+/// Hard upper bound on [`BaselineRule::max_branches`] so a broad glob pattern
+/// cannot expand dozens of historical branches for every review.
+pub const MAX_BASELINE_PATTERN_BRANCHES: usize = 16;
+
 /// Per-mailing-list baseline rule selecting which git tree(s) and branch(es)
 /// Sashiko should try first when applying patchsets sent to that list.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -370,12 +378,23 @@ pub struct BaselineRule {
     #[serde(default)]
     pub branches: Vec<String>,
     #[serde(default)]
+    pub branch_patterns: Vec<String>,
+    #[serde(default)]
+    pub max_branches: Option<usize>,
+    #[serde(default)]
     pub subject_prefixes: Vec<String>,
     #[serde(default)]
     pub paths: Vec<String>,
 }
 
 impl BaselineRule {
+    /// Returns the configured `max_branches` cap, or
+    /// [`DEFAULT_BASELINE_PATTERN_MAX_BRANCHES`] when omitted.
+    pub fn effective_max_branches(&self) -> usize {
+        self.max_branches
+            .unwrap_or(DEFAULT_BASELINE_PATTERN_MAX_BRANCHES)
+    }
+
     pub fn validate(&self, list_key: &str) -> Result<(), String> {
         let url = self.url.trim();
         let valid_scheme = ["https://", "http://", "git://", "ssh://", "file://"]
@@ -405,6 +424,34 @@ impl BaselineRule {
                 return Err(format!(
                     "Mailing list {:?} has an invalid branch {:?} in `baselines.branches`",
                     list_key, branch
+                ));
+            }
+        }
+
+        for pattern in &self.branch_patterns {
+            let trimmed = pattern.trim();
+            if trimmed.starts_with('-') || !crate::git_ops::is_valid_refspec_pattern(trimmed) {
+                return Err(format!(
+                    "Mailing list {:?} has an invalid branch pattern {:?} in \
+                     `baselines.branch_patterns`: expected a valid git refspec pattern with \
+                     exactly one '*' wildcard",
+                    list_key, pattern
+                ));
+            }
+        }
+
+        if let Some(max_branches) = self.max_branches {
+            if self.branch_patterns.is_empty() {
+                return Err(format!(
+                    "Mailing list {:?} sets `baselines.max_branches` without `branch_patterns`",
+                    list_key
+                ));
+            }
+            if max_branches == 0 || max_branches > MAX_BASELINE_PATTERN_BRANCHES {
+                return Err(format!(
+                    "Mailing list {:?} has invalid `baselines.max_branches` ({}): \
+                     expected a value between 1 and {}",
+                    list_key, max_branches, MAX_BASELINE_PATTERN_BRANCHES
                 ));
             }
         }
@@ -1472,6 +1519,108 @@ mod tests {
             [["bpf@vger.kernel.org".baselines]]
             url = "https://example.org/repo.git"
             branch = "master"
+            "#,
+        ] {
+            assert!(
+                EmailPolicyConfig::parse_content(bad).is_err(),
+                "expected validation error for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_baseline_rule_branch_patterns_validation() {
+        let valid = r#"
+            ["linux-nvme@lists.infradead.org"]
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 2
+
+            ["linux-block@vger.kernel.org"]
+            [["linux-block@vger.kernel.org".baselines]]
+            url = "https://git.kernel.org/pub/scm/linux/kernel/git/axboe/linux.git"
+            branches = ["for-next"]
+            branch_patterns = ["for-*/block"]
+        "#;
+        let cfg = EmailPolicyConfig::parse_content(valid).expect("valid branch_patterns parse");
+        let nvme_rule = &cfg.lists["linux-nvme@lists.infradead.org"].baselines[0];
+        assert_eq!(nvme_rule.branch_patterns, vec!["nvme-*"]);
+        assert_eq!(nvme_rule.max_branches, Some(2));
+        assert_eq!(nvme_rule.effective_max_branches(), 2);
+
+        let block_rule = &cfg.lists["linux-block@vger.kernel.org"].baselines[0];
+        assert_eq!(block_rule.branches, vec!["for-next"]);
+        assert_eq!(block_rule.branch_patterns, vec!["for-*/block"]);
+        assert_eq!(block_rule.max_branches, None);
+        assert_eq!(
+            block_rule.effective_max_branches(),
+            DEFAULT_BASELINE_PATTERN_MAX_BRANCHES
+        );
+
+        for bad in [
+            // Empty pattern
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = [""]
+            "#,
+            // Literal branch without wildcard belongs in `branches`
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-7.4"]
+            "#,
+            // Multiple '*' wildcards rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*-*"]
+            "#,
+            // '?' wildcard rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-7.?"]
+            "#,
+            // Leading dash rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["-nvme-*"]
+            "#,
+            // Range syntax rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-..*"]
+            "#,
+            // Whitespace rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme *"]
+            "#,
+            // max_branches without branch_patterns rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branches = ["master"]
+            max_branches = 2
+            "#,
+            // max_branches = 0 rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 0
+            "#,
+            // max_branches above hard cap rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 17
             "#,
         ] {
             assert!(
