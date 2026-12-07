@@ -260,7 +260,7 @@ For each candidate in `inconclusive_concerns`, use the available Git and file to
 const STAGE_REPORT_INSTRUCTION: &str = r#"# Generate plain-text inline review report
 
 Generate the plain-text inline review report following the exact formatting rules and structure in `report-template.md`.
-- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`), or `No issues found.` if there are no findings.
+- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`, `- [UNKNOWN] ...`), or `No issues found.` if there are no findings.
 - If any finding has `"preexisting": true`, state explicitly in its explanation that the issue was not introduced by this change.
 - Do NOT include `Summary:` or `Findings:` headers.
 - Do NOT use backticks, markdown code blocks, or markdown headings. Wrap all lines at 78 characters or fewer."#;
@@ -607,10 +607,11 @@ pub(crate) fn validate_qemu_report_format(
                 || l.starts_with("- [HIGH]")
                 || l.starts_with("- [MEDIUM]")
                 || l.starts_with("- [LOW]")
+                || l.starts_with("- [UNKNOWN]")
         });
         if !has_severity_bullet {
             return Err(
-                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', or '- [LOW]'. Include every finding."
+                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', '- [LOW]', or '- [UNKNOWN]'. Include every finding."
                     .to_string(),
             );
         }
@@ -631,10 +632,12 @@ pub fn format_qemu_inline_findings(text: &str) -> String {
             || l.starts_with("- [HIGH]")
             || l.starts_with("- [MEDIUM]")
             || l.starts_with("- [LOW]")
+            || l.starts_with("- [UNKNOWN]")
             || l.starts_with("- [critical]")
             || l.starts_with("- [high]")
             || l.starts_with("- [medium]")
-            || l.starts_with("- [low]");
+            || l.starts_with("- [low]")
+            || l.starts_with("- [unknown]");
 
         if is_bullet_severity
             && !out_lines.is_empty()
@@ -1406,12 +1409,22 @@ diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
     }
 
     #[test]
+    fn report_accepts_unknown_as_the_only_severity() {
+        let state = QemuPatchReviewState {
+            findings: vec![serde_json::json!({"severity": "Unknown", "problem": "Test issue"})],
+            ..Default::default()
+        };
+        assert!(validate_qemu_report_format("- [UNKNOWN] Test issue.", &state).is_ok());
+        assert!(validate_qemu_report_format("No issues found.", &state).is_err());
+    }
+
+    #[test]
     fn test_format_qemu_inline_findings_inserts_empty_lines() {
-        let raw = "- [HIGH] First finding line one\n  first finding continuation.\n- [MEDIUM] Second finding line one\n  second finding continuation.\n- [LOW] Third finding.";
+        let raw = "- [HIGH] First finding line one\n  first finding continuation.\n- [MEDIUM] Second finding line one\n  second finding continuation.\n- [LOW] Third finding.\n- [UNKNOWN] Fourth finding.\n- [unknown] Fifth finding.";
         let formatted = format_qemu_inline_findings(raw);
         assert_eq!(
             formatted,
-            "- [HIGH] First finding line one\n  first finding continuation.\n\n- [MEDIUM] Second finding line one\n  second finding continuation.\n\n- [LOW] Third finding."
+            "- [HIGH] First finding line one\n  first finding continuation.\n\n- [MEDIUM] Second finding line one\n  second finding continuation.\n\n- [LOW] Third finding.\n\n- [UNKNOWN] Fourth finding.\n\n- [unknown] Fifth finding."
         );
         // Idempotent when already separated by empty lines
         assert_eq!(format_qemu_inline_findings(&formatted), formatted);

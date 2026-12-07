@@ -40,8 +40,8 @@ with `- [<SEVERITY>]` and individual findings are separated by an empty line:
 
 - [<SEVERITY>] <short problem description naming file and symbol>
 
-Where `<SEVERITY>` is strictly one of `CRITICAL`, `HIGH`, `MEDIUM`, or `LOW` in
-uppercase square brackets. If a finding is pre-existing (not introduced by this
+Where `<SEVERITY>` is strictly one of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or
+`UNKNOWN` in uppercase square brackets. If a finding is pre-existing (not introduced by this
 patch), note `(pre-existing)` at the start of its description.
 
 ## Example (findings present)
