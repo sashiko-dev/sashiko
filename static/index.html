@@ -2509,19 +2509,28 @@
 
                 const maxCounts = { low: 0, medium: 0, high: 0, critical: 0 };
                 let hasSuccessful = false, hasSkipped = false, hasInProgress = false, skippedReason = '', validRunCount = 0;
+                let hasUnstructuredInlineFindings = false;
                 const errors = [];
 
                 reviews.forEach(r => {
                     if (r.status !== 'Failed To Apply') validRunCount++;
                     if (r.status === 'Reviewed') {
                         hasSuccessful = true;
+                        let parsedTotalFindings = null;
                         try {
                             const out = typeof r.output === 'string' ? JSON.parse(r.output) : r.output;
                             if (out && Array.isArray(out.findings)) {
                                 const current = countFindingsBySeverity(out.findings, false);
                                 for (const k of ['critical', 'high', 'medium', 'low']) maxCounts[k] = Math.max(maxCounts[k], current[k]);
+                                const relatedPre = Array.isArray(out.related_preexisting) ? out.related_preexisting : [];
+                                const pre = countFindingsBySeverity(out.findings.filter(f => f.preexisting).concat(relatedPre), true);
+                                parsedTotalFindings = current.low + current.medium + current.high + current.critical +
+                                    pre.low + pre.medium + pre.high + pre.critical;
                             }
                         } catch (e) {}
+                        if ((parsedTotalFindings === null || parsedTotalFindings === 0) && hasNonEmptyInlineReview(r)) {
+                            hasUnstructuredInlineFindings = true;
+                        }
                     } else if (r.status === 'Skipped') {
                         hasSkipped = true;
                         skippedReason = r.result || 'Skipped';
@@ -2533,7 +2542,10 @@
                 });
 
                 if (hasSuccessful) {
-                    let s = renderFindingsBadges(maxCounts, 'Reviewed');
+                    const totalNew = maxCounts.low + maxCounts.medium + maxCounts.high + maxCounts.critical;
+                    let s = (totalNew === 0 && hasUnstructuredInlineFindings)
+                        ? '<span style="font-weight:bold;">See inline review</span>'
+                        : renderFindingsBadges(maxCounts, 'Reviewed');
                     if (validRunCount > 1) s += ` <span style="color:var(--text-dim); font-size:0.85em; font-style:italic;">(max of ${validRunCount} runs)</span>`;
                     return s;
                 }
@@ -2833,11 +2845,20 @@
             `;
         }
 
+        function hasNonEmptyInlineReview(r) {
+            const inlineReview = r && (r.inline_review || r.description);
+            return typeof inlineReview === 'string'
+                && inlineReview.trim() !== ''
+                && inlineReview.trim() !== 'No issues found.';
+        }
+
         function renderReviewCard(r, emailHtml = '') {
             const uniqueId = Math.random().toString(36).substr(2, 9);
             let displayResult = '';
             let parsedFindings = false;
             let outputJson = null;
+            const inlineReview = r.inline_review || r.description;
+            const hasInlineFindings = hasNonEmptyInlineReview(r);
 
             try {
                 if (r.output) {
@@ -2852,7 +2873,9 @@
                             preCounts.low + preCounts.medium + preCounts.high + preCounts.critical;
 
                         if (total === 0) {
-                            displayResult = '<span class="text-success-bold">No regressions</span>';
+                            displayResult = hasInlineFindings
+                                ? '<span style="font-weight:bold;">See inline review</span>'
+                                : '<span class="text-success-bold">No regressions</span>';
                         } else {
                             const sevs = [
                                 ['Critical', 'critical', 'var(--sev-critical)'],
@@ -2876,7 +2899,9 @@
             if (!parsedFindings) {
                 const rawResult = r.result || 'Finished';
                 if (rawResult === "Review completed successfully.") {
-                    displayResult = '<span class="text-success-bold">No regressions</span>';
+                    displayResult = hasInlineFindings
+                        ? '<span style="font-weight:bold;">See inline review</span>'
+                        : '<span class="text-success-bold">No regressions</span>';
                 } else if (rawResult.trim().startsWith('{') || rawResult.length > 60) {
                     displayResult = `<span style="color:var(--text-muted); font-style:italic;" title="${escapeHtml(rawResult)}">See log for details</span>`;
                 } else {
@@ -2891,8 +2916,7 @@
 
             const summaryText = (r.summary || (outputJson && outputJson.summary) || '').trim();
             const summaryHtml = renderCollapsibleBlock(`summary-${uniqueId}`, 'Summary', summaryText, true, false);
-            const inlineReview = r.inline_review || r.description;
-            const hasIssues = parsedFindings && !displayResult.includes('No regressions');
+            const hasIssues = (parsedFindings && !displayResult.includes('No regressions')) || hasInlineFindings;
             const inlineHtml = renderCollapsibleBlock(`inline-${uniqueId}`, 'Inline Review', inlineReview, hasIssues, true);
 
             const statusRaw = r.status || 'Finished';
