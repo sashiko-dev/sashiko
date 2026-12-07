@@ -45,15 +45,21 @@ pub(super) type PrefixKey = [u8; 32];
 /// finished conversation stay until they expire or this pushes them out
 const MAX_SESSIONS: usize = 256;
 
-/// How long a session is kept after its last use. Claude Code writes the
-/// prompt cache with a one-hour lifetime, and a resume after that writes the
+/// How long a session is kept after its last use. The provider asks Claude
+/// Code for the five-minute prompt cache, and a resume after that writes the
 /// whole conversation again, saving nothing over a new one, while the
 /// transcripts hold the patch under review
-const IDLE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const IDLE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// How often idle sessions are looked for between calls, so a process that
 /// stops getting claude-cli requests still removes their transcripts
-const EXPIRY_TICK: Duration = Duration::from_secs(15 * 60);
+const EXPIRY_TICK: Duration = Duration::from_secs(60);
+
+/// How long a transcript left by another boot goes unwritten before the
+/// sweep removes it. A Claude Code config shared with another host holds that
+/// host's live sessions, and nothing here can tell them from orphans, so this
+/// waits well past IDLE_LIFETIME for a turn still running there
+const ORPHAN_IDLE: Duration = Duration::from_secs(60 * 60);
 
 /// Directories of sessions still alive, for removal on an exit that runs no
 /// destructor
@@ -425,12 +431,11 @@ fn remove_orphans(temp: &Path, projects: &Path, boot: &str) -> Option<Duration> 
     retry
 }
 
-/// How long until nothing in a transcripts directory has changed for as long
-/// as a session lives, zero once that holds, or None when it or an entry in
-/// it cannot be read. A Claude Code config shared with another host holds
-/// that host's sessions too, made under another boot id in a /tmp this one
-/// cannot see, so an entry whose time is unknown may be one still being
-/// written
+/// How long until nothing in a transcripts directory has changed for
+/// ORPHAN_IDLE, zero once that holds, or None when it or an entry in it
+/// cannot be read. A Claude Code config shared with another host holds that
+/// host's sessions too, made under another boot id in a /tmp this one cannot
+/// see, so an entry whose time is unknown may be one still being written
 fn time_to_idle(transcripts: &Path) -> Option<Duration> {
     let mut newest = None;
     for entry in std::fs::read_dir(transcripts).ok()? {
@@ -441,7 +446,7 @@ fn time_to_idle(transcripts: &Path) -> Option<Duration> {
         }
     }
     Some(newest.map_or(Duration::ZERO, |newest| {
-        IDLE_LIFETIME.saturating_sub(newest.elapsed().unwrap_or_default())
+        ORPHAN_IDLE.saturating_sub(newest.elapsed().unwrap_or_default())
     }))
 }
 
@@ -998,7 +1003,7 @@ mod tests {
         let record = serde_json::json!({"type": "user", "cwd": cwd});
         let file = dir.join("s.jsonl");
         std::fs::write(&file, format!("{{\"type\":\"mode\"}}\n{record}\n")).unwrap();
-        let written = std::time::SystemTime::now() - IDLE_LIFETIME * 2;
+        let written = std::time::SystemTime::now() - ORPHAN_IDLE * 2;
         std::fs::File::options()
             .write(true)
             .open(&file)
@@ -1056,7 +1061,7 @@ mod tests {
         let retry = remove_orphans(&temp, projects, BOOT);
 
         assert!(
-            retry.is_some_and(|wait| wait > IDLE_LIFETIME - Duration::from_secs(60)),
+            retry.is_some_and(|wait| wait > ORPHAN_IDLE - Duration::from_secs(60)),
             "transcripts still written to get another sweep once they could be idle"
         );
         assert!(!dead.exists());
