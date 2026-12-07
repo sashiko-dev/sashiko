@@ -130,6 +130,10 @@ Context window sizes:
 - A conversation runs in a temporary working directory of its own. Its later
   turns resume the Claude Code session with `--resume --fork-session` and send
   only the new messages, so the prompt cache holds the earlier turns.
+- Sashiko sets `FORCE_PROMPT_CACHING_5M=1` for these calls. With a
+  subscription login Claude Code writes the prompt cache for an hour, which
+  costs twice the input rate, and the five-minute cache costs 1.25 times.
+  The next turn of a conversation comes well within five minutes.
 - Claude Code writes the transcripts of these sessions, patch text included,
   under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). A session's
   transcript goes once no later turn can resume it. Sashiko removes the rest
