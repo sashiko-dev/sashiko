@@ -137,10 +137,10 @@ Context window sizes:
 - Claude Code writes the transcripts of these sessions, patch text included,
   under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). A session's
   transcript goes once no later turn can resume it. Sashiko removes the rest
-  with the working directory when a session has gone unused for an hour, the
-  prompt cache's lifetime, checked on every claude-cli call and every quarter
-  hour, or when more than 256 sessions are kept. It also removes them all
-  when it exits, when the daemon gets SIGINT or SIGTERM, and when the
+  with the working directory when a session has gone unused for five
+  minutes, the prompt cache's lifetime, checked on every claude-cli call and
+  every minute, or when more than 256 sessions are kept. It also removes
+  them all when it exits, when the daemon gets SIGINT or SIGTERM, and when the
   `review`, `scan` or `bugs evaluate-security` command gets SIGINT, SIGTERM
   or SIGHUP. What a process killed by any other signal left behind is
   removed the next time a Sashiko process starts and creates a claude-cli
