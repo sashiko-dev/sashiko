@@ -135,6 +135,32 @@ pub struct LinuxPatchReviewState {
 }
 
 impl LinuxPatchReviewState {
+    pub(super) fn prefetched_block(&self) -> String {
+        if self.prefetch_failed {
+            format!(
+                "\n\nAutomatic source prefetch failed for target commit {}. Before analyzing the code, use git_read_files and git_grep at that revision to gather the source context. Do not infer source contents from the physical checkout.\n",
+                self.target_commit_sha
+            )
+        } else if self.prefetched_context.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n<pre_fetched_context>\nThe following source excerpts were fetched from the target commit identified by Source revision below, based on the modified lines in the patch. They include modified definitions and selected dependencies. Parent and series-final revisions must be inspected separately with Git tools.\nIf it's not sufficient, you MUST use available tools to explore the source code. Don't make assumptions without actually looking into the relevant code.\n\n{}\n</pre_fetched_context>",
+                self.prefetched_context
+            )
+        }
+    }
+
+    pub(super) fn custom_prompt_block(&self) -> String {
+        self.custom_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map_or_else(String::new, |p| {
+                format!("\n\n<custom_instructions>\n{p}\n</custom_instructions>")
+            })
+    }
+
     /// Resolves and grounds finding line numbers, character offsets, and diff overlap
     /// in place across all finding and concern collections using the worktree post-image.
     pub fn resolve_locations(&mut self) {
@@ -286,29 +312,11 @@ Target Commit:
     })
     .with_var("target_commit_diff", |s: &LinuxPatchReviewState| s.target_commit_diff.clone())
     .with_var("target_commit_diff_only", |s: &LinuxPatchReviewState| s.target_commit_diff_only.clone())
-    .with_var("prefetched_block", |s: &LinuxPatchReviewState| {
-        if s.prefetch_failed {
-            format!(
-                "\n\nAutomatic source prefetch failed for target commit {}. Before analyzing the code, use git_read_files and git_grep at that revision to gather the source context. Do not infer source contents from the physical checkout.\n",
-                s.target_commit_sha
-            )
-        } else if s.prefetched_context.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\n<pre_fetched_context>\nThe following source excerpts were fetched from the target commit identified by Source revision below, based on the modified lines in the patch. They include modified definitions and selected dependencies. Parent and series-final revisions must be inspected separately with Git tools.\nIf it's not sufficient, you MUST use available tools to explore the source code. Don't make assumptions without actually looking into the relevant code.\n\n{}\n</pre_fetched_context>",
-                s.prefetched_context
-            )
-        }
-    })
+    .with_var("prefetched_block", LinuxPatchReviewState::prefetched_block)
     .with_var("fixes_block", move |s: &LinuxPatchReviewState| {
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
     })
-    .with_var("custom_prompt_block", |s: &LinuxPatchReviewState| {
-        s.custom_prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map_or_else(String::new, |p| {
-            format!("\n\n<custom_instructions>\n{p}\n</custom_instructions>")
-        })
-    })
+    .with_var("custom_prompt_block", LinuxPatchReviewState::custom_prompt_block)
     .include_files_from_state(|s: &LinuxPatchReviewState| {
         let mut paths = Vec::new();
         if !s.selected_guides.is_empty() {
