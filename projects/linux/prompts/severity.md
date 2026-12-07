@@ -11,8 +11,9 @@ production defects:
 - `Medium` is a real, non-negligible bug with contained impact or uncommon/cold
   trigger conditions.
 - `Low` covers minor non-production issues (including minor `kselftests` and
-  tooling bugs), improbable edge cases, debug-only paths, and code/commit
-  hygiene.
+  tooling bugs), improbable edge cases, debug-only paths, concrete minor
+  technical or maintainability defects, and mandatory trailer or subsystem
+  maintainer-note requirements.
 
 ## Calibrating the level (reason before you label)
 
@@ -163,11 +164,13 @@ Evaluate all three dimensions below and state them at the start of
 ## Low
 
 - **Definition**: Minor non-production defects, improbable or debug-only edge
-  cases, hardening weaknesses without an exploit path, and code/commit hygiene
-  issues with negligible production impact.
-- **Question to ask**: Is the impact confined to minor test/tool behavior,
-  debug/developer-only configurations, unrealistic inputs, or code/commit
-  hygiene? If yes, use `Low`.
+  cases, hardening weaknesses without an exploit path, concrete minor
+  technical or maintainability defects, and mandatory commit-trailer or
+  subsystem maintainer-note requirements with negligible production impact.
+- **Question to ask**: Is this a real, concrete defect confined to minor
+  test/tool behavior, debug/developer-only configurations, unrealistic inputs,
+  minor technical/maintainability defects, or mandatory commit-trailer /
+  subsystem maintainer-note rules? If yes, use `Low`.
 - **Examples**:
     - Minor bugs in `tools/testing/selftests/` (`kselftests`), `samples/`,
       `scripts/`, or `tools/` (for example, missing `free()`/`close()` before
@@ -179,6 +182,13 @@ Evaluate all three dimensions below and state them at the start of
     - Hardening weaknesses with no demonstrable exploit path or kernel pointer
       leaks limited to privileged logs/interfaces.
     - Obscure build issues (standard builds are checked deterministically),
-      negligible performance nitpicks, dead code, redundant checks, confusing
-      naming, or comment/documentation typos.
-    - Missing, malformed, or inaccurate `Fixes:` trailer in the commit message.
+      dead code, or comments/documentation that factually contradict the code.
+    - Missing, malformed, or inaccurate `Fixes:` trailer in the commit message,
+      or a violation of an explicit subsystem maintainer note.
+- **Never report (not even `Low`)**:
+    - Subjective editorial, stylistic, phrasing, naming or subject-prefix
+      taste, conciseness, or "could explain more / add more context"
+      preferences in commit messages, comments, or code—unless the text
+      factually contradicts the diff, hides an undisclosed functional,
+      behavioral, or ABI change, or violates an explicit subsystem maintainer
+      note.
