@@ -303,10 +303,19 @@ impl ForgeWorker {
     }
 
     async fn deliver(&self, client: &reqwest::Client, entry: crate::db::ForgeOutboxRow) {
-        let adapter = self
-            .client
+        let target = entry
+            .mr_url
             .as_deref()
-            .filter(|_| entry.provider == self.provider_id);
+            .and_then(|url| ForgeRegistry::builtins().request_target(url, entry.pr_number));
+        let adapter = target
+            .filter(|(provider, repo)| {
+                *provider == entry.provider && repo.eq_ignore_ascii_case(&entry.repo)
+            })
+            .and_then(|(provider, _)| {
+                self.client
+                    .as_deref()
+                    .filter(|_| provider == self.provider_id)
+            });
         let Some(adapter) = adapter else {
             let msg = format!("unsupported or mismatched forge target: {}", entry.provider);
             error!("Forge outbox ID {}: {}", entry.id, msg);
@@ -436,11 +445,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let (id, project) = registry.request_target(request_url, 42).unwrap();
+            assert_eq!(project, repo);
             let summary = "### Sashiko review\n\nNo issues found.";
             db.insert_forge_outbox(
                 patchset,
-                "github",
-                repo,
+                id,
+                &project,
                 42,
                 None,
                 summary,
@@ -510,6 +521,94 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_outbox_entries_without_a_matching_request() {
+        let db = Arc::new(
+            Database::new(&crate::settings::DatabaseSettings {
+                url: ":memory:".into(),
+                token: String::new(),
+            })
+            .await
+            .unwrap(),
+        );
+        db.migrate().await.unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let observed = posts.clone();
+        let app = Router::new().fallback(move || {
+            let observed = observed.clone();
+            async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                StatusCode::CREATED
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = Some("https://github.com/org/repo/pull/42");
+        let http = crate::worker::outbox_client().unwrap();
+        for (index, (request, number, provider, repo, configured)) in [
+            (None, 42, "github", "org/repo", "github"),
+            (url, 41, "github", "org/repo", "github"),
+            (
+                Some("https://github.com/org/repo/pull/41"),
+                42,
+                "github",
+                "org/repo",
+                "github",
+            ),
+            (url, 42, "gitlab", "org/repo", "github"),
+            (url, 42, "github", "other/repo", "github"),
+            (url, 42, "github", "org/repo", "gitlab"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = db
+                .create_fetching_patchset(
+                    &format!("target-{index}@sashiko.local"),
+                    "Test PR",
+                    None,
+                    None,
+                    request,
+                    None,
+                    Some(number),
+                    None,
+                )
+                .await
+                .unwrap();
+            db.insert_forge_outbox(id, provider, repo, 42, None, "summary", "test", "Pending")
+                .await
+                .unwrap();
+            let entry = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+            assert_eq!(entry.mr_url.as_deref(), request.filter(|_| number == 42));
+            let mut settings = crate::settings::Settings::new().unwrap().forge;
+            settings.provider = Some(configured.into());
+            settings.api_token = Some("test-token".into());
+            let worker =
+                ForgeWorker::new(db.clone(), settings, 3).with_api_base(format!("http://{addr}"));
+            worker.deliver(&http, entry).await;
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT status FROM forge_outbox WHERE patchset_id = ?",
+                    [id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<String>(0)
+                    .unwrap(),
+                "Failed"
+            );
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 
     #[derive(Clone)]

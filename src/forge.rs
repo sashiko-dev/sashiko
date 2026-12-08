@@ -418,6 +418,10 @@ pub trait ForgeProvider: Send + Sync {
     /// Provider name (e.g., "GitHub", "GitLab")
     fn name(&self) -> &str;
 
+    fn accepts_unconfigured_host(&self, host: &str) -> bool;
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String>;
+
     fn client(
         &self,
         _settings: &crate::settings::ForgeSettings,
@@ -452,6 +456,32 @@ pub trait ForgeProvider: Send + Sync {
 pub struct GitHubForge;
 
 impl ForgeProvider for GitHubForge {
+    fn accepts_unconfigured_host(&self, host: &str) -> bool {
+        matches!(host, "github.com" | "www.github.com")
+    }
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String> {
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url
+                .host_str()
+                .is_some_and(|host| self.accepts_unconfigured_host(host))
+        {
+            return None;
+        }
+        let mut path = url.path_segments()?;
+        let owner = path.next()?;
+        let repo = path.next()?;
+        if !is_valid_github_repo_segment(owner)
+            || !is_valid_github_repo_segment(repo)
+            || path.next()? != "pull"
+            || path.next()?.parse::<i64>().ok()? != number
+        {
+            return None;
+        }
+        Some(format!("{owner}/{repo}"))
+    }
+
     fn client(
         &self,
         settings: &crate::settings::ForgeSettings,
@@ -576,6 +606,28 @@ impl ForgeProvider for GitHubForge {
 pub struct GitLabForge;
 
 impl ForgeProvider for GitLabForge {
+    fn accepts_unconfigured_host(&self, host: &str) -> bool {
+        matches!(host, "gitlab.com" | "www.gitlab.com")
+    }
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String> {
+        let (repo, request) = url
+            .path()
+            .strip_prefix('/')?
+            .split_once("/-/merge_requests/")?;
+        let id = request.split('/').next()?.parse::<i64>().ok()?;
+        (id == number
+            && repo.contains('/')
+            && repo.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && segment.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            }))
+        .then(|| repo.to_owned())
+    }
     fn name(&self) -> &str {
         "GitLab"
     }
@@ -1556,6 +1608,45 @@ impl ForgeRegistry {
         &REGISTRY
     }
 
+    pub fn request_target(&self, request: &str, number: i64) -> Option<(&str, String)> {
+        let location = request.split(['?', '#']).next()?;
+        let (_, authority_and_path) = location.split_once("://")?;
+        let (_, path) = authority_and_path.split_once('/')?;
+        if location.contains('\\')
+            || location.chars().any(char::is_control)
+            || path.split('/').any(|segment| {
+                matches!(
+                    segment.to_ascii_lowercase().as_str(),
+                    "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+                )
+            })
+        {
+            return None;
+        }
+        let url = url::Url::parse(request).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || number <= 0
+        {
+            return None;
+        }
+        let host = url.host_str()?;
+        let mut matches = self.providers.iter().filter_map(|(id, provider)| {
+            Some((id.as_str(), provider.repository_for_request(&url, number)?))
+        });
+        let target = matches.next()?;
+        if matches.next().is_some()
+            || self
+                .providers
+                .iter()
+                .any(|(id, provider)| id != target.0 && provider.accepts_unconfigured_host(host))
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     pub fn new() -> Self {
         let mut registry = Self {
             providers: HashMap::new(),
@@ -1589,8 +1680,9 @@ impl Default for ForgeRegistry {
 /// Format a pull request / merge request subject line with `#` (or `!` for GitLab)
 /// and an optional `[vN]` revision tag when `version >= 2`.
 pub fn format_mr_subject(mr_url: Option<&str>, number: i64, version: u32, title: &str) -> String {
-    let prefix = match mr_url {
-        Some(url) if url.contains("gitlab") => "!",
+    let prefix = match mr_url.and_then(|url| ForgeRegistry::builtins().request_target(url, number))
+    {
+        Some(("gitlab", _)) => "!",
         _ => "#",
     };
     let clean_title = strip_existing_mr_prefix(title, number);
@@ -1684,6 +1776,24 @@ mod tests {
                 "fix race condition"
             ),
             "!42 [v3]: fix race condition"
+        );
+        assert_eq!(
+            format_mr_subject(
+                Some("https://github.com/org/gitlab-tools/pull/42"),
+                42,
+                1,
+                "fix"
+            ),
+            "#42: fix"
+        );
+        assert_eq!(
+            format_mr_subject(
+                Some("https://code.example/org/tool/-/merge_requests/42"),
+                42,
+                1,
+                "fix"
+            ),
+            "!42: fix"
         );
     }
 
@@ -2291,6 +2401,59 @@ mod tests {
         assert_eq!(
             forge.validate_event(&headers, &body, None).unwrap_err(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn request_targets_use_provider_request_urls() {
+        let registry = ForgeRegistry::builtins();
+        let repo = "org/gitlab-tools";
+        assert_eq!(
+            registry.request_target("https://github.com/org/gitlab-tools/pull/42", 42),
+            Some(("github", repo.into()))
+        );
+        assert_eq!(
+            registry.request_target("https://github.com/org/pull/pull/42/files", 42),
+            Some(("github", "org/pull".into()))
+        );
+        assert_eq!(
+            registry.request_target(
+                "https://code.example.org/org/team/tools/-/merge_requests/42",
+                42
+            ),
+            Some(("gitlab", "org/team/tools".into()))
+        );
+        for number in [0, -1] {
+            assert!(
+                registry
+                    .request_target(
+                        &format!("https://github.com/org/repo/pull/{number}"),
+                        number
+                    )
+                    .is_none()
+            );
+        }
+        for url in [
+            "http://github.com/org/repo/pull/42",
+            "https://user:pass@github.com/org/repo/pull/42",
+            "https://gitlab.example/org//repo/-/merge_requests/42",
+            "https://gitlab.example/org/%/-/merge_requests/42",
+            "https://gitlab.example/org/%2e%2e/group/repo/-/merge_requests/42",
+            "https://github.com/org/repo/-/merge_requests/42",
+            "https://github.com/org/repo/pull/42/-/merge_requests/42",
+            "https://code.example.org/org/team/tools/-/merge_requests/420/diffs",
+            "https://code.example.org/org/gitlab-tools/pull/42",
+            "https://github.com:8443/org/gitlab-tools/pull/42",
+            "https://github.com/org/gitlab-tools/pull/41",
+        ] {
+            assert!(registry.request_target(url, 42).is_none());
+        }
+        assert_eq!(
+            registry.request_target(
+                "https://code.example.org/org/team/tools/-/merge_requests/42/diffs",
+                42
+            ),
+            Some(("gitlab", "org/team/tools".into()))
         );
     }
 

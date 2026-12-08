@@ -4681,6 +4681,22 @@ async fn forge_webhook(
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
 
+    // The request URL survives the fetch queue. It must not identify a
+    // different provider than the one that authenticated this delivery.
+    if let Some(url) = metadata.pr_url.as_deref()
+        && state
+            .forge_registry
+            .request_target(url, metadata.pr_number)
+            .is_none_or(|(target, _)| target != provider)
+    {
+        warn!(
+            "Rejected webhook: request URL does not identify {} request #{}",
+            forge.name(),
+            metadata.pr_number
+        );
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+
     ingest_forge_pull_request(&state.db, &state.fetch_sender, forge.name(), metadata)
         .await
         .map_err(|e| {
@@ -11016,22 +11032,37 @@ F:	*
                 "clone_url": "https://github.com/sashiko-dev/sashiko.git"
             }
         });
-        let body_bytes = serde_json::to_vec(&payload).unwrap();
 
-        let make_req = || {
+        let make_req = |payload: &serde_json::Value| {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("x-github-event", "pull_request".parse().unwrap());
             let request = axum::http::Request::builder()
                 .method("POST")
                 .uri("/api/webhook/github")
                 .header("x-github-event", "pull_request")
-                .body(axum::body::Body::from(body_bytes.clone()))
+                .body(axum::body::Body::from(serde_json::to_vec(payload).unwrap()))
                 .unwrap();
             (headers, request)
         };
 
         let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let (headers, request) = make_req();
+        let mut cross_provider = payload.clone();
+        cross_provider["pull_request"]["html_url"] =
+            serde_json::json!("https://gitlab.example/org/repo/-/merge_requests/42");
+        let (headers, request) = make_req(&cross_provider);
+        let response = forge_webhook(
+            ConnectInfo(addr),
+            State(state.clone()),
+            Path("github".into()),
+            headers,
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(db.lock_pending_fetch_queue().await.unwrap().is_none());
+
+        let (headers, request) = make_req(&payload);
         let Json(resp) = forge_webhook(
             ConnectInfo(addr),
             State(state.clone()),
@@ -11076,7 +11107,7 @@ F:	*
             .unwrap();
 
         // Duplicate webhook redelivery after ingestion/review must not reset or re-enqueue.
-        let (headers2, request2) = make_req();
+        let (headers2, request2) = make_req(&payload);
         let Json(resp2) = forge_webhook(
             ConnectInfo(addr),
             State(state),

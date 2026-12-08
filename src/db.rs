@@ -1917,6 +1917,7 @@ pub struct PatchworkOutboxRow {
 pub struct ForgeOutboxRow {
     pub id: i64,
     pub patchset_id: i64,
+    pub mr_url: Option<String>,
     pub provider: String,
     pub repo: String,
     pub pr_number: i64,
@@ -17253,9 +17254,9 @@ impl Database {
                    AND id > ?
                    AND mr_url IS NOT NULL
                    AND (
-                       mr_url LIKE '%/' || ? || '/pull/%'
-                       OR mr_url LIKE '%/' || ? || '/-/merge_requests/%'
-                       OR mr_url LIKE '%/' || ? || '/merge_requests/%'
+                       instr(lower(mr_url), '/' || lower(?) || '/pull/') > 0
+                       OR instr(lower(mr_url), '/' || lower(?) || '/-/merge_requests/') > 0
+                       OR instr(lower(mr_url), '/' || lower(?) || '/merge_requests/') > 0
                    )
                  LIMIT 1",
                 libsql::params![pr_number, patchset_id, repo, repo, repo],
@@ -17392,9 +17393,9 @@ impl Database {
                          AND ps2.id > forge_outbox.patchset_id
                          AND ps2.mr_url IS NOT NULL
                          AND (
-                             ps2.mr_url LIKE '%/' || forge_outbox.repo || '/pull/%'
-                             OR ps2.mr_url LIKE '%/' || forge_outbox.repo || '/-/merge_requests/%'
-                             OR ps2.mr_url LIKE '%/' || forge_outbox.repo || '/merge_requests/%'
+                             instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/pull/') > 0
+                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/-/merge_requests/') > 0
+                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/merge_requests/') > 0
                          )
                    )
                )",
@@ -17414,7 +17415,9 @@ impl Database {
                            AND (next_retry_at IS NULL OR next_retry_at <= ?)
                          LIMIT 1
                      )
-                     RETURNING id, patchset_id, provider, repo, pr_number, head_sha, body, target_url, status, retry_count, next_retry_at, locked_at, error_log, created_at",
+                     RETURNING id, patchset_id, provider, repo, pr_number, head_sha, body, target_url, status, retry_count, next_retry_at, locked_at, error_log, created_at,
+                         (SELECT mr_url FROM patchsets
+                          WHERE id = forge_outbox.patchset_id AND mr_number = forge_outbox.pr_number)",
                     libsql::params![now, now],
                 )
                 .await?;
@@ -17435,6 +17438,7 @@ impl Database {
                     locked_at: row.get(11)?,
                     error_log: row.get(12)?,
                     created_at: row.get(13)?,
+                    mr_url: row.get(14)?,
                 })
             } else {
                 None
@@ -29653,6 +29657,43 @@ mod tests {
             rotated_v1["subject"].as_str(),
             Some("#513: baseline: route iwl-net and iwl-next series to dev-queue")
         );
+    }
+
+    #[tokio::test]
+    async fn forge_outbox_treats_repository_names_as_literals() {
+        let db = setup_db().await;
+        let mut ids = Vec::new();
+        for repo in ["my_repo", "myXrepo"] {
+            let url = format!("https://github.com/org/{repo}/pull/42");
+            let id = db
+                .create_fetching_patchset(
+                    &format!("{repo}@test"),
+                    "Test PR",
+                    None,
+                    None,
+                    Some(&url),
+                    None,
+                    Some(42),
+                    None,
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        db.insert_forge_outbox(
+            ids[0],
+            "github",
+            "org/my_repo",
+            42,
+            None,
+            "summary",
+            "test",
+            "Pending",
+        )
+        .await
+        .unwrap();
+        let entry = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+        assert_eq!(entry.patchset_id, ids[0]);
     }
 
     #[tokio::test]
