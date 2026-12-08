@@ -1064,6 +1064,10 @@ impl AiProvider for StdioGeminiClient {
         }
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        true
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             model_name: "stdio-gemini".to_string(),
@@ -1083,6 +1087,75 @@ impl AiProvider for StdioGeminiClient {
 /// sent with the dummy signature the Gemini API documents for that case, which
 /// skips the check.
 const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Minimum byte length of `system_instruction` before prepending a deterministic
+/// synthetic `[user, model]` prefix anchor to `contents`.
+///
+/// Gemini's implicit prefix cache routes requests by hashing the full first
+/// `contents[0]` turn. When concurrent stages share a large `system_instruction`
+/// and `tools` but begin with different stage prompts in `contents[0]`, each
+/// stage hashes to a different backend replica and misses the KV cache on Turn 1.
+/// Prepending a deterministic `[user, model]` anchor keyed on
+/// `(system_instruction, tools)` gives every stage sharing that prefix an
+/// identical `contents[0]`, routing them to the same cached replica while still
+/// spreading distinct commits across replicas.
+const PREFIX_ANCHOR_MIN_SYSTEM_BYTES: usize = 4096;
+
+fn build_prefix_anchor(
+    system_instruction: Option<&Content>,
+    tools: Option<&[Tool]>,
+) -> Option<[Content; 2]> {
+    use sha2::Digest;
+
+    let sys_text: String = system_instruction?
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if sys_text.len() < PREFIX_ANCHOR_MIN_SYSTEM_BYTES {
+        return None;
+    }
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"sys:");
+    hasher.update(sys_text.as_bytes());
+    hasher.update(b"\0tools:");
+    if let Some(tool_list) = tools
+        && let Ok(serialized) = serde_json::to_vec(tool_list)
+    {
+        hasher.update(&serialized);
+    } else {
+        hasher.update(b"<none>");
+    }
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(16);
+    for b in digest.iter().take(8) {
+        use std::fmt::Write;
+        let _ = write!(&mut tag, "{b:02x}");
+    }
+
+    Some([
+        Content {
+            role: "user".to_string(),
+            parts: vec![Part::Text {
+                text: format!("Context loaded for prefix {tag}. Ready for task instructions."),
+                thought_signature: None,
+                thought: false,
+            }],
+        },
+        Content {
+            role: "model".to_string(),
+            parts: vec![Part::Text {
+                text: "Understood. Ready for task instructions.".to_string(),
+                thought_signature: None,
+                thought: false,
+            }],
+        },
+    ])
+}
 
 #[cfg(test)]
 pub(crate) fn translate_ai_request(request: AiRequest) -> Result<GenerateContentRequest> {
@@ -1279,6 +1352,17 @@ pub(crate) fn translate_ai_request_with_options(
                 .collect(),
         }]
     });
+
+    if contents.first().is_some_and(|c| c.role == "user")
+        && let Some([anchor_user, anchor_model]) =
+            build_prefix_anchor(system_instruction.as_ref(), tools.as_deref())
+    {
+        let mut anchored = Vec::with_capacity(contents.len() + 2);
+        anchored.push(anchor_user);
+        anchored.push(anchor_model);
+        anchored.extend(contents);
+        contents = anchored;
+    }
 
     let mut response_mime_type = None;
     let mut response_schema = None;
@@ -3549,6 +3633,70 @@ mod tests {
             .expect_err("explicit max_tokens rejection must propagate");
         assert!(err.to_string().contains("maxOutputTokens"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_translate_ai_request_prepends_deterministic_prefix_anchor_for_large_system()
+    -> Result<()> {
+        let large_sys = "x".repeat(PREFIX_ANCHOR_MIN_SYSTEM_BYTES + 128);
+        let tools =
+            crate::toolbox::ToolBox::new(std::path::PathBuf::from(".")).get_declarations_generic();
+
+        let make_req = |sys: &str, user: &str, with_tools: bool| AiRequest {
+            system: Some(sys.to_string()),
+            messages: vec![AiMessage {
+                role: AiRole::User,
+                content: Some(user.to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            tools: with_tools.then(|| tools.clone()),
+            temperature: Some(1.0),
+            response_format: None,
+            context_tag: None,
+            reasoning_effort: Some(crate::ai::ReasoningEffort::High),
+            conversation_id: None,
+        };
+
+        // Two different stages sharing the same large system prompt and tools must
+        // get byte-identical contents[0] and contents[1] anchors.
+        let stage_a = translate_ai_request(make_req(&large_sys, "Stage A prompt", true))?;
+        let stage_b = translate_ai_request(make_req(&large_sys, "Stage B prompt", true))?;
+        assert_eq!(stage_a.contents.len(), 3);
+        assert_eq!(stage_b.contents.len(), 3);
+        assert_eq!(stage_a.contents[0].role, "user");
+        assert_eq!(stage_a.contents[1].role, "model");
+        assert_eq!(stage_a.contents[2].role, "user");
+        assert_eq!(
+            serde_json::to_string(&stage_a.contents[0])?,
+            serde_json::to_string(&stage_b.contents[0])?,
+            "stages sharing (system, tools) must have identical contents[0] anchor"
+        );
+        assert_eq!(
+            serde_json::to_string(&stage_a.contents[1])?,
+            serde_json::to_string(&stage_b.contents[1])?,
+        );
+
+        // Changing tools or system content produces a distinct contents[0] anchor
+        // so unrelated requests and commits spread across replicas.
+        let no_tools = translate_ai_request(make_req(&large_sys, "Planner prompt", false))?;
+        assert_ne!(
+            serde_json::to_string(&stage_a.contents[0])?,
+            serde_json::to_string(&no_tools.contents[0])?,
+        );
+        let other_sys = "y".repeat(PREFIX_ANCHOR_MIN_SYSTEM_BYTES + 128);
+        let other_commit = translate_ai_request(make_req(&other_sys, "Stage A prompt", true))?;
+        assert_ne!(
+            serde_json::to_string(&stage_a.contents[0])?,
+            serde_json::to_string(&other_commit.contents[0])?,
+        );
+
+        // Small system prompts below threshold remain unanchored.
+        let small = translate_ai_request(make_req("short system", "hello", true))?;
+        assert_eq!(small.contents.len(), 1);
         Ok(())
     }
 }

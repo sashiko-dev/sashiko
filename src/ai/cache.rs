@@ -283,6 +283,10 @@ impl AiProvider for CachingAiProvider {
         }))
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let canonical = Self::canonical_request_json(&request);
         let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);

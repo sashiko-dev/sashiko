@@ -529,6 +529,7 @@ impl Worker {
             review_inline: String::new(),
             fixes: String::new(),
             fixes_analysis,
+            review_date: chrono::Utc::now().format("%A, %B %d, %Y").to_string(),
         };
 
         if self.global_history.is_empty() {

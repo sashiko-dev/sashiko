@@ -4545,10 +4545,17 @@ async fn run_review_tool_with_cmd_and_overrides(
             .with_budget(Some(deadline_budget.clone()))
             .with_quota(Some(quota_manager.clone())),
         );
-        Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
-            limited,
-            quota_manager.clone(),
-            Some(deadline_budget.clone()),
+        let backoff: Arc<dyn AiProvider> =
+            Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
+                limited,
+                quota_manager.clone(),
+                Some(deadline_budget.clone()),
+            ));
+        // Gate Turn-1 KV-cache warming here (inside any parent CachingAiProvider
+        // and outside BackoffProvider) so stdio-* worker subprocesses never place
+        // WarmTurnGateProvider outside the parent SQLite response cache.
+        Arc::new(crate::workflow::warm_gate::WarmTurnGateProvider::new(
+            backoff,
         ))
     });
 

@@ -475,6 +475,10 @@ impl AiProvider for BackoffProvider {
         }))
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         self.inner.get_capabilities()
     }

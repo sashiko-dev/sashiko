@@ -495,9 +495,15 @@ pub fn apply_disclosure_check(
 
 fn disclosure_check_user_prompt(candidate: &Value) -> PromptTemplate<LinuxPatchReviewState> {
     let rendered = serde_json::to_string_pretty(candidate).unwrap_or_else(|_| "{}".to_string());
+    let commit_log_placeholder =
+        crate::workflows::linux_patch_review::COMMIT_LOG_AND_FIXES_PLACEHOLDER;
     PromptTemplate::<LinuxPatchReviewState>::new(format!(
-        "{CHECK_INSTRUCTION}{{{{kernel_threat_model_section}}}}\n\nCandidate:\n{{{{candidate}}}}\n\n{CHECK_SCHEMA}"
+        "{CHECK_INSTRUCTION}{commit_log_placeholder}{{{{kernel_threat_model_section}}}}\n\nCandidate:\n{{{{candidate}}}}\n\n{CHECK_SCHEMA}"
     ))
+    .with_var(
+        "commit_log_and_fixes_block",
+        LinuxPatchReviewState::commit_log_and_fixes_block,
+    )
     .with_var("kernel_threat_model_section", |s: &LinuxPatchReviewState| {
         let block = crate::threat_model::KernelThreatModel::render_for_disclosure_check(
             s.kernel_threat_model.as_ref(),

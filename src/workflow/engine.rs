@@ -14,6 +14,8 @@
 
 //! Runtime execution engine for declarative workflows.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use tracing::{debug, warn};
 
@@ -23,6 +25,7 @@ use super::events::WorkflowEvent;
 use super::graph::{Workflow, WorkflowStep};
 use super::policy::ParallelPolicy;
 use super::stage::{ExecutableStage, StageOutcome, WorkflowEnv};
+use super::warm_gate::WarmTurnGateProvider;
 
 /// Execution telemetry and transcript slice bounds for a single stage.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -144,6 +147,28 @@ impl WorkflowEngine {
         state: &mut S,
         event_cb: Option<&(dyn Fn(WorkflowEvent) + Send + Sync)>,
     ) -> Result<WorkflowOutcome> {
+        let provider = if env.provider.handles_warm_turn_gate() {
+            Arc::clone(&env.provider)
+        } else {
+            crate::ai::decorate_uncached(Arc::clone(&env.provider), |inner| {
+                Arc::new(WarmTurnGateProvider::new(inner))
+            })
+        };
+        let gated_env = WorkflowEnv {
+            provider,
+            tools: Arc::clone(&env.tools),
+            base_dir: env.base_dir,
+            context_tag: env.context_tag.clone(),
+        };
+        Self::execute_inner(workflow, &gated_env, state, event_cb).await
+    }
+
+    async fn execute_inner<S: Send + Sync + 'static>(
+        workflow: &Workflow<S>,
+        env: &WorkflowEnv<'_>,
+        state: &mut S,
+        event_cb: Option<&(dyn Fn(WorkflowEvent) + Send + Sync)>,
+    ) -> Result<WorkflowOutcome> {
         if let Some(cb) = event_cb {
             cb(WorkflowEvent::WorkflowStarted {
                 name: workflow.name,
@@ -250,9 +275,9 @@ impl WorkflowEngine {
                     else_flow,
                 } => {
                     let branch_res = if condition(state) {
-                        Some(Box::pin(Self::execute(then_flow, env, state, event_cb)).await)
+                        Some(Box::pin(Self::execute_inner(then_flow, env, state, event_cb)).await)
                     } else if let Some(else_flow) = else_flow {
-                        Some(Box::pin(Self::execute(else_flow, env, state, event_cb)).await)
+                        Some(Box::pin(Self::execute_inner(else_flow, env, state, event_cb)).await)
                     } else {
                         None
                     };

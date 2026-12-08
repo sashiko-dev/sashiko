@@ -1129,7 +1129,13 @@ pub fn extract_changelog_from_body(body: &str) -> Option<String> {
 }
 
 pub fn inject_changelog_into_git_show(git_show: &str, changelog: &str) -> String {
-    if let Some(pos) = git_show.find("diff --git ") {
+    let mut offset = 0usize;
+    let diff_pos = git_show.split_inclusive('\n').find_map(|line| {
+        let start = offset;
+        offset += line.len();
+        line.starts_with("diff --git ").then_some(start)
+    });
+    if let Some(pos) = diff_pos {
         let (header, diff) = git_show.split_at(pos);
         let mut result = header.to_string();
         if !result.ends_with('\n') {

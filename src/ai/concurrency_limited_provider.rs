@@ -160,6 +160,10 @@ impl AiProvider for ConcurrencyLimitedProvider {
         true
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
     fn map_cached_inner(
         &self,
         decorator: &mut Option<crate::ai::AiProviderDecorator>,
