@@ -758,6 +758,14 @@ pub trait AiProvider: Send + Sync {
         false
     }
 
+    /// Returns true if this provider (or a parent process across a stdio IPC
+    /// boundary) already manages Turn-1 KV-cache warm-up gating inside any
+    /// outer response cache, so `WorkflowEngine::execute` must not wrap an
+    /// extra `WarmTurnGateProvider` outside it.
+    fn handles_warm_turn_gate(&self) -> bool {
+        false
+    }
+
     /// Returns the capabilities and constraints of this provider.
     fn get_capabilities(&self) -> ProviderCapabilities;
 

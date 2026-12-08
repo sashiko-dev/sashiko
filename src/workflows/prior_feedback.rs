@@ -892,6 +892,30 @@ pub fn build_prior_feedback_stages<F>(
 where
     F: Fn() -> PromptTemplate<LinuxPatchReviewState>,
 {
+    build_prior_feedback_stages_with_commit_log(
+        state,
+        make_system_prompt,
+        false,
+        max_turns,
+        temperature,
+        reasoning_effort,
+    )
+}
+
+/// Builds parallel `prior-feedback` (`prior-feedback-1..4`) stages, optionally
+/// injecting `<commit_message>` and `<fixes_context>` into the user prompt
+/// when the caller uses a unified diff-only system prompt.
+pub fn build_prior_feedback_stages_with_commit_log<F>(
+    state: &LinuxPatchReviewState,
+    make_system_prompt: F,
+    commit_log_in_user_prompt: bool,
+    max_turns: usize,
+    temperature: f32,
+    reasoning_effort: Option<crate::ai::ReasoningEffort>,
+) -> Vec<Box<dyn ExecutableStage<LinuxPatchReviewState>>>
+where
+    F: Fn() -> PromptTemplate<LinuxPatchReviewState>,
+{
     let Some(ref prior_ctx) = state.prior_version_context else {
         return Vec::new();
     };
@@ -899,6 +923,12 @@ where
     if shards.is_empty() {
         return Vec::new();
     }
+
+    let commit_log_placeholder = if commit_log_in_user_prompt {
+        crate::workflows::linux_patch_review::COMMIT_LOG_AND_FIXES_PLACEHOLDER
+    } else {
+        ""
+    };
 
     shards
         .into_iter()
@@ -908,8 +938,8 @@ where
             let shard_for_validate = shard.clone();
             let shard_for_reduce = shard;
 
-            let user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
-                "{STAGE_PRIOR_FEEDBACK_INSTRUCTION}\n\n\
+            let mut user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
+                "{STAGE_PRIOR_FEEDBACK_INSTRUCTION}{commit_log_placeholder}\n\n\
                  {{{{untrusted_prior_discussions_block}}}}\
                  {{{{follow_up_series_section}}}}\n\n\
                  {STAGE_PRIOR_FEEDBACK_SCHEMA}"
@@ -924,6 +954,12 @@ where
                     .map(|ctx| format!("\n\n{ctx}"))
                     .unwrap_or_default()
             });
+            if commit_log_in_user_prompt {
+                user_template = user_template.with_var(
+                    "commit_log_and_fixes_block",
+                    LinuxPatchReviewState::commit_log_and_fixes_block,
+                );
+            }
 
             Box::new(
                 Stage::builder(stage_name)

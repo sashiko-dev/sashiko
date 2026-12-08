@@ -923,6 +923,10 @@ impl AiProvider for StdioClaudeClient {
         }
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        true
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             model_name: "stdio-claude".to_string(),
