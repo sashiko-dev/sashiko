@@ -8,7 +8,7 @@ members = [
 
 [package]
 name = "sashiko"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2024"
 default-run = "sashiko"
 description = "Agentic code review system for the Linux kernel and other systems projects"
