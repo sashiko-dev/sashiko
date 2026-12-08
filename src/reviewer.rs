@@ -755,17 +755,13 @@ impl Reviewer {
         let Some(mr_url) = patchset.mr_url.as_deref() else {
             return Ok(());
         };
-        let Some(repo) = crate::forge::extract_owner_repo_from_mr_url(mr_url) else {
-            return Ok(());
-        };
         let Some(pr_number) = patchset.mr_number else {
             return Ok(());
         };
 
-        let provider = if mr_url.contains("gitlab") {
-            "gitlab"
-        } else {
-            "github"
+        let registry = crate::forge::ForgeRegistry::builtins();
+        let Some((provider, repo)) = registry.request_target(mr_url, pr_number) else {
+            return Ok(());
         };
 
         let reviews = Self::latest_completed_reviews_by_part(
@@ -1182,26 +1178,30 @@ impl Reviewer {
             let mut prior_feedback_known = previous_patchset.is_ok();
             let has_ancestor = previous_patchset.ok().flatten().is_some();
             let prior_contexts = if has_ancestor {
+                let registry = crate::forge::ForgeRegistry::builtins();
                 if ctx.settings.forge.enabled
                     && let Some(mr_url) = patchset.mr_url.as_deref()
-                    && mr_url.starts_with("https://github.com/")
-                    && let Some(repo) = crate::forge::extract_owner_repo_from_mr_url(mr_url)
                     && let Some(pr_number) = patchset.mr_number
+                    && let Some((provider, repo)) = registry.request_target(mr_url, pr_number)
                 {
                     let fw = crate::worker::forge::ForgeWorker::new(
                         ctx.db.clone(),
                         ctx.settings.forge.clone(),
                         1,
                     );
-                    if let Err(e) = fw.sync_pr_feedback("github", &repo, pr_number).await {
+                    if let Err(e) = fw.sync_pr_feedback(provider, &repo, pr_number).await {
                         warn!(
-                            "Best-effort GitHub PR feedback sync failed for {}#{}: {}",
+                            "Best-effort forge feedback sync failed for {}#{}: {}",
                             repo, pr_number, e
                         );
                         // The context below is then built without the
                         // comments this sync would have stored.
                         prior_feedback_known = false;
                     }
+                } else if ctx.settings.forge.enabled
+                    && (patchset.mr_url.is_some() || patchset.mr_number.is_some())
+                {
+                    prior_feedback_known = false;
                 }
 
                 let forge = &ctx.settings.forge;
