@@ -489,6 +489,24 @@ pub enum PatchsetReviewOutcome {
 }
 
 #[cfg(feature = "server")]
+enum ForgePollStatus {
+    Fetching,
+    Review(ReviewStatus),
+    Unknown,
+}
+
+#[cfg(feature = "server")]
+impl From<Option<&str>> for ForgePollStatus {
+    fn from(value: Option<&str>) -> Self {
+        match value {
+            Some("Fetching") => Self::Fetching,
+            Some(value) => value.parse().map(Self::Review).unwrap_or(Self::Unknown),
+            None => Self::Unknown,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
 const CLEAN_PATCHSET_PREDICATE: &str = "
     EXISTS (
         SELECT 1 FROM reviews r
@@ -3688,6 +3706,11 @@ impl Database {
             (),
         )
         .await?;
+        self.execute(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_patchsets_poll_revision ON patchsets(mr_number, {}, id DESC) WHERE mr_number IS NOT NULL",
+            Self::forge_poll_repo_key_sql()
+        ), ()).await?;
+
         let has_bugs = {
             let mut rows = self
                 .read_conn()
@@ -17854,23 +17877,25 @@ impl Database {
         Ok(())
     }
 
-    /// Return true if `(repo, mr_number, head_sha)` has already been ingested
-    /// (in any terminal or in-progress review state, or `Fetching` backed by a
-    /// `Pending`, `Fetching`, or `Done` `fetch_queue` row). Returns false when
-    /// the revision has never been seen, only exists as an unbacked/interrupted
-    /// fetch placeholder, or was superseded by a newer PR push (`A -> B -> A`).
-    pub async fn has_forge_pr_head_ingested(
-        &self,
-        repo: &str,
-        mr_number: i64,
-        head_sha: &str,
-    ) -> Result<bool> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT ps.status,
+    fn forge_poll_repo_key_sql() -> String {
+        let authority =
+            "CASE WHEN instr(mr_url, '://') = 0 THEN 1 ELSE instr(mr_url, '://') + 3 END";
+        let path = format!("substr(mr_url, {authority} + instr(substr(mr_url, {authority}), '/'))");
+        let separator = format!(
+            "coalesce(nullif(instr({path}, '/-/'), 0), nullif(instr({path}, '/pull/' || mr_number), 0), nullif(instr({path}, '/pull/'), 0))"
+        );
+        let repo = format!("trim(substr({path}, 1, {separator} - 1), '/')");
+        format!(
+            "(CASE WHEN instr(mr_url, char(31)) = 0 THEN
+                replace(rtrim(replace({repo}, '.git', char(31)), char(31)), char(31), '.git')
+             END) COLLATE NOCASE"
+        )
+    }
+
+    fn forge_poll_head_query() -> String {
+        format!(
+            "SELECT ps.status,
                         ps.failed_reason,
-                        ps.mr_url,
                         ps.cover_letter_message_id,
                         EXISTS (
                             SELECT 1 FROM fetch_queue fq
@@ -17885,64 +17910,67 @@ impl Database {
                               )
                         ) AS has_active_fetch
                  FROM patchsets ps
-                 WHERE ps.mr_number = ?
-                 ORDER BY ps.id DESC
-                 LIMIT 200",
-                libsql::params![mr_number],
+                 WHERE ps.mr_number = ? AND {} = ?
+                 ORDER BY ps.id DESC LIMIT 1",
+            Self::forge_poll_repo_key_sql()
+        )
+    }
+
+    fn retryable_forge_fetch_failure(reason: Option<&str>) -> bool {
+        matches!(
+            reason,
+            Some(
+                "Interrupted before fetch completed"
+                    | "Failed to store PR description body"
+                    | "Failed to verify placeholder patchset status"
+                    | "Failed to enqueue fetch request"
+            )
+        )
+    }
+
+    /// Return true if `(repo, mr_number, head_sha)` has already been ingested
+    /// (in any terminal or in-progress review state, or `Fetching` backed by a
+    /// `Pending`, `Fetching`, or `Done` `fetch_queue` row). Returns false when
+    /// the revision has never been seen, only exists as an unbacked/interrupted
+    /// fetch placeholder, or was superseded by a newer PR push (`A -> B -> A`).
+    pub async fn has_forge_pr_head_ingested(
+        &self,
+        repo: &str,
+        mr_number: i64,
+        head_sha: &str,
+    ) -> Result<bool> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                &Self::forge_poll_head_query(),
+                libsql::params![mr_number, repo],
             )
             .await?;
 
-        while let Some(row) = rows.next().await? {
-            let status: String = row.get::<Option<String>>(0)?.unwrap_or_default();
-            let failed_reason: Option<String> = row.get(1)?;
-            let mr_url: Option<String> = row.get(2)?;
-            let clid: String = row.get::<Option<String>>(3)?.unwrap_or_default();
-            let has_active_fetch: i64 = row.get(4)?;
+        let Some(row) = rows.next().await? else {
+            return Ok(false);
+        };
+        let status: Option<String> = row.get(0)?;
+        let failed_reason: Option<String> = row.get(1)?;
+        let clid: String = row.get::<Option<String>>(2)?.unwrap_or_default();
+        let has_active_fetch: i64 = row.get(3)?;
 
-            let Some(ref row_mr_url) = mr_url else {
-                continue;
-            };
-            let Some(row_repo) = crate::forge::extract_owner_repo_from_mr_url(row_mr_url) else {
-                continue;
-            };
-            if !row_repo.eq_ignore_ascii_case(repo) {
-                continue;
-            }
-
-            let trimmed = clid.trim_matches(|c| c == '<' || c == '>');
-            let clean_clid = trimmed.strip_suffix("@sashiko.local").unwrap_or(trimmed);
-            let row_head_sha = clean_clid
-                .rsplit_once("..")
-                .map(|(_, h)| h.trim_start_matches('.'));
-            if !row_head_sha.is_some_and(|h| h.eq_ignore_ascii_case(head_sha)) {
-                // A newer revision with a different head SHA was ingested more
-                // recently than any remaining rows, so `head_sha` is either
-                // unseen or a re-push (`A -> B -> A`) that supersedes it.
-                return Ok(false);
-            }
-
-            if status == "Fetching" {
-                return Ok(has_active_fetch != 0);
-            }
-            // "Failed to store PR description body" is no longer written, but
-            // rows failed with it by earlier releases stay recoverable.
-            if status == "Failed"
-                && matches!(
-                    failed_reason.as_deref(),
-                    Some(
-                        "Interrupted before fetch completed"
-                            | "Failed to store PR description body"
-                            | "Failed to verify placeholder patchset status"
-                            | "Failed to enqueue fetch request"
-                    )
-                )
-            {
-                return Ok(false);
-            }
-            return Ok(true);
+        let trimmed = clid.trim_matches(|c| c == '<' || c == '>');
+        let clean_clid = trimmed.strip_suffix("@sashiko.local").unwrap_or(trimmed);
+        let row_head_sha = clean_clid
+            .rsplit_once("..")
+            .map(|(_, h)| h.trim_start_matches('.'));
+        if !row_head_sha.is_some_and(|h| h.eq_ignore_ascii_case(head_sha)) {
+            return Ok(false);
         }
 
-        Ok(false)
+        match ForgePollStatus::from(status.as_deref()) {
+            ForgePollStatus::Fetching => Ok(has_active_fetch != 0),
+            ForgePollStatus::Review(ReviewStatus::Failed) => Ok(
+                !Self::retryable_forge_fetch_failure(failed_reason.as_deref()),
+            ),
+            ForgePollStatus::Review(_) | ForgePollStatus::Unknown => Ok(true),
+        }
     }
 
     /// Insert a patchwork notification email into the email outbox.
@@ -38071,6 +38099,64 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
     }
 
     #[tokio::test]
+    async fn forge_poll_recognizes_stored_repository_suffixes() {
+        let db = setup_db().await;
+        let head = "a".repeat(40);
+        for (number, name) in [
+            (1, "repo.git.git"),
+            (2, "repo.git.tools.git.git"),
+            (3, "repo.gitignore"),
+        ] {
+            let url = format!("https://github.com/org/{name}/pull/{number}/files");
+            let repo = crate::forge::normalize_github_repo_slug(&url).unwrap();
+            let id = db
+                .create_fetching_patchset(
+                    &format!("mr-{number}-base..{head}@sashiko.local"),
+                    "Test PR",
+                    None,
+                    None,
+                    Some(&url),
+                    None,
+                    Some(number),
+                    None,
+                )
+                .await
+                .unwrap();
+            db.update_patchset_status(id, "Reviewed").await.unwrap();
+            assert!(
+                db.has_forge_pr_head_ingested(&repo, number, &head)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forge_poll_uses_the_repository_index_without_sorting() {
+        let db = setup_db().await;
+        let query = format!("EXPLAIN QUERY PLAN {}", Database::forge_poll_head_query());
+        let mut rows = db
+            .conn
+            .query(&query, libsql::params![42, "org/repo"])
+            .await
+            .unwrap();
+        let mut plan = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            plan.push(row.get::<String>(3).unwrap());
+        }
+        assert!(
+            plan.iter()
+                .any(|step| step
+                    .contains("idx_patchsets_poll_revision (mr_number=? AND <expr>=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_forge_poll_watermark_and_head_sha_deduplication() {
         let settings = crate::settings::DatabaseSettings {
             url: ":memory:".to_string(),
@@ -38143,11 +38229,18 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         )
         .await
         .unwrap();
+        db.conn.execute_batch(
+            "WITH RECURSIVE repos(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM repos WHERE n < 200)
+             INSERT INTO patchsets (mr_url, mr_number)
+             SELECT 'https://github.com/other/repo-' || n || '/pull/500', 500 FROM repos",
+        ).await.unwrap();
         assert!(
             db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
+
+        db.conn.execute("DELETE FROM patchsets WHERE mr_url GLOB 'https://github.com/other/repo-*/pull/500'", ()).await.unwrap();
 
         // Different repo with same PR number and head_sha is not matched.
         assert!(
