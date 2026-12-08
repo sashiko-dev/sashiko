@@ -854,7 +854,7 @@ pub async fn list_github_open_pull_requests(
     token: Option<&str>,
     page: u32,
     per_page: u32,
-) -> Result<ForgeRequestsPage, String> {
+) -> Result<ForgeRequestsPage, GitHubRequestError> {
     let repo = normalize_github_repo_slug(repo)
         .ok_or_else(|| format!("invalid GitHub repository slug: {}", loggable(repo)))?;
     let per_page = per_page.clamp(1, 100);
@@ -884,10 +884,10 @@ pub async fn list_github_open_pull_requests(
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         let redacted = crate::utils::redact_secret(&text);
-        return Err(format!(
-            "GitHub pulls API returned {} for {}: {}",
-            status, repo, redacted
-        ));
+        return Err(GitHubRequestError {
+            status: Some(status),
+            message: format!("GitHub pulls API returned {status} for {repo}: {redacted}"),
+        });
     }
 
     let items: Vec<serde_json::Value> = resp.json().await.map_err(|e| {
@@ -1158,13 +1158,29 @@ pub fn mint_github_app_jwt(app_id: u64, pem: &str) -> Result<String, String> {
         .map_err(|e| format!("failed to sign GitHub App JWT: {}", e))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct GitHubRequestError {
+    status: Option<reqwest::StatusCode>,
+    message: String,
+}
+
+impl From<String> for GitHubRequestError {
+    fn from(message: String) -> Self {
+        Self {
+            status: None,
+            message,
+        }
+    }
+}
+
 /// Exchange a GitHub App JWT for an installation access token.
 pub async fn exchange_github_installation_token(
     client: &reqwest::Client,
     api_base: &str,
     installation_id: u64,
     jwt: &str,
-) -> Result<String, String> {
+) -> Result<String, GitHubRequestError> {
     let url = format!(
         "{}/app/installations/{}/access_tokens",
         api_base.trim_end_matches('/'),
@@ -1181,25 +1197,27 @@ pub async fn exchange_github_installation_token(
         .map_err(|e| format!("GitHub token request failed: {}", e))?;
 
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        format!(
+    let body: serde_json::Value = resp.json().await.map_err(|e| GitHubRequestError {
+        status: Some(status),
+        message: format!(
             "invalid JSON from GitHub token endpoint ({}): {}",
             status, e
-        )
+        ),
     })?;
 
     if !status.is_success() {
         let msg = body["message"].as_str().unwrap_or("unknown error");
-        return Err(format!(
-            "GitHub token exchange returned {}: {}",
-            status, msg
-        ));
+        return Err(GitHubRequestError {
+            status: Some(status),
+            message: format!("GitHub token exchange returned {status}: {msg}"),
+        });
     }
 
-    body["token"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| "GitHub token response missing 'token' field".to_string())
+    body["token"].as_str().map(str::to_string).ok_or_else(|| {
+        "GitHub token response missing 'token' field"
+            .to_string()
+            .into()
+    })
 }
 
 /// Post a comment to a GitHub pull request (via the issue comments endpoint).
@@ -1210,7 +1228,7 @@ pub async fn post_github_pr_comment(
     pr_number: i64,
     token: &str,
     body: &str,
-) -> Result<u16, String> {
+) -> Result<u16, GitHubRequestError> {
     let url = format!(
         "{}/repos/{}/issues/{}/comments",
         api_base.trim_end_matches('/'),
@@ -1233,7 +1251,14 @@ pub async fn post_github_pr_comment(
         Ok(status.as_u16())
     } else {
         let text = resp.text().await.unwrap_or_default();
-        Err(format!("GitHub returned {}: {}", status, text))
+        Err(GitHubRequestError {
+            status: Some(status),
+            message: format!(
+                "GitHub returned {}: {}",
+                status,
+                crate::utils::redact_secret(&text)
+            ),
+        })
     }
 }
 

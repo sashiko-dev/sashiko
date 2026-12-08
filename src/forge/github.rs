@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{DeliveryFailure, ForgeClient, ForgeFetchedComment, ForgeRequestsPage};
+use super::{
+    DeliveryFailure, ForgeClient, ForgeFetchedComment, ForgeRequestsPage, GitHubRequestError,
+};
 use crate::settings::ForgeSettings;
 use std::{collections::HashSet, path::Path};
 use tokio::sync::Mutex;
@@ -54,7 +56,7 @@ impl GitHubClient {
         *guard = None;
     }
 
-    async fn resolve_token(&self, client: &reqwest::Client) -> Result<String, String> {
+    async fn resolve_token(&self, client: &reqwest::Client) -> Result<String, GitHubRequestError> {
         if let (Some(app_id), Some(installation_id)) =
             (self.settings.app_id, self.settings.installation_id)
         {
@@ -89,7 +91,9 @@ impl GitHubClient {
             return Ok(token.clone());
         }
 
-        Err("neither GitHub App credentials nor api_token configured".to_string())
+        Err("neither GitHub App credentials nor api_token configured"
+            .to_string()
+            .into())
     }
 
     async fn resolve_optional_token(&self, client: &reqwest::Client) -> Option<String> {
@@ -168,7 +172,7 @@ impl ForgeClient for GitHubClient {
         .await;
 
         if let Err(ref e) = result
-            && e.contains("401 Unauthorized")
+            && e.status == Some(reqwest::StatusCode::UNAUTHORIZED)
             && token.is_some()
         {
             warn!(
@@ -187,7 +191,7 @@ impl ForgeClient for GitHubClient {
             )
             .await;
             if let Err(ref e2) = result
-                && e2.contains("401 Unauthorized")
+                && e2.status == Some(reqwest::StatusCode::UNAUTHORIZED)
                 && token.is_some()
             {
                 result = crate::forge::list_github_open_pull_requests(
@@ -202,7 +206,7 @@ impl ForgeClient for GitHubClient {
             }
         }
 
-        result
+        result.map_err(|e| e.to_string())
     }
 
     async fn feedback(
@@ -235,7 +239,7 @@ impl ForgeClient for GitHubClient {
             super::post_github_pr_comment(client, &self.api_base, repo, number, &token, body).await;
         if result
             .as_ref()
-            .is_err_and(|e| e.contains("401 Unauthorized"))
+            .is_err_and(|e| e.status == Some(reqwest::StatusCode::UNAUTHORIZED))
         {
             self.invalidate_cached_token().await;
         }
@@ -243,10 +247,103 @@ impl ForgeClient for GitHubClient {
     }
 }
 
-fn delivery_failure(error: String) -> DeliveryFailure {
-    if error.contains("404 Not Found") || error.contains("422 Unprocessable") {
-        DeliveryFailure::Permanent(error)
-    } else {
-        DeliveryFailure::Retryable(error)
+fn delivery_failure(error: GitHubRequestError) -> DeliveryFailure {
+    match error.status {
+        Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
+            DeliveryFailure::Permanent(error.message)
+        }
+        _ => DeliveryFailure::Retryable(error.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refreshes_installation_token_only_after_an_unauthorized_post() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let counter = exchanges.clone();
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/app/installations/21/access_tokens", post(move || {
+                let counter = counter.clone();
+                async move { Json(serde_json::json!({"token": format!("token-{}", counter.fetch_add(1, Ordering::SeqCst))})) }
+            }))
+            .route("/repos/org/repo/issues/{number}/comments", post(move |axum::extract::Path(number): axum::extract::Path<u32>, headers: HeaderMap| {
+                let send = send.clone();
+                async move {
+                    send.send(headers.get("authorization").cloned()).unwrap();
+                    match number {
+                        1 => (StatusCode::SERVICE_UNAVAILABLE, "upstream reported 401 Unauthorized"),
+                        2 => (StatusCode::UNAUTHORIZED, "expired"),
+                        _ => (StatusCode::CREATED, ""),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = crate::settings::Settings::new().unwrap().forge;
+        settings.app_id = Some(7);
+        settings.installation_id = Some(21);
+        settings.app_private_key =
+            Some(include_str!("../../tests/fixtures/github-app-test.pem").into());
+        let adapter = GitHubClient::new(settings, Some(&format!("http://{addr}")));
+        let client = reqwest::Client::new();
+        for number in [1, 2] {
+            assert!(matches!(
+                adapter
+                    .post_summary(&client, "org/repo", number, "summary")
+                    .await,
+                Err(DeliveryFailure::Retryable(_))
+            ));
+        }
+        assert!(matches!(
+            adapter
+                .post_summary(&client, "org/repo", 3, "summary")
+                .await,
+            Ok(201)
+        ));
+        for expected in ["Bearer token-0", "Bearer token-0", "Bearer token-1"] {
+            assert_eq!(received.try_recv().unwrap().unwrap(), expected);
+        }
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn temporary_post_failure_remains_retryable_regardless_of_body() {
+        let app = axum::Router::new().route(
+            "/repos/org/repo/issues/1/comments",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "mirror reported 404 Not Found",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = crate::settings::Settings::new().unwrap().forge;
+        settings.api_token = Some("test-token".into());
+        let adapter = GitHubClient::new(settings, Some(&format!("http://{addr}")));
+        assert!(matches!(
+            adapter
+                .post_summary(&reqwest::Client::new(), "org/repo", 1, "summary")
+                .await,
+            Err(DeliveryFailure::Retryable(_))
+        ));
+        server.abort();
     }
 }

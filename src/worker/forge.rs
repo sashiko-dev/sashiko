@@ -394,7 +394,14 @@ mod tests {
 
     #[tokio::test]
     async fn delivers_queued_github_summary_with_app_or_token() {
-        for use_app in [false, true] {
+        for (use_app, response, max_retries, expected_status) in [
+            (false, StatusCode::CREATED, 3, "Sent"),
+            (true, StatusCode::CREATED, 3, "Sent"),
+            (false, StatusCode::NOT_FOUND, 3, "Failed"),
+            (false, StatusCode::UNPROCESSABLE_ENTITY, 3, "Failed"),
+            (false, StatusCode::SERVICE_UNAVAILABLE, 3, "Pending"),
+            (false, StatusCode::SERVICE_UNAVAILABLE, 1, "Failed"),
+        ] {
             let db = Arc::new(
                 Database::new(&crate::settings::DatabaseSettings {
                     url: ":memory:".into(),
@@ -473,29 +480,34 @@ mod tests {
                     move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                         assert_eq!(headers["authorization"], expected);
                         assert_eq!(body["body"], summary);
-                        StatusCode::CREATED
+                        response
                     },
                 ),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let worker =
-                ForgeWorker::new(db.clone(), settings, 3).with_api_base(format!("http://{addr}"));
+            let worker = ForgeWorker::new(db.clone(), settings, max_retries)
+                .with_api_base(format!("http://{addr}"));
             let row = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+            let now = chrono::Utc::now().timestamp();
             worker
                 .deliver(&crate::worker::outbox_client().unwrap(), row)
                 .await;
             let mut rows = db
                 .conn
                 .query(
-                    "SELECT status FROM forge_outbox WHERE patchset_id = ?",
+                    "SELECT status, next_retry_at FROM forge_outbox WHERE patchset_id = ?",
                     [patchset],
                 )
                 .await
                 .unwrap();
             let row = rows.next().await.unwrap().unwrap();
-            assert_eq!(row.get::<String>(0).unwrap(), "Sent");
+            assert_eq!(row.get::<String>(0).unwrap(), expected_status);
+            if expected_status == "Pending" {
+                assert!(row.get::<i64>(1).unwrap() > now);
+                assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+            }
             server.abort();
         }
     }
@@ -517,6 +529,39 @@ mod tests {
         }
         let body = state.pulls.lock().await.clone();
         Ok(Json(body))
+    }
+
+    #[tokio::test]
+    async fn polling_does_not_retry_a_server_error_that_mentions_401() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/repos/org/repo/pulls",
+            get({
+                let calls = calls.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { (StatusCode::SERVICE_UNAVAILABLE, "upstream 401 Unauthorized") }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = crate::settings::Settings::new().unwrap().forge;
+        settings.api_token = Some("test".into());
+        let client = ForgeRegistry::builtins()
+            .get("github")
+            .unwrap()
+            .client(&settings, Some(&base))
+            .unwrap();
+        assert!(
+            client
+                .open_requests(&reqwest::Client::new(), "org/repo", 1, 10)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]
