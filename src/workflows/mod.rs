@@ -93,7 +93,8 @@ pub fn default_stage_count(project: ProjectId) -> usize {
 /// them as it sees them start instead. Either way a stage that finishes has to
 /// say so, or the bar stops short of the work it did.
 pub fn is_counted_stage(project: ProjectId, name: &str) -> bool {
-    stage_short_label(project, name).is_some() || matches!(name, "pre-screen" | "planning")
+    stage_short_label(project, name).is_some()
+        || matches!(name, "pre-screen" | "planning" | "coordinator")
 }
 
 /// Resolves the ordered list of stages a review will run (analysis fan-out

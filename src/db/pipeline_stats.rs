@@ -51,6 +51,7 @@ fn is_discovery_stage(stage: &str) -> bool {
             stage,
             "pre-screen"
                 | "planning"
+                | "coordinator"
                 | "deduplication"
                 | "verification"
                 | "post-verification"

@@ -18,6 +18,7 @@
 //! operating over [`LinuxPatchReviewState`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,6 +136,8 @@ pub struct LinuxPatchReviewState {
     /// UTC date string pinned once at review start so every stage shares a
     /// byte-identical system prompt even across a UTC midnight boundary.
     pub review_date: String,
+    /// Per-review shared swarm message board (Linux non-cheap reviews only).
+    pub swarm_board: Option<Arc<crate::toolbox::swarm_board::SwarmBoard>>,
 }
 
 impl LinuxPatchReviewState {
@@ -193,6 +196,24 @@ impl LinuxPatchReviewState {
             &self.fixes_analysis,
         ));
         out
+    }
+
+    /// Formats factual 1-line `ref:` code coordinates discovered on the swarm
+    /// board for downstream verification stages, or empty when unavailable.
+    pub fn discovered_code_refs_block(&self) -> String {
+        self.swarm_board
+            .as_ref()
+            .map(|b| b.render_code_references_block())
+            .unwrap_or_default()
+    }
+
+    /// Snapshots existing swarm board posts (e.g. from `coordinator`) and head
+    /// sequence number for Turn-1 specialist user-prompt seeding.
+    pub fn initial_swarm_board_seed(&self) -> (String, u64) {
+        self.swarm_board
+            .as_ref()
+            .map(|b| b.render_initial_seed_block())
+            .unwrap_or_else(|| (String::new(), 0))
     }
 
     pub(super) fn prefetched_block(&self) -> String {
@@ -2393,11 +2414,60 @@ pub fn validate_planning_stage_efforts(
     Ok(())
 }
 
+pub const COORDINATOR_STAGE_NAME: &str = "coordinator";
+pub const COORDINATOR_MAX_TURNS: usize = 6;
+
+const COORDINATOR_SCOUTING_PREAMBLE: &str = r#"You are `coordinator`, the scouting coordinator for a parallel swarm of Linux kernel review specialists (`goal`, `implementation`, `execution-flow`, `resources`, `locking`, `security`, `performance`, `hardware`).
+
+Your job has TWO parts:
+
+Part 1 — Quick context scouting (0–4 tool turns max):
+- Inspect the diff and `<pre_fetched_context>` first. Do NOT re-read files or line ranges already present in `<pre_fetched_context>`.
+- ONLY if critical surrounding context is genuinely missing (for example: key external callers, lock-ordering contracts, struct/helper definitions, error-path teardown, or sibling implementations), spend 1–4 quick Git tool turns locating it.
+- Post concise, factual discoveries to the swarm board via `post_message` (batch 1–2 concise posts):
+  - Code references with compact excerpts: post `ref: path:start-end — <concrete 1-line contract, signature, or invariant>` followed immediately by a **compact numbered excerpt of the key 5–15 lines** (e.g. `120: spin_lock_irq(&p->lock); ...`). Include just enough real lines for specialists and downstream verification to verify lock/caller/struct/error invariants immediately **without burning an extra `git_read_files` turn**. Strictly keep each excerpt <=15 lines — NEVER dump large functions or full files onto the board.
+  - Optional routing pointers: `@<peer> <1-line area to inspect>` (for example: `@locking check lock order between foo_lock and bar_lock in foo.c:210`) when a specialist should inspect a non-obvious interaction.
+- STRICT NEUTRALITY: Never post bug verdicts, severity judgments, or dismissals/safe-claims on the board. Post only neutral code coordinates, compact factual excerpts, and neutral `@peer` pointers.
+
+Part 2 — Stage selection JSON:
+Once scouting is done (or immediately on Turn 1 if `<pre_fetched_context>` is already sufficient), stop calling tools and respond with ONLY the JSON object specified below.
+
+"#;
+
+pub fn validate_planning_relevant_stages(
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+    out: &PlanningOutput,
+) -> Result<(), String> {
+    for raw in &out.relevant_stages {
+        if stage_lookup(raw).is_none() {
+            return Err(format!(
+                "relevant_stages contains unknown stage {raw:?}; use only valid optional stage names (resources, locking, security, performance, hardware)."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_planning_output(
+    out: &PlanningOutput,
+    _state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    validate_planning_relevant_stages(analysis_stage_by_name, out)
+}
+
 pub fn validate_planning_output_with_effort(
     out: &PlanningOutput,
     _state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
+    validate_planning_relevant_stages(analysis_stage_by_name, out)?;
     validate_planning_stage_efforts(analysis_stage_by_name, out)
+}
+
+pub fn format_planning_stage_names_feedback(violation: &str) -> String {
+    format!(
+        "\n\nPrevious attempt was rejected: {}. Respond with ONLY a valid JSON object containing \"relevant_stages\" using valid optional stage names (resources, locking, security, performance, hardware).",
+        violation
+    )
 }
 
 pub fn format_planning_feedback(violation: &str) -> String {
@@ -2407,23 +2477,28 @@ pub fn format_planning_feedback(violation: &str) -> String {
     )
 }
 
-pub fn planning_stage() -> Stage<LinuxPatchReviewState, PlanningOutput> {
-    planning_stage_with_effort(0.0, None)
+pub fn coordinator_stage() -> Stage<LinuxPatchReviewState, PlanningOutput> {
+    coordinator_stage_with_options(COORDINATOR_MAX_TURNS, 0.0, None)
 }
 
-pub fn planning_stage_with_effort(
+pub fn coordinator_stage_with_effort(
+    temperature: f32,
+    effort: Option<crate::ai::EffortMode>,
+) -> Stage<LinuxPatchReviewState, PlanningOutput> {
+    coordinator_stage_with_options(COORDINATOR_MAX_TURNS, temperature, effort)
+}
+
+pub fn coordinator_stage_with_options(
+    max_turns: usize,
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, PlanningOutput> {
     let dynamic_effort = effort == Some(crate::ai::EffortMode::Dynamic);
-    let optional_stages: Vec<&'static str> = ANALYSIS_STAGES
-        .iter()
-        .filter(|d| d.optional)
-        .map(|d| d.name)
-        .collect();
+    let bounded_max_turns = max_turns.clamp(1, COORDINATOR_MAX_TURNS);
 
-    let (user_prompt, output_format) = if dynamic_effort {
-        let stage_efforts_schema = build_stage_efforts_schema(ANALYSIS_STAGES);
+    // Tool-enabled stages MUST use OutputFormat::json() without a JSON schema:
+    // Gemini rejects responseSchema combined with function calling.
+    let (planning_instructions, output_format) = if dynamic_effort {
         (
             r#"Analyze the provided patch and determine:
 1. Which of the following optional review stages are relevant and should be executed:
@@ -2457,22 +2532,9 @@ You MUST respond with ONLY a JSON object, no other text. Example:
   }
 }
 ```"#,
-            OutputFormat::json_with_schema(json!({
-                "type": "object",
-                "properties": {
-                    "relevant_stages": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": optional_stages,
-                        }
-                    },
-                    "stage_efforts": stage_efforts_schema,
-                },
-                "required": ["relevant_stages", "stage_efforts"]
-            }))
-            .with_validator(validate_planning_output_with_effort)
-            .with_feedback_formatter(format_planning_feedback),
+            OutputFormat::json()
+                .with_validator(validate_planning_output_with_effort)
+                .with_feedback_formatter(format_planning_feedback),
         )
     } else {
         (
@@ -2489,27 +2551,17 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
 ```json
 {"relevant_stages": ["resources", "locking", "security", "performance", "hardware"]}
 ```"#,
-            OutputFormat::json_with_schema(json!({
-                "type": "object",
-                "properties": {
-                    "relevant_stages": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": optional_stages,
-                        }
-                    }
-                },
-                "required": ["relevant_stages"]
-            })),
+            OutputFormat::json()
+                .with_validator(validate_planning_output)
+                .with_feedback_formatter(format_planning_stage_names_feedback),
         )
     };
 
-    Stage::builder("planning")
+    Stage::builder(COORDINATOR_STAGE_NAME)
         .system_prompt(linux_system_prompt(true))
         .user_prompt(
             PromptTemplate::<LinuxPatchReviewState>::new(format!(
-                "{user_prompt}{COMMIT_LOG_AND_FIXES_PLACEHOLDER}"
+                "{COORDINATOR_SCOUTING_PREAMBLE}{planning_instructions}{COMMIT_LOG_AND_FIXES_PLACEHOLDER}"
             ))
             .with_var(
                 "commit_log_and_fixes_block",
@@ -2518,12 +2570,15 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
         )
         .output_format(output_format)
         .policy(StagePolicy {
-            tools: ToolScope::None,
-            max_turns: 1,
+            tools: ToolScope::All,
+            max_turns: bounded_max_turns,
             temperature,
-            reasoning_effort: effort.map(crate::ai::EffortMode::lightweight_stage_effort),
+            // Match exploratory stage effort so coordinator warms the exact
+            // same KV prefix (system, tools, thinking_level) on Gemini.
+            reasoning_effort: effort.map(|mode| mode.analysis_stage_effort(None)),
             ..Default::default()
         })
+        .swarm_board_from_state(|s: &LinuxPatchReviewState| s.swarm_board.clone())
         .skip_if(|s| s.cheap_mode || s.manual_stages.is_some())
         .reduce(move |state, out: PlanningOutput| {
             apply_planning_stage_output(
@@ -2823,6 +2878,7 @@ pub fn stage_short_label(name: &str) -> Option<&'static str> {
     }
     match normalize_stage_name(name).as_str() {
         "planning" => Some("Planning"),
+        "coordinator" => Some("Coordinator"),
         "pre-screen" => Some("Pre-Screen"),
         "summary" => Some("Change Summary"),
         _ => None,
@@ -2858,11 +2914,54 @@ pub fn is_known_stage(name: &str) -> bool {
         || crate::workflows::prior_attribution::is_prior_attribution_stage_name(&normalized)
         || crate::workflows::related_preexisting::is_related_preexisting_stage_name(&normalized)
         || consolidation_stage_by_name(&normalized).is_some()
-        || matches!(normalized.as_str(), "pre-screen" | "planning")
+        || matches!(
+            normalized.as_str(),
+            "pre-screen" | "planning" | "coordinator"
+        )
+}
+
+fn render_swarm_message_board_protocol(
+    stage_name: &str,
+    initial_seed: &str,
+    initial_head: u64,
+) -> String {
+    let board_start_instruction = if initial_head > 0 {
+        format!(
+            "Review `@coordinator`'s seeded board posts (`#1..#{initial_head}`) below immediately — do NOT waste Turn 1 calling `read_board` with `since: 0`. Pass `since: {initial_head}` (or the latest `seq` you have seen) on subsequent `read_board` calls."
+        )
+    } else {
+        "Check `read_board` (with `since: 0`, then pass the highest `seq` you saw on later reads) before starting deep multi-hop exploration.".to_string()
+    };
+
+    format!(
+        r#"<swarm_message_board>
+You are `{stage_name}` in a parallel Linux kernel review swarm sharing a live message board (`read_board`, `post_message`).
+
+Peer roster & lenses:
+- `goal`: patch intent vs code, incomplete fixes, commit-log/Fixes mismatches
+- `implementation`: algorithmic logic, edge cases, ABI/API contracts, error handling
+- `execution-flow`: call stacks, control flow, reachability, sleep-in-atomic, cross-function state
+- `resources`: memory/object lifetimes, leaks, UAF, refcounts, devm, error-path cleanup
+- `locking`: spinlocks, mutexes, RCU, atomics, lock ordering, data races, IRQ/BH context
+- `security`: untrusted input boundaries, bounds/overflow checks, capability/privilege checks
+- `performance`: hot-path/O(N) regressions, false sharing, lock/RCU stalls, fast-path demotion
+- `hardware`: registers, DMA, IRQs, MMIO, clocks/GPIO/pinctrl, DT bindings, device state machines
+
+Protocol:
+1. **Use seeded context & board excerpts first:** {board_start_instruction} Reuse `ref:` coordinates and their inline numbered excerpts already on the board — do NOT burn `git_read_files` or `git_grep` turns re-reading lines already shown in `<pre_fetched_context>` or board `ref:` excerpts.
+2. **Claim before deep investigation:** Before multi-hop tool exploration of a candidate issue, check the board and post a concise claim: `[claim] file:symbol — 1-line hypothesis`.
+3. **Stop immediately on already-claimed duplicates:** If a peer has already claimed the **same root cause / failure mechanism** (especially the domain specialist for it), **stop exploring that lead immediately** — do not waste tool turns re-deriving it and do not duplicate it in your final `concerns`.
+4. **Keep specialist depth & use `@peer` handoffs:** If your lead is a **different failure mechanism**, or you are the domain specialist (`locking`, `security`, `performance`, `hardware`, `resources`) for a lead noted only by a general stage (`goal`/`implementation`), post your `[claim]` and investigate thoroughly. If you spot a clue belonging to another specialist's lens, post a 1-line handoff (`@<peer> file:line — factual clue`) instead of drifting outside your lens.
+5. **Share `ref:` pointers with compact excerpts (5–15 lines max):** When you locate a key caller, callee, struct, or invariant outside `<pre_fetched_context>`, post `ref: path:start-end — <concrete 1-line contract/signature>` followed immediately by a **compact numbered excerpt of the key 5–15 lines** so peers and downstream verification can check the invariant without an extra `git_read_files` turn. Strictly keep each excerpt <=15 lines — NEVER dump large functions or full files.
+6. **No dismissal verdicts on the board:** **Never** post dismissal rationales or "safe/false positive" opinions on the board. If you drop/abandon a claimed lead, post `[released] #<seq>` only so peers remain unbiased.
+7. **Finish promptly:** Once all concrete leads relevant to your lens are either investigated by you or already claimed on the board, **stop calling tools and output your final JSON immediately** — do not fish for extra low-value nits.{initial_seed}
+</swarm_message_board>"#
+    )
 }
 
 fn analysis_stage_user_prompt(
     def: &'static AnalysisStage,
+    initial_board_seed: Option<(String, u64)>,
 ) -> PromptTemplate<LinuxPatchReviewState> {
     let threat_model_placeholder = if def.name == "security" {
         KERNEL_THREAT_MODEL_PLACEHOLDER
@@ -2874,11 +2973,17 @@ fn analysis_stage_user_prompt(
     } else {
         ""
     };
+    let swarm_board_placeholder = if initial_board_seed.is_some() {
+        "\n\n{{swarm_board_section}}"
+    } else {
+        ""
+    };
     let mut user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
-        "{}{}{}\n\n{}{}",
+        "{}{}{}{}\n\n{}{}",
         def.instruction,
         commit_log_placeholder,
         threat_model_placeholder,
+        swarm_board_placeholder,
         STAGE_JSON_SCHEMA_EXAMPLE,
         series_context_placeholder(def.wants_series_context)
     ));
@@ -2890,6 +2995,16 @@ fn analysis_stage_user_prompt(
             "commit_log_and_fixes_block",
             LinuxPatchReviewState::commit_log_and_fixes_block,
         );
+    }
+    if let Some((seed_block, head)) = initial_board_seed {
+        // Freeze the rendered board section from the pre-fan-out snapshot so
+        // concurrent peer posts during parallel prompt rendering cannot race
+        // into sibling prompts or diverge between render_for_model and render_for_log.
+        let rendered = render_swarm_message_board_protocol(def.name, &seed_block, head);
+        user_template = user_template
+            .with_var("swarm_board_section", move |_: &LinuxPatchReviewState| {
+                rendered.clone()
+            });
     }
     if def.name == "security" {
         user_template = user_template.with_var(
@@ -2914,45 +3029,48 @@ fn analysis_stage(
     max_turns: usize,
     temperature: f32,
     reasoning_effort: Option<crate::ai::ReasoningEffort>,
+    swarm_board: Option<Arc<crate::toolbox::swarm_board::SwarmBoard>>,
+    initial_board_seed: Option<(String, u64)>,
 ) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
-    let user_template = analysis_stage_user_prompt(def);
+    let user_template = analysis_stage_user_prompt(def, initial_board_seed);
 
-    Box::new(
-        Stage::builder(def.name)
-            .system_prompt(linux_system_prompt(def.uses_commit_log))
-            .user_prompt(user_template)
-            .output_format(
-                OutputFormat::json()
-                    .with_validator(validate_concerns_output)
-                    .with_feedback_formatter(format_concerns_feedback),
-            )
-            .policy(StagePolicy {
-                tools: ToolScope::All,
-                max_turns,
-                temperature,
-                reasoning_effort,
-                ..Default::default()
-            })
-            .reduce(
-                move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
-                    let prompts = collect_stage_prompts(&state.selected_guides, def.guides);
-                    append_stage_items_with_prompts(
-                        &mut state.all_concerns,
-                        &out.concerns,
-                        def.name,
-                        "General",
-                        &prompts,
-                    );
-                    append_stage_dismissed_concerns_with_prompts(
-                        &mut state.all_dismissed_concerns,
-                        &out.dismissed_concerns,
-                        def.name,
-                        &prompts,
-                    );
-                },
-            )
-            .build(),
-    )
+    let mut builder = Stage::builder(def.name)
+        .system_prompt(linux_system_prompt(def.uses_commit_log))
+        .user_prompt(user_template)
+        .output_format(
+            OutputFormat::json()
+                .with_validator(validate_concerns_output)
+                .with_feedback_formatter(format_concerns_feedback),
+        )
+        .policy(StagePolicy {
+            tools: ToolScope::All,
+            max_turns,
+            temperature,
+            reasoning_effort,
+            ..Default::default()
+        })
+        .reduce(
+            move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
+                let prompts = collect_stage_prompts(&state.selected_guides, def.guides);
+                append_stage_items_with_prompts(
+                    &mut state.all_concerns,
+                    &out.concerns,
+                    def.name,
+                    "General",
+                    &prompts,
+                );
+                append_stage_dismissed_concerns_with_prompts(
+                    &mut state.all_dismissed_concerns,
+                    &out.dismissed_concerns,
+                    def.name,
+                    &prompts,
+                );
+            },
+        );
+    if let Some(board) = swarm_board {
+        builder = builder.swarm_board(board);
+    }
+    Box::new(builder.build())
 }
 
 pub fn resolve_stage_effort(
@@ -3186,9 +3304,24 @@ pub fn resolve_analysis_stages_with_options(
             ));
         }
     } else {
+        let board = if selected_defs.len() > 1 {
+            state.swarm_board.clone()
+        } else {
+            None
+        };
+        // Snapshot coordinator's initial board posts once before parallel fan-out so
+        // concurrent peer posts cannot mutate sibling Turn-1 prompts mid-render.
+        let initial_seed = board.as_ref().map(|_| state.initial_swarm_board_seed());
         for def in selected_defs {
             let effort = resolve_stage_effort(state, def.name);
-            stages.push(analysis_stage(def, max_turns, temperature, effort));
+            stages.push(analysis_stage(
+                def,
+                max_turns,
+                temperature,
+                effort,
+                board.clone(),
+                initial_seed.clone(),
+            ));
         }
     }
     if include_prior_feedback {
@@ -4473,7 +4606,7 @@ pub fn build_linux_patch_review_workflow_with_effort(
 ) -> Workflow<LinuxPatchReviewState> {
     Workflow::builder("linux_patch_review")
         .dynamic_parallel(
-            planning_stage_with_effort(temperature, effort),
+            coordinator_stage_with_options(max_turns, temperature, effort),
             move |state| resolve_analysis_stages_with_options(state, max_turns, temperature),
             ParallelPolicy::BestEffort,
         )
@@ -4661,7 +4794,11 @@ mod tests {
             assert!(is_known_stage(stage.name()), "{} not known", stage.name());
             assert_eq!(stage_short_label(stage.name()), Some("Post-Verification"));
         }
-        assert!(is_known_stage(planning_stage().name()));
+        assert!(is_known_stage(coordinator_stage().name()));
+        assert_eq!(
+            stage_short_label(coordinator_stage().name()),
+            Some("Coordinator")
+        );
     }
 
     #[test]
@@ -4693,28 +4830,29 @@ mod tests {
     }
 
     #[test]
-    fn test_planning_stage_schema_restricts_to_optional_stages() {
-        if let OutputFormat::Json {
-            schema: Some(ref s),
-            ..
-        } = planning_stage().output_format
-        {
-            let items_enum = s["properties"]["relevant_stages"]["items"]["enum"]
-                .as_array()
-                .expect("enum array in schema");
-            let names: Vec<&str> = items_enum
-                .iter()
-                .map(|v| v.as_str().expect("string enum value"))
-                .collect();
-            let optional: Vec<&str> = ANALYSIS_STAGES
-                .iter()
-                .filter(|d| d.optional)
-                .map(|d| d.name)
-                .collect();
-            assert_eq!(names, optional);
-        } else {
-            panic!("expected planning stage to use json_with_schema");
-        }
+    fn test_coordinator_stage_uses_tools_json_without_schema_and_validates_stages() {
+        let stage = coordinator_stage();
+        assert_eq!(stage.name(), COORDINATOR_STAGE_NAME);
+        assert_eq!(stage.policy.tools, ToolScope::All);
+        assert_eq!(stage.policy.max_turns, COORDINATOR_MAX_TURNS);
+        assert!(stage.swarm_board_fn.is_some());
+        assert!(
+            matches!(stage.output_format, OutputFormat::Json { schema: None, .. }),
+            "tool-enabled coordinator stage MUST use OutputFormat::json() without responseSchema"
+        );
+        let state = LinuxPatchReviewState::default();
+        assert!(
+            stage
+                .output_format
+                .validate(r#"{"relevant_stages": ["resources", "locking"]}"#, &state)
+                .is_ok()
+        );
+        assert!(
+            stage
+                .output_format
+                .validate(r#"{"relevant_stages": ["bogus_stage"]}"#, &state)
+                .is_err()
+        );
     }
 
     #[test]
@@ -4763,7 +4901,7 @@ mod tests {
 
     #[test]
     fn test_planning_stage_reduce_normalizes_and_canonicalizes() {
-        let stage = planning_stage();
+        let stage = coordinator_stage();
         let mut state = LinuxPatchReviewState::default();
         let output = PlanningOutput {
             relevant_stages: vec![
@@ -4790,10 +4928,10 @@ mod tests {
 
     #[test]
     fn test_planning_stage_with_effort_parses_and_clamps_stage_efforts() {
-        let stage = planning_stage_with_effort(0.0, Some(crate::ai::EffortMode::Dynamic));
+        let stage = coordinator_stage_with_effort(0.0, Some(crate::ai::EffortMode::Dynamic));
         assert_eq!(
             stage.policy.reasoning_effort,
-            Some(crate::ai::ReasoningEffort::Low)
+            Some(crate::ai::ReasoningEffort::High)
         );
         let rendered_prompt = stage
             .user_prompt
@@ -4802,19 +4940,12 @@ mod tests {
             rendered_prompt
                 .contains("CRITICAL BIAS RULE: Always err on the side of running more stages")
                 && rendered_prompt.contains("Default to \"high\" for active technical stages"),
-            "planning stage with dynamic_effort must bias toward running stages at high effort"
+            "coordinator stage with dynamic_effort must bias toward running stages at high effort"
         );
-        if let OutputFormat::Json {
-            schema: Some(ref s),
-            ..
-        } = stage.output_format
-        {
-            assert!(s["properties"]["stage_efforts"].is_object());
-        } else {
-            panic!(
-                "expected planning_stage_with_effort(0.0, Some(Dynamic)) to use json_with_schema"
-            );
-        }
+        assert!(
+            matches!(stage.output_format, OutputFormat::Json { schema: None, .. }),
+            "expected coordinator_stage_with_effort(0.0, Some(Dynamic)) to use OutputFormat::json() without schema"
+        );
 
         let mut state = LinuxPatchReviewState {
             effort: Some(crate::ai::EffortMode::Dynamic),
@@ -4891,14 +5022,32 @@ mod tests {
         );
 
         // Uniform Mid and High modes apply their fixed effort across stages without planning stage_efforts.
-        let mid_stage = planning_stage_with_effort(0.0, Some(crate::ai::EffortMode::Mid));
+        let mid_stage = coordinator_stage_with_effort(0.0, Some(crate::ai::EffortMode::Mid));
         assert_eq!(
             mid_stage.policy.reasoning_effort,
             Some(crate::ai::ReasoningEffort::Medium)
         );
         assert_eq!(
-            planning_stage_with_effort(1.0, None).policy.temperature,
+            coordinator_stage_with_effort(1.0, None).policy.temperature,
             1.0
+        );
+        assert_eq!(
+            coordinator_stage_with_options(1, 0.0, None)
+                .policy
+                .max_turns,
+            1
+        );
+        assert_eq!(
+            coordinator_stage_with_options(3, 0.0, None)
+                .policy
+                .max_turns,
+            3
+        );
+        assert_eq!(
+            coordinator_stage_with_options(100, 0.0, None)
+                .policy
+                .max_turns,
+            COORDINATOR_MAX_TURNS
         );
         assert_eq!(
             verification_stage_with_effort(20, 0.0, Some(crate::ai::EffortMode::Mid))
@@ -5581,7 +5730,8 @@ mod tests {
                     .unwrap_or_default();
                 let body = if user_msg.contains("<subsystem_guide_index>") {
                     r#"{"selected_prompts": []}"#
-                } else if request.response_format.is_some() {
+                } else if user_msg.contains("relevant_stages") || request.response_format.is_some()
+                {
                     r#"{"relevant_stages": []}"#
                 } else {
                     r#"{"concerns": [], "dismissed_concerns": []}"#
@@ -6865,7 +7015,7 @@ mod tests {
         };
 
         let sec_def = analysis_stage_by_name("security").expect("security stage");
-        let sec_prompt = analysis_stage_user_prompt(sec_def);
+        let sec_prompt = analysis_stage_user_prompt(sec_def, None);
         let rendered_sec = sec_prompt
             .render_for_model(&state_with_model, prompts_dir)
             .await
@@ -6901,7 +7051,7 @@ mod tests {
             "hardware",
         ] {
             let def = analysis_stage_by_name(other_name).expect(other_name);
-            let other_rendered = analysis_stage_user_prompt(def)
+            let other_rendered = analysis_stage_user_prompt(def, None)
                 .render_for_model(&state_with_model, prompts_dir)
                 .await
                 .unwrap();
@@ -7020,7 +7170,7 @@ mod tests {
         };
         let wf = crate::workflow::Workflow::builder("test_cheap")
             .dynamic_parallel(
-                planning_stage_with_effort(0.0, None),
+                coordinator_stage_with_effort(0.0, None),
                 |s| resolve_analysis_stages_with_options(s, 5, 0.0),
                 crate::workflow::ParallelPolicy::FailFast,
             )
@@ -7308,7 +7458,7 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         // 2. Exploratory stages route <commit_message> and <fixes_context> into
         // the user prompt strictly according to def.uses_commit_log.
         for def in ANALYSIS_STAGES {
-            let user = analysis_stage_user_prompt(def).render_for_log(&state);
+            let user = analysis_stage_user_prompt(def, None).render_for_log(&state);
             if def.uses_commit_log {
                 assert!(
                     user.contains("<commit_message>")
@@ -7331,11 +7481,11 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
             }
         }
 
-        // 3. Planning, verification shard, legacy verification, post-verification, and report
+        // 3. Coordinator, verification shard, legacy verification, post-verification, and report
         // all share the exact same system prompt and include commit message + fixes_context in user prompt.
-        let planning_user = planning_stage().user_prompt.render_for_log(&state);
-        assert!(planning_user.contains("<commit_message>"));
-        assert!(planning_user.contains("<fixes_context>"));
+        let coordinator_user = coordinator_stage().user_prompt.render_for_log(&state);
+        assert!(coordinator_user.contains("<commit_message>"));
+        assert!(coordinator_user.contains("<fixes_context>"));
 
         let verif_shard = verification_shard_stage_with_effort(
             "verification",
@@ -7456,12 +7606,12 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
 
         let goal_req = mk_req(
             &tools_a,
-            analysis_stage_user_prompt(analysis_stage_by_name("goal").unwrap())
+            analysis_stage_user_prompt(analysis_stage_by_name("goal").unwrap(), None)
                 .render_for_log(&state),
         );
         let exec_req = mk_req(
             &tools_b,
-            analysis_stage_user_prompt(analysis_stage_by_name("execution-flow").unwrap())
+            analysis_stage_user_prompt(analysis_stage_by_name("execution-flow").unwrap(), None)
                 .render_for_log(&state),
         );
 
@@ -7503,6 +7653,272 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
             serde_json::to_string(&claude_goal.system).unwrap(),
             serde_json::to_string(&claude_exec.system).unwrap(),
             "Claude system blocks JSON must be byte-identical across stages"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_coordinator_seeds_board_warms_prefix_and_passes_refs_to_verification() {
+        use crate::ai::{AiProvider, AiRequest, AiResponse, ProviderCapabilities, ToolCall};
+        use std::sync::Mutex;
+
+        struct SwarmStackProvider {
+            turns: Mutex<std::collections::HashMap<String, usize>>,
+            seen_requests: Mutex<Vec<(String, AiRequest)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AiProvider for SwarmStackProvider {
+            async fn generate_content(&self, request: AiRequest) -> anyhow::Result<AiResponse> {
+                let prompt = request
+                    .messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                let key = if prompt.contains("You are `coordinator`") {
+                    "coordinator"
+                } else if prompt.contains("You are `locking`") {
+                    "locking"
+                } else if prompt.contains("You are `resources`") {
+                    "resources"
+                } else if prompt.contains("Candidate Clusters to Verify:") {
+                    "verification"
+                } else {
+                    "other"
+                }
+                .to_string();
+
+                let turn = {
+                    let mut guard = self.turns.lock().unwrap();
+                    let entry = guard.entry(key.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if turn == 1 {
+                    self.seen_requests
+                        .lock()
+                        .unwrap()
+                        .push((key.clone(), request.clone()));
+                }
+
+                match (key.as_str(), turn) {
+                    ("coordinator", 1) => Ok(AiResponse {
+                        content: None,
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: Some(vec![ToolCall {
+                            id: "coord_post".to_string(),
+                            function_name: "post_message".to_string(),
+                            arguments: json!({
+                                "text": "ref: mm/slub.c:120-124 — kfree_rcu acquires krcp->lock; drops before cb()\n120: spin_lock_irqsave(&krcp->lock, flags);\n121: spin_unlock_irqrestore(&krcp->lock, flags);\n@locking check lock order in mm/slub.c:140"
+                            }),
+                            thought_signature: None,
+                        }]),
+                        usage: None,
+                        truncated: false,
+                    }),
+                    ("coordinator", _) => Ok(AiResponse {
+                        content: Some(r#"{"relevant_stages": ["locking", "resources"]}"#.to_string()),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: None,
+                        truncated: false,
+                    }),
+                    ("locking", 1) => Ok(AiResponse {
+                        content: None,
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: Some(vec![ToolCall {
+                            id: "lock_post".to_string(),
+                            function_name: "post_message".to_string(),
+                            arguments: json!({
+                                "text": "[claim] mm/slub.c:kfree_rcu — lock order inversion\nref: mm/slub.c:200-220 — caller holds slab_mutex"
+                            }),
+                            thought_signature: None,
+                        }]),
+                        usage: None,
+                        truncated: false,
+                    }),
+                    ("locking", _) => Ok(AiResponse {
+                        content: Some(
+                            r#"{"concerns": [{"type": "Locking", "description": "AB-BA deadlock", "reasoning": "proof", "locations": [{"file": "mm/slub.c", "function_or_symbol": "kfree_rcu", "line": 140, "code_snippet": "spin_lock(&krcp->lock);", "side": "REVISION", "why_this_location_matters": "lock"}]}], "dismissed_concerns": []}"#.to_string(),
+                        ),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: None,
+                        truncated: false,
+                    }),
+                    ("verification", _) => Ok(AiResponse {
+                        content: Some(
+                            r#"{"findings": [], "inconclusive_concerns": [], "dismissed_ids": []}"#
+                                .to_string(),
+                        ),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: None,
+                        truncated: false,
+                    }),
+                    _ => Ok(AiResponse {
+                        content: Some(r#"{"concerns": [], "dismissed_concerns": []}"#.to_string()),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: None,
+                        truncated: false,
+                    }),
+                }
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "mock".to_string(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let board = Arc::new(crate::toolbox::swarm_board::SwarmBoard::new());
+        let mut state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            review_date: "Wednesday, December 09, 2026".to_string(),
+            target_commit_diff:
+                "diff --git a/mm/slub.c b/mm/slub.c\n@@ -1,1 +1,2 @@\n+spin_lock(&krcp->lock);\n"
+                    .to_string(),
+            target_commit_diff_only:
+                "diff --git a/mm/slub.c b/mm/slub.c\n@@ -1,1 +1,2 @@\n+spin_lock(&krcp->lock);\n"
+                    .to_string(),
+            prefetched_context: "Source revision: aaa\n\n".to_string() + &"x".repeat(5000),
+            swarm_board: Some(Arc::clone(&board)),
+            effort: Some(crate::ai::EffortMode::High),
+            ..Default::default()
+        };
+
+        let provider = Arc::new(SwarmStackProvider {
+            turns: Mutex::new(std::collections::HashMap::new()),
+            seen_requests: Mutex::new(Vec::new()),
+        });
+        let env = crate::workflow::WorkflowEnv {
+            provider: provider.clone(),
+            tools: Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf())),
+            base_dir: std::path::Path::new("projects/linux/prompts"),
+            context_tag: None,
+        };
+
+        // Run coordinator -> parallel exploratory stages.
+        let wf = crate::workflow::Workflow::builder("test_coordinator_swarm")
+            .dynamic_parallel(
+                coordinator_stage_with_effort(0.0, Some(crate::ai::EffortMode::High)),
+                |s| resolve_analysis_stages_with_options(s, 5, 0.0),
+                crate::workflow::ParallelPolicy::BestEffort,
+            )
+            .build();
+        crate::workflow::WorkflowEngine::execute(&wf, &env, &mut state, None)
+            .await
+            .unwrap();
+
+        // Check Gemini wire-level byte-identical (system_instruction, tools, contents[0..=1])
+        // between coordinator and exploratory specialists.
+        let seen = provider.seen_requests.lock().unwrap().clone();
+        let coord_req = seen
+            .iter()
+            .find(|(k, _)| k == "coordinator")
+            .map(|(_, r)| r.clone())
+            .expect("coordinator Turn-1 request");
+        let lock_req = seen
+            .iter()
+            .find(|(k, _)| k == "locking")
+            .map(|(_, r)| r.clone())
+            .expect("locking Turn-1 request");
+
+        let gem_coord = crate::ai::gemini::translate_ai_request_with_options(
+            coord_req,
+            Some("HIGH"),
+            Some(65536),
+        )
+        .unwrap();
+        let gem_lock = crate::ai::gemini::translate_ai_request_with_options(
+            lock_req.clone(),
+            Some("HIGH"),
+            Some(65536),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&gem_coord.system_instruction).unwrap(),
+            serde_json::to_string(&gem_lock.system_instruction).unwrap(),
+            "coordinator and specialists must share byte-identical systemInstruction"
+        );
+        assert_eq!(
+            serde_json::to_string(&gem_coord.tools).unwrap(),
+            serde_json::to_string(&gem_lock.tools).unwrap(),
+            "coordinator and specialists must share byte-identical tools"
+        );
+        assert_eq!(
+            serde_json::to_string(&gem_coord.contents[0]).unwrap(),
+            serde_json::to_string(&gem_lock.contents[0]).unwrap(),
+            "coordinator and specialists must share byte-identical Gemini prefix anchor"
+        );
+        assert_eq!(
+            gem_coord
+                .generation_config
+                .as_ref()
+                .and_then(|g| g.thinking_config.as_ref())
+                .and_then(|t| t.thinking_level.as_deref()),
+            gem_lock
+                .generation_config
+                .as_ref()
+                .and_then(|g| g.thinking_config.as_ref())
+                .and_then(|t| t.thinking_level.as_deref()),
+            "coordinator and specialists must match Gemini thinking_level"
+        );
+
+        // Locking's Turn-1 user prompt must contain coordinator's seeded board posts (with excerpt) and since: 1.
+        let lock_user = lock_req.messages[0].content.as_deref().unwrap_or("");
+        assert!(lock_user.contains("<initial_swarm_board head=\"1\">"));
+        assert!(lock_user.contains("#1 [coordinator]: ref: mm/slub.c:120-124"));
+        assert!(lock_user.contains("120: spin_lock_irqsave(&krcp->lock, flags);"));
+        assert!(lock_user.contains("since: 1"));
+
+        // Verification shard receives factual ref: pointers with compact excerpts (no [claim]) and NO swarm board tools.
+        let verif = verification_shard_stage_with_effort(
+            "verification",
+            build_singleton_clusters(&state),
+            5,
+            0.0,
+            Some(crate::ai::EffortMode::High),
+        );
+        assert!(verif.swarm_board.is_none());
+        assert!(verif.swarm_board_fn.is_none());
+        let verif_user = verif.user_prompt.render_for_log(&state);
+        assert!(verif_user.contains("<discovered_code_references>"));
+        assert!(verif_user.contains("mm/slub.c:120-124 — kfree_rcu acquires krcp->lock"));
+        assert!(verif_user.contains("120: spin_lock_irqsave(&krcp->lock, flags);"));
+        assert!(verif_user.contains("mm/slub.c:200-220 — caller holds slab_mutex"));
+        assert!(!verif_user.contains("lock order inversion"));
+
+        // Verify pre-fan-out initial_board_seed snapshot is immune to concurrent peer posts.
+        let pre_stages = resolve_analysis_stages_with_options(&state, 5, 0.0);
+        let pre_lock = pre_stages
+            .iter()
+            .find(|s| s.name() == "locking")
+            .expect("locking stage present");
+        let _ = pre_lock;
+        let prompt_before = analysis_stage_user_prompt(
+            analysis_stage_by_name("locking").unwrap(),
+            Some(state.initial_swarm_board_seed()),
+        );
+        state
+            .swarm_board
+            .as_ref()
+            .unwrap()
+            .post_message("goal", "[claim] late peer post after fan-out")
+            .unwrap();
+        let rendered_after = prompt_before.render_for_log(&state);
+        assert!(
+            !rendered_after.contains("late peer post after fan-out"),
+            "pre-fan-out snapshot must ignore peer posts written after stage resolution"
         );
     }
 }
