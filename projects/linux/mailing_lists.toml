@@ -534,3 +534,6 @@ positive_review = "all"
 ["linux-cifs@vger.kernel.org"]
 reply_to = ["author", "list"]
 positive_review = "all"
+
+["linux1394@lists.linux.dev"]
+reply_to = ["author", "list"]
