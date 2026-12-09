@@ -961,6 +961,7 @@ pub static BINUTILS_GDB_VERIFICATION_PROFILE:
         example_output: "",
         wants_series_context: true,
         commit_log_in_user_prompt: false,
+        allow_direct_concern_dismissal: false,
         system_prompt: binutils_gdb_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };

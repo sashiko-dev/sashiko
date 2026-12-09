@@ -27,8 +27,9 @@ use crate::workflows::linux_patch_review::{
     LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, VERIFICATION_STAGE_NAMES,
     VerificationOutput, apply_verification_shard_output, batch_clusters_for_verification,
     effective_clusters, extra_prompt_paths_for_clusters, format_verification_shard_feedback,
-    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
-    validate_verification_shard_output,
+    format_verification_shard_feedback_for_mode, kernel_threat_model_severity_section,
+    render_clusters_with_untrusted_prior_context,
+    validate_verification_shard_output_with_direct_dismissal,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -46,11 +47,25 @@ pub struct VerificationShardProfile {
     /// Whether commit message and `<fixes_context>` belong in the user prompt
     /// (true for workflows whose system prompt is unified across stages).
     pub commit_log_in_user_prompt: bool,
+    /// Whether this project uses unified snippet-first verification allowing
+    /// verified false-positive uncontested `C*` clusters to be dismissed
+    /// directly in `dismissed_concerns` with concrete disproving `locations`.
+    pub allow_direct_concern_dismissal: bool,
     pub system_prompt: fn(bool) -> PromptTemplate<LinuxPatchReviewState>,
     pub stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 }
 
 const CLUSTER_DIRECTIVE: &str = r#"CRITICAL REVIEW DIRECTIVE: Evaluate each pre-grouped candidate cluster ("G*") below (using Git and file tools when helpful). Never dismiss a cluster that contains any raised concern ("concerns" non-empty) in this stage: every cluster containing a raised concern must be placed either in 'findings' (ONLY if uncontested with zero 'dismissed_concerns' in the cluster and backed by concrete code proof) or in 'inconclusive_concerns' (if contested, speculative, involving prior discussion, or requiring deeper verification). Inspect standalone dismissal clusters ('concerns' empty, 'dismissed_concerns' non-empty) critically: if a dismissal relies on an unverified assumption, single-caller proof, or asymmetry rationalization, promote the cluster into 'inconclusive_concerns' with '"signal_reason": "speculative_dismissal"'; otherwise record its cluster ID in 'dismissed_ids'."#;
+
+const UNIFIED_CLUSTER_DIRECTIVE: &str = r#"CRITICAL REVIEW DIRECTIVE (SNIPPET-FIRST UNIFIED VERIFICATION):
+1. **Single-owner clusters are normal:** Under swarm claiming, a cluster with 1 raised concern (`concerns.len() == 1`) is the normal expected case — NEVER treat a single-concern cluster as weak or speculative and do NOT escalate it to 'inconclusive_concerns' just because only one stage raised it.
+2. **Snippet-first fast bailout:** Inspect the diff, `<pre_fetched_context>`, `<discovered_code_references>`, and cited `locations[].code_snippet` FIRST. If every cluster in this shard is already unambiguously proven (or a standalone dismissal is unambiguously justified) by the provided snippets without relying on unseen callers, locks, or external code—and no candidate has its primary bug location outside the modified files/hunks of the target diff requiring a `Baseline SHA` check—emit your final JSON directly on Turn 1 without calling any tools.
+3. **In-place tool verification for uncontested `C*` clusters:** If confirming or disproving an uncontested `C*` cluster depends on unseen callers, callees, lock contexts, `Baseline SHA` pre-existence for an out-of-diff location, or caller-argument preconditions, inspect the code directly in-place using Git tools (`git_read_files`, `git_grep`, etc.) and emit its final verdict in 'findings' (if proven) OR 'dismissed_concerns' (ONLY if concrete disproving code across ALL callers/paths proves the failure mode cannot occur, or if the explicit Trailer & Editorial Rules above require dismissal, citing verbatim disproving `locations`). Never silently drop a concern or put a raised concern into 'dismissed_ids'.
+4. **Reserve 'inconclusive_concerns' (post-verification) strictly for genuinely contested or complex clusters:**
+   - 'mixed_signals' (explicit conflict between raised `C*`/`PC*` and `D*`/`PD*` in the same cluster),
+   - prior-version discussion conflicts (`PC*`/`PD*` needing authority/code audit),
+   - unresolved 'series_interaction' with follow-up patches, or
+   - 'speculative_dismissal' (standalone `D*` cluster whose dismissal relies on an unverified assumption, single-caller proof, or asymmetry rationalization)."#;
 
 const LINEAGE_RULES: &str = r#"Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_ids' arrays.
 - LINEAGE REQUIREMENT: Every cluster in Candidate Clusters has an "id" (e.g. "G1"). Every cluster ID in this shard MUST be accounted for in 'findings[].source_ids', 'inconclusive_concerns[].source_ids', or 'dismissed_ids'.
@@ -58,6 +73,14 @@ const LINEAGE_RULES: &str = r#"Return ONLY a JSON object with 'findings', 'incon
   - Category 1a 'findings[].source_ids' may ONLY reference uncontested concern clusters (clusters with non-empty "concerns" and empty "dismissed_concerns").
   - Category 2 'inconclusive_concerns[].source_ids' may reference any contested, speculative, or promoted cluster.
   - Category 1b 'dismissed_ids' is an array of cluster ID strings (e.g. ["G2", "G4"]) for well-justified standalone dismissal clusters ONLY (clusters with empty "concerns" and concrete local proof in "dismissed_concerns"). Do NOT re-serialize dismissed_concerns objects—Rust preserves the full original dismissal records automatically from 'dismissed_ids'."#;
+
+const UNIFIED_LINEAGE_RULES: &str = r#"Return ONLY a JSON object with 'findings', 'dismissed_concerns', 'inconclusive_concerns', and 'dismissed_ids' arrays.
+- LINEAGE REQUIREMENT: Every cluster in Candidate Clusters has an "id" (e.g. "G1"). Every cluster ID in this shard MUST be accounted for in 'findings[].source_ids', 'dismissed_concerns[].source_ids', 'inconclusive_concerns[].source_ids', or 'dismissed_ids'.
+  - When a cluster contains more than one raised concern ("concerns" has 2 or more items), ALSO list each of its raw concern IDs ("C*"/"PC*") in the 'source_ids' of the finding, dismissed concern, or inconclusive concern that covers it, using a separate item for each distinct bug, so no merged bug is lost.
+  - Category 1a 'findings[].source_ids' may ONLY reference uncontested concern clusters (clusters with non-empty "concerns" and empty "dismissed_concerns").
+  - Verified false-positive 'dismissed_concerns[]' is ONLY for uncontested `C*`-only clusters (empty "dismissed_concerns", no `PC*` prior-version concerns) disproved with concrete code proof across ALL callers/paths or dismissed under the explicit Trailer & Editorial Rules. Each object MUST use: "source_ids" (non-empty array of cluster G* IDs, plus raw C* IDs if multi-concern), "description" (plain text, never use backticks), "reasoning" (step-by-step plain-text proof of how inspected code or commit-message/diff evidence disproves the concern, never use backticks), and "locations" (non-empty array with file, function_or_symbol, line, verbatim disproving code_snippet or commit-message/diff quote, side "PARENT" or "REVISION", and why_this_location_matters). Never put contested `C+D` or `PC*` clusters here.
+  - Category 2 'inconclusive_concerns[].source_ids' is reserved for contested (`mixed_signals`), prior-discussion (`PC*`/`PD*`), `series_interaction`, or promoted `speculative_dismissal` clusters.
+  - Category 1b 'dismissed_ids' is an array of cluster ID strings (e.g. ["G2", "G4"]) strictly for well-justified standalone dismissal clusters ONLY (clusters with empty "concerns" and concrete local proof in "dismissed_concerns"). Never put any cluster with raised concerns into 'dismissed_ids'."#;
 
 const INCONCLUSIVE_RULE: &str = r#"- Each object in 'inconclusive_concerns' MUST use the keys: "source_ids" (non-empty array of cluster G* IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (plain text, never use markdown backticks), "dismissal_arguments" (plain text, never use markdown backticks), "verification_question" (plain text, never use markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION")."#;
 
@@ -77,13 +100,23 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
     } else {
         format!("\n\n{}", profile.example_output)
     };
+    let cluster_directive = if profile.allow_direct_concern_dismissal {
+        UNIFIED_CLUSTER_DIRECTIVE
+    } else {
+        CLUSTER_DIRECTIVE
+    };
+    let lineage_rules = if profile.allow_direct_concern_dismissal {
+        UNIFIED_LINEAGE_RULES
+    } else {
+        LINEAGE_RULES
+    };
     format!(
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
          <severity_guidelines>\n@include(\"severity.md\")\n</severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}{commit_log_section}\n\n\
-         {CLUSTER_DIRECTIVE}{series_context}{{{{discovered_code_refs_block}}}}\n\n\
+         {cluster_directive}{series_context}{{{{discovered_code_refs_block}}}}\n\n\
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
-         {LINEAGE_RULES}\n\
+         {lineage_rules}\n\
          - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
          {INCONCLUSIVE_RULE}{example}",
         instruction = profile.instruction,
@@ -144,15 +177,26 @@ pub fn verification_shard_stage(
             });
     }
 
+    let allow_direct_dismissal = profile.allow_direct_concern_dismissal;
     Stage::builder(stage_name)
         .system_prompt((profile.system_prompt)(true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
                 .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
-                    validate_verification_shard_output(out, &clusters_for_validate)
+                    validate_verification_shard_output_with_direct_dismissal(
+                        out,
+                        &clusters_for_validate,
+                        allow_direct_dismissal,
+                    )
                 })
-                .with_feedback_formatter(format_verification_shard_feedback),
+                .with_feedback_formatter(move |violation: &str| {
+                    if allow_direct_dismissal {
+                        format_verification_shard_feedback_for_mode(violation, true)
+                    } else {
+                        format_verification_shard_feedback(violation)
+                    }
+                }),
         )
         .policy(StagePolicy {
             tools: ToolScope::All,
