@@ -649,6 +649,10 @@ api_url = "https://patchwork.kernel.org/api/1.3"
 token = "your-api-token"   # or set SASHIKO_PATCHWORK_TOKEN env var
 ```
 
+Patchwork keeps one copy of a cross-posted patch per project. The check
+goes to the copy whose project `list_email` is a mailing list configured
+for that `api_url`. If no copy matches, it goes to the first one returned.
+
 **Email mode** sends a structured notification email to a bot address.
 A local script (such as
 [pw_tools](https://github.com/mchehab/pw_tools)) parses the email and
