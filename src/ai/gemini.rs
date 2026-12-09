@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::ai::cli_common::GroupGuard;
 use crate::ai::{
     AiErrorClass, AiProvider, AiRequest, AiResponse, AiRole, AiUsage, ClassifyAiError,
     ProviderCapabilities, ToolCall, classify_status_code,
@@ -23,6 +24,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -501,15 +503,17 @@ pub(crate) async fn read_generate_content_response(
 }
 
 struct ProxyGuard {
-    child: std::sync::Mutex<Option<std::process::Child>>,
+    child: std::sync::Mutex<Option<(std::process::Child, GroupGuard)>>,
     port_file: std::path::PathBuf,
 }
 
 impl Drop for ProxyGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
+            && let Some((mut child, mut group)) = guard.take()
         {
+            // The proxy can be a descendant that outlives the child.
+            group.kill();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -665,13 +669,15 @@ impl GeminiClient {
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg(&full_cmd)
+            .process_group(0)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()
             .with_context(|| format!("Failed to spawn Gemini proxy command: {}", full_cmd))?;
 
+        let group = GroupGuard::new(i32::try_from(child.id()).ok());
         let guard = std::sync::Arc::new(ProxyGuard {
-            child: std::sync::Mutex::new(Some(child)),
+            child: std::sync::Mutex::new(Some((child, group))),
             port_file: port_file.clone(),
         });
 
@@ -687,9 +693,11 @@ impl GeminiClient {
                 }
             }
             if let Ok(mut child_lock) = guard.child.lock()
-                && let Some(ref mut child_proc) = *child_lock
+                && let Some((child_proc, group)) = child_lock.as_mut()
                 && let Ok(Some(status)) = child_proc.try_wait()
             {
+                // Reaped, so its pid no longer names the group.
+                group.disarm();
                 anyhow::bail!(
                     "Gemini proxy command exited prematurely with status {} before writing port file",
                     status
@@ -1585,7 +1593,11 @@ mod tests {
             model: "gemini-2.5-pro".to_string(),
             base_url: "https://generativelanguage.googleapis.com".to_string(),
             api_key: String::new(),
-            proxy_command: Some("echo 18432 > {port_file}; sleep 10".to_string()),
+            // The inner sh is a grandchild, as the proxy is under the helper script.
+            proxy_command: Some(
+                "sh -c 'echo $$ > {port_file}.pid; sleep 30' & echo 18432 > {port_file}; wait"
+                    .to_string(),
+            ),
             auth_token_command: None,
             thinking_level: None,
             max_tokens: 131_072,
@@ -1605,8 +1617,36 @@ mod tests {
         };
         assert!(port_file.exists());
 
+        let pid_file = port_file.with_extension("port.pid");
+        let mut grandchild = None;
+        for _ in 0..50 {
+            grandchild = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if grandchild.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let stat = format!("/proc/{}/stat", grandchild.unwrap());
+        let _ = std::fs::remove_file(&pid_file);
+
         drop(client);
         assert!(!port_file.exists());
+        // A killed orphan stays a zombie where nothing reaps it.
+        let mut gone = false;
+        for _ in 0..50 {
+            gone = std::fs::read_to_string(&stat).map_or(true, |s| {
+                s.rsplit(')')
+                    .next()
+                    .is_some_and(|state| state.trim_start().starts_with('Z'))
+            });
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "proxy grandchild survived the guard");
     }
 
     #[test]

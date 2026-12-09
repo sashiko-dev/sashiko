@@ -383,7 +383,7 @@ impl GroupGuard {
         Some(pgid)
     }
 
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         if let Some(pgid) = self.disarm() {
             kill_group(pgid);
         }
