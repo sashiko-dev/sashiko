@@ -530,6 +530,8 @@ impl Worker {
             fixes: String::new(),
             fixes_analysis,
             review_date: chrono::Utc::now().format("%A, %B %d, %Y").to_string(),
+            swarm_board: (self.project == ProjectId::Linux && !self.cheap)
+                .then(|| Arc::new(crate::toolbox::swarm_board::SwarmBoard::new())),
         };
 
         if self.global_history.is_empty() {
@@ -612,7 +614,7 @@ impl Worker {
                     WorkflowEvent::StageStarted { stage_name } => {
                         if stage_name == "pre-screen" {
                             progress_cb(WorkerProgressEvent::PreScreenStarted);
-                        } else if stage_name == "planning" {
+                        } else if matches!(stage_name, "planning" | "coordinator") {
                             progress_cb(WorkerProgressEvent::PlanningStarted);
                         } else if crate::workflows::is_counted_stage(project, stage_name) {
                             progress_cb(WorkerProgressEvent::StageStarted {
@@ -691,7 +693,23 @@ impl Worker {
         };
 
         let history_offset = self.global_history.len();
-        let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb)).await?;
+        let outcome_res =
+            WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb)).await;
+        if let Some(ref board) = state.swarm_board {
+            let stats = board.stats();
+            let refs_count = board
+                .extract_code_references(crate::toolbox::swarm_board::MAX_CODE_REF_LINES)
+                .len();
+            tracing::info!(
+                ps_id = %state.ps_id,
+                p_id = %state.p_id,
+                commit = %state.target_commit_sha,
+                refs = refs_count,
+                "Swarm board: {}",
+                stats.summary_line()
+            );
+        }
+        let outcome = outcome_res?;
         self.global_history.extend(outcome.history.clone());
 
         if state.worktree_path.is_some() {

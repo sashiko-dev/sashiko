@@ -2701,6 +2701,7 @@ fn populate_findings_and_stages_from_output(data: &mut CommitReviewData, output:
                         name.as_str(),
                         "pre-screen"
                             | "planning"
+                            | "coordinator"
                             | "deduplication"
                             | "verification"
                             | "report"

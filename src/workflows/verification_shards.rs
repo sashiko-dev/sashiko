@@ -81,7 +81,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
          <severity_guidelines>\n@include(\"severity.md\")\n</severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}{commit_log_section}\n\n\
-         {CLUSTER_DIRECTIVE}{series_context}\n\n\
+         {CLUSTER_DIRECTIVE}{series_context}{{{{discovered_code_refs_block}}}}\n\n\
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
          {LINEAGE_RULES}\n\
          - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
@@ -123,6 +123,10 @@ pub fn verification_shard_stage(
             .with_var(
                 "kernel_threat_model_section",
                 kernel_threat_model_severity_section,
+            )
+            .with_var(
+                "discovered_code_refs_block",
+                LinuxPatchReviewState::discovered_code_refs_block,
             );
     if profile.commit_log_in_user_prompt {
         user_template = user_template.with_var(
