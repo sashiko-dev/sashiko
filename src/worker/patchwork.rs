@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::db::Database;
-use crate::email_policy::EmailPolicyConfig;
+use crate::email_policy::{EmailPolicyConfig, extract_bare_email};
+use crate::patchwork::PatchworkList;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -34,12 +35,13 @@ impl PatchworkWorker {
         }
     }
 
-    /// Resolve the patchwork API token for a given api_url by loading
-    /// the email policy config and matching against subsystem policies.
+    /// Resolve the patchwork API token for a given api_url, and the
+    /// enabled mailing lists that post to it, by loading the email
+    /// policy config and matching against subsystem policies.
     /// Tokens are never stored in the database -- they are resolved
     /// from the config file (and SASHIKO_PATCHWORK_TOKEN env var) at
     /// delivery time.
-    async fn resolve_token(&self, api_url: &str) -> Option<String> {
+    async fn resolve_target(&self, api_url: &str) -> (Option<String>, Vec<PatchworkList>) {
         let config = match EmailPolicyConfig::load_async(&self.email_policy_path).await {
             Ok(config) => config,
             Err(e) => {
@@ -47,25 +49,34 @@ impl PatchworkWorker {
                     "Failed to load email policy from {} for token resolution: {}",
                     self.email_policy_path, e
                 );
-                return None;
+                return (None, Vec::new());
             }
         };
 
         // Check mailing list policies for a matching api_url
-        for sub in config.lists.values() {
-            if sub.patchwork.enabled && sub.patchwork.api_url.as_deref() == Some(api_url) {
-                return sub.patchwork.token.clone();
-            }
+        let lists: Vec<PatchworkList> = config
+            .lists
+            .iter()
+            .filter(|(_, sub)| {
+                sub.patchwork.enabled && sub.patchwork.api_url.as_deref() == Some(api_url)
+            })
+            .map(|(list_email, sub)| PatchworkList {
+                email: extract_bare_email(list_email),
+                token: sub.patchwork.token.clone(),
+            })
+            .collect();
+        if let Some(first) = lists.first() {
+            return (first.token.clone(), lists);
         }
 
         // Fall back to defaults
         if config.defaults.patchwork.enabled
             && config.defaults.patchwork.api_url.as_deref() == Some(api_url)
         {
-            return config.defaults.patchwork.token.clone();
+            return (config.defaults.patchwork.token.clone(), lists);
         }
 
-        None
+        (None, lists)
     }
 
     /// Compute the backoff delay in seconds based on retry count.
@@ -103,12 +114,13 @@ impl PatchworkWorker {
 
                     // Resolve the token from config at delivery time,
                     // not from the database row.
-                    let token = self.resolve_token(&entry.api_url).await;
+                    let (token, lists) = self.resolve_target(&entry.api_url).await;
 
                     match crate::patchwork::post_patchwork_check(
                         &client,
                         &entry.api_url,
                         token.as_deref(),
+                        &lists,
                         &entry.patch_msg_id,
                         &entry.check_state,
                         &entry.description,

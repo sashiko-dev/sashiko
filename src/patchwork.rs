@@ -160,6 +160,40 @@ impl PatchworkCheckResult {
 #[derive(Debug, Deserialize)]
 struct PatchworkListResponse {
     id: u64,
+    project: PatchworkProject,
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchworkProject {
+    list_email: Option<String>,
+}
+
+/// A mailing list whose policy posts checks to a Patchwork instance.
+pub struct PatchworkList {
+    /// Bare address of the list.
+    pub email: String,
+    /// The API token that list's policy configures.
+    pub token: Option<String>,
+}
+
+/// Finds the first copy of a message filed under one of `lists`, and the
+/// list it is filed under.
+///
+/// Patchwork files a separate copy of a cross-posted message under every
+/// project whose list received it. A project can also carry mail for a
+/// list other than its own `list_email` (netdev patches are filed under
+/// the bpf list's project), so finding no match is not an error.
+fn find_listed_copy<'a>(
+    patches: &[PatchworkListResponse],
+    lists: &'a [PatchworkList],
+) -> Option<(u64, &'a PatchworkList)> {
+    patches.iter().find_map(|patch| {
+        let project_list = patch.project.list_email.as_deref()?;
+        let list = lists
+            .iter()
+            .find(|l| l.email.eq_ignore_ascii_case(project_list))?;
+        Some((patch.id, list))
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -198,13 +232,18 @@ impl std::error::Error for PatchworkCheckError {}
 
 /// Post a check result to the Patchwork REST API for a given patch.
 ///
-/// Looks up the patch by message-ID, then POSTs the check. Returns Ok
-/// on success or Err describing the failure so the caller can decide
+/// Looks up the patch by message-ID, then POSTs the check. When the
+/// message has several copies, the one filed under a list in `lists` is
+/// preferred, and the check is posted with that list's token. `token`
+/// covers the lookup and a copy that matches no list. Returns Ok on
+/// success or Err describing the failure so the caller can decide
 /// whether and how to retry.
+#[allow(clippy::too_many_arguments)]
 pub async fn post_patchwork_check(
     client: &Client,
     api_url: &str,
     token: Option<&str>,
+    lists: &[PatchworkList],
     msgid: &str,
     status: &str,
     description: &str,
@@ -248,16 +287,20 @@ pub async fn post_patchwork_check(
         return Err(PatchworkCheckError::NotIndexedYet);
     }
 
-    if patches.len() > 1 {
-        warn!(
-            "Patchwork returned {} patches for msgid {}, using first (id={})",
-            patches.len(),
-            msgid,
-            patches[0].id
-        );
-    }
-
-    let patch_id = patches[0].id;
+    let (patch_id, token) = match find_listed_copy(&patches, lists) {
+        Some((patch_id, list)) => (patch_id, list.token.as_deref()),
+        None => {
+            if patches.len() > 1 {
+                warn!(
+                    "Patchwork returned {} patches for msgid {}, none filed under a configured list, using first (id={})",
+                    patches.len(),
+                    msgid,
+                    patches[0].id
+                );
+            }
+            (patches[0].id, token)
+        }
+    };
     let check_url = format!("{}/patches/{}/checks/", api_url, patch_id);
 
     let payload = PatchworkCheckRequest {
@@ -530,6 +573,128 @@ mod tests {
         format!("http://{}", addr)
     }
 
+    /// Serves one canned response per connection, in order, and reports
+    /// the request line and Authorization value of each request.
+    async fn scripted_http_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status_line, body) in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await.unwrap();
+                let mut authorization = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            authorization = value.trim().to_string();
+                        }
+                    }
+                }
+                requests.push((first.trim_end().to_string(), authorization));
+                let mut request_body = vec![0u8; content_length];
+                tokio::io::AsyncReadExt::read_exact(&mut stream, &mut request_body)
+                    .await
+                    .unwrap();
+                let response = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                stream.get_mut().flush().await.unwrap();
+            }
+            requests
+        });
+
+        (format!("http://{}", addr), handle)
+    }
+
+    /// The same message cross-posted to two lists, with the project the
+    /// policy does not name listed first.
+    const CROSS_POSTED: &str = r#"[
+        {"id": 1, "project": {"list_email": "linux-xfs@vger.kernel.org"}},
+        {"id": 2, "project": {"list_email": "Linux-NFS@vger.kernel.org"}}
+    ]"#;
+
+    fn list(email: &str, token: &str) -> PatchworkList {
+        PatchworkList {
+            email: email.to_string(),
+            token: Some(token.to_string()),
+        }
+    }
+
+    /// Posts a check against a lookup that returns `copies`, and reports
+    /// the request line and Authorization value of the POST.
+    async fn post_with_copies(copies: &'static str, lists: &[PatchworkList]) -> (String, String) {
+        let (api_url, server) = scripted_http_server(vec![
+            ("HTTP/1.1 200 OK", copies),
+            ("HTTP/1.1 201 Created", "{}"),
+        ])
+        .await;
+
+        post_patchwork_check(
+            &Client::new(),
+            &api_url,
+            Some("fallback"),
+            lists,
+            "<cross@example.org>",
+            "success",
+            "desc",
+            "https://example.com",
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap().remove(1)
+    }
+
+    #[tokio::test]
+    async fn test_check_posts_to_the_configured_lists_copy() {
+        let lists = [
+            list("netdev@vger.kernel.org", "netdev-token"),
+            list("linux-nfs@vger.kernel.org", "nfs-token"),
+        ];
+        let (request_line, authorization) = post_with_copies(CROSS_POSTED, &lists).await;
+
+        assert_eq!(request_line, "POST /patches/2/checks/ HTTP/1.1");
+        assert_eq!(authorization, "Token nfs-token");
+    }
+
+    #[tokio::test]
+    async fn test_check_posts_when_no_copy_matches_a_list() {
+        // patchwork.kernel.org files netdev patches under a project whose
+        // list_email is the bpf list.
+        let netdev = [list("netdev@vger.kernel.org", "netdev-token")];
+        let netdevbpf = r#"[{"id": 7, "project": {"list_email": "bpf@vger.kernel.org"}}]"#;
+        let (request_line, authorization) = post_with_copies(netdevbpf, &netdev).await;
+        assert_eq!(request_line, "POST /patches/7/checks/ HTTP/1.1");
+        assert_eq!(authorization, "Token fallback");
+
+        // A row routed by the defaults policy names no list.
+        let (request_line, _) = post_with_copies(CROSS_POSTED, &[]).await;
+        assert_eq!(request_line, "POST /patches/1/checks/ HTTP/1.1");
+    }
+
     #[tokio::test]
     async fn test_empty_patch_list_is_retryable_not_success() {
         // Patchwork's mailing list mirror has not indexed this message yet:
@@ -541,6 +706,7 @@ mod tests {
             &client,
             &api_url,
             None,
+            &[],
             "<no-such-patch@kernel.org>",
             "success",
             "desc",
@@ -563,6 +729,7 @@ mod tests {
             &client,
             &api_url,
             None,
+            &[],
             "<any@kernel.org>",
             "success",
             "desc",
