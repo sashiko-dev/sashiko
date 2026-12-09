@@ -47,6 +47,7 @@ cargo run --bin sashiko -- benchmark projects/linux/benchmarks/benchmark_tiny.js
 | `projects/linux/benchmarks/benchmark_performance.json` | Balanced Linux performance regression and soak-verified `expect_clean` neutral suite (40 entries: 20 positive + 20 neutral). |
 | `projects/linux/benchmarks/benchmark_preexisting.json` | Tests detection of pre-existing bugs. |
 | `projects/linux/benchmarks/benchmark_versioned.json` | Multi-version LKML patchset stories (`v1..vN`) testing prior-feedback verification, reviewer attribution, and false-positive suppression. |
+| `projects/linux/benchmarks/benchmark_external_docs.json` | External specification bugs (13 entries: 12 Bluetooth Core Specification + 1 SafeXcel EIP-93 register bit); run with `--docs` pointing to user-supplied Bluetooth Core Specification and EIP-93 / ADSP-BF70x hardware reference corpora built via `sashiko docs build`. |
 | `projects/qemu/benchmarks/benchmark_riscv.json` | QEMU RISC-V bugs fixed in 2025-2026, each checked to be a real defect visible in the buggy commit's own diff (80 entries). |
 
 ### GCC pilot (`projects/gcc/benchmarks/`, run with `--project gcc`)
