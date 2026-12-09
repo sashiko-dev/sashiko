@@ -20,6 +20,10 @@ Before validating a finding, check these GCC-specific invariants and conventions
    - Before reporting that a fix is narrower than another analysis (IPA function summary, VRP, jump threading) and leaves the original failure reachable, name the exact condition that analysis uses and show that it keeps the reported failure reachable for the claimed shape. For example, an IPA function-summary claim can mean the predicate is proven false and the call edge is redirected so the callee is removed while the failing IR survives; different IPA consumers act differently, so name the specific condition rather than assuming one mechanism.
    - If you cannot establish that, it is not a finding. A partial fix is a finding only when the original failure is demonstrably still reachable.
 
+6. **Inferred traversal direction of a helper is not a real divergence**:
+   - Before reporting that two functions compute the same set differently (loop body, reachable blocks, value ranges) and therefore a verifier or analysis will see a mismatch, read both implementations: the traversal direction (`preds` vs `succs`, or a `reverse` flag on a DFS-enumerate helper) and the inclusion predicate (for example `dominated_by_p`). Do not infer a forward/successor walk from a function's name.
+   - Also check whether the counter that would mismatch is recomputed from scratch before the verifier runs, and that no earlier consumer reads it first. A counter rewritten before verification (and not read in between) cannot produce the claimed verifier diagnostic.
+
 ## 2. Invalid Dismissals (Real Bugs You Must NOT Dismiss)
 
 1. **Never Dismiss `wide_int` Precision Mismatches**:
