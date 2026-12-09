@@ -22,6 +22,7 @@ use std::sync::{Arc, RwLock};
 pub mod command;
 pub mod design_tools;
 pub mod framework;
+pub mod swarm_board;
 pub mod utils;
 
 pub mod git_blame;

@@ -25,6 +25,7 @@ use crate::ai::{
     ReasoningEffort, SessionRunner, ToolCall, ValidationError,
 };
 use crate::toolbox::ToolBox;
+use crate::toolbox::swarm_board::SwarmBoard;
 
 use super::events::WorkflowEvent;
 use super::output::OutputFormat;
@@ -109,6 +110,9 @@ pub type StageReducer<S, T> = Arc<dyn Fn(&mut S, T) + Send + Sync>;
 /// Conditional predicate determining whether a stage should be evaluated.
 pub type StageCondition<S> = Arc<dyn Fn(&S) -> bool + Send + Sync>;
 
+/// Dynamic resolver attaching a per-review swarm board from workflow state.
+pub type SwarmBoardResolver<S> = Arc<dyn Fn(&S) -> Option<Arc<SwarmBoard>> + Send + Sync>;
+
 /// A declarative workflow stage with typed output `T` and state reduction.
 pub struct Stage<S, T> {
     pub name: &'static str,
@@ -121,6 +125,11 @@ pub struct Stage<S, T> {
     /// A required stage aborts its parallel batch on failure even under
     /// `ParallelPolicy::BestEffort`, so its output is never silently lost.
     pub required: bool,
+    /// Optional per-review shared swarm message board for exploratory stages.
+    pub swarm_board: Option<Arc<SwarmBoard>>,
+    /// Optional state-based resolver for attaching a per-review swarm board
+    /// when a stage is constructed before the review state exists.
+    pub swarm_board_fn: Option<SwarmBoardResolver<S>>,
 }
 
 impl<S: 'static, T: 'static> Stage<S, T> {
@@ -140,6 +149,8 @@ pub struct StageBuilder<S, T> {
     reducer: Option<StageReducer<S, T>>,
     skip_if: Option<StageCondition<S>>,
     required: bool,
+    swarm_board: Option<Arc<SwarmBoard>>,
+    swarm_board_fn: Option<SwarmBoardResolver<S>>,
 }
 
 impl<S: 'static, T: 'static> StageBuilder<S, T> {
@@ -153,6 +164,8 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             reducer: None,
             skip_if: None,
             required: false,
+            swarm_board: None,
+            swarm_board_fn: None,
         }
     }
 
@@ -235,6 +248,21 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
         self
     }
 
+    /// Attaches a per-review shared swarm message board to this stage.
+    pub fn swarm_board(mut self, board: Arc<SwarmBoard>) -> Self {
+        self.swarm_board = Some(board);
+        self
+    }
+
+    /// Resolves a per-review shared swarm message board from workflow state at execution time.
+    pub fn swarm_board_from_state<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&S) -> Option<Arc<SwarmBoard>> + Send + Sync + 'static,
+    {
+        self.swarm_board_fn = Some(Arc::new(resolver));
+        self
+    }
+
     /// Builds the stage.
     pub fn build(self) -> Stage<S, T> {
         let user_prompt = self
@@ -254,7 +282,43 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             reducer,
             skip_if: self.skip_if,
             required: self.required,
+            swarm_board: self.swarm_board,
+            swarm_board_fn: self.swarm_board_fn,
         }
+    }
+}
+
+fn is_repeatable_tool(name: &str) -> bool {
+    let normalized = name.trim().to_lowercase();
+    normalized == "local_exec" || SwarmBoard::is_repeatable_board_tool(&normalized)
+}
+
+async fn dispatch_tool_call(
+    tools: &ToolBox,
+    board: Option<&SwarmBoard>,
+    stage_name: &'static str,
+    tool_scope: &ToolScope,
+    name: &str,
+    args: Value,
+) -> Value {
+    let name_normalized = name.trim().to_lowercase();
+    let board_allowed = match tool_scope {
+        ToolScope::None => false,
+        ToolScope::All => true,
+        ToolScope::Selected(names) => names.iter().any(|n| n == &name_normalized),
+    };
+    if board_allowed
+        && let Some(board) = board
+        && SwarmBoard::is_board_tool(&name_normalized)
+    {
+        return match board.call_tool(stage_name, &name_normalized, args) {
+            Ok(v) => v,
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+    }
+    match tools.call(name, args).await {
+        Ok(v) => v,
+        Err(e) => json!({ "error": e.to_string() }),
     }
 }
 
@@ -263,6 +327,7 @@ struct StageSession<'a, S, T> {
     stage: &'a Stage<S, T>,
     state: &'a S,
     tools: Arc<ToolBox>,
+    swarm_board: Option<Arc<SwarmBoard>>,
     system_prompt: String,
     user_prompt: String,
     log_user_prompt: String,
@@ -295,18 +360,28 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
     }
 
     fn tools(&self) -> Option<Vec<AiTool>> {
-        match &self.stage.policy.tools {
-            ToolScope::None => None,
-            ToolScope::All => Some(self.tools.get_declarations_generic()),
-            ToolScope::Selected(names) => {
-                let all = self.tools.get_declarations_generic();
-                Some(
-                    all.into_iter()
-                        .filter(|t| names.contains(&t.name))
-                        .collect(),
-                )
+        let mut decls = match &self.stage.policy.tools {
+            ToolScope::None => return None,
+            ToolScope::All => self.tools.get_declarations_generic(),
+            ToolScope::Selected(names) => self
+                .tools
+                .get_declarations_generic()
+                .into_iter()
+                .filter(|t| names.contains(&t.name))
+                .collect(),
+        };
+        if self.swarm_board.is_some() {
+            let board_decls = SwarmBoard::tool_declarations();
+            match &self.stage.policy.tools {
+                ToolScope::All => decls.extend(board_decls),
+                ToolScope::Selected(names) => {
+                    decls.extend(board_decls.into_iter().filter(|t| names.contains(&t.name)));
+                }
+                ToolScope::None => {}
             }
+            decls.sort_by(|a, b| a.name.cmp(&b.name));
         }
+        Some(decls)
     }
 
     fn temperature(&self) -> Option<f32> {
@@ -338,7 +413,7 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             .last_tool_call
             .as_ref()
             .is_some_and(|last| last.0 == name && last.1 == args)
-            && name != "local_exec";
+            && !is_repeatable_tool(name);
         if repeated {
             tracing::warn!("Blocked duplicate tool call: {} with args {:?}", name, args);
             return Ok(json!({
@@ -346,10 +421,15 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             }));
         }
         self.last_tool_call = Some((name.to_string(), args.clone()));
-        match self.tools.call(name, args).await {
-            Ok(v) => Ok(v),
-            Err(e) => Ok(json!({ "error": e.to_string() })),
-        }
+        Ok(dispatch_tool_call(
+            &self.tools,
+            self.swarm_board.as_deref(),
+            self.stage.name,
+            &self.stage.policy.tools,
+            name,
+            args,
+        )
+        .await)
     }
 
     async fn call_tools(&mut self, calls: Vec<ToolCall>) -> Result<Vec<(String, Value)>> {
@@ -361,7 +441,7 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
                 .last_tool_call
                 .as_ref()
                 .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments)
-                && call.function_name != "local_exec";
+                && !is_repeatable_tool(&call.function_name);
             if repeated {
                 tracing::warn!(
                     "Blocked duplicate tool call: {} with args {:?}",
@@ -380,16 +460,25 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             }
         }
 
+        let stage_name = self.stage.name;
+        let tool_scope = self.stage.policy.tools.clone();
         let futures = to_run.into_iter().map(|(idx, call)| {
             let tools = self.tools.clone();
+            let board = self.swarm_board.clone();
+            let scope = tool_scope.clone();
             async move {
                 // A rejected call is the model's to read and correct. The
                 // trait default propagates the error instead, which ends the
                 // stage and with it the review.
-                let res = match tools.call(&call.function_name, call.arguments).await {
-                    Ok(v) => v,
-                    Err(e) => json!({ "error": e.to_string() }),
-                };
+                let res = dispatch_tool_call(
+                    &tools,
+                    board.as_deref(),
+                    stage_name,
+                    &scope,
+                    &call.function_name,
+                    call.arguments,
+                )
+                .await;
                 (idx, (call.id, res))
             }
         });
@@ -498,11 +587,16 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
         let log_user_prompt = self.user_prompt.render_for_log(state);
 
         let stage_name = self.name;
+        let active_board = self
+            .swarm_board
+            .clone()
+            .or_else(|| self.swarm_board_fn.as_ref().and_then(|f| f(state)));
         let result = {
             let mut session = StageSession {
                 stage: self,
                 state,
                 tools: env.tools.clone(),
+                swarm_board: active_board.clone(),
                 system_prompt,
                 user_prompt,
                 log_user_prompt,
@@ -524,7 +618,21 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
                     }
                 });
 
-            runner.run(&mut session).await?
+            match runner.run(&mut session).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(ref board) = active_board
+                        && let Some(seq) = board.release_on_failure(self.name)
+                    {
+                        tracing::debug!(
+                            stage = self.name,
+                            seq,
+                            "Posted release notice on swarm board after stage failure"
+                        );
+                    }
+                    return Err(err);
+                }
+            }
         };
 
         let tokens_in = u32::try_from(result.usage.prompt_tokens).unwrap_or(u32::MAX);
@@ -1209,6 +1317,350 @@ mod tests {
                 .await
                 .is_err(),
             "output validator must remain active after MALFORMED_FUNCTION_CALL retry"
+        );
+    }
+
+    struct ScriptedBoardProvider {
+        turn: Mutex<usize>,
+        seen: Mutex<Vec<AiRequest>>,
+        turns_calls: Vec<Vec<ToolCall>>,
+        fail_after_tools: bool,
+    }
+
+    #[async_trait]
+    impl AiProvider for ScriptedBoardProvider {
+        async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+            self.seen.lock().unwrap().push(request);
+            let mut turn = self.turn.lock().unwrap();
+            let idx = *turn;
+            *turn += 1;
+            if let Some(calls) = self.turns_calls.get(idx) {
+                return Ok(AiResponse {
+                    content: None,
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: Some(calls.clone()),
+                    usage: None,
+                    truncated: false,
+                });
+            }
+            if self.fail_after_tools {
+                anyhow::bail!("simulated provider failure after board post");
+            }
+            Ok(AiResponse {
+                content: Some("done".to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: None,
+                truncated: false,
+            })
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "mock".to_string(),
+                context_window_size: 100_000,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_swarm_board_tools_are_scoped_to_attached_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = Arc::new(SwarmBoard::new());
+        let tools = Arc::new(ToolBox::new(tmp.path().to_path_buf()));
+
+        let post_call = ToolCall {
+            id: "c1".to_string(),
+            function_name: "post_message".to_string(),
+            arguments: json!({
+                "text": "mm/page_alloc.c:alloc_pages — leak on error path"
+            }),
+            thought_signature: None,
+        };
+
+        // Stage WITH swarm_board receives post_message and read_board declarations.
+        let p_with = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![vec![post_call.clone()]],
+            fail_after_tools: false,
+        });
+        let env_with = WorkflowEnv {
+            provider: p_with.clone(),
+            tools: Arc::clone(&tools),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let with_board: Stage<EmptyState, String> = Stage::builder("resources")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .swarm_board(Arc::clone(&board))
+            .build();
+        let (_outcome, _mutation) = with_board
+            .execute_isolated(&env_with, &EmptyState, None)
+            .await
+            .expect("stage with board must succeed");
+
+        {
+            let seen = p_with.seen.lock().unwrap();
+            let tool_names: Vec<&str> = seen[0]
+                .tools
+                .as_ref()
+                .expect("tools present")
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert!(tool_names.contains(&"post_message"));
+            assert!(tool_names.contains(&"read_board"));
+            assert!(!tool_names.contains(&"swarm"));
+            assert!(!tool_names.contains(&"swarm_wait"));
+            let mut sorted = tool_names.clone();
+            sorted.sort();
+            assert_eq!(tool_names, sorted, "tool declarations must be sorted");
+        }
+
+        // Stage WITHOUT swarm_board does not see or execute board tools.
+        let p_without = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![vec![post_call]],
+            fail_after_tools: false,
+        });
+        let env_without = WorkflowEnv {
+            provider: p_without.clone(),
+            tools: Arc::clone(&tools),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let without_board: Stage<EmptyState, String> = Stage::builder("verification")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .build();
+        let (_outcome, _mutation) = without_board
+            .execute_isolated(&env_without, &EmptyState, None)
+            .await
+            .expect("stage without board must convert rejected tool call to tool error");
+
+        {
+            let seen = p_without.seen.lock().unwrap();
+            let tool_names: Vec<&str> = seen[0]
+                .tools
+                .as_ref()
+                .expect("tools present")
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert!(!tool_names.contains(&"post_message"));
+            assert!(!tool_names.contains(&"read_board"));
+            let reply = seen[1]
+                .messages
+                .iter()
+                .find(|m| m.role == AiRole::Tool)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("");
+            assert!(
+                reply.contains("Tool not found in registry"),
+                "unattached stage must not invoke post_message, got: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_swarm_board_bypasses_cache_stamps_agent_and_allows_repeated_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = Arc::new(SwarmBoard::new());
+        let shared_tools = Arc::new(ToolBox::new(tmp.path().to_path_buf()));
+
+        // Stage 1 reads an empty board twice in a row with identical args, then posts.
+        let p1 = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![
+                vec![ToolCall {
+                    id: "r1".to_string(),
+                    function_name: "read_board".to_string(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                }],
+                vec![ToolCall {
+                    id: "r2".to_string(),
+                    function_name: "read_board".to_string(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                }],
+                vec![ToolCall {
+                    id: "p1".to_string(),
+                    function_name: "post_message".to_string(),
+                    arguments: json!({
+                        "text": "drivers/foo/bar.c:bar_remove — UAF in workqueue race"
+                    }),
+                    thought_signature: None,
+                }],
+            ],
+            fail_after_tools: false,
+        });
+        let env1 = WorkflowEnv {
+            provider: p1.clone(),
+            tools: Arc::clone(&shared_tools),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let stage1: Stage<EmptyState, String> = Stage::builder("locking")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .swarm_board(Arc::clone(&board))
+            .build();
+        let (_outcome, _mutation) = stage1
+            .execute_isolated(&env1, &EmptyState, None)
+            .await
+            .unwrap();
+
+        // Repeated identical read_board({}) must not trigger the duplicate guard.
+        {
+            let seen = p1.seen.lock().unwrap();
+            let second_read_reply = seen[2]
+                .messages
+                .iter()
+                .filter(|m| m.role == AiRole::Tool)
+                .nth(1)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("");
+            assert!(
+                !second_read_reply.contains("Duplicate tool call blocked"),
+                "read_board must be repeatable, got: {second_read_reply}"
+            );
+        }
+
+        // Stage 2 calls read_board({}) with IDENTICAL args against the SAME ToolBox
+        // and must see Stage 1's fresh message (not a cached empty response).
+        let p2 = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![vec![ToolCall {
+                id: "r3".to_string(),
+                function_name: "read_board".to_string(),
+                arguments: json!({}),
+                thought_signature: None,
+            }]],
+            fail_after_tools: false,
+        });
+        let env2 = WorkflowEnv {
+            provider: p2.clone(),
+            tools: Arc::clone(&shared_tools),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let stage2: Stage<EmptyState, String> = Stage::builder("resources")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .swarm_board(Arc::clone(&board))
+            .build();
+        let (_outcome, _mutation) = stage2
+            .execute_isolated(&env2, &EmptyState, None)
+            .await
+            .unwrap();
+
+        let reply2_str = p2
+            .seen
+            .lock()
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.role == AiRole::Tool)
+            .and_then(|m| m.content.as_deref())
+            .unwrap()
+            .to_string();
+        let reply2: Value = serde_json::from_str(&reply2_str).unwrap();
+        assert_eq!(reply2["head"], 1);
+        assert_eq!(reply2["messages"][0]["seq"], 1);
+        assert_eq!(reply2["messages"][0]["agent"], "locking");
+    }
+
+    #[tokio::test]
+    async fn test_failed_stage_posts_release_on_swarm_board() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = Arc::new(SwarmBoard::new());
+        let tools = Arc::new(ToolBox::new(tmp.path().to_path_buf()));
+
+        let p_fail = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![vec![ToolCall {
+                id: "c1".to_string(),
+                function_name: "post_message".to_string(),
+                arguments: json!({
+                    "text": "fs/ext4/inode.c:ext4_sync — missing unlock"
+                }),
+                thought_signature: None,
+            }]],
+            fail_after_tools: true,
+        });
+        let env = WorkflowEnv {
+            provider: p_fail,
+            tools,
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let stage: Stage<EmptyState, String> = Stage::builder("locking")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .swarm_board(Arc::clone(&board))
+            .build();
+
+        let err = match stage.execute_isolated(&env, &EmptyState, None).await {
+            Ok(_) => panic!("simulated provider failure must return Err"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("simulated provider failure"));
+
+        let read = board.read_board("resources", Some(0), None, None);
+        assert_eq!(read.head, 2);
+        assert_eq!(read.messages[1].agent, "locking");
+        assert_eq!(read.messages[1].text, "[released] #1");
+    }
+
+    #[tokio::test]
+    async fn test_swarm_board_from_state_resolves_board_per_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = Arc::new(SwarmBoard::new());
+        let state = Some(Arc::clone(&board));
+        let provider = Arc::new(ScriptedBoardProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            turns_calls: vec![vec![ToolCall {
+                id: "c1".to_string(),
+                function_name: "post_message".to_string(),
+                arguments: json!({
+                    "text": "ref: mm/slub.c:10-20 — caller holds slab_mutex"
+                }),
+                thought_signature: None,
+            }]],
+            fail_after_tools: false,
+        });
+        let env = WorkflowEnv {
+            provider,
+            tools: Arc::new(ToolBox::new(tmp.path().to_path_buf())),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let stage: Stage<Option<Arc<SwarmBoard>>, String> = Stage::builder("coordinator")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .tools(ToolScope::All)
+            .max_turns(3)
+            .swarm_board_from_state(|s: &Option<Arc<SwarmBoard>>| s.clone())
+            .build();
+
+        let _ = stage.execute_isolated(&env, &state, None).await.unwrap();
+        assert_eq!(board.stats().total_posts, 1);
+        assert_eq!(board.stats().posts_by_stage.get("coordinator"), Some(&1));
+        assert_eq!(
+            board.extract_code_references(10),
+            vec!["mm/slub.c:10-20 — caller holds slab_mutex".to_string()]
         );
     }
 }
