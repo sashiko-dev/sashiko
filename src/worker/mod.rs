@@ -40,6 +40,13 @@ use std::time::Duration;
 pub const OUTBOX_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total per-request timeout applied to every outbox delivery client.
 pub const OUTBOX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// User-Agent for outbox requests that do not set their own, as the
+/// GitHub ones do.
+const OUTBOX_USER_AGENT: &str = concat!(
+    "sashiko/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/sashiko-dev/sashiko)"
+);
 
 /// Build the HTTP client used by the outbox delivery workers.
 ///
@@ -56,7 +63,11 @@ pub fn build_outbox_client(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    // patchwork.kernel.org answers a request with no User-Agent with an
+    // HTML challenge page and a 200 status, which then fails to parse
+    // as JSON.
     reqwest::Client::builder()
+        .user_agent(OUTBOX_USER_AGENT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -93,6 +104,48 @@ mod tests {
             "request took {elapsed:?} to fail"
         );
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn outbox_client_sends_user_agent() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut user_agent = None;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    user_agent = Some(value.trim().to_string());
+                }
+            }
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            user_agent
+        });
+
+        outbox_client().unwrap().get(&url).send().await.unwrap();
+        let user_agent = server.await.unwrap();
+
+        assert!(
+            user_agent
+                .as_deref()
+                .is_some_and(|ua| ua.starts_with("sashiko/")),
+            "expected a sashiko User-Agent, got {user_agent:?}"
+        );
     }
 
     #[test]
