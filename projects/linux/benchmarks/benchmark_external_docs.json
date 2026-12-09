@@ -1,0 +1,80 @@
+[
+    {
+        "Commit": "2f8784cfe8a961e5f0d85210c5175ebf5d438d93",
+        "Fixed-by": "3621f78d43b0a9563d5ade68370434c532eea259",
+        "subsystem": "bluetooth",
+        "problem_description": "Both hci_le_set_def_rate_sync() and hci_le_conn_rate_request_sync() leave Min_CE_Length and Max_CE_Length set to 0x0000, violating Bluetooth Core Specification Vol 4, Part E Sections 7.8.157 and 7.8.158 where the valid range is 0x0001 to 0x7CFF (units of 125 us) so 0x0000 is invalid."
+    },
+    {
+        "Commit": "709788b154caf042874d765628ffa860f0bb0d1e",
+        "Fixed-by": "7cff9a40c6b0f72ccefdaf0ffe03cfac30348f51",
+        "subsystem": "bluetooth",
+        "problem_description": "hci_le_set_host_feature_sync() checks !iso_capable(hdev) instead of !cis_capable(hdev), causing BIS-only controllers to fail initialization because per Bluetooth Core Specification Vol 4, Part E Table 3.1 the LE Set Host Feature command is mandatory only when CIS Central or CIS Peripheral is supported and optional otherwise."
+    },
+    {
+        "Commit": "042bb9603c44620dce98717a2d23235ca57a00d7",
+        "Fixed-by": "d24e4a7fedae121d33fb32ad785b87046527eedb",
+        "subsystem": "bluetooth",
+        "problem_description": "In l2cap_parse_conf_req(), when MTU is omitted from L2CAP_CONFIGURATION_REQ, using the incoming direction's MTU (chan->imtu) as the outgoing MTU violates Bluetooth Core Specification Vol 3, Part A Section 4.5 (Configuration Request configures only the requester's incoming direction, and MTU adjustment in L2CAP_CONFIGURATION_RSP should not be applied indiscriminately to non-ERTM modes)."
+    },
+    {
+        "Commit": "6c3ea155e5ee3e56606233acde8309afda66d483",
+        "Fixed-by": "6e1930ece855a4c256f1c7e6632d634cfb9888b5",
+        "subsystem": "bluetooth",
+        "problem_description": "Switching L2CAP TX identifier allocation to an IDA released only on response commands leaks identifiers for commands without a response (such as L2CAP_LE_CREDITS) and fails to release L2CAP_LE_CONN_RSP, exhausting the 1-255 range and causing subsequent packets to be sent with signaling identifier 0x00 which is forbidden by Bluetooth Core Specification Vol 3, Part A Section 4."
+    },
+    {
+        "Commit": "2be22f1941d5f661aa8043261d1bae5b6696c749",
+        "Fixed-by": "ac65ecccae802417ce42e857defacad60e4b8329",
+        "subsystem": "bluetooth",
+        "problem_description": "hci_le_cis_estabilished_evt() sets qos->ucast.in.interval and qos->ucast.out.interval (which represent SDU_Interval) directly to le16_to_cpu(ev->interval) * 1250 (ISO_Interval) instead of computing SDU_Interval from the Bluetooth Core Specification Vol 6, Part G transport latency formula (Transport_Latency = CIG_Sync_Delay + FT * ISO_Interval + SDU_Interval)."
+    },
+    {
+        "Commit": "84c24fb151fc1179355296d7ff29129ac7c42129",
+        "Fixed-by": "e054c1a6ae7310d2815778fddb87da616e11c255",
+        "subsystem": "bluetooth",
+        "problem_description": "In iso_recv(), guarding ISO_END with if (!conn->rx_len) mishandles empty ISO_CONT/ISO_END fragments permitted by Bluetooth Core Specification Vol 4, Part E Section 5.4.5 when payload completes in ISO_CONT (leaking conn->rx_skb on a subsequent ISO_START), and still fails to check skb->len against conn->rx_len before skb_put() so oversized ISO_END packets panic and undersized ISO_END packets are wrongly accepted."
+    },
+    {
+        "Commit": "b5ae344d4c0f69ae6526565b55d52b64bc127087",
+        "Fixed-by": "f033482d76a9f18080c7a40c5f9c678bd7adc8f3",
+        "subsystem": "bluetooth",
+        "problem_description": "smp_cmd_security_req() handles SMP Security Request (0x0b) without checking whether the ACL connection is LE. Per Bluetooth Core Specification Vol 3, Part H, Section 2.4.6 and 3.6.7, SMP over BR/EDR is restricted to cross-transport key derivation and Security Request has no BR/EDR counterpart; receiving it on a BR/EDR link must reply with Pairing Failed (Command Not Supported) rather than treating it as LE and issuing HCI_OP_LE_START_ENC."
+    },
+    {
+        "Commit": "26afbd826ee326e63a334c37fd45e82e50a615ec",
+        "Fixed-by": "71e9588435c38112d6a8686d3d8e7cc1de8fe22c",
+        "subsystem": "bluetooth",
+        "problem_description": "When handling the LE Set CIG Parameters command complete event, the code assigns returned CIS connection handles in hdev->conn_hash iteration order rather than matching the order of the CIS_ID array sent in the command. Per Bluetooth Core Specification Vol 4, Part E, Section 7.8.97, the Connection_Handle array in the response matches the CIS_ID order in the command."
+    },
+    {
+        "Commit": "aac23bf636593cc2d67144aed373a46a1a5f76b1",
+        "Fixed-by": "b6a2bf43aa37670432843bc73ae2a6288ba4d6f8",
+        "subsystem": "bluetooth",
+        "problem_description": "During LE L2CAP credit-based reassembly, if the sum of payload sizes across received K-frames exceeds the declared SDU length, the channel is not disconnected. Per Bluetooth Core Specification Vol 3, Part A, Section 3.4.3, if the sum of payload sizes for K-frames exceeds the specified SDU length, the receiver shall disconnect the channel."
+    },
+    {
+        "Commit": "aac23bf636593cc2d67144aed373a46a1a5f76b1",
+        "Fixed-by": "e1d9a66889867c232657a9b6f25d451d7c3ab96f",
+        "subsystem": "bluetooth",
+        "problem_description": "During LE L2CAP credit-based reassembly, if the received packet's SDU length field exceeds the receiver's IMTU, the channel is not disconnected. Per Bluetooth Core Specification Vol 3, Part A, Section 3.4.3, if the SDU length field value exceeds the receiver's MTU, the receiver shall disconnect the channel."
+    },
+    {
+        "Commit": "b28b4943660f4e36f118b751ec606c103ba6b1cc",
+        "Fixed-by": "fe4840df0bdf341f376885271b7680764fe6b34e",
+        "subsystem": "bluetooth",
+        "problem_description": "When an unexpected or out-of-order SMP command is received during an ongoing pairing/bonding session (violating the mandatory key distribution order in Bluetooth Core Specification Vol 3, Part H, Section 3.6.1), the handler logs and drops it instead of treating it as a pairing failure and aborting/cleaning up the session."
+    },
+    {
+        "Commit": "40624183c202278e7e0edd01d1273efc87ddd1f2",
+        "Fixed-by": "75767213f3d9b97f63694d02260b6a49a2271876",
+        "subsystem": "bluetooth",
+        "problem_description": "When handling an L2CAP Connect Response, the code fails to validate that the remote DCID is within the valid dynamic CID range and is not already allocated to another channel on the connection, violating Bluetooth Core Specification Vol 3, Part A."
+    },
+    {
+        "Commit": "9739f5f93b7806a684713ba42e6ed2d1df7c8100",
+        "Fixed-by": "09e6b79b8ce388993aec9ac91b1cb2c181c27bd9",
+        "subsystem": "crypto/eip93",
+        "problem_description": "In drivers/crypto/inside-secure/eip93/eip93-regs.h, EIP93_PE_CONFIG_RST_RING (PKTE_CFG Reset Ring bit) is wrongly defined as BIT(2) instead of BIT(1) per Table 15-31 (PKTE_CFG Register Fields) of the Inside Secure SafeXcel EIP-93 / ADSP-BF70x hardware reference specification, breaking descriptor ring reset and causing a hang during driver unload/load."
+    }
+]
