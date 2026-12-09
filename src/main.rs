@@ -833,6 +833,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             Commands::Notes { command, prompts } => {
                 let repo = current_git_toplevel()?;
                 let prompts_dir = resolve_prompts_path(prompts.clone(), project)?;
+                exit_on_interrupt(false);
                 sashiko::notes::cli::run(
                     command,
                     project,
@@ -3459,6 +3460,8 @@ async fn handle_benchmark_command(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let terminal = terminfo::Database::from_env().ok();
     let out_stream = OutputStream::detect(color, &std::io::stdout(), terminal.as_ref());
+
+    exit_on_interrupt(false);
 
     let report = sashiko::benchmark::run_benchmark(
         sashiko::benchmark::BenchmarkOptions {
