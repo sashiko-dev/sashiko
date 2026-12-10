@@ -54,9 +54,6 @@ byte-swapping**, **crash on valid filesystems**, or **violate `fuse2fs` /
   error triggered during normal operation on a valid filesystem, data races in
   multi-threaded `fuse2fs`/`fuse4fs`, or permission/uid/gid/suid bypasses in
   FUSE mounts.
-- **Missing or Broken `Signed-off-by` Trailer**: Missing `Signed-off-by:` DCO
-  sign-off, missing or placeholder email address, bot identity, or
-  handle/username instead of a real human name.
 
 ## Medium
 

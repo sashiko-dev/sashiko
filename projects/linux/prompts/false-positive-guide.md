@@ -504,8 +504,8 @@ Before reporting ANY regression, verify:
 - Genuine bug fix missing `Fixes:` where `<fixes_context>`, `git_blame`, or `git_show` proves the exact introducing commit, or an existing `Fixes:` trailer with a malformed format, unresolvable SHA, wrong quoted subject, or wrong commit → Report at `Low` severity
 
 ### Commit Messages and Editorial Style
-- Subjective editorial, stylistic, phrasing, naming or subject-prefix taste, conciseness, or "could explain more / add more context" preferences in commit messages, comments, or code when there is no factual contradiction with the diff, no undisclosed functional/behavioral/ABI change, and no explicit rule in `<maintainer_notes>` → Do NOT report
-- Objective, material commit-message defects (factual contradictions with the diff, undisclosed functional/behavioral/ABI changes, missing or broken `Signed-off-by:`/`Fixes:` trailers, or violations of an explicit subsystem maintainer note) → Report
+- Subjective editorial, stylistic, phrasing, naming or subject-prefix taste, conciseness, or "could explain more / add more context" preferences in commit messages, comments, or code when there is no factual contradiction with the diff, no undisclosed functional/behavioral/ABI change, and no explicit rule in `<maintainer_notes>` or loaded global review guidelines → Do NOT report
+- Objective, material commit-message defects (factual contradictions with the diff, undisclosed functional/behavioral/ABI changes, missing or broken `Fixes:` trailers, violations of an explicit subsystem maintainer note, or rules in loaded global review guidelines) → Report
 
 ### Test Code
 - Memory leaks in one-shot test programs at process exit → Usually OK

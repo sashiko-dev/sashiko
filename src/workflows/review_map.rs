@@ -277,7 +277,11 @@ fn item_locations(item: &Value, state: &LinuxPatchReviewState) -> Vec<Value> {
 
 fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
     let mut guides = Vec::new();
+    let has_dco = project.has_dco_prompt();
     if stage_name == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME {
+        if has_dco {
+            push_unique(&mut guides, "dco.md");
+        }
         let all_defs = match project {
             ProjectId::Linux => linux_patch_review::ANALYSIS_STAGES,
             ProjectId::Sashiko => sashiko_patch_review::ANALYSIS_STAGES,
@@ -309,6 +313,9 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
         ProjectId::BinutilsGdb => binutils_gdb_patch_review::analysis_stage_by_name(stage_name),
     };
     if let Some(def) = analysis_def {
+        if has_dco && stage_name == "goal" {
+            push_unique(&mut guides, "dco.md");
+        }
         for g in def.guides {
             let trimmed = g.trim();
             if sanitize_prompt_relpath(trimmed) {
@@ -321,10 +328,16 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
     match stage_name {
         "pre-screen" => push_unique(&mut guides, "subsystem/subsystem.md"),
         s if s == "verification" || s.starts_with("verification-") => {
+            if has_dco {
+                push_unique(&mut guides, "dco.md");
+            }
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
         s if s.starts_with("post-verification") => {
+            if has_dco {
+                push_unique(&mut guides, "dco.md");
+            }
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
@@ -387,19 +400,16 @@ fn build_prompts_manifest(
     state: &LinuxPatchReviewState,
     stage_runs: &[StageRunRecord],
 ) -> Value {
-    let base: Vec<String> = match project {
+    let mut base: Vec<String> = match project {
         ProjectId::Linux => vec![
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
         ],
-        ProjectId::Sashiko | ProjectId::Gcc => vec![
-            "review-core.md".to_string(),
-            "false-positive-guide.md".to_string(),
-            "severity.md".to_string(),
-        ],
-        ProjectId::Qemu
+        ProjectId::Sashiko
+        | ProjectId::Qemu
         | ProjectId::Zephyr
         | ProjectId::E2fsprogs
+        | ProjectId::Gcc
         | ProjectId::Llvm
         | ProjectId::BinutilsGdb => vec![
             "review-core.md".to_string(),
@@ -407,6 +417,10 @@ fn build_prompts_manifest(
             "severity.md".to_string(),
         ],
     };
+    if project.has_dco_prompt() {
+        let insert_idx = usize::from(project != ProjectId::Linux);
+        base.insert(insert_idx, "dco.md".to_string());
+    }
 
     let mut pre_screen = Vec::new();
     for g in &state.selected_guides {

@@ -274,6 +274,17 @@ pub struct PostVerificationOutput {
 // ---------------------------------------------------------------------------
 
 pub fn linux_system_prompt(use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
+    linux_system_prompt_with_dco(use_log, false)
+}
+
+fn linux_dco_system_prompt(use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
+    linux_system_prompt_with_dco(use_log, true)
+}
+
+pub fn linux_system_prompt_with_dco(
+    use_log: bool,
+    include_dco: bool,
+) -> PromptTemplate<LinuxPatchReviewState> {
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -317,8 +328,11 @@ Target Commit:
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
     })
     .with_var("custom_prompt_block", LinuxPatchReviewState::custom_prompt_block)
-    .include_files_from_state(|s: &LinuxPatchReviewState| {
+    .include_files_from_state(move |s: &LinuxPatchReviewState| {
         let mut paths = Vec::new();
+        if include_dco && use_log {
+            paths.push(PathBuf::from("dco.md"));
+        }
         if !s.selected_guides.is_empty() {
             for guide in &s.selected_guides {
                 let name = crate::workflows::guard::normalize_guide_name(guide);
@@ -337,10 +351,6 @@ Target Commit:
 const STAGE_GOAL_INSTRUCTION: &str = r#"# Analyze commit main goal
 
 You are a senior Linux kernel maintainer evaluating the high-level intent of a proposed commit. Analyze the commit message and the conceptual change. Focus on the big picture: Are there architectural flaws, UAPI breakages, backwards compatibility issues, or fundamentally flawed concepts? Consider the long-term maintainability and system-wide implications of this design. When a patch changes Kconfig dependencies or defaults, UAPI behavior, build scripts, or documentation, check whether it unintentionally narrows an existing supported configuration or feature, or breaks external-module (`M=`/`W=`), host/target test, or non-default `CONFIG_*` builds and intra-doc references. When marking shared or global objects `const` or `__ro_after_init`, moving files/build artifacts, or changing shared callback or allocation ordering contracts, verify with `git_grep` across all callers and error-handling helpers (such as `mapping_set_error` writing `mapping->wb_err`) that no path mutates or depends on the old contract. If the core idea is dangerous, incorrect, or violates established kernel principles, raise a concern. Be open-minded but thorough; question assumptions made by the author and consider alternative, simpler designs.
-- Signed-off-by: Trailer Audit (High Severity, `"preexisting": false`): Inspect the commit message and `<fixes_context>` (when present) for `Signed-off-by:` trailers (Linux Developer's Certificate of Origin):
-  1. Presence: Verify at least one `Signed-off-by: Identity <email>` trailer is present in the commit message.
-  2. Known Identity & Valid Email: Per `Documentation/process/submitting-patches.rst`, verify every `Signed-off-by:` trailer uses a non-anonymous, non-placeholder, non-bot known contributor identity (single-word human mononyms and established single-token contributor identities such as `Quchaosheng`, `erebion`, or `Suharto` are valid—do NOT demand a multi-word legal name or flag consistent single-token identities) and a valid routable `<email>` address (NOT missing `<...>`, NOT malformed, NOT an `@` address in the name field, and NOT a placeholder/localhost/bot address such as `your.email@example.com` or `root@localhost`).
-  3. Reporting: If `Signed-off-by:` is missing or clearly broken, raise a separate concern on `"commit_message"` stating that it must be reported at `High` severity (`"preexisting": false`). Never merge `Signed-off-by:` concerns with `Fixes:` concerns.
 - Fixes: Trailer Audit (Low Severity, `"preexisting": false`): Inspect the commit message and `<fixes_context>` (when present):
   1. Existing `Fixes:` Trailers: If `<fixes_context>` reports a deterministic format or subject mismatch (`DETERMINISTIC FORMAT/SUBJECT MISMATCH`), an unmerged commit from the current patch series (`INVALID (SAME-SERIES UNMERGED COMMIT)`), a rebased SHA whose subject matches a different commit (`UNRESOLVABLE SHA`), an invalid URL/non-commit target, or an unknown commit SHA (`UNKNOWN COMMIT SHA`), raise a concern citing the exact canonical `Fixes: <12-char sha> ("<subject>")` replacement from `<fixes_context>` (or noting at Low severity that the SHA could not be found in the repository or tracked maintainer trees). When `<fixes_context>` reports `SYNTAX & SHA VALID`, inspect the cited commit diff excerpt in `<fixes_context>` (or call `git_show`) to verify whether that commit actually introduced the bug being fixed; only flag a semantically wrong `Fixes:` commit if the cited commit clearly did not introduce the broken logic AND you can prove via `git_show` which specific historical commit introduced it.
   2. Missing `Fixes:` Trailer on Bug Fixes: When the commit has no `Fixes:` trailer and unambiguously fixes a concrete bug (such as a crash, NULL dereference, memory/resource leak, UAF, race/deadlock, wrong return code/register/bitmask, build failure, or functional regression) that existed before this series, inspect the `Top Historical Git Blame Candidates` in `<fixes_context>` and verify the candidate commit's diff (via its excerpt in `<fixes_context>` or `git_show`). Raise a concern suggesting `Fixes: <12-char sha> ("<subject>")` ONLY when the candidate commit's diff concretely proves it introduced the broken logic being repaired. NEVER suggest a `Fixes:` tag on new features, hardware support/device IDs, refactorings, cleanups, code movement, renames, constification, style/comment/documentation updates, compiler or static-analyzer warning fixes whose commit message says they have no functional effect, commits fixing code introduced by an earlier patch in the same series (`Same-Series Blame Note`), or when the introducing commit is ambiguous (in `locations`, cite the primary modified file/function where the bug is fixed with `"side": "REVISION"`)."#;
@@ -409,7 +419,7 @@ Your task is to (1) deduplicate overlapping items across both lists while preser
 1. Group `concerns` and `dismissed_concerns` that refer to the same underlying root cause AND the same function/lifecycle phase.
 2. Do NOT merge a setup/registration bug with a teardown/unregistration bug in a separate function; if an input concern combines setup and teardown bugs across separate functions, split them into separate items. Similarly, do NOT merge distinct races or bugs in separate callbacks or functions, or races on different resources/fields (e.g., a timer race vs. a workqueue/rfkill race) even within the same teardown function, and NEVER merge a concrete functional/concurrency/resource bug (such as an unlocked read/write, out-of-bounds/step-size advancement bug, memory/refcount leak, or crash) into a weaker style, lockdep-assertion, or refactoring concern in the same function—either keep them as separate items or explicitly name ALL distinct sub-defects, racing resources, callbacks, and failure mechanisms in the item's title/description and explanation fields (`problem` and `severity_explanation` for `findings`, or `description` and `concern_arguments` for `inconclusive_concerns`).
 3. SPECIFICITY REQUIREMENT: When merging overlapping items, preserve and consolidate the most specific details: exact function names, file paths, line numbers when known, and ALL distinct triggering conditions, syscalls, consequences, and racing callbacks/resources mentioned across the merged items. When a missing cleanup, missing export/linkage attribute, or incomplete error-path unwind causes both an immediate failure (e.g., probe failure, symbol loss under LTO) and a downstream resource impact (e.g., reference count leak, memory leak, or UAF), explicitly state BOTH consequences in the item's explanation (`severity_explanation` for `findings`, or `concern_arguments` for `inconclusive_concerns`). Preserve and merge the `locations` arrays. Do not invent line numbers; use `null` when unknown.
-4. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch (for example, adding a new caller that violates a helper's preconditions or adding an allocation before an existing cleanup label that does not free it), for any missing or clearly broken `Signed-off-by:` trailer finding on the patch under review (which is always `"severity": "High"` and `"preexisting": false`), and for any commit-message `Fixes:` trailer finding (missing, malformed, unknown, or wrong `Fixes:` tag on the patch under review, which is always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch—even if it lives in the same function, caller/callee, or cleanup path modified by the patch without fixing it. Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; validate it in `findings` or route it to `inconclusive_concerns` with `"preexisting": true`. (If a bug was introduced by an earlier patch in the same series after `Baseline SHA`, it is not pre-existing at `Baseline SHA`.)
+4. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch (for example, adding a new caller that violates a helper's preconditions or adding an allocation before an existing cleanup label that does not free it), and for any commit-message `Fixes:` trailer finding (missing, malformed, unknown, or wrong `Fixes:` tag on the patch under review, which is always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch—even if it lives in the same function, caller/callee, or cleanup path modified by the patch without fixing it. Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; validate it in `findings` or route it to `inconclusive_concerns` with `"preexisting": true`. (If a bug was introduced by an earlier patch in the same series after `Baseline SHA`, it is not pre-existing at `Baseline SHA`.)
 
 ### Step 2: Classification Rules (1: Well-Justified vs. 2: Inconclusive)
 Classify every consolidated item using these strict signal rules. **Repetition is NOT justification: multiple overlapping items are never enough for Category 1 (1a or 1b) unless their reasoning is backed by specific, concrete code proof.**
@@ -440,7 +450,7 @@ Classify every consolidated item using these strict signal rules. **Repetition i
 const STAGE_POST_VERIFICATION_INSTRUCTION: &str = r#"# Per-finding post-verification and conflict resolution
 
 You are the lead reviewer performing deep, tool-assisted codebase verification of a speculative or contested candidate issue (`inconclusive_concerns`) identified during initial verification.
-1. **Targeted Tool Verification:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. For any candidate concerning a missing or clearly broken `Signed-off-by:` trailer, check the commit message and `<fixes_context>`: validate in `findings` with `"severity": "High"` and `"preexisting": false` ONLY if `Signed-off-by:` is missing or clearly broken (missing identity, anonymous/placeholder name like `Your Name`/`unknown`/`anonymous`/`root`, AI/bot identity, `@` in the name field, or missing/invalid/placeholder `<email>`); dismiss in `dismissed_concerns` if valid `Signed-off-by: Identity <email>` trailer(s) are present (single-word human mononyms and established single-token contributor identities are valid in Linux under `Documentation/process/submitting-patches.rst` and MUST NOT be flagged as missing a multi-word legal name). For any candidate concerning a missing or inaccurate `Fixes:` trailer, check `<fixes_context>` and run `git_show` on the proposed commit SHA: validate in `findings` (with `"severity": "Low"` and `"preexisting": false`, using the exact canonical `Fixes: <12-char sha> ("<subject>")` string) ONLY if deterministic `<fixes_context>` or `git_show` proves the trailer is malformed/mismatched/unknown or that the patch is an unambiguous bug fix and the proposed historical commit prior to `Baseline SHA` introduced the broken logic; dismiss in `dismissed_concerns` if the patch is a feature, refactoring, cleanup, or fixes code introduced in the same series, if a missing `Fixes:` trailer is suggested on a compiler or static-analyzer warning fix whose commit message says it has no functional effect, or if the proposed commit did not introduce the bug. For any candidate that is purely a subjective editorial, stylistic, phrasing, naming/prefix taste, or "could explain more / add more context" preference, dismiss it in `dismissed_concerns` unless the text factually contradicts the diff, hides an undisclosed functional/behavioral/ABI change, or violates an explicit rule in `<maintainer_notes>`.
+1. **Targeted Tool Verification:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. For any candidate concerning a missing or inaccurate `Fixes:` trailer, check `<fixes_context>` and run `git_show` on the proposed commit SHA: validate in `findings` (with `"severity": "Low"` and `"preexisting": false`, using the exact canonical `Fixes: <12-char sha> ("<subject>")` string) ONLY if deterministic `<fixes_context>` or `git_show` proves the trailer is malformed/mismatched/unknown or that the patch is an unambiguous bug fix and the proposed historical commit prior to `Baseline SHA` introduced the broken logic; dismiss in `dismissed_concerns` if the patch is a feature, refactoring, cleanup, or fixes code introduced in the same series, if a missing `Fixes:` trailer is suggested on a compiler or static-analyzer warning fix whose commit message says it has no functional effect, or if the proposed commit did not introduce the bug. For any candidate that is purely a subjective editorial, stylistic, phrasing, naming/prefix taste, or "could explain more / add more context" preference, dismiss it in `dismissed_concerns` unless the text factually contradicts the diff, hides an undisclosed functional/behavioral/ABI change, or violates an explicit rule in `<maintainer_notes>`.
 2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. To discard a candidate issue as a false positive, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and modes. Citing a single caller (such as normal `open`/`probe` or one delayed-work cancel site) does NOT disprove a NULL dereference, TOCTOU race, or missing lock in a helper function unless `git_grep` across all callers (including `resume`, `rebuild`, `reset`, `sysfs`/`debugfs`, and external-module `W=`/`M=` paths) proves every caller upholds the invariant. Never discard an issue based on unverified assumptions about external callers, helpers, hardware bounds, or build configurations. Conversely, if a candidate defect depends on invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments from internal callers (rather than untrusted userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem input) and `git_grep` across all in-tree callers confirms that **no in-tree caller passes such an argument** (ignoring hypothetical future callers and out-of-tree `EXPORT_SYMBOL*` modules), you MUST dismiss it in `dismissed_concerns` citing the verified callers. Confirming any caller-argument bug in `findings` requires citing at least one concrete violating in-tree caller or untrusted external boundary path in `locations`.
 3. **LOCAL BOUNDARY, HARDWARE BOUNDS & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems, parallel execution, or legacy API layers will safely mask or prevent the issue, by citing a `<code_notes>` entry that merely describes the target patch's own snapshot behavior, by arguing that the patch is a "partial improvement / better than before" while the resulting code at `Target Commit SHA` remains buggy, by claiming a register/binding/sibling mismatch cannot be verified without an external hardware datasheet, by assuming hardware initialization registers or MTU settings prevent a descriptor/packet loop from exceeding a fixed-size software array (`MAX_SKB_FRAGS`), by citing an upstream validator (`*_size_ok`) without reading its implementation and confirming every flag branch covers the consumer's access, by inventing an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments) to excuse operating on unmodified ranges/entries or narrowing an existing Kconfig/UAPI feature, or by rationalizing an unpaired init/patch/fini call, unpatched hardware packet field, or cleared error/status field (`xchg`) as a "harmless no-op" or "intentional protocol behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
 4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller such as `resume`/`rebuild` or `sysfs` does NOT uphold the invariant; an upstream validator skips validation under a flag branch that the consumer still reads; a software loop lacks a bounds check against a fixed-capacity array such as `MAX_SKB_FRAGS`; the caller does NOT clean up the resource on error; the cited lock does NOT serialize against concurrent teardown or truncation; an init call lacks its matching patch/fini call; clearing an error hides it from downstream event listeners; a compile-time assertion or build error is triggered under a valid configuration or host/target architecture; an indirect check such as interrupt disablement does not hold under `PREEMPT_RT` non-raw spinlocks; or an unintended state/range advancement causes operations on unmodified ranges), you MUST report the bug as a verified finding in `findings`.
@@ -1714,7 +1724,7 @@ pub fn extra_prompt_paths_for_items(
     for p in prompt_names {
         if matches!(
             p.as_str(),
-            "false-positive-guide.md" | "severity.md" | "review-core.md"
+            "false-positive-guide.md" | "severity.md" | "review-core.md" | "dco.md"
         ) {
             continue;
         }
@@ -2810,7 +2820,10 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(linux_system_prompt(def.uses_commit_log))
+            .system_prompt(linux_system_prompt_with_dco(
+                def.uses_commit_log,
+                def.name == "goal",
+            ))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -3023,9 +3036,14 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
+            let sys_prompt = if selected_defs.iter().any(|d| d.name == "goal") {
+                linux_dco_system_prompt
+            } else {
+                linux_system_prompt
+            };
             stages.push(build_combined_analysis_stage(
                 selected_defs,
-                linux_system_prompt,
+                sys_prompt,
                 STAGE_JSON_SCHEMA_EXAMPLE,
                 true,
                 validate_concerns_output,
@@ -3900,7 +3918,7 @@ pub static LINUX_VERIFICATION_PROFILE:
         problem_rule: "\"problem\" (short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)",
         example_output: LINUX_VERIFICATION_EXAMPLE,
         wants_series_context: true,
-        system_prompt: linux_system_prompt,
+        system_prompt: linux_dco_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
 
@@ -4044,7 +4062,7 @@ Example Output:
     );
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -4165,7 +4183,7 @@ Example Output:
     );
 
     Stage::builder(stage_name)
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()

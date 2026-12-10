@@ -55,6 +55,17 @@ type ReviewState = E2fsprogsPatchReviewState;
 // ---------------------------------------------------------------------------
 
 pub fn e2fsprogs_system_prompt(use_log: bool) -> PromptTemplate<E2fsprogsPatchReviewState> {
+    e2fsprogs_system_prompt_with_dco(use_log, false)
+}
+
+fn e2fsprogs_dco_system_prompt(use_log: bool) -> PromptTemplate<E2fsprogsPatchReviewState> {
+    e2fsprogs_system_prompt_with_dco(use_log, true)
+}
+
+pub fn e2fsprogs_system_prompt_with_dco(
+    use_log: bool,
+    include_dco: bool,
+) -> PromptTemplate<E2fsprogsPatchReviewState> {
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -104,8 +115,11 @@ Target Commit:
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
     })
     .with_var("custom_prompt_block", ReviewState::custom_prompt_block)
-    .include_files_from_state(|s: &ReviewState| {
+    .include_files_from_state(move |s: &ReviewState| {
         let mut paths = vec![PathBuf::from("review-core.md")];
+        if include_dco && use_log {
+            paths.push(PathBuf::from("dco.md"));
+        }
         if !s.selected_guides.is_empty() {
             for guide in &s.selected_guides {
                 let name = normalize_guide_name(guide);
@@ -127,7 +141,7 @@ You are a senior e2fsprogs and ext4 maintainer evaluating the high-level intent,
 - Problem Clarity & Intent vs. Implementation: Verify the commit solves a clear, real problem and that the code change faithfully matches what the commit message claims.
 - On-Disk Format & Feature Flag Compatibility (CRITICAL): Check whether the change affects ext2/ext3/ext4 on-disk metadata (`ext2_super_block`, group descriptors, inodes, extent trees, directory blocks, xattrs, MMP, JBD2 journal, quota, casefold, verity, encrypt, orphan_file) or kernel ext4 interoperability. Verify `s_feature_compat`, `s_feature_ro_compat`, and `s_feature_incompat` gating so older kernels and tools neither misinterpret new metadata nor mount incompatible filesystems unsafely.
 - Public Library ABI/API Stability: In `libext2fs`, `libe2p`, `libcom_err`, and `libss`, verify public struct layouts (such as `struct_ext2_filsys` reserved padding fields), exported symbol signatures, and `errcode_t` error tables preserve ABI and source compatibility; flag changes that modify existing public function signatures instead of introducing a versioned helper (such as `ext2fs_*2()`).
-- Single Responsibility & Commit Message Audit: Flag commits that bundle unrelated changes or lack a clear explanation of WHY the change is needed. Verify a `Signed-off-by: Real Name <email>` trailer is present (`<fixes_context>` when available) using a real human name (not a handle/username, placeholder, or bot identity) and a valid routable `<email>` address; if `Signed-off-by:` is missing or clearly broken, raise a separate `High` severity concern (`"preexisting": false`) on `"commit_message"` (never merge with `Fixes:` concerns).
+- Single Responsibility & Commit Message Audit: Flag commits that bundle unrelated changes or lack a clear explanation of WHY the change is needed.
 - Fixes: Trailer Verification and Suggestion (`<fixes_context>`, `Low` Severity):
   1. Existing `Fixes:` Trailers: If `<fixes_context>` lists existing `Fixes:` trailers, check every deterministic status entry (`MALFORMED`, `SAME-SERIES COMMIT`, `UNKNOWN COMMIT SHA`, `SUBJECT MISMATCH`, or `SYNTAX & SHA VALID`). For `SYNTAX & SHA VALID` entries, inspect the referenced commit with `git_show` to verify it actually introduced or touched the buggy code being repaired. If a `Fixes:` trailer is malformed, references an unmerged commit from the same patch series, cannot be resolved in the repository (report at `Low` severity noting the SHA may exist only in a maintainer branch or have a typo), has a mismatched subject, or points to an unrelated commit, raise a `Low` severity concern on `"commit_message"` with the exact corrected `Fixes: <12-char sha> ("<subject>")` line when known.
   2. Missing `Fixes:` Trailer on Bug Fixes: If `<fixes_context>` shows no `Fixes:` trailer AND the commit is a genuine bug fix (fixing metadata/data corruption, a crash/OOB on corrupted images, a memory/fd leak, an endianness/64-bit bug, or a functional regression — NEVER a new feature, refactoring, cleanup, documentation update, test addition, or build/warning fix), inspect the blame candidates in `<fixes_context>` (or run `git_blame`/`git_log` and `git_show`) to check whether a single prior commit in repository history (before `Baseline SHA`, never in the current series) clearly introduced the defect. If and only if `git_show` on that commit proves it introduced the bug, raise a `Low` severity concern on `"commit_message"` suggesting `Fixes: <12-char sha> ("<subject>")`. If the origin is ambiguous or predates git history, do NOT suggest a `Fixes:` tag."#;
@@ -213,7 +227,7 @@ Your task is to (1) deduplicate overlapping items across both lists while preser
 1. Group `concerns` and `dismissed_concerns` that refer to the same underlying root cause AND the same function/utility.
 2. Do NOT merge distinct bugs in separate functions or utilities, or distinct failure mechanisms (e.g., a 64-bit block truncation vs. a leaked `ext2_extent_handle_t` on error) even within the same function—either keep them as separate items or explicitly name ALL distinct functions, resources, and failure mechanisms in the item's title/description and explanation fields (`problem` and `severity_explanation` for `findings`, or `description` and `concern_arguments` for `inconclusive_concerns`).
 3. SPECIFICITY REQUIREMENT: When merging overlapping items, preserve and consolidate the most specific details: exact function names, file paths, line numbers when known, and ALL distinct triggering filesystem features/inputs (e.g. `64bit`, `bigalloc`, `metadata_csum`, `inline_data`, big-endian host, crafted/corrupted image) and consequences (e.g. silent metadata corruption, OOB read/write, memory leak, `-errno` vs `errcode_t` bug) mentioned across the merged items. Preserve and merge the `locations` arrays. Do not invent line numbers; use `null` when unknown.
-4. Set `"preexisting": false` whenever the patch introduces, modifies, triggers, exposes, or makes reachable the buggy code path, caller/callee interaction, or on-disk inconsistency—OR when the patch is an **incomplete symmetric fix** (e.g., updating one utility, 32-bit path, or little-endian path while missing the corresponding 64-bit, `bigalloc`, extent, or `ext2fs_swap_*` path), for any missing or clearly broken `Signed-off-by:` trailer finding on the patch under review (which is always `"severity": "High"` and `"preexisting": false`), and for any commit-message `Fixes:` trailer finding (always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the problem already existed at `Baseline SHA` in untouched logic and was already triggerable before the patch; never drop a real pre-existing bug into `dismissed_concerns` merely because it predates the patch (`"preexisting": true` findings are routed to the pre-existing bug tracker and are not posted as patch regressions).
+4. Set `"preexisting": false` whenever the patch introduces, modifies, triggers, exposes, or makes reachable the buggy code path, caller/callee interaction, or on-disk inconsistency—OR when the patch is an **incomplete symmetric fix** (e.g., updating one utility, 32-bit path, or little-endian path while missing the corresponding 64-bit, `bigalloc`, extent, or `ext2fs_swap_*` path), and for any commit-message `Fixes:` trailer finding (always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the problem already existed at `Baseline SHA` in untouched logic and was already triggerable before the patch; never drop a real pre-existing bug into `dismissed_concerns` merely because it predates the patch (`"preexisting": true` findings are routed to the pre-existing bug tracker and are not posted as patch regressions).
 
 ### Step 2: Classification Rules (1: Well-Justified vs. 2: Inconclusive)
 Classify every consolidated item using these strict signal rules. **Repetition is NOT justification: multiple overlapping items are never enough for Category 1 (1a or 1b) unless their reasoning is backed by specific, concrete code proof.**
@@ -242,7 +256,7 @@ Classify every consolidated item using these strict signal rules. **Repetition i
 const STAGE_POST_VERIFICATION_INSTRUCTION: &str = r#"# Per-finding post-verification and conflict resolution
 
 You are the lead e2fsprogs and ext4 reviewer performing deep, tool-assisted codebase verification of a speculative or contested candidate issue (`inconclusive_concerns`) identified during initial verification.
-1. **Targeted Tool Verification & Fixes Audit:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. Dismiss in `dismissed_concerns` any candidate that alleges an imaginary compiler/syntax error contradicted by repository headers, or that suggests a `Fixes:` trailer on a non-bugfix commit (feature, refactoring, cleanup, docs, test, or warning/style change), points a `Fixes:` trailer at an unmerged commit in the same patch series, or guesses a `Fixes:` commit that does not exist in the repository or did not introduce the bug when inspected with `git_show`. For valid missing or clearly broken `Signed-off-by:` findings (missing trailer, non-real name/handle/placeholder/bot identity, or missing/invalid `<email>`), validate in `findings` at `High` severity with `"preexisting": false`. For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
+1. **Targeted Tool Verification & Fixes Audit:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. Dismiss in `dismissed_concerns` any candidate that alleges an imaginary compiler/syntax error contradicted by repository headers, or that suggests a `Fixes:` trailer on a non-bugfix commit (feature, refactoring, cleanup, docs, test, or warning/style change), points a `Fixes:` trailer at an unmerged commit in the same patch series, or guesses a `Fixes:` commit that does not exist in the repository or did not introduce the bug when inspected with `git_show`. For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
 2. **SYMMETRICAL PROOF BAR, UNTRUSTED DISK IMAGES & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. Never assume on-disk metadata is well-formed unless a concrete prior check on the same execution path rejects invalid values. To discard a candidate issue as a false positive, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and filesystem feature combinations (`64bit`, `bigalloc`, `metadata_csum`, `extents`, `inline_data`, big-endian hosts). Citing a single caller does NOT disprove a bug in a `libext2fs` or utility helper unless `git_grep` across all callers proves every caller upholds the invariant.
 3. **LOCAL BOUNDARY, DIRTY-MARK, ROLLBACK & ASYMMETRY RULE:** Do not discard a defect within the modified code by assuming external callers or a future `e2fsck` run will mask or repair it, or by rationalizing a missing `ext2fs_mark_*_dirty` call, unrolled-back metadata allocations on error, a duplicate call left behind after code motion, or an incomplete symmetric fix across sibling utilities/`swapfs.c`/`bigalloc` as "harmless".
 4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete, you MUST report the bug as a verified finding in `findings`.
@@ -794,7 +808,10 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(e2fsprogs_system_prompt(def.uses_commit_log))
+            .system_prompt(e2fsprogs_system_prompt_with_dco(
+                def.uses_commit_log,
+                def.name == "goal",
+            ))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -878,9 +895,14 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
+            let sys_prompt = if selected_defs.iter().any(|d| d.name == "goal") {
+                e2fsprogs_dco_system_prompt
+            } else {
+                e2fsprogs_system_prompt
+            };
             stages.push(build_combined_analysis_stage(
                 selected_defs,
-                e2fsprogs_system_prompt,
+                sys_prompt,
                 STAGE_JSON_SCHEMA_EXAMPLE,
                 false,
                 validate_concerns_output,
@@ -923,7 +945,7 @@ pub static E2FSPROGS_VERIFICATION_PROFILE:
         problem_rule: r#""problem" (a short naming string under 80 characters starting with an e2fsprogs component prefix like 'libext2fs:', 'e2fsck:', 'mke2fs:', 'tune2fs:', 'resize2fs:', 'debugfs:', 'fuse4fs:', 'dumpe2fs:', 'libe2p:', 'libss:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)"#,
         example_output: "",
         wants_series_context: true,
-        system_prompt: e2fsprogs_system_prompt,
+        system_prompt: e2fsprogs_dco_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
 
@@ -1011,7 +1033,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
     });
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(e2fsprogs_system_prompt(true))
+        .system_prompt(e2fsprogs_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -1091,7 +1113,7 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
     });
 
     Stage::builder(stage_name)
-        .system_prompt(e2fsprogs_system_prompt(true))
+        .system_prompt(e2fsprogs_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()

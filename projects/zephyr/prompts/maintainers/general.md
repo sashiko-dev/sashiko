@@ -33,8 +33,6 @@ doc/contribute/contributor_expectations.rst; .gitlint.
 - Do not reference PR review feedback (such as "address review comments") or
   leave `"cherry picked from commit ..."` trailers in commit messages (`Low`
   severity).
-- Every commit carries a `Signed-off-by:` trailer with the author's real name and
-  email; flag a missing or broken one at `High` severity.
 - Each commit must stand alone and keep `git bisect` green: order a bug fix
   before the test that verifies it, squash incremental skeleton or fixup commits
   for a new driver or feature into cohesive commits, and split independent bug

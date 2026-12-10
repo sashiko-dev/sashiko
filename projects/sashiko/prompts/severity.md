@@ -81,9 +81,6 @@ auditable.
       unbounded child processes, or retry storms).
     - Breaking a public configuration (`Settings`), CLI flag, or API contract
       without a compatibility path.
-    - Missing or clearly broken `Signed-off-by` trailer in the commit message
-      (such as a missing DCO sign-off, missing or placeholder email address, bot
-      identity, or handle/username instead of a real human name).
     - Missing validation evidence in the commit message (neither benchmark suite
       results nor targeted patch re-review results for false-positive prompt
       refinements) for a change that can meaningfully affect overall Linux AI
@@ -148,7 +145,7 @@ auditable.
 > ordering, and anything `cargo check`, `cargo test`, `cargo fmt`, or `cargo
 > clippy` reports on source files are not findings at all. They are verified
 > deterministically before a human ever sees them — never vibe-guess build bugs.
-> However, commit message issues (missing real-name `Signed-off-by`, forbidden
+> However, commit message issues (forbidden
 > `Assisted-by:` / LLM trailers, missing or malformed `Fixes:` trailers on
 > identifiable bug fixes, missing description of what/why on non-trivial
 > changes, unwrapped prose lines > 85 chars, backticks in commit message) are

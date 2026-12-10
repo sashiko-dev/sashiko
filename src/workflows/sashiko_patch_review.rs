@@ -49,6 +49,17 @@ pub type SashikoPatchReviewState = LinuxPatchReviewState;
 // ---------------------------------------------------------------------------
 
 pub fn sashiko_system_prompt(use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
+    sashiko_system_prompt_with_dco(use_log, false)
+}
+
+fn sashiko_dco_system_prompt(use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
+    sashiko_system_prompt_with_dco(use_log, true)
+}
+
+pub fn sashiko_system_prompt_with_dco(
+    use_log: bool,
+    include_dco: bool,
+) -> PromptTemplate<SashikoPatchReviewState> {
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -101,8 +112,11 @@ Target Commit:
     })
     .include_file("review-core.md")
     .with_var("custom_prompt_block", SashikoPatchReviewState::custom_prompt_block)
-    .include_files_from_state(|s: &SashikoPatchReviewState| {
+    .include_files_from_state(move |s: &SashikoPatchReviewState| {
         let mut paths = Vec::new();
+        if include_dco && use_log {
+            paths.push(PathBuf::from("dco.md"));
+        }
         if !s.selected_guides.is_empty() {
             for guide in &s.selected_guides {
                 let name = normalize_guide_name(guide);
@@ -133,7 +147,7 @@ You are a principal engineer evaluating the high-level intent, architectural sou
 - Global UX & Regressions: If the change can affect the user experience globally (CLI ergonomics, configuration/CLI upgrade compatibility for existing `~/.config/sashiko.toml` or `Settings.toml` installations, review output clarity/false-positive rate, progress display, or web UI/API behavior), apply maximum scrutiny and reject regressions—never excuse a breaking removal or rename of an existing setting or CLI flag merely because the commit message claims users can manually edit their config files after startup fails.
 - Architectural Boundaries: Check whether the change violates instance isolation, leaks project-specific assumptions into generic engines, or introduces subtle regressions in daemon/worker coordination.
 - Commit Message Audit (Mandatory): Inspect the commit message header, body, and trailers in the patch:
-  1. Signed-off-by with Real Name & No LLM Attribution Trailers: Verify a `Signed-off-by: Real Name <email>` trailer is present (`<fixes_context>` when available) and uses a real human name (first and last name), NOT a single-word handle, cryptic nickname, username, placeholder (such as `Your Name`), or AI/bot identity, with a valid routable `<email>` address (not missing `<...>` or a placeholder/localhost/bot address). If `Signed-off-by` is missing or clearly broken, raise a separate `High` severity concern (`"preexisting": false`) on `"commit_message"` (do not merge with `Fixes:` concerns). Also verify that NO `Assisted-by:` trailer (e.g. `Assisted-by: LLM`) or AI/LLM attribution or co-authorship trailer (`Generated-by:`, `AI-assisted-by:`, or `Co-authored-by:` naming an LLM/bot) appears as a trailer on the commit: what tools were used does not matter, and the person signing off holds full responsibility and must never share or delegate that responsibility to an LLM.
+  1. No LLM Attribution Trailers: Verify that NO `Assisted-by:` trailer (e.g. `Assisted-by: LLM`) or AI/LLM attribution or co-authorship trailer (`Generated-by:`, `AI-assisted-by:`, or `Co-authored-by:` naming an LLM/bot) appears as a trailer on the commit: what tools were used does not matter, and the human author holds full responsibility and must never share or delegate that responsibility to an LLM.
   2. Fixes Trailer on Bug Fixes (`<fixes_context>`): When the commit repairs a defect introduced by an earlier commit already in repository history (prior to `Baseline SHA`), inspect `<fixes_context>` or use `git_blame`/`git_log`/`git_show` to check whether the introducing commit can be identified with confidence; if so, flag a missing `Fixes: <12-char sha> ("<subject>")` trailer (placed in the trailer block immediately before `Signed-off-by:`) at `Low` severity. When a `Fixes:` commit trailer is present, inspect `<fixes_context>` and `git_show` to verify that the SHA has at least 12 hex characters, resolves in the repository (never an unmerged commit in the same series; if the SHA is not found in the local repository or via subject search, report at `Low` severity noting it may live in an unindexed tree), matches the commit's exact subject, and actually introduced the defect (`Fixes: <project>-<uuid>` is also valid for tracked Sashiko bugs). Do NOT demand `Fixes:` on new features, refactorings, prompt/documentation/config updates, or when no specific introducing commit can be identified with confidence.
   3. Substantive Description (When Non-Trivial): For non-trivial code, architectural, or behavior changes, verify the commit body clearly explains both *what* changed and *why* it is needed (rationale/motivation). Flag missing bodies on non-trivial commits or descriptions that merely parrot a complex diff without explaining why. However, for trivial or self-explanatory commits — such as adding a mailing list to track, adding a subsystem email policy or git remote, adding or updating a subsystem's maintainer note in `projects/*/prompts/maintainers/*.md`, simple configuration/deployment updates, or typo/comment fixes — a brief one-sentence description is completely self-sufficient; do NOT demand additional rationale explaining why a mailing list, subsystem note, or config entry is being added.
   4. Commit Message Formatting: Flag backticks (`) used to quote code/functions/variables/filenames in the commit message or internal metadata tags (such as `TAG=` or `CONV=`). For line length, do NOT nitpick minor overruns (e.g. 73-80 characters) and allow reasonable exceptions (such as quoting code, compiler/log output, URLs, or file paths); only flag genuinely unwrapped prose lines that exceed ~85 characters."#;
@@ -254,7 +268,7 @@ const STAGE_POST_VERIFICATION_INSTRUCTION: &str = r#"# Per-finding post-verifica
 You are the lead reviewer performing deep, tool-assisted codebase verification of a speculative or contested candidate issue (`inconclusive_concerns`) identified during initial verification.
 For each candidate in `inconclusive_concerns`, use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual code in the worktree.
 1. Dismiss in `dismissed_concerns` any candidate that alleges a build, compilation, syntax, type-checking, borrow-checker, lifetime, missing-import, unresolved-symbol, missing-trait-bound, or linter error (carry forward the candidate's target `file`, `function_or_symbol`, and `code_snippet` in `locations`).
-2. Dismiss in `dismissed_concerns` any candidate claiming that a prompt or workflow commit failed to add or modify test cases in `projects/*/benchmarks/`, demanding benchmark runs for subsystem maintainer preference additions in `projects/*/prompts/maintainers/*.md` or generated `projects/*/prompts/notes/` snapshots, claiming that local patch re-review results in the commit message are insufficient for targeted false-positive prompt refinements in `projects/linux/prompts/`, demanding additional commit-message rationale for trivial or self-explanatory commits (such as adding a mailing list to track, configuring an email policy or git remote, adding or updating a subsystem's maintainer note in `projects/*/prompts/maintainers/*.md`, simple deployment/config updates, or typo fixes) where the intent is already clear, or demanding a `Fixes:` trailer on new features, refactorings, prompt/docs/config updates, commits where `<fixes_context>`/`git_blame`/`git_log` does not identify a specific bug-introducing commit prior to `Baseline SHA`, or referencing an unmerged commit within the same series (in `locations`, carry forward the candidate's target location or quote the relevant commit message / diff line with `"file"` and `"function_or_symbol"` set to the target path/symbol or `"commit_message"`). For valid missing or clearly broken `Signed-off-by:` findings (missing trailer, non-real name/handle/placeholder/bot identity, or missing/invalid `<email>`), validate in `findings` at `High` severity with `"preexisting": false`. For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
+2. Dismiss in `dismissed_concerns` any candidate claiming that a prompt or workflow commit failed to add or modify test cases in `projects/*/benchmarks/`, demanding benchmark runs for subsystem maintainer preference additions in `projects/*/prompts/maintainers/*.md` or generated `projects/*/prompts/notes/` snapshots, claiming that local patch re-review results in the commit message are insufficient for targeted false-positive prompt refinements in `projects/linux/prompts/`, demanding additional commit-message rationale for trivial or self-explanatory commits (such as adding a mailing list to track, configuring an email policy or git remote, adding or updating a subsystem's maintainer note in `projects/*/prompts/maintainers/*.md`, simple deployment/config updates, or typo fixes) where the intent is already clear, or demanding a `Fixes:` trailer on new features, refactorings, prompt/docs/config updates, commits where `<fixes_context>`/`git_blame`/`git_log` does not identify a specific bug-introducing commit prior to `Baseline SHA`, or referencing an unmerged commit within the same series (in `locations`, carry forward the candidate's target location or quote the relevant commit message / diff line with `"file"` and `"function_or_symbol"` set to the target path/symbol or `"commit_message"`). For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
 3. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** For all other candidates, both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. Only dismiss a code-behavior candidate in `dismissed_concerns` if concrete, verifiable code in the repository proves the exact failure mechanism, branch, caller, and configuration cannot occur across ALL callers, entry points, and modes. Citing a single caller (such as only the CLI path or one HTTP handler) does NOT disprove a panic, race, missing validation, or state leak in a helper function unless `git_grep` across all callers (including CLI, daemon, worker, HTTP API, and webhook paths) proves every caller upholds the invariant. Do NOT give code the benefit of the doubt.
 4. **LOCAL BOUNDARY & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems or parallel execution will safely mask or prevent the issue, or by rationalizing an unpaired claim/cleanup call, swallowed error, or overwritten state as a "harmless no-op" or "intentional behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
 5. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller does NOT uphold the invariant; the caller does NOT clean up the worktree or database state on error or cancellation; the cited lock or transaction does NOT serialize against concurrent access; an init/claim call lacks its matching cleanup/release call; or an unintended state mutation affects downstream consumers), you MUST report the bug as a verified finding in `findings`.
@@ -929,7 +943,10 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(sashiko_system_prompt(def.uses_commit_log))
+            .system_prompt(sashiko_system_prompt_with_dco(
+                def.uses_commit_log,
+                def.name == "goal",
+            ))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -1015,9 +1032,14 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
+            let sys_prompt = if selected_defs.iter().any(|d| d.name == "goal") {
+                sashiko_dco_system_prompt
+            } else {
+                sashiko_system_prompt
+            };
             stages.push(build_combined_analysis_stage(
                 selected_defs,
-                sashiko_system_prompt,
+                sys_prompt,
                 CONCERN_JSON_SCHEMA_EXAMPLE,
                 false,
                 validate_concerns_output,
@@ -1060,7 +1082,7 @@ pub static SASHIKO_VERIFICATION_PROFILE:
         problem_rule: r#""problem" (a short naming string under 80 characters starting with a Sashiko component prefix like 'workflow:', 'db:', 'reviewer:', 'toolbox:', 'api:', 'cli:', NEVER using backquotes)"#,
         example_output: "",
         wants_series_context: true,
-        system_prompt: sashiko_system_prompt,
+        system_prompt: sashiko_dco_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
 
@@ -1151,7 +1173,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
     );
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(sashiko_system_prompt(true))
+        .system_prompt(sashiko_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -1228,7 +1250,7 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
     });
 
     Stage::builder(stage_name)
-        .system_prompt(sashiko_system_prompt(true))
+        .system_prompt(sashiko_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()

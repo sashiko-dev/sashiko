@@ -51,7 +51,7 @@ Drivers must honor the hardware: register access ordering, DMA buffer ownership
 and cache maintenance, clocks, pin control, and power states.
 
 **6. Commit Message Hygiene.**
-Each commit must carry a `Signed-off-by` trailer and a non-empty body that
+Each commit must carry a non-empty body that
 explains what changed and why.
 
 ## How to review here

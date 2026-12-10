@@ -24,8 +24,7 @@ Project-wide coding, portability, ABI, and patch submission conventions for
 - Do not flag Linux-kernel K&R C formatting preferences (8-column tabs, opening
   brace placement, omitted braces on single-statement branches) unless the
   indentation or macro expansion creates an actual control-flow defect.
-- Submitted patches require a `Signed-off-by: Real Name <email>` DCO trailer
-  (report missing or clearly broken `Signed-off-by:` trailers as `High`), and
-  bug-fix commits referencing an earlier commit should carry an accurate
+- Bug-fix commits referencing an earlier commit should carry an accurate
   `Fixes:` trailer (report `Fixes:` and standalone commit-message hygiene issues
-  no higher than `Low`).
+  no higher than `Low`, unless a loaded global review guideline specifies
+  otherwise).
