@@ -1320,6 +1320,7 @@ async fn submit_patch(
                 skip_subjects,
                 only_subjects,
                 submitted_at,
+                submitter_email: None,
             };
 
             if let Err(e) = state.sender.send(event).await {
@@ -1589,6 +1590,7 @@ async fn fetch_and_inject_thread(
         skip_subjects: None,
         only_subjects: None,
         submitted_at,
+        submitter_email: None,
     };
 
     sender.send(event).await?;
