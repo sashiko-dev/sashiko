@@ -1312,6 +1312,7 @@ async fn run_daemon(
                             mr_url: None,
                             mr_title: None,
                             mr_number: None,
+                            submitter_email: None,
                             receipt: None,
                         })
                         .await
@@ -1394,6 +1395,7 @@ async fn run_daemon(
                             mr_url,
                             mr_title,
                             mr_number,
+                            submitter_email: None,
                             receipt: None,
                         })
                         .await
@@ -1429,6 +1431,7 @@ async fn run_daemon(
                         skip_subjects,
                         only_subjects,
                         submitted_at,
+                        submitter_email,
                     } => {
                         let submission = RawMboxSubmission {
                             raw,
@@ -1439,6 +1442,7 @@ async fn run_daemon(
                             skip_subjects,
                             only_subjects,
                             submitted_at,
+                            submitter_email,
                         };
                         // Offload parsing
                         let articles =
@@ -1503,6 +1507,7 @@ async fn run_daemon(
                                         mr_url: None,
                                         mr_title: None,
                                         mr_number: None,
+                                        submitter_email: None,
                                         receipt,
                                     })
                                     .await
@@ -4695,6 +4700,7 @@ async fn process_parsed_article(
         mr_url,
         mr_title,
         mr_number,
+        submitter_email,
         // The caller settles the receipt, because only it knows whether the
         // whole batch made it through.
         receipt: _,
@@ -5152,7 +5158,7 @@ async fn process_parsed_article(
         };
 
         match worker_db
-            .create_patchset_with_default_priority(
+            .create_patchset_with_default_priority_and_submitter(
                 thread_id,
                 cover_letter_id.as_deref(),
                 metadata.message_id.as_str(),
@@ -5173,6 +5179,7 @@ async fn process_parsed_article(
                 skip_filters.as_ref(),
                 only_filters.as_ref(),
                 review_settings.default_priority,
+                submitter_email.as_deref(),
             )
             .await
         {
@@ -5548,6 +5555,7 @@ struct RawMboxSubmission {
     skip_subjects: Option<Vec<String>>,
     only_subjects: Option<Vec<String>>,
     submitted_at: Option<i64>,
+    submitter_email: Option<String>,
 }
 
 #[cfg(feature = "server")]
@@ -5588,6 +5596,7 @@ impl RawMboxSubmission {
                         mr_url: None,
                         mr_title: None,
                         mr_number: None,
+                        submitter_email: self.submitter_email.clone(),
                         receipt: None,
                     });
                 }
@@ -7436,6 +7445,7 @@ mod tests {
                 mr_url: None,
                 mr_title: None,
                 mr_number: None,
+                submitter_email: None,
                 receipt: None,
             };
             assert_eq!(
@@ -7578,6 +7588,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
 
@@ -7614,6 +7625,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
 
@@ -7969,6 +7981,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
         let kernel_patch = ParsedArticle {
@@ -8004,6 +8017,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
         let e2fs_patch = ParsedArticle {
@@ -8039,6 +8053,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
 
@@ -8066,6 +8081,79 @@ mod tests {
         assert!(
             stored_msg.is_some(),
             "filtered NNTP messages remain stored in messages for thread continuity"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_raw_mbox_submission_persists_submitter_email() {
+        let db = sashiko::db::Database::new(&sashiko::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        })
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+
+        let raw = "\
+From author@example.org Mon Jan 01 00:00:00 2026
+Message-ID: <submitter-test-1@example.org>
+From: Author <author@example.org>
+Subject: [PATCH] mm: test submitter_email plumbing
+Date: Mon, 01 Jan 2026 00:00:00 +0000
+
+Body text.
+
+---
+ mm/test.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/mm/test.c b/mm/test.c
+--- a/mm/test.c
++++ b/mm/test.c
+@@ -1 +1,2 @@
+ int a;
++int b;
+";
+        let submission = RawMboxSubmission {
+            raw: raw.to_string(),
+            submission_id: "inject-submitter-test".to_string(),
+            source: MessageSource::ApiInject,
+            group: "api-submit".to_string(),
+            baseline: None,
+            skip_subjects: None,
+            only_subjects: None,
+            submitted_at: Some(1_700_000_100),
+            submitter_email: Some("Caller <Caller+ci@Example.COM>".to_string()),
+        };
+        let articles = submission.into_articles().expect("parsed articles");
+        assert_eq!(articles.len(), 1);
+        assert_eq!(
+            articles[0].submitter_email.as_deref(),
+            Some("Caller <Caller+ci@Example.COM>")
+        );
+
+        let policy = sashiko::email_policy::EmailPolicyConfig::default();
+        let review_settings = sashiko::settings::Settings::new().unwrap().review;
+        let status = process_parsed_article(
+            &db,
+            articles.into_iter().next().unwrap(),
+            None,
+            &policy,
+            &[],
+            &review_settings,
+        )
+        .await;
+        assert_eq!(status, ProcessStatus::Ingested);
+
+        let pending = db.get_pending_patchsets(10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            db.get_patchset_submitter_email(pending[0].id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("caller@example.com")
         );
     }
 }

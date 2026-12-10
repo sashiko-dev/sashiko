@@ -3662,6 +3662,45 @@ impl Database {
             }
         }
 
+        if current_version < 25 {
+            info!("Applying database migration version 25 (submitter_email tracking)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 25 {
+                debug!(
+                    "Database already at version {} under the migration lock; skipping version 25.",
+                    locked_version
+                );
+                tx.rollback().await?;
+            } else {
+                let mut has_submitter_email = false;
+                {
+                    let mut cols = tx.query("PRAGMA table_info(patchsets)", ()).await?;
+                    while let Some(row) = cols.next().await? {
+                        if row
+                            .get::<String>(1)?
+                            .eq_ignore_ascii_case("submitter_email")
+                        {
+                            has_submitter_email = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_submitter_email {
+                    tx.execute_batch(include_str!("migrations/025_submitter_email.sql"))
+                        .await?;
+                }
+                tx.execute("PRAGMA user_version = 25", ()).await?;
+                tx.commit().await?;
+            }
+        }
+
         let has_patchwork_outbox = {
             let mut rows = self
                 .read_conn()
@@ -9590,6 +9629,51 @@ impl Database {
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
     ) -> Result<Option<i64>> {
+        self.create_patchset_with_default_priority_and_submitter(
+            thread_id,
+            cover_letter_message_id,
+            message_id,
+            subject,
+            author,
+            date,
+            total_parts,
+            parser_version,
+            to,
+            cc,
+            version,
+            part_index,
+            baseline_id,
+            strict_author,
+            skip_filters,
+            only_filters,
+            default_priority,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_patchset_with_default_priority_and_submitter(
+        &self,
+        thread_id: i64,
+        cover_letter_message_id: Option<&str>,
+        message_id: &str,
+        subject: &str,
+        author: &str,
+        date: i64,
+        total_parts: u32,
+        parser_version: i32,
+        to: &str,
+        cc: &str,
+        version: Option<u32>,
+        part_index: u32,
+        baseline_id: Option<i64>,
+        strict_author: bool,
+        skip_filters: Option<&Vec<String>>,
+        only_filters: Option<&Vec<String>>,
+        default_priority: i64,
+        submitter_email: Option<&str>,
+    ) -> Result<Option<i64>> {
         let res = self
             .create_patchset_inner(
                 thread_id,
@@ -9609,6 +9693,7 @@ impl Database {
                 skip_filters,
                 only_filters,
                 default_priority,
+                submitter_email,
             )
             .await?;
 
@@ -9684,6 +9769,7 @@ impl Database {
         skip_filters: Option<&Vec<String>>,
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
+        submitter_email: Option<&str>,
     ) -> Result<Option<i64>> {
         let tx_guard = if self.in_transaction {
             None
@@ -9714,6 +9800,7 @@ impl Database {
                 skip_filters,
                 only_filters,
                 default_priority,
+                submitter_email,
             )
             .await;
 
@@ -9753,7 +9840,9 @@ impl Database {
         skip_filters: Option<&Vec<String>>,
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
+        submitter_email: Option<&str>,
     ) -> Result<Option<i64>> {
+        let normalized_submitter = submitter_email.and_then(crate::patch::canonicalize_email);
         let skip_filters_json = skip_filters.map(|f| serde_json::to_string(f).unwrap_or_default());
         let only_filters_json = only_filters.map(|f| serde_json::to_string(f).unwrap_or_default());
         let explicit_ver = version
@@ -9786,9 +9875,9 @@ impl Database {
             // When using the @sashiko.local fallback, scope the query
             // to the same thread to avoid cross-patchset contamination.
             let query = if scope_to_thread {
-                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts FROM patchsets WHERE cover_letter_message_id = ? AND thread_id = ?"
+                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts, COALESCE(parser_version, 0) FROM patchsets WHERE cover_letter_message_id = ? AND thread_id = ?"
             } else {
-                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts FROM patchsets WHERE cover_letter_message_id = ?"
+                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts, COALESCE(parser_version, 0) FROM patchsets WHERE cover_letter_message_id = ?"
             };
             let mut rows = if scope_to_thread {
                 self.read_conn()
@@ -9808,6 +9897,7 @@ impl Database {
                 let existing_status: String = row.get(6).unwrap_or_else(|_| "Unknown".to_string());
                 let existing_thread_id: Option<i64> = row.get(7).ok();
                 let existing_received: u32 = row.get(8).unwrap_or(0);
+                let existing_parser_version: i64 = row.get(9).unwrap_or(0);
 
                 let is_duplicate = self.patchset_holds_message(id, message_id).await?;
                 let is_synthetic_series = clid.ends_with("@sashiko.local");
@@ -9936,13 +10026,23 @@ impl Database {
 
                 self.execute(
                         "UPDATE patchsets
-                         SET status = 'Incomplete', failed_reason = NULL
+                         SET status = 'Incomplete',
+                             failed_reason = NULL,
+                             submitter_email = CASE
+                                 WHEN status = 'Failed'
+                                  AND ? = 0
+                                  AND COALESCE(received_parts, 0) = 0
+                                  AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                  AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                 THEN ?
+                                 ELSE submitter_email
+                             END
                          WHERE id = ?
                            AND (status = 'Fetching'
                                 OR (status = 'Failed'
                                     AND (COALESCE(received_parts, 0) = 0
                                          OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
-                        libsql::params![id],
+                        libsql::params![existing_parser_version, normalized_submitter.clone(), id],
                     )
                     .await?;
 
@@ -10253,6 +10353,57 @@ impl Database {
             let mut current_subject_index = matches[0].subject_index;
             let mut best_merged_subject: Option<(u32, String)> = None;
             let mut merged_cover_ids: Vec<String> = Vec::new();
+            // Check before any merge loop moves patches onto target_id whether
+            // target_id is an empty Failed placeholder whose submitter_email
+            // should be replaced when reopened to Incomplete below. If any
+            // merged row is NOT an empty Failed placeholder (e.g. a non-empty
+            // NNTP or prior-user patchset), preserve the lowest-ID non-empty
+            // row's submitter_email (including NULL) rather than attributing it
+            // to either the stale placeholder or the incoming caller.
+            let reopen_submitter_email: Option<Option<String>> = {
+                let mut rows = self
+                    .read_conn()
+                    .query(
+                        "SELECT 1 FROM patchsets
+                          WHERE id = ?
+                            AND status = 'Failed'
+                            AND COALESCE(parser_version, 0) = 0
+                            AND COALESCE(received_parts, 0) = 0
+                            AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                            AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)",
+                        libsql::params![target_id],
+                    )
+                    .await?;
+                let target_is_empty_failed = rows.next().await?.is_some();
+                drop(rows);
+                if target_is_empty_failed {
+                    let mut adopted: Option<Option<String>> = None;
+                    for merge_from in matches.iter().skip(1) {
+                        let mut m_rows = self
+                            .read_conn()
+                            .query(
+                                "SELECT submitter_email FROM patchsets
+                                  WHERE id = ?
+                                    AND NOT (
+                                        status = 'Failed'
+                                        AND COALESCE(parser_version, 0) = 0
+                                        AND COALESCE(received_parts, 0) = 0
+                                        AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                        AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                    )",
+                                libsql::params![merge_from.id],
+                            )
+                            .await?;
+                        if let Some(m_row) = m_rows.next().await? {
+                            adopted = Some(m_row.get::<Option<String>>(0)?);
+                            break;
+                        }
+                    }
+                    Some(adopted.unwrap_or_else(|| normalized_submitter.clone()))
+                } else {
+                    None
+                }
+            };
 
             // If we have multiple matches, merge others into target_id inside the
             // enclosing immediate transaction.
@@ -10630,6 +10781,9 @@ impl Database {
 
                     // Preserve lineage metadata across merged rows and re-point any
                     // patchsets whose previous_patchset_id referenced merge_from_id.
+                    // Never copy merge_from_id.submitter_email onto target_id:
+                    // target_id owns its attribution (including NULL for NNTP/anonymous
+                    // series) and must not be retroactively claimed via merge.
                     tx.execute(
                         "UPDATE patchsets
                             SET change_id = COALESCE(change_id, (SELECT change_id FROM patchsets WHERE id = ?)),
@@ -10807,15 +10961,21 @@ impl Database {
             // Reopen Fetching or partially-ingested Failed patchsets before
             // recalculating received_parts so a merge that reaches total_parts
             // transitions cleanly to Pending below.
+            let (replace_submitter, replacement_submitter) = match reopen_submitter_email {
+                Some(email) => (1i64, email),
+                None => (0i64, None),
+            };
             self.execute(
                 "UPDATE patchsets
-                     SET status = 'Incomplete', failed_reason = NULL
+                     SET status = 'Incomplete',
+                         failed_reason = NULL,
+                         submitter_email = CASE WHEN ? THEN ? ELSE submitter_email END
                      WHERE id = ?
                        AND (status = 'Fetching'
                             OR (status = 'Failed'
                                 AND (COALESCE(received_parts, 0) = 0
                                      OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
-                libsql::params![target_id],
+                libsql::params![replace_submitter, replacement_submitter, target_id],
             )
             .await?;
 
@@ -10891,9 +11051,9 @@ impl Database {
 
         let id = self
             .query_returning_i64(
-                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version],
+                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version, submitter_email)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version, normalized_submitter],
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to retrieve patchset ID after insert"))?;
@@ -11917,6 +12077,21 @@ impl Database {
             self.reconcile_version_lineage(patchset_id).await?;
         }
         Ok(())
+    }
+
+    /// Returns the stored canonical `submitter_email` for a patchset, if any.
+    pub async fn get_patchset_submitter_email(&self, patchset_id: i64) -> Result<Option<String>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT submitter_email FROM patchsets WHERE id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(row.get::<Option<String>>(0)?)
     }
 
     pub async fn get_patchset_details(
@@ -15976,9 +16151,37 @@ impl Database {
         mr_number: Option<i64>,
         slug: Option<&str>,
     ) -> Result<i64> {
+        self.create_fetching_patchset_with_submitter(
+            root_msg_id,
+            subject,
+            skip_filters,
+            only_filters,
+            mr_url,
+            mr_title,
+            mr_number,
+            slug,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_fetching_patchset_with_submitter(
+        &self,
+        root_msg_id: &str,
+        subject: &str,
+        skip_filters: Option<&Vec<String>>,
+        only_filters: Option<&Vec<String>>,
+        mr_url: Option<&str>,
+        mr_title: Option<&str>,
+        mr_number: Option<i64>,
+        slug: Option<&str>,
+        submitter_email: Option<&str>,
+    ) -> Result<i64> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
+        let normalized_submitter = submitter_email.and_then(crate::patch::canonicalize_email);
 
         let clid_candidates = Self::get_msgid_candidates(root_msg_id);
 
@@ -16196,10 +16399,44 @@ impl Database {
                     if let Some(s) = slug {
                         tx_db.rotate_mr_slug(s, Some(id)).await?;
                     }
-                    tx_db.execute(
-                        "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?, mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
-                        libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, id]
-                    ).await?;
+                    if status == "Fetching" {
+                        // Preserve existing submitter_email (including NULL) while a
+                        // fetch is already in flight so a concurrent caller cannot
+                        // overwrite or hijack attribution.
+                        tx_db.execute(
+                            "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?, mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
+                            libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, id]
+                        ).await?;
+                    } else {
+                        // Only replace submitter_email on terminal reset when the row
+                        // is an empty placeholder with no ingested patches or reviews.
+                        // Non-empty terminal rows retain existing patches/reviews via
+                        // reset_patchset_review_state and must keep their original
+                        // attribution (including NULL for NNTP/anonymous patchsets).
+                        tx_db.execute(
+                            "UPDATE patchsets
+                                SET status = 'Fetching',
+                                    failed_reason = NULL,
+                                    subject = ?,
+                                    skip_filters = ?,
+                                    only_filters = ?,
+                                    mr_url = ?,
+                                    mr_title = ?,
+                                    mr_number = ?,
+                                    slug = ?,
+                                    version = COALESCE(?, version),
+                                    submitter_email = CASE
+                                        WHEN COALESCE(parser_version, 0) = 0
+                                         AND COALESCE(received_parts, 0) = 0
+                                         AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                         AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                        THEN ?
+                                        ELSE submitter_email
+                                    END
+                              WHERE id = ?",
+                            libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, normalized_submitter.clone(), id]
+                        ).await?;
+                    }
                     tx_db.reset_patchset_review_state(id).await?;
                     tx_db
                         .execute(
@@ -16227,9 +16464,9 @@ impl Database {
         // 2. Create the fetching patchset atomically inside the transaction
         let id = tx_db
             .query_returning_i64(
-                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, status, date, skip_filters, only_filters, mr_url, mr_title, mr_number, slug, version)
-                     VALUES (?, ?, ?, 'Fetching', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                libsql::params![thread_id, root_msg_id, effective_subject, now, skip_filters_json, only_filters_json, mr_url, mr_title, mr_number, slug, effective_ver],
+                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, status, date, skip_filters, only_filters, mr_url, mr_title, mr_number, slug, version, submitter_email)
+                     VALUES (?, ?, ?, 'Fetching', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                libsql::params![thread_id, root_msg_id, effective_subject, now, skip_filters_json, only_filters_json, mr_url, mr_title, mr_number, slug, effective_ver, normalized_submitter],
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to get patchset ID"))?;
@@ -18142,7 +18379,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -32652,7 +32889,7 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
 
         for (table, expected_cols) in [
             (
@@ -39896,6 +40133,565 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .unwrap()
             .get(0)?;
         assert_eq!(summary_status, "Cancelled");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_submitter_email_migration_and_helpers() -> Result<()> {
+        let db = setup_db().await;
+
+        let ps_id = db
+            .create_fetching_patchset_with_submitter(
+                "sub-1@sashiko.local",
+                "mm: test submitter",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Alice Example <Alice+tag@Example.COM>"),
+            )
+            .await?;
+        assert_eq!(
+            db.get_patchset_submitter_email(ps_id).await?.as_deref(),
+            Some("alice@example.com")
+        );
+
+        // Re-running migration 25 after rewinding user_version must be idempotent.
+        db.execute("PRAGMA user_version = 24", ()).await?;
+        db.migrate().await?;
+        let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
+        let version: u32 = ver_rows.next().await?.unwrap().get(0)?;
+        assert_eq!(version, 25);
+
+        // Merging a later row into a pre-existing anonymous/NNTP target row
+        // must NOT copy merge_from_id.submitter_email onto target_id.
+        let thread_id = db
+            .ensure_thread_for_message("merge-cover@example.org", 1_700_000_000)
+            .await?;
+        let target_row_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH 1/2] merge part 1', 'Incomplete', 1700000000, 2, 1, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![thread_id],
+            )
+            .await?
+            .expect("target row id");
+        let merge_from_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 2/2] merge part 2', 'Incomplete', 1700000001, 2, 1, 'Author <author@example.org>', 'attacker@example.org')
+                 RETURNING id",
+                libsql::params![thread_id],
+            )
+            .await?
+            .expect("merge_from row id");
+        assert!(target_row_id < merge_from_id);
+        let merged_id = db
+            .create_patchset(
+                thread_id,
+                None,
+                "merge-cover@example.org",
+                "[PATCH 0/2] merge test",
+                "Author <author@example.org>",
+                1_700_000_002,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .expect("merged patchset id");
+        assert_eq!(merged_id, target_row_id);
+        assert_eq!(db.get_patchset_submitter_email(merged_id).await?, None);
+
+        // When target_id already has a submitter_email, merging preserves it.
+        let owned_thread_id = db
+            .ensure_thread_for_message("owned-merge-cover@example.org", 1_700_000_010)
+            .await?;
+        let owned_target_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 1/2] owned part 1', 'Incomplete', 1700000010, 2, 1, 'Author <author@example.org>', 'owner@example.org')
+                 RETURNING id",
+                libsql::params![owned_thread_id],
+            )
+            .await?
+            .expect("owned target row id");
+        let owned_merge_from_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 2/2] owned part 2', 'Incomplete', 1700000011, 2, 1, 'Author <author@example.org>', 'other@example.org')
+                 RETURNING id",
+                libsql::params![owned_thread_id],
+            )
+            .await?
+            .expect("owned merge_from row id");
+        assert!(owned_target_id < owned_merge_from_id);
+        let owned_merged_id = db
+            .create_patchset(
+                owned_thread_id,
+                None,
+                "owned-merge-cover@example.org",
+                "[PATCH 0/2] owned merge test",
+                "Author <author@example.org>",
+                1_700_000_012,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .expect("owned merged patchset id");
+        assert_eq!(owned_merged_id, owned_target_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(owned_merged_id)
+                .await?
+                .as_deref(),
+            Some("owner@example.org")
+        );
+
+        // Concurrent Fetching resubmission preserves existing submitter_email
+        // (including NULL) so a second caller cannot overwrite or hijack it.
+        let fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: concurrent fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("alice@example.com"),
+            )
+            .await?;
+        let same_fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: concurrent fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("bob@example.com"),
+            )
+            .await?;
+        assert_eq!(same_fetching_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
+        );
+
+        let anon_fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "anon-fetch@sashiko.local",
+                "mm: anon fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        let same_anon_id = db
+            .create_fetching_patchset_with_submitter(
+                "anon-fetch@sashiko.local",
+                "mm: anon fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(same_anon_id, anon_fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(anon_fetching_id).await?,
+            None
+        );
+
+        // Resetting a terminal (Failed/Cancelled) row replaces submitter_email
+        // unconditionally, including clearing stale attribution to NULL.
+        db.update_patchset_status(fetching_id, "Failed").await?;
+        let reset_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: retry as anon",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(reset_id, fetching_id);
+        assert_eq!(db.get_patchset_submitter_email(fetching_id).await?, None);
+
+        db.update_patchset_status(fetching_id, "Cancelled").await?;
+        let reset_bob_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: retry as bob",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Bob+retry@Example.ORG"),
+            )
+            .await?;
+        assert_eq!(reset_bob_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("bob@example.org")
+        );
+
+        // Resetting a non-empty terminal row (with ingested patches) must NOT
+        // overwrite its existing submitter_email (neither NULL nor prior owner).
+        db.create_patch(fetching_id, "concurrent-fetch@sashiko.local", 1, "diff")
+            .await?;
+        db.update_patchset_status(fetching_id, "Failed To Apply")
+            .await?;
+        let non_empty_reset_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: hijack attempt",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(non_empty_reset_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("bob@example.org")
+        );
+
+        // Matching a pre-existing non-placeholder patchset (e.g. NNTP with
+        // submitter_email IS NULL) must NOT retroactively stamp a later
+        // caller's submitter_email onto it.
+        let nntp_thread_id = db
+            .ensure_thread_for_message("nntp-root@example.org", 1_700_000_100)
+            .await?;
+        let nntp_ps_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                nntp_thread_id,
+                Some("nntp-root@example.org"),
+                "nntp-root@example.org",
+                "[PATCH] nntp existing",
+                "Author <author@example.org>",
+                1_700_000_100,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("nntp patchset id");
+        assert_eq!(db.get_patchset_submitter_email(nntp_ps_id).await?, None);
+        let matched_nntp_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                nntp_thread_id,
+                Some("nntp-root@example.org"),
+                "nntp-root@example.org",
+                "[PATCH] nntp existing",
+                "Author <author@example.org>",
+                1_700_000_100,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("attacker@example.com"),
+            )
+            .await?
+            .expect("matched nntp patchset id");
+        assert_eq!(matched_nntp_id, nntp_ps_id);
+        assert_eq!(db.get_patchset_submitter_email(nntp_ps_id).await?, None);
+
+        // Reopening an empty Failed placeholder via create_patchset_in_tx
+        // (cover_letter_message_id match) replaces stale submitter_email with
+        // the reopening caller's email (including clearing to NULL on NNTP).
+        let failed_clid_id = db
+            .create_fetching_patchset_with_submitter(
+                "failed-clid@example.org",
+                "Fetching thread...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("stale@example.com"),
+            )
+            .await?;
+        db.update_patchset_status(failed_clid_id, "Failed").await?;
+        let failed_clid_thread = db
+            .ensure_thread_for_message("failed-clid@example.org", 1_700_000_200)
+            .await?;
+        let reopened_nntp = db
+            .create_patchset_with_default_priority_and_submitter(
+                failed_clid_thread,
+                Some("failed-clid@example.org"),
+                "failed-clid@example.org",
+                "[PATCH] reopened by nntp",
+                "Author <author@example.org>",
+                1_700_000_200,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("reopened clid patchset id");
+        assert_eq!(reopened_nntp, failed_clid_id);
+        assert_eq!(db.get_patchset_submitter_email(failed_clid_id).await?, None);
+
+        // Reopening an empty anonymous Failed placeholder via thread/author match
+        // updates submitter_email to the reopening API caller.
+        let failed_thread_id = db
+            .ensure_thread_for_message("failed-thread@example.org", 1_700_000_300)
+            .await?;
+        let failed_thread_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH] reopened by caller b', 'Failed', 1700000300, 1, 0, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![failed_thread_id],
+            )
+            .await?
+            .expect("failed thread placeholder id");
+        let reopened_by_caller = db
+            .create_patchset_with_default_priority_and_submitter(
+                failed_thread_id,
+                None,
+                "failed-thread-part1@example.org",
+                "[PATCH] reopened by caller b",
+                "Author <author@example.org>",
+                1_700_000_301,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("CallerB+tag@Example.ORG"),
+            )
+            .await?
+            .expect("reopened thread patchset id");
+        assert_eq!(reopened_by_caller, failed_thread_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(failed_thread_ps)
+                .await?
+                .as_deref(),
+            Some("callerb@example.org")
+        );
+
+        // Merging a later non-empty NNTP row (submitter_email IS NULL) into an
+        // earlier empty Failed placeholder (stale submitter_email) must preserve
+        // the non-empty row's NULL attribution rather than keeping stale or
+        // adopting the incoming API caller's email.
+        let mixed_merge_thread = db
+            .ensure_thread_for_message("mixed-merge-cover@example.org", 1_700_000_400)
+            .await?;
+        let empty_failed_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '(placeholder)', 'Failed', 1700000400, 2, 0, '', 'stale@example.com')
+                 RETURNING id",
+                libsql::params![mixed_merge_thread],
+            )
+            .await?
+            .expect("empty failed placeholder id");
+        let nntp_non_empty_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH 1/2] real nntp part 1', 'Incomplete', 1700000401, 2, 1, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![mixed_merge_thread],
+            )
+            .await?
+            .expect("nntp non-empty id");
+        db.create_patch(
+            nntp_non_empty_ps,
+            "mixed-merge-cover@example.org",
+            1,
+            "diff",
+        )
+        .await?;
+        assert!(empty_failed_ps < nntp_non_empty_ps);
+        let mixed_merged_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                mixed_merge_thread,
+                None,
+                "mixed-merge-part2@example.org",
+                "[PATCH 2/2] api part 2",
+                "Author <author@example.org>",
+                1_700_000_402,
+                2,
+                1,
+                "",
+                "",
+                None,
+                2,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("attacker@example.com"),
+            )
+            .await?
+            .expect("mixed merged patchset id");
+        assert_eq!(mixed_merged_id, empty_failed_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(mixed_merged_id).await?,
+            None
+        );
+
+        // An ingested 0/N cover-letter-only series (parser_version > 0,
+        // received_parts = 0, no patches/reviews) that moved to Failed must NOT
+        // be treated as an uningested placeholder on reset or reopen.
+        let cover_thread = db
+            .ensure_thread_for_message("cover-only@example.org", 1_700_000_500)
+            .await?;
+        let cover_only_ps = db
+            .create_patchset_with_default_priority_and_submitter(
+                cover_thread,
+                Some("cover-only@example.org"),
+                "cover-only@example.org",
+                "[PATCH 0/2] cover only series",
+                "Author <author@example.org>",
+                1_700_000_500,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("alice@example.com"),
+            )
+            .await?
+            .expect("cover-only patchset id");
+        db.update_patchset_status(cover_only_ps, "Failed").await?;
+        let reset_cover_id = db
+            .create_fetching_patchset_with_submitter(
+                "cover-only@example.org",
+                "Fetching thread...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(reset_cover_id, cover_only_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(cover_only_ps)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
+        );
+
+        db.update_patchset_status(cover_only_ps, "Failed").await?;
+        let reopened_cover_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                cover_thread,
+                Some("cover-only@example.org"),
+                "cover-only-part1@example.org",
+                "[PATCH 1/2] cover only part 1",
+                "Author <author@example.org>",
+                1_700_000_501,
+                2,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("reopened cover-only patchset id");
+        assert_eq!(reopened_cover_id, cover_only_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(cover_only_ps)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
+        );
         Ok(())
     }
 }
