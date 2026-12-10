@@ -1057,6 +1057,22 @@ pub struct ServerSettings {
 
     #[serde(default)]
     pub acl: AclSettings,
+
+    /// Optional trusted reverse-proxy header carrying the caller's email on
+    /// HTTP submission endpoints (for example `"X-Sashiko-Caller"`).
+    ///
+    /// When set, requires a loopback `server.host` unless
+    /// `allow_non_loopback_proxy_header = true`, and takes caller identity
+    /// exclusively from that single header. When unset, verified `AuthUser`
+    /// JWT sessions are attributed automatically.
+    #[serde(default)]
+    pub caller_identity_header: Option<String>,
+
+    /// Explicit opt-in to permit `caller_identity_header` on a non-loopback
+    /// `server.host` bind address when isolated by an external firewall or
+    /// perimeter proxy.
+    #[serde(default)]
+    pub allow_non_loopback_proxy_header: bool,
 }
 
 impl std::fmt::Debug for ServerSettings {
@@ -1072,6 +1088,11 @@ impl std::fmt::Debug for ServerSettings {
             .field("log_sign_in_links", &self.log_sign_in_links)
             .field("analytics_id", &self.analytics_id)
             .field("acl", &self.acl)
+            .field("caller_identity_header", &self.caller_identity_header)
+            .field(
+                "allow_non_loopback_proxy_header",
+                &self.allow_non_loopback_proxy_header,
+            )
             .finish()
     }
 }
@@ -1082,6 +1103,45 @@ fn default_server_host() -> String {
 
 fn default_server_port() -> u16 {
     8080
+}
+
+fn is_valid_http_header_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    let stripped = host.trim();
+    let unbracketed = stripped
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(stripped);
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The host and port the shipped Settings.toml names, so a file that omits the
@@ -1099,6 +1159,8 @@ impl Default for ServerSettings {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            caller_identity_header: None,
+            allow_non_loopback_proxy_header: false,
         }
     }
 }
@@ -1731,6 +1793,29 @@ impl Settings {
         warnings
     }
 
+    /// Validates configuration invariants applicable to both local and daemon runs.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref header) = self.server.caller_identity_header {
+            if !is_valid_http_header_name(header) {
+                return Err(format!(
+                    "[server] invalid caller_identity_header '{}': expected a non-empty HTTP header token",
+                    header
+                ));
+            }
+            if !self.server.allow_non_loopback_proxy_header
+                && !is_loopback_bind_host(&self.server.host)
+            {
+                return Err(format!(
+                    "[server] caller_identity_header requires a loopback server.host \
+                     (127.0.0.0/8, ::1, or localhost) unless allow_non_loopback_proxy_header = true; \
+                     got host = '{}'",
+                    self.server.host
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a configuration that names no database, no repository, or no
     /// worktree directory.
     ///
@@ -1739,6 +1824,7 @@ impl Settings {
     /// and an empty one reaching a connection attempt or a git command produces
     /// an error far from its cause.
     pub fn validate_for_daemon(&self) -> Result<(), String> {
+        self.validate()?;
         if self.database.url.trim().is_empty() {
             return Err(
                 "[database] url must be set: the daemon keeps every patchset, review and \
@@ -2764,6 +2850,7 @@ mod tests {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            ..Default::default()
         };
         assert_eq!(server.sign_in_base_url(), "https://sashiko.example.org");
 
@@ -2786,6 +2873,7 @@ mod tests {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            ..Default::default()
         };
         assert_eq!(
             server.mailed_link_base_url().as_deref(),
@@ -3668,5 +3756,59 @@ concurrency = 4
         settings.strip_untrusted_local_exec(true);
         assert!(settings.review.local_exec);
         assert!(settings.review.local_exec_commands.is_empty());
+    }
+
+    #[test]
+    fn test_caller_identity_header_settings_and_loopback_validation() {
+        let mut settings = Settings::new().unwrap();
+        assert_eq!(settings.server.caller_identity_header, None);
+        assert!(!settings.server.allow_non_loopback_proxy_header);
+        assert!(settings.validate().is_ok());
+
+        // Setting caller_identity_header refuses non-loopback bind addresses unless explicitly opted in.
+        settings.server.caller_identity_header = Some("X-Sashiko-Caller".to_string());
+        for bad_host in ["::", "0.0.0.0", "192.168.1.5"] {
+            settings.server.host = bad_host.to_string();
+            let err = settings.validate().unwrap_err();
+            assert!(
+                err.contains("loopback"),
+                "expected loopback rejection for {bad_host}: {err}"
+            );
+        }
+
+        // Loopback hosts pass validation.
+        for ok_host in ["127.0.0.1", "127.0.1.5", "::1", "[::1]", "localhost"] {
+            settings.server.host = ok_host.to_string();
+            assert!(
+                settings.validate().is_ok(),
+                "loopback host {ok_host} should pass validation"
+            );
+        }
+
+        // Explicit opt-in permits non-loopback bind host behind firewall.
+        settings.server.host = "0.0.0.0".to_string();
+        settings.server.allow_non_loopback_proxy_header = true;
+        assert!(settings.validate().is_ok());
+
+        // Invalid HTTP header names are rejected when caller_identity_header is set.
+        settings.server.caller_identity_header = Some("Bad Header:Name".to_string());
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("caller_identity_header")
+        );
+        settings.server.caller_identity_header = Some("   ".to_string());
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("caller_identity_header")
+        );
+
+        // Unset caller_identity_header (JWT-only default) does not require loopback bind host.
+        settings.server.caller_identity_header = None;
+        settings.server.allow_non_loopback_proxy_header = false;
+        assert!(settings.validate().is_ok());
     }
 }
