@@ -1277,6 +1277,26 @@ async fn submit_patch(
         return Err(StatusCode::FORBIDDEN.into_response());
     }
 
+    let verified_caller =
+        match extract_verified_caller(&state.settings.server, &headers, auth.0.as_ref()) {
+            Ok(caller) => caller,
+            Err(reason) => {
+                warn!(
+                    "Refused submission with invalid caller identity header from {}: {}",
+                    addr, reason
+                );
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            }
+        };
+    if verified_caller
+        .as_ref()
+        .is_some_and(|c| c.is_blocklisted(&state.settings.server.acl))
+    {
+        warn!("Refused blocklisted caller on /api/submit from {}", addr);
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let submitter_email = verified_caller.map(|c| c.canonical);
+
     use axum::extract::FromRequest;
     let Json(payload) = Json::<SubmitRequest>::from_request(request, &state)
         .await
@@ -1320,7 +1340,7 @@ async fn submit_patch(
                 skip_subjects,
                 only_subjects,
                 submitted_at,
-                submitter_email: None,
+                submitter_email,
             };
 
             if let Err(e) = state.sender.send(event).await {
@@ -1429,7 +1449,7 @@ async fn submit_patch(
             // Create a placeholder record in the DB so the user can track status
             let ps_id = match state
                 .db
-                .create_fetching_patchset(
+                .create_fetching_patchset_with_submitter(
                     &placeholder_id,
                     &format!("Fetching {} from {}...", sha, repo_display),
                     skip_subjects.as_ref(),
@@ -1438,6 +1458,7 @@ async fn submit_patch(
                     None,
                     None,
                     None,
+                    submitter_email.as_deref(),
                 )
                 .await
             {
@@ -1520,7 +1541,7 @@ async fn submit_patch(
             // Create a placeholder record in the DB so the user can track status
             if let Err(e) = state
                 .db
-                .create_fetching_patchset(
+                .create_fetching_patchset_with_submitter(
                     &clean_msgid,
                     &format!("Fetching thread {}...", clean_msgid),
                     None,
@@ -1529,6 +1550,7 @@ async fn submit_patch(
                     None,
                     None,
                     None,
+                    submitter_email.as_deref(),
                 )
                 .await
             {
@@ -1540,7 +1562,9 @@ async fn submit_patch(
             let sender = state.sender.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = fetch_and_inject_thread(&msgid_clone, sender.clone()).await {
+                if let Err(e) =
+                    fetch_and_inject_thread(&msgid_clone, sender.clone(), submitter_email).await
+                {
                     tracing::error!("Failed to fetch thread {}: {}", msgid_clone, e);
                     let _ = sender
                         .send(Event::IngestionFailed {
@@ -1572,6 +1596,7 @@ async fn fail_fetching_patchset_logged(db: &Database, root_msg_id: &str, err_msg
 async fn fetch_and_inject_thread(
     msgid: &str,
     sender: tokio::sync::mpsc::Sender<Event>,
+    submitter_email: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw = LoreMboxClient::new()?.fetch_thread(msgid).await?;
     let raw = tokio::task::spawn_blocking(move || String::from_utf8(raw)).await??;
@@ -1590,7 +1615,7 @@ async fn fetch_and_inject_thread(
         skip_subjects: None,
         only_subjects: None,
         submitted_at,
-        submitter_email: None,
+        submitter_email,
     };
 
     sender.send(event).await?;
@@ -12131,6 +12156,278 @@ F:	net/
 
         crate::maintainers::clear_global_maintainers();
     }
+
+    #[test]
+    fn test_extract_verified_caller_modes_and_validation() {
+        let auth_user = crate::auth::AuthUser {
+            email: "Jwt.User+tag@Example.COM".to_string(),
+            iat: Some(1_700_000_000),
+            sid: None,
+            typ: None,
+            max_bug_access: None,
+        };
+
+        // 1. Proxy-header mode (caller_identity_header = Some): canonicalizes,
+        // strips +tag, and rejects duplicates/invalid/oversized/multi-value headers.
+        let mut srv = crate::settings::ServerSettings {
+            caller_identity_header: Some("X-Sashiko-Caller".to_string()),
+            ..Default::default()
+        };
+
+        let mut h1 = axum::http::HeaderMap::new();
+        h1.insert(
+            "x-sashiko-caller",
+            "Alice Example <Alice+ci1@Example.COM>".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_verified_caller(&srv, &h1, Some(&auth_user)),
+            Ok(Some(VerifiedCaller {
+                canonical: "alice@example.com".to_string(),
+                raw_mailbox: "alice+ci1@example.com".to_string(),
+            }))
+        );
+
+        // Missing header returns Ok(None) in Header mode (does not fall back to JWT).
+        let empty = axum::http::HeaderMap::new();
+        assert_eq!(
+            extract_verified_caller(&srv, &empty, Some(&auth_user)),
+            Ok(None)
+        );
+
+        // Duplicate header must fail closed with Err rather than picking first or Ok(None).
+        let mut h_dup = axum::http::HeaderMap::new();
+        h_dup.append("x-sashiko-caller", "a@example.com".parse().unwrap());
+        h_dup.append("x-sashiko-caller", "b@example.com".parse().unwrap());
+        assert!(extract_verified_caller(&srv, &h_dup, None).is_err());
+
+        // Oversized (> 512 bytes) header rejected with Err.
+        let big = format!("{}@example.com", "a".repeat(510));
+        let mut h_big = axum::http::HeaderMap::new();
+        h_big.insert("x-sashiko-caller", big.parse().unwrap());
+        assert!(extract_verified_caller(&srv, &h_big, None).is_err());
+
+        // Non-ASCII and control characters rejected with Err.
+        let mut h_nonascii = axum::http::HeaderMap::new();
+        h_nonascii.insert(
+            "x-sashiko-caller",
+            axum::http::HeaderValue::from_bytes("alice\u{00e9}@example.com".as_bytes()).unwrap(),
+        );
+        assert!(extract_verified_caller(&srv, &h_nonascii, None).is_err());
+
+        // Multi-address / delimiter injection rejected with Err.
+        for bad in [
+            "a@example.com, b@example.com",
+            "a@example.com; b@example.com",
+            "<a@example.com> trailing",
+            "a <b <c@example.com>>",
+            "a@example.com <b@example.com>",
+            "not-an-email",
+            "   ",
+        ] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("x-sashiko-caller", bad.parse().unwrap());
+            assert!(
+                extract_verified_caller(&srv, &h, None).is_err(),
+                "expected Err rejection for header value {bad:?}"
+            );
+        }
+
+        // 2. Default mode (caller_identity_header = None) extracts from verified
+        // AuthUser JWT session and ignores any proxy header.
+        srv.caller_identity_header = None;
+        assert_eq!(
+            extract_verified_caller(&srv, &h1, Some(&auth_user)),
+            Ok(Some(VerifiedCaller {
+                canonical: "jwt.user@example.com".to_string(),
+                raw_mailbox: "jwt.user+tag@example.com".to_string(),
+            }))
+        );
+        assert_eq!(extract_verified_caller(&srv, &h1, None), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn test_submit_patch_header_caller_and_blocklist() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.host = "127.0.0.1".to_string();
+        settings.server.caller_identity_header = Some("X-Sashiko-Caller".to_string());
+        settings.server.acl.blocklist = vec![
+            "blocked@example.com".to_string(),
+            "alice+bot@example.com".to_string(),
+        ];
+
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (fetch_tx, _fetch_rx) = tokio::sync::mpsc::channel(8);
+        let state = Arc::new(AppState {
+            settings: Arc::new(settings),
+            db,
+            sender: tx,
+            fetch_sender: fetch_tx,
+            read_only: false,
+            forge_registry: Arc::new(crate::forge::ForgeRegistry::new()),
+            allow_all_submit: true,
+            smtp_enabled: false,
+            dry_run: true,
+            local_token: None,
+            email_worker_heartbeat: None,
+            sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
+            stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
+            stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
+            messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
+            patchsets_count_cache: AsyncCache::new(Duration::from_secs(30)),
+            patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
+            messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
+            bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
+        });
+
+        let raw_mbox = "From: Author <author@example.org>\n\
+Subject: [PATCH] mm: test caller identity\n\
+Message-ID: <caller-test-1@example.org>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+\n\
+diff --git a/foo.c b/foo.c\n\
+--- a/foo.c\n\
++++ b/foo.c\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n";
+        let body = serde_json::json!({
+            "type": "inject",
+            "raw": raw_mbox,
+        })
+        .to_string();
+
+        // Allowed verified caller succeeds and propagates canonical submitter_email.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("x-sashiko-caller", "Alice+ci@Example.COM".parse().unwrap());
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let res = submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            headers,
+            State(state.clone()),
+            req,
+        )
+        .await;
+        assert!(res.is_ok(), "allowed caller should succeed");
+        match rx.try_recv().expect("expected RawMboxSubmitted event") {
+            Event::RawMboxSubmitted {
+                submitter_email, ..
+            } => assert_eq!(submitter_email.as_deref(), Some("alice@example.com")),
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        // Blocklisted verified caller (even with +tag) is refused with 403.
+        let mut blocked_headers = axum::http::HeaderMap::new();
+        blocked_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        blocked_headers.insert(
+            "x-sashiko-caller",
+            "Blocked+alias@Example.COM".parse().unwrap(),
+        );
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            blocked_headers,
+            State(state.clone()),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("blocklisted caller must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 403");
+
+        // A +tag-specific blocklist entry (alice+bot@example.com) must also match
+        // the unstripped header mailbox even though canonicalize_email strips +bot.
+        let mut tagged_block_headers = axum::http::HeaderMap::new();
+        tagged_block_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        tagged_block_headers.insert(
+            "x-sashiko-caller",
+            "Alice Bot <Alice+bot@Example.COM>".parse().unwrap(),
+        );
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            tagged_block_headers,
+            State(state.clone()),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("+tag blocklisted caller must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 403");
+
+        // Duplicate or malformed caller header must fail closed with 400
+        // rather than downgrading to unattributed and bypassing blocklist.
+        let mut dup_headers = axum::http::HeaderMap::new();
+        dup_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        dup_headers.append("x-sashiko-caller", "blocked@example.com".parse().unwrap());
+        dup_headers.append("x-sashiko-caller", "alice@example.com".parse().unwrap());
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            dup_headers,
+            State(state),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("duplicate caller header must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 400");
+    }
 }
 
 /// Whether the caller may exercise a capability.
@@ -12186,6 +12483,105 @@ pub fn is_authorized(
     }
 
     false
+}
+
+/// Verified email identity extracted at the HTTP trust boundary.
+///
+/// Carries both the canonical (+tag-stripped) email stored in
+/// `patchsets.submitter_email` and the unstripped lowercase mailbox so ACL
+/// blocklist checks match both canonical and `+tag`-specific entries. Does
+/// not grant ACL capabilities on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCaller {
+    pub canonical: String,
+    pub raw_mailbox: String,
+}
+
+impl VerifiedCaller {
+    pub fn is_blocklisted(&self, acl: &crate::settings::AclSettings) -> bool {
+        acl.is_blocklisted(&self.canonical) || acl.is_blocklisted(&self.raw_mailbox)
+    }
+}
+
+const MAX_CALLER_IDENTITY_HEADER_LEN: usize = 512;
+
+/// Single trust-boundary extractor for caller identity across HTTP handlers.
+///
+/// - When `server.caller_identity_header` is `Some(name)`: extracts strictly
+///   from that single configured reverse-proxy header, returning `Ok(None)`
+///   when absent (never falling back to JWT) and `Err(...)` when present but
+///   duplicate, non-ASCII, containing control characters, oversized
+///   (`> 512` bytes), multi-valued, or uncanonicalizable so callers fail
+///   closed rather than silently bypassing blocklist checks.
+/// - When `server.caller_identity_header` is `None`: extracts from the
+///   already-verified `AuthUser` JWT session if present.
+pub fn extract_verified_caller(
+    server: &crate::settings::ServerSettings,
+    headers: &axum::http::HeaderMap,
+    auth_user: Option<&crate::auth::AuthUser>,
+) -> Result<Option<VerifiedCaller>, &'static str> {
+    if let Some(ref configured_header) = server.caller_identity_header {
+        let header_name =
+            axum::http::header::HeaderName::from_bytes(configured_header.trim().as_bytes())
+                .map_err(|_| "invalid caller_identity_header configuration")?;
+        let mut values = headers.get_all(&header_name).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            debug!("Rejecting duplicate {} caller header", header_name);
+            return Err("duplicate caller identity header");
+        }
+        let bytes = first.as_bytes();
+        if bytes.len() > MAX_CALLER_IDENTITY_HEADER_LEN
+            || bytes.iter().any(|b| !b.is_ascii() || b.is_ascii_control())
+        {
+            debug!("Rejecting malformed {} caller header bytes", header_name);
+            return Err("malformed caller identity header bytes");
+        }
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| "invalid UTF-8 in caller identity header")?
+            .trim();
+        if raw.is_empty() || raw.contains([',', ';']) {
+            debug!(
+                "Rejecting empty or multi-value {} caller header",
+                header_name
+            );
+            return Err("empty or multi-value caller identity header");
+        }
+        if let Some(gt_idx) = raw.find('>') {
+            if !raw[gt_idx + 1..].trim().is_empty()
+                || raw[..gt_idx].matches('<').count() != 1
+                || raw[..gt_idx]
+                    .split_once('<')
+                    .is_some_and(|(display, _)| display.contains('@'))
+            {
+                debug!(
+                    "Rejecting trailing or ambiguous angle brackets in {} caller header",
+                    header_name
+                );
+                return Err("ambiguous angle brackets in caller identity header");
+            }
+        } else if raw.contains('<') {
+            return Err("unclosed angle bracket in caller identity header");
+        }
+        let canonical = crate::patch::canonicalize_email(raw)
+            .ok_or("uncanonicalizable caller identity header")?;
+        let raw_mailbox = crate::patch::extract_email(raw).to_ascii_lowercase();
+        Ok(Some(VerifiedCaller {
+            canonical,
+            raw_mailbox,
+        }))
+    } else {
+        Ok(auth_user.and_then(|u| {
+            let canonical = crate::patch::canonicalize_email(&u.email)?;
+            let raw_mailbox = crate::patch::extract_email(&u.email).to_ascii_lowercase();
+            Some(VerifiedCaller {
+                canonical,
+                raw_mailbox,
+            })
+        }))
+    }
 }
 
 /// Whether the request carries the local operator token this process wrote.

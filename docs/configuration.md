@@ -332,6 +332,8 @@ Settings for the goose provider (`provider = "goose"`).
 | `log_sign_in_links` | bool | `false` | Writes sign-in links to the log. For a developer machine with no real users; a link in a log is a credential anyone reading the log can spend. |
 | `analytics_id` | string | -- | Optional Google Analytics measurement ID (for example `G-...`) loaded on non-auth web UI pages. Unset by default so self-hosted deployments make no third-party analytics requests; never loaded on `/auth/verify`. |
 | `testing_mode` | bool | `false` | **Never enable on a reachable server.** Grants every caller operator capabilities and full bug access without signing in. For automated tests only. |
+| `caller_identity_header` | string | -- | Optional trusted reverse-proxy request header (for example `"X-Sashiko-Caller"`) carrying the caller's email for submitter attribution and blocklist checks on `/api/submit`. Does not grant ACL permissions. When set, identity is taken exclusively from that single header (never falling back to JWT, failing closed with `400` on duplicate or malformed headers); when unset, verified `AuthUser` JWT sessions are attributed automatically. |
+| `allow_non_loopback_proxy_header` | bool | `false` | When `false`, setting `caller_identity_header` refuses non-loopback `server.host` bind addresses (`127.0.0.0/8`, `::1`, or `localhost`). Set `true` only when isolated behind a firewall/perimeter proxy. |
 
 Local tooling (`sashiko-cli`, the benchmark) authenticates with a token
 rather than an address. On every start the server writes a random one to

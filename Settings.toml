@@ -95,6 +95,13 @@ port = 8080
 # Optional Google Analytics measurement ID (e.g. "G-..."). Disabled by default
 # and never loaded on /auth/verify.
 # analytics_id = ""
+# Optional trusted reverse-proxy header carrying the caller's email on
+# POST /api/submit (e.g. "X-Sashiko-Caller"). When unset, verified JWT
+# sessions (Authorization: Bearer) are attributed automatically.
+# caller_identity_header = "X-Sashiko-Caller"
+# Allow caller_identity_header on non-loopback server.host bind addresses
+# when isolated behind an external firewall or perimeter proxy.
+# allow_non_loopback_proxy_header = false
 
 # Capabilities of signed-in (JWT) identities. Empty lists grant nothing
 # (fail-closed). Do NOT list arbitrary users here. Each list also accepts
