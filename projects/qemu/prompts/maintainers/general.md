@@ -12,8 +12,6 @@ contributing process (docs/devel/submitting-a-patch.rst).
 
 ## Commit format and provenance
 
-- Every commit carries a `Signed-off-by:` trailer with the author's real name
-  and email (QEMU's Developer Certificate of Origin); flag a missing one.
 - Subject lines follow the "area: short summary" convention (for example
   `ui/cocoa:`, `hw/net/virtio-net:`, `target/arm:`) in imperative mood;
   flag subjects that merely restate the diff.

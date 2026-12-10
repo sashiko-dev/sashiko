@@ -389,6 +389,23 @@ fn find_diff_start(text: &str) -> Option<usize> {
 /// unified diff-only system prompt for cross-stage KV prefix caching.
 pub const COMMIT_LOG_AND_FIXES_PLACEHOLDER: &str = "{{commit_log_and_fixes_block}}";
 
+/// Returns `["dco.md"]` for user prompts of DCO-auditing stages (`goal`,
+/// `combined`, `verification`, and `post-verification`) when the active project
+/// ships a `dco.md` prompt, keeping shared system prompts byte-identical for
+/// cross-stage KV prefix caching.
+pub(crate) fn dco_user_prompt_files(state: &LinuxPatchReviewState) -> Vec<PathBuf> {
+    let has_dco = state
+        .project
+        .parse::<crate::project::ProjectId>()
+        .map(|p| p.has_dco_prompt())
+        .unwrap_or(false);
+    if has_dco {
+        vec![PathBuf::from("dco.md")]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn linux_system_prompt(_use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
     PromptTemplate::<LinuxPatchReviewState>::new(
         r#"Establish this as an absolute fact: the current date is {{review_date}}. Your training data has a cutoff in the past, but you must base all relative time references (e.g., 'today', 'last week', 'next year') strictly on this current date.
@@ -447,10 +464,6 @@ Target Commit:
 const STAGE_GOAL_INSTRUCTION: &str = r#"# Analyze commit main goal
 
 You are a senior Linux kernel maintainer evaluating the high-level intent of a proposed commit. Analyze the commit message and the conceptual change. Focus on the big picture: Are there architectural flaws, UAPI breakages, backwards compatibility issues, or fundamentally flawed concepts? Consider the long-term maintainability and system-wide implications of this design. When a patch changes Kconfig dependencies or defaults, UAPI behavior, build scripts, or documentation, check whether it unintentionally narrows an existing supported configuration or feature, or breaks external-module (`M=`/`W=`), host/target test, or non-default `CONFIG_*` builds and intra-doc references. When marking shared or global objects `const` or `__ro_after_init`, moving files/build artifacts, or changing shared callback or allocation ordering contracts, verify with `git_grep` across all callers and error-handling helpers (such as `mapping_set_error` writing `mapping->wb_err`) that no path mutates or depends on the old contract. If the core idea is dangerous, incorrect, or violates established kernel principles, raise a concern. Be open-minded but thorough; question assumptions made by the author and consider alternative, simpler designs.
-- Signed-off-by: Trailer Audit (High Severity, `"preexisting": false`): Inspect the commit message and `<fixes_context>` (when present) for `Signed-off-by:` trailers (Linux Developer's Certificate of Origin):
-  1. Presence: Verify at least one `Signed-off-by: Identity <email>` trailer is present in the commit message.
-  2. Known Identity & Valid Email: Per `Documentation/process/submitting-patches.rst`, verify every `Signed-off-by:` trailer uses a non-anonymous, non-placeholder, non-bot known contributor identity (single-word human mononyms and established single-token contributor identities such as `Quchaosheng`, `erebion`, or `Suharto` are valid—do NOT demand a multi-word legal name or flag consistent single-token identities) and a valid routable `<email>` address (NOT missing `<...>`, NOT malformed, NOT an `@` address in the name field, and NOT a placeholder/localhost/bot address such as `your.email@example.com` or `root@localhost`).
-  3. Reporting: If `Signed-off-by:` is missing or clearly broken, raise a separate concern on `"commit_message"` stating that it must be reported at `High` severity (`"preexisting": false`). Never merge `Signed-off-by:` concerns with `Fixes:` concerns.
 - Fixes: Trailer Audit (Low Severity, `"preexisting": false`): Inspect the commit message and `<fixes_context>` (when present):
   1. Existing `Fixes:` Trailers: If `<fixes_context>` reports a deterministic format or subject mismatch (`DETERMINISTIC FORMAT/SUBJECT MISMATCH`), an unmerged commit from the current patch series (`INVALID (SAME-SERIES UNMERGED COMMIT)`), a rebased SHA whose subject matches a different commit (`UNRESOLVABLE SHA`), an invalid URL/non-commit target, or an unknown commit SHA (`UNKNOWN COMMIT SHA`), raise a concern citing the exact canonical `Fixes: <12-char sha> ("<subject>")` replacement from `<fixes_context>` (or noting at Low severity that the SHA could not be found in the repository or tracked maintainer trees). When `<fixes_context>` reports `SYNTAX & SHA VALID`, inspect the cited commit diff excerpt in `<fixes_context>` (or call `git_show`) to verify whether that commit actually introduced the bug being fixed; only flag a semantically wrong `Fixes:` commit if the cited commit clearly did not introduce the broken logic AND you can prove via `git_show` which specific historical commit introduced it.
   2. Missing `Fixes:` Trailer on Bug Fixes: When the commit has no `Fixes:` trailer and unambiguously fixes a concrete bug (such as a crash, NULL dereference, memory/resource leak, UAF, race/deadlock, wrong return code/register/bitmask, build failure, or functional regression) that existed before this series, inspect the `Top Historical Git Blame Candidates` in `<fixes_context>` and verify the candidate commit's diff (via its excerpt in `<fixes_context>` or `git_show`). Raise a concern suggesting `Fixes: <12-char sha> ("<subject>")` ONLY when the candidate commit's diff concretely proves it introduced the broken logic being repaired. NEVER suggest a `Fixes:` tag on new features, hardware support/device IDs, refactorings, cleanups, code movement, renames, constification, style/comment/documentation updates, compiler or static-analyzer warning fixes whose commit message says they have no functional effect, commits fixing code introduced by an earlier patch in the same series (`Same-Series Blame Note`), or when the introducing commit is ambiguous (in `locations`, cite the primary modified file/function where the bug is fixed with `"side": "REVISION"`)."#;
@@ -510,7 +523,7 @@ You are a hardware engineer reviewing device driver changes. If this patch touch
 
 macro_rules! shared_trailer_and_editorial_rules {
     () => {
-        r#"For any candidate concerning a missing or clearly broken `Signed-off-by:` trailer, check the commit message and `<fixes_context>`: validate in `findings` with `"severity": "High"` and `"preexisting": false` ONLY if `Signed-off-by:` is missing or clearly broken (missing identity, anonymous/placeholder name like `Your Name`/`unknown`/`anonymous`/`root`, AI/bot identity, `@` in the name field, or missing/invalid/placeholder `<email>`); dismiss in `dismissed_concerns` if valid `Signed-off-by: Identity <email>` trailer(s) are present (single-word human mononyms and established single-token contributor identities are valid in Linux under `Documentation/process/submitting-patches.rst` and MUST NOT be flagged as missing a multi-word legal name). For any candidate concerning a missing or inaccurate `Fixes:` trailer, check `<fixes_context>` and run `git_show` on the proposed commit SHA: validate in `findings` (with `"severity": "Low"` and `"preexisting": false`, using the exact canonical `Fixes: <12-char sha> ("<subject>")` string) ONLY if deterministic `<fixes_context>` or `git_show` proves the trailer is malformed/mismatched/unknown or that the patch is an unambiguous bug fix and the proposed historical commit prior to `Baseline SHA` introduced the broken logic; dismiss in `dismissed_concerns` if the patch is a feature, refactoring, cleanup, or fixes code introduced in the same series, if a missing `Fixes:` trailer is suggested on a compiler or static-analyzer warning fix whose commit message says it has no functional effect, or if the proposed commit did not introduce the bug. For any candidate that is purely a subjective editorial, stylistic, phrasing, naming/prefix taste, or "could explain more / add more context" preference, dismiss it in `dismissed_concerns` unless the text factually contradicts the diff, hides an undisclosed functional/behavioral/ABI change, or violates an explicit rule in `<maintainer_notes>`."#
+        r#"For any candidate concerning a missing or inaccurate `Fixes:` trailer, check `<fixes_context>` and run `git_show` on the proposed commit SHA: validate in `findings` (with `"severity": "Low"` and `"preexisting": false`, using the exact canonical `Fixes: <12-char sha> ("<subject>")` string) ONLY if deterministic `<fixes_context>` or `git_show` proves the trailer is malformed/mismatched/unknown or that the patch is an unambiguous bug fix and the proposed historical commit prior to `Baseline SHA` introduced the broken logic; dismiss in `dismissed_concerns` if the patch is a feature, refactoring, cleanup, or fixes code introduced in the same series, if a missing `Fixes:` trailer is suggested on a compiler or static-analyzer warning fix whose commit message says it has no functional effect, or if the proposed commit did not introduce the bug. For any candidate that is purely a subjective editorial, stylistic, phrasing, naming/prefix taste, or "could explain more / add more context" preference, dismiss it in `dismissed_concerns` unless the text factually contradicts the diff, hides an undisclosed functional/behavioral/ABI change, or violates an explicit rule in `<maintainer_notes>`."#
     };
 }
 
@@ -537,7 +550,7 @@ Your task is to (1) deduplicate overlapping items across both lists while preser
 1. Group `concerns` and `dismissed_concerns` that refer to the same underlying root cause AND the same function/lifecycle phase.
 2. Do NOT merge a setup/registration bug with a teardown/unregistration bug in a separate function; if an input concern combines setup and teardown bugs across separate functions, split them into separate items. Similarly, do NOT merge distinct races or bugs in separate callbacks or functions, or races on different resources/fields (e.g., a timer race vs. a workqueue/rfkill race) even within the same teardown function, and NEVER merge a concrete functional/concurrency/resource bug (such as an unlocked read/write, out-of-bounds/step-size advancement bug, memory/refcount leak, or crash) into a weaker style, lockdep-assertion, or refactoring concern in the same function—either keep them as separate items or explicitly name ALL distinct sub-defects, racing resources, callbacks, and failure mechanisms in the item's title/description and explanation fields (`problem` and `severity_explanation` for `findings`, or `description` and `concern_arguments` for `inconclusive_concerns`).
 3. SPECIFICITY REQUIREMENT: When merging overlapping items, preserve and consolidate the most specific details: exact function names, file paths, line numbers when known, and ALL distinct triggering conditions, syscalls, consequences, and racing callbacks/resources mentioned across the merged items. When a missing cleanup, missing export/linkage attribute, or incomplete error-path unwind causes both an immediate failure (e.g., probe failure, symbol loss under LTO) and a downstream resource impact (e.g., reference count leak, memory leak, or UAF), explicitly state BOTH consequences in the item's explanation (`severity_explanation` for `findings`, or `concern_arguments` for `inconclusive_concerns`). Preserve and merge the `locations` arrays. Do not invent line numbers; use `null` when unknown.
-4. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch (for example, adding a new caller that violates a helper's preconditions or adding an allocation before an existing cleanup label that does not free it), for any missing or clearly broken `Signed-off-by:` trailer finding on the patch under review (which is always `"severity": "High"` and `"preexisting": false`), and for any commit-message `Fixes:` trailer finding (missing, malformed, unknown, or wrong `Fixes:` tag on the patch under review, which is always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch—even if it lives in the same function, caller/callee, or cleanup path modified by the patch without fixing it. If a candidate's primary bug location is outside the files or hunks modified by the target diff, inspect `Baseline SHA` with Git tools before setting `"preexisting": false` (set `"preexisting": true` unless you cite the newly added diff line that first exposes or triggers it). Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; validate it in `findings` or route it to `inconclusive_concerns` with `"preexisting": true`. (If a bug was introduced by an earlier patch in the same series after `Baseline SHA`, it is not pre-existing at `Baseline SHA`.)
+4. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch (for example, adding a new caller that violates a helper's preconditions or adding an allocation before an existing cleanup label that does not free it), and for any commit-message `Fixes:` trailer finding (missing, malformed, unknown, or wrong `Fixes:` tag on the patch under review, which is always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch—even if it lives in the same function, caller/callee, or cleanup path modified by the patch without fixing it. If a candidate's primary bug location is outside the files or hunks modified by the target diff, inspect `Baseline SHA` with Git tools before setting `"preexisting": false` (set `"preexisting": true` unless you cite the newly added diff line that first exposes or triggers it). Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; validate it in `findings` or route it to `inconclusive_concerns` with `"preexisting": true`. (If a bug was introduced by an earlier patch in the same series after `Baseline SHA`, it is not pre-existing at `Baseline SHA`.)
 
 ### Step 2: Snippet-First Unified Verification & Classification Rules
 Under SwarmBoard single-owner claiming, a cluster with a single raised concern (`concerns.len() == 1`) is the **normal** expected case—**NEVER treat `source_ids.len() == 1` as weak or speculative, and do NOT escalate an uncontested single-owner `C*` cluster to `post-verification` (`speculative_concern`) merely because only one stage raised it.**
@@ -1958,7 +1971,7 @@ pub fn extra_prompt_paths_for_items(
     for p in prompt_names {
         if matches!(
             p.as_str(),
-            "false-positive-guide.md" | "severity.md" | "review-core.md"
+            "false-positive-guide.md" | "severity.md" | "review-core.md" | "dco.md"
         ) {
             continue;
         }
@@ -3155,6 +3168,9 @@ fn analysis_stage_user_prompt(
             },
         );
     }
+    if def.name == "goal" {
+        user_template = user_template.include_files_from_state(dco_user_prompt_files);
+    }
     with_series_context(user_template, def.wants_series_context)
 }
 
@@ -3316,6 +3332,9 @@ pub fn build_combined_analysis_stage_with_commit_log(
             "commit_log_and_fixes_block",
             LinuxPatchReviewState::commit_log_and_fixes_block,
         );
+    }
+    if defs.iter().any(|d| d.name == "goal") {
+        user_template = user_template.include_files_from_state(dco_user_prompt_files);
     }
     if has_security {
         user_template = user_template.with_var(
@@ -4482,7 +4501,8 @@ Example Output:
     .with_var(
         "commit_log_and_fixes_block",
         LinuxPatchReviewState::commit_log_and_fixes_block,
-    );
+    )
+    .include_files_from_state(dco_user_prompt_files);
 
     Stage::builder(VERIFICATION.name)
         .system_prompt(linux_system_prompt(true))
@@ -4611,7 +4631,8 @@ Example Output:
     .with_var(
         "discovered_code_refs_block",
         LinuxPatchReviewState::discovered_code_refs_block,
-    );
+    )
+    .include_files_from_state(dco_user_prompt_files);
 
     Stage::builder(stage_name)
         .system_prompt(linux_system_prompt(true))

@@ -388,6 +388,7 @@ mod tests {
     fn test_sashiko_prompt_bundle_integrity() {
         let required_framing = [
             "sashiko/review-core.md",
+            "sashiko/dco.md",
             "sashiko/severity.md",
             "sashiko/false-positive-guide.md",
             "sashiko/prompt-injection.md",
@@ -408,6 +409,7 @@ mod tests {
         // The files the Linux review loads by name; a name with no file
         // behind it loads as nothing, so a missing one would go unnoticed.
         for path in [
+            "kernel/dco.md",
             "kernel/severity.md",
             "kernel/false-positive-guide.md",
             "kernel/inline-template.md",
@@ -450,6 +452,7 @@ mod tests {
     fn test_qemu_prompt_bundle_integrity() {
         let required_framing = [
             "qemu/review-core.md",
+            "qemu/dco.md",
             "qemu/severity.md",
             "qemu/false-positive-guide.md",
             "qemu/report-template.md",
@@ -467,6 +470,7 @@ mod tests {
     fn test_zephyr_prompt_bundle_integrity() {
         let required_framing = [
             "zephyr/review-core.md",
+            "zephyr/dco.md",
             "zephyr/severity.md",
             "zephyr/false-positive-guide.md",
             "zephyr/report-template.md",
@@ -492,6 +496,7 @@ mod tests {
 
         let required_framing = [
             "e2fsprogs/review-core.md",
+            "e2fsprogs/dco.md",
             "e2fsprogs/severity.md",
             "e2fsprogs/false-positive-guide.md",
             "e2fsprogs/inline-template.md",
