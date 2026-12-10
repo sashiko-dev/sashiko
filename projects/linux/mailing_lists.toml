@@ -79,7 +79,6 @@ report_preexisting_bugs = true
 ["linux-remoteproc@vger.kernel.org"]
 ["linux-riscv@lists.infradead.org"]
 ["linux-unionfs@vger.kernel.org"]
-["linux-xfs@vger.kernel.org"]
 ["mhi@lists.linux.dev"]
 ["netfilter-devel@vger.kernel.org"]
 ["nouveau@lists.freedesktop.org"]
@@ -537,3 +536,7 @@ positive_review = "all"
 
 ["linux1394@lists.linux.dev"]
 reply_to = ["author", "list"]
+
+["linux-xfs@vger.kernel.org"]
+reply_to = ["author", "list"]
+positive_review = "all"
