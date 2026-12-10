@@ -818,3 +818,22 @@ lower. A request the account could not run on flex comes back on the
 and the debug-level "OpenAI response received" line reports the tier
 of every response in its `tier=` field. Only OpenAI's own API accepts
 the field, so `provider = "openai-compatible"` refuses it at startup.
+
+**Nodecode example:**
+
+[Nodecode](https://nodecode.ai/docs/cyber) offers an OpenAI-compatible API
+operated by Foresight Labs (EU) with [memory-only zero data retention](https://nodecode.ai/zero-data-retention).
+Point `base_url` at `https://api.nodecode.ai/v1`, export your `sk-nc-...` key as
+`OPENAI_API_KEY`, and use `nodecode-cyber-v1` (see
+`docs/examples/Settings.nodecode.toml`):
+
+```toml
+[ai]
+provider = "openai-compatible"
+model = "nodecode-cyber-v1"
+
+[ai.openai_compat]
+base_url = "https://api.nodecode.ai/v1"
+context_window_size = 128000
+max_tokens = 16384
+```
