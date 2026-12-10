@@ -27,7 +27,7 @@ order, `needless_borrow`, missing `#[derive]`, redundant clones, or anything
 else clippy emits on Rust source files.
 
 Note: `make lint` does NOT check commit messages. Commit message defects —
-such as missing or cryptic/nickname `Signed-off-by` trailers, forbidden
+such as forbidden
 `Assisted-by:` / LLM attribution or AI `Co-authored-by:` trailers, missing or
 malformed `Fixes: <12-char sha> ("<subject>")` trailers on commits that fix an
 identifiable bug introduced prior to `Baseline SHA`, missing

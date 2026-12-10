@@ -201,6 +201,8 @@ pub struct WorkerConfig {
     pub use_code_notes: bool,
     /// How much of each selected unit note the review gets.
     pub code_notes_scope: CodeNotesScope,
+    /// Whether to audit DCO `Signed-off-by:` trailers.
+    pub check_signed_off_by: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +267,7 @@ pub struct Worker {
     effort: Option<crate::ai::EffortMode>,
     use_code_notes: bool,
     code_notes_scope: CodeNotesScope,
+    check_signed_off_by: bool,
 }
 
 impl Worker {
@@ -294,6 +297,7 @@ impl Worker {
             effort: config.effort,
             use_code_notes: config.use_code_notes,
             code_notes_scope: config.code_notes_scope,
+            check_signed_off_by: config.check_signed_off_by,
         }
     }
 
@@ -476,6 +480,7 @@ impl Worker {
             self.series_range.as_deref(),
             &target_commit_diff,
             &target_commit_diff_only,
+            self.check_signed_off_by,
         )
         .await;
 
@@ -1327,6 +1332,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            check_signed_off_by: true,
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1442,6 +1448,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            check_signed_off_by: true,
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1484,6 +1491,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            check_signed_off_by: true,
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1530,6 +1538,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            check_signed_off_by: true,
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1637,6 +1646,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            check_signed_off_by: true,
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1826,6 +1836,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                check_signed_off_by: true,
             };
             let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1928,6 +1939,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                check_signed_off_by: true,
             },
         );
         let out_default = worker_default
@@ -1961,6 +1973,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                check_signed_off_by: true,
             },
         );
         let out_preexisting = worker_preexisting
@@ -2072,6 +2085,7 @@ mod tests {
                     effort: None,
                     use_code_notes: false,
                     code_notes_scope: Default::default(),
+                    check_signed_off_by: true,
                 },
             );
             let patchset = patchset.clone();

@@ -97,6 +97,7 @@ async fn review_requests_use_target_prefetch_or_explicit_failure() {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                check_signed_off_by: true,
             },
         );
         worker

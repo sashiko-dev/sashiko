@@ -275,9 +275,17 @@ fn item_locations(item: &Value, state: &LinuxPatchReviewState) -> Vec<Value> {
     Vec::new()
 }
 
-fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
+fn static_stage_guides(
+    project: ProjectId,
+    stage_name: &str,
+    check_signed_off_by: bool,
+) -> Vec<String> {
     let mut guides = Vec::new();
+    let has_dco = check_signed_off_by && project.has_dco_prompt();
     if stage_name == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME {
+        if has_dco {
+            push_unique(&mut guides, "dco.md");
+        }
         let all_defs = match project {
             ProjectId::Linux => linux_patch_review::ANALYSIS_STAGES,
             ProjectId::Sashiko => sashiko_patch_review::ANALYSIS_STAGES,
@@ -309,6 +317,9 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
         ProjectId::BinutilsGdb => binutils_gdb_patch_review::analysis_stage_by_name(stage_name),
     };
     if let Some(def) = analysis_def {
+        if has_dco && stage_name == "goal" {
+            push_unique(&mut guides, "dco.md");
+        }
         for g in def.guides {
             let trimmed = g.trim();
             if sanitize_prompt_relpath(trimmed) {
@@ -321,10 +332,16 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
     match stage_name {
         "pre-screen" => push_unique(&mut guides, "subsystem/subsystem.md"),
         s if s == "verification" || s.starts_with("verification-") => {
+            if has_dco {
+                push_unique(&mut guides, "dco.md");
+            }
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
         s if s.starts_with("post-verification") => {
+            if has_dco {
+                push_unique(&mut guides, "dco.md");
+            }
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
@@ -387,19 +404,16 @@ fn build_prompts_manifest(
     state: &LinuxPatchReviewState,
     stage_runs: &[StageRunRecord],
 ) -> Value {
-    let base: Vec<String> = match project {
+    let mut base: Vec<String> = match project {
         ProjectId::Linux => vec![
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
         ],
-        ProjectId::Sashiko | ProjectId::Gcc => vec![
-            "review-core.md".to_string(),
-            "false-positive-guide.md".to_string(),
-            "severity.md".to_string(),
-        ],
-        ProjectId::Qemu
+        ProjectId::Sashiko
+        | ProjectId::Qemu
         | ProjectId::Zephyr
         | ProjectId::E2fsprogs
+        | ProjectId::Gcc
         | ProjectId::Llvm
         | ProjectId::BinutilsGdb => vec![
             "review-core.md".to_string(),
@@ -407,6 +421,10 @@ fn build_prompts_manifest(
             "severity.md".to_string(),
         ],
     };
+    if state.fixes_analysis.check_signed_off_by && project.has_dco_prompt() {
+        let insert_idx = usize::from(project != ProjectId::Linux);
+        base.insert(insert_idx, "dco.md".to_string());
+    }
 
     let mut pre_screen = Vec::new();
     for g in &state.selected_guides {
@@ -423,7 +441,8 @@ fn build_prompts_manifest(
         if run.skipped {
             continue;
         }
-        let guides = static_stage_guides(project, &run.name);
+        let guides =
+            static_stage_guides(project, &run.name, state.fixes_analysis.check_signed_off_by);
         if !guides.is_empty() {
             stage_guides_map.insert(run.name.clone(), json!(guides));
         }
@@ -1763,6 +1782,75 @@ mod tests {
         assert_eq!(
             map["prompts"]["code_notes"],
             json!(["NETWORKING DRIVERS — drivers/net (part 3)"])
+        );
+    }
+
+    #[test]
+    fn test_build_prompts_manifest_gates_dco_stage_guides() {
+        let stage_runs = vec![
+            StageRunRecord {
+                name: "goal".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "implementation".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "verification".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+        ];
+
+        let enabled = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        let enabled_map = build_review_map(ProjectId::Linux, &enabled, &stage_runs, 0);
+        assert_eq!(
+            enabled_map["prompts"]["stage_guides"]["goal"],
+            json!(["dco.md"])
+        );
+        assert!(
+            enabled_map["prompts"]["stage_guides"]
+                .get("implementation")
+                .is_none()
+        );
+        assert!(
+            enabled_map["prompts"]["stage_guides"]["verification"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
+        );
+
+        let mut disabled = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        disabled.fixes_analysis.check_signed_off_by = false;
+        let disabled_map = build_review_map(ProjectId::Linux, &disabled, &stage_runs, 0);
+        assert!(
+            disabled_map["prompts"]["stage_guides"]
+                .get("goal")
+                .is_none()
+        );
+        assert!(
+            !disabled_map["prompts"]["stage_guides"]["verification"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
+        );
+        assert!(
+            !disabled_map["prompts"]["base"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
         );
     }
 }

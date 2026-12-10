@@ -52,6 +52,17 @@ pub type QemuPatchReviewState = LinuxPatchReviewState;
 // ---------------------------------------------------------------------------
 
 pub fn qemu_system_prompt(use_log: bool) -> PromptTemplate<QemuPatchReviewState> {
+    qemu_system_prompt_with_dco(use_log, false)
+}
+
+fn qemu_dco_system_prompt(use_log: bool) -> PromptTemplate<QemuPatchReviewState> {
+    qemu_system_prompt_with_dco(use_log, true)
+}
+
+pub fn qemu_system_prompt_with_dco(
+    use_log: bool,
+    include_dco: bool,
+) -> PromptTemplate<QemuPatchReviewState> {
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -103,8 +114,11 @@ Target Commit:
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
     })
     .with_var("custom_prompt_block", LinuxPatchReviewState::custom_prompt_block)
-    .include_files_from_state(|s: &QemuPatchReviewState| {
+    .include_files_from_state(move |s: &QemuPatchReviewState| {
         let mut paths = vec![PathBuf::from("review-core.md")];
+        if include_dco && use_log && s.fixes_analysis.check_signed_off_by {
+            paths.push(PathBuf::from("dco.md"));
+        }
         if !s.selected_guides.is_empty() {
             for guide in &s.selected_guides {
                 let name = normalize_guide_name(guide);
@@ -128,7 +142,7 @@ You are a senior QEMU maintainer evaluating the high-level intent, architectural
 - Architectural Soundness: Is the chosen approach sound for this QEMU subsystem? Does it align with QEMU's design patterns (qdev device model, QOM type registration, qapi/qmp discipline, memory API, accelerator layering) and respect API contracts and interfaces?
 - Alternatives: Are there obviously simpler or more idiomatic approaches that achieve the same goal using existing QEMU core facilities or helpers?
 - Single Responsibility: Flag commits that bundle unrelated drive-by changes or mix concerns that should be split into separate commits.
-- Commit Message Audit (Mandatory): Verify the message explains both WHAT changed and WHY it is needed (rationale/motivation), rather than merely restating the diff. Verify a `Signed-off-by: Real Name <email>` trailer is present (`<fixes_context>` when available) using a real human name (not a handle/username, placeholder, or bot identity) and a valid routable `<email>` address; if `Signed-off-by:` is missing or clearly broken, raise a separate `High` severity concern (`"preexisting": false`) on `"commit_message"` (never merge with `Fixes:` concerns).
+- Commit Message Audit (Mandatory): Verify the message explains both WHAT changed and WHY it is needed (rationale/motivation), rather than merely restating the diff.
 - Fixes: Trailer Verification and Suggestion (`<fixes_context>`, `Low` Severity):
   1. Existing `Fixes:` Trailers: If `<fixes_context>` lists existing `Fixes:` trailers, check every deterministic status entry (`MALFORMED`, `SAME-SERIES COMMIT`, `UNKNOWN COMMIT SHA`, `SUBJECT MISMATCH`, or `SYNTAX & SHA VALID`). For `SYNTAX & SHA VALID` entries, inspect the referenced commit with `git_show` to verify it actually introduced or touched the buggy code being repaired. If a `Fixes:` trailer is malformed, references an unmerged commit from the same patch series, cannot be resolved in the repository (report at `Low` severity noting the SHA may exist only in a maintainer tree or have a typo), has a mismatched subject, or points to an unrelated commit, raise a `Low` severity concern on `"commit_message"` with the exact corrected `Fixes: <12-char sha> ("<subject>")` line when known.
   2. Missing `Fixes:` Trailer on Bug Fixes: If `<fixes_context>` shows no `Fixes:` trailer AND the commit is a genuine bug fix (fixing a crash, guest-visible error, race, leak, memory corruption, or functional regression — NEVER a new feature, device addition, refactoring, cleanup, documentation update, test addition, or style/warning fix), inspect the blame candidates in `<fixes_context>` (or run `git_blame`/`git_log` and `git_show`) to check whether a single prior commit in repository history (before `Baseline SHA`, never in the current series) clearly introduced the defect. If and only if `git_show` on that commit proves it introduced the bug, raise a `Low` severity concern on `"commit_message"` suggesting `Fixes: <12-char sha> ("<subject>")`. If the origin is ambiguous or predates git history, do NOT suggest a `Fixes:` tag."#;
@@ -226,7 +240,7 @@ const STAGE_POST_VERIFICATION_INSTRUCTION: &str = r#"# Per-finding post-verifica
 
 You are the lead reviewer performing deep, tool-assisted codebase verification of a speculative or contested candidate issue (`inconclusive_concerns`) identified during initial verification.
 For each candidate in `inconclusive_concerns`, use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual code in the worktree.
-1. Dismiss in `dismissed_concerns` any candidate that alleges a build, compilation, syntax, device-tree, or linter (`scripts/checkpatch.pl`) error, or that suggests a `Fixes:` trailer on a non-bugfix commit (new feature, device model addition, refactoring, cleanup, docs, test, or warning/style change), points a `Fixes:` trailer at an unmerged commit in the same patch series, or guesses a `Fixes:` commit that does not exist in the repository or did not introduce the bug when inspected with `git_show` (carry forward the candidate's target `file`, `function_or_symbol`, and `code_snippet` in `locations`). For valid missing or clearly broken `Signed-off-by:` findings (missing trailer, non-real name/handle/placeholder/bot identity, or missing/invalid `<email>`), validate in `findings` at `High` severity with `"preexisting": false`. For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
+1. Dismiss in `dismissed_concerns` any candidate that alleges a build, compilation, syntax, device-tree, or linter (`scripts/checkpatch.pl`) error, or that suggests a `Fixes:` trailer on a non-bugfix commit (new feature, device model addition, refactoring, cleanup, docs, test, or warning/style change), points a `Fixes:` trailer at an unmerged commit in the same patch series, or guesses a `Fixes:` commit that does not exist in the repository or did not introduce the bug when inspected with `git_show` (carry forward the candidate's target `file`, `function_or_symbol`, and `code_snippet` in `locations`). For valid `Fixes:` findings (malformed trailer, wrong subject, wrong commit, unresolvable SHA in an existing `Fixes:` tag, or a proven missing `Fixes: <12-char sha> ("<subject>")` on a genuine bug fix), validate in `findings` at `Low` severity with `"preexisting": false`.
 2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** For all other candidates, both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. Only dismiss a code-behavior candidate in `dismissed_concerns` if concrete, verifiable code in the repository proves the exact failure mechanism, branch, caller, and guest interaction cannot occur across ALL callers, entry points, and modes. Citing a single caller does NOT disprove a buffer overflow, race, missing validation, or lifecycle leak in a helper function unless `git_grep` across all callers and entry points (QOM realize/unrealize paths, MMIO handlers, QMP/HMP commands, and migration callbacks) proves every caller upholds the invariant. Do NOT give code the benefit of the doubt.
 3. **LOCAL BOUNDARY & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems or parallel execution will safely mask or prevent the issue, or by rationalizing an unpaired realize/unrealize or ref/unref call, an unchecked error return, or overwritten state as a "harmless no-op" or "intentional behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
 4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller does NOT uphold the invariant; the caller does NOT clean up the resource on error or hot-unplug; the cited lock does NOT serialize the access against the vCPU thread or iothread; or an unintended state mutation affects downstream consumers), you MUST report the bug as a verified finding in `findings`.
@@ -755,7 +769,10 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(qemu_system_prompt(def.uses_commit_log))
+            .system_prompt(qemu_system_prompt_with_dco(
+                def.uses_commit_log,
+                def.name == "goal",
+            ))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -836,9 +853,14 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
+            let sys_prompt = if selected_defs.iter().any(|d| d.name == "goal") {
+                qemu_dco_system_prompt
+            } else {
+                qemu_system_prompt
+            };
             stages.push(build_combined_analysis_stage(
                 selected_defs,
-                qemu_system_prompt,
+                sys_prompt,
                 CONCERN_JSON_SCHEMA_EXAMPLE,
                 false,
                 validate_concerns_output,
@@ -914,7 +936,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
     );
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(qemu_system_prompt(true))
+        .system_prompt(qemu_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -994,7 +1016,7 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
     });
 
     Stage::builder(stage_name)
-        .system_prompt(qemu_system_prompt(true))
+        .system_prompt(qemu_system_prompt_with_dco(true, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()

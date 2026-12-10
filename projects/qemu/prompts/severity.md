@@ -63,9 +63,6 @@ auditable.
       in a state the guest can observe as wrong.
     - Missing vmstate field versioning or a subsection guard that breaks
       incoming migration for a supported machine type.
-    - Missing or clearly broken `Signed-off-by` trailer in the commit message
-      (missing DCO sign-off, missing or placeholder email address, bot identity,
-      or handle/username instead of a real human name).
 
 ## Medium
 

@@ -1295,6 +1295,13 @@ pub struct ReviewSettings {
     /// it reads itself.
     #[serde(default = "default_true")]
     pub use_code_notes: bool,
+    /// Audit commit messages for valid DCO `Signed-off-by:` trailers.
+    /// On by default: upstream projects (Linux, QEMU, Sashiko, Zephyr,
+    /// e2fsprogs) require Developer's Certificate of Origin sign-offs.
+    /// Disable for internal or downstream trees whose commits do not use DCO
+    /// trailers.
+    #[serde(default = "default_true")]
+    pub check_signed_off_by: bool,
     /// How much of each selected unit note a review gets.
     #[serde(default)]
     pub code_notes_scope: CodeNotesScope,
@@ -2965,6 +2972,19 @@ mod tests {
         let settings = Settings::new().unwrap();
         assert!(settings.review.use_code_notes);
         assert_eq!(settings.review.code_notes_scope, CodeNotesScope::Unit);
+        assert!(settings.review.check_signed_off_by);
+    }
+
+    #[test]
+    fn test_check_signed_off_by_can_be_disabled() {
+        let review: ReviewSettings = toml::from_str(
+            r#"
+            concurrency = 4
+            check_signed_off_by = false
+            "#,
+        )
+        .unwrap();
+        assert!(!review.check_signed_off_by);
     }
 
     #[test]
