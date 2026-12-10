@@ -275,9 +275,13 @@ fn item_locations(item: &Value, state: &LinuxPatchReviewState) -> Vec<Value> {
     Vec::new()
 }
 
-fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
+fn static_stage_guides(
+    project: ProjectId,
+    stage_name: &str,
+    check_signed_off_by: bool,
+) -> Vec<String> {
     let mut guides = Vec::new();
-    let has_dco = project.has_dco_prompt();
+    let has_dco = check_signed_off_by && project.has_dco_prompt();
     if stage_name == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME {
         if has_dco {
             push_unique(&mut guides, "dco.md");
@@ -417,7 +421,7 @@ fn build_prompts_manifest(
             "severity.md".to_string(),
         ],
     };
-    if project.has_dco_prompt() {
+    if state.fixes_analysis.check_signed_off_by && project.has_dco_prompt() {
         let insert_idx = usize::from(project != ProjectId::Linux);
         base.insert(insert_idx, "dco.md".to_string());
     }
@@ -437,7 +441,8 @@ fn build_prompts_manifest(
         if run.skipped {
             continue;
         }
-        let guides = static_stage_guides(project, &run.name);
+        let guides =
+            static_stage_guides(project, &run.name, state.fixes_analysis.check_signed_off_by);
         if !guides.is_empty() {
             stage_guides_map.insert(run.name.clone(), json!(guides));
         }
@@ -1777,6 +1782,75 @@ mod tests {
         assert_eq!(
             map["prompts"]["code_notes"],
             json!(["NETWORKING DRIVERS — drivers/net (part 3)"])
+        );
+    }
+
+    #[test]
+    fn test_build_prompts_manifest_gates_dco_stage_guides() {
+        let stage_runs = vec![
+            StageRunRecord {
+                name: "goal".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "implementation".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "verification".to_string(),
+                skipped: false,
+                ..Default::default()
+            },
+        ];
+
+        let enabled = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        let enabled_map = build_review_map(ProjectId::Linux, &enabled, &stage_runs, 0);
+        assert_eq!(
+            enabled_map["prompts"]["stage_guides"]["goal"],
+            json!(["dco.md"])
+        );
+        assert!(
+            enabled_map["prompts"]["stage_guides"]
+                .get("implementation")
+                .is_none()
+        );
+        assert!(
+            enabled_map["prompts"]["stage_guides"]["verification"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
+        );
+
+        let mut disabled = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        disabled.fixes_analysis.check_signed_off_by = false;
+        let disabled_map = build_review_map(ProjectId::Linux, &disabled, &stage_runs, 0);
+        assert!(
+            disabled_map["prompts"]["stage_guides"]
+                .get("goal")
+                .is_none()
+        );
+        assert!(
+            !disabled_map["prompts"]["stage_guides"]["verification"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
+        );
+        assert!(
+            !disabled_map["prompts"]["base"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "dco.md")
         );
     }
 }

@@ -399,7 +399,7 @@ pub(crate) fn dco_user_prompt_files(state: &LinuxPatchReviewState) -> Vec<PathBu
         .parse::<crate::project::ProjectId>()
         .map(|p| p.has_dco_prompt())
         .unwrap_or(false);
-    if has_dco {
+    if has_dco && state.fixes_analysis.check_signed_off_by {
         vec![PathBuf::from("dco.md")]
     } else {
         Vec::new()
@@ -8361,5 +8361,58 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
                 && t["raw_dismissed_ids"] == json!([])
                 && t["stages"] == json!(["locking"])
         }));
+    }
+
+    #[tokio::test]
+    async fn test_linux_user_prompt_gates_dco_md_on_check_signed_off_by() {
+        let prompts_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("projects/linux/prompts");
+
+        let enabled_state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        let rendered_sys = linux_system_prompt(true)
+            .render_for_model(&enabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            !rendered_sys.contains("Signed-off-by"),
+            "unified linux_system_prompt must omit dco.md to preserve cross-stage KV caching"
+        );
+
+        let goal_def = analysis_stage_by_name("goal").expect("goal stage");
+        let rendered_goal_enabled = analysis_stage_user_prompt(goal_def, None)
+            .render_for_model(&enabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            rendered_goal_enabled.contains("Signed-off-by"),
+            "enabled check_signed_off_by must include dco.md in Linux goal user prompt"
+        );
+
+        let impl_def = analysis_stage_by_name("implementation").expect("implementation stage");
+        let rendered_impl = analysis_stage_user_prompt(impl_def, None)
+            .render_for_model(&enabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            !rendered_impl.contains("Signed-off-by"),
+            "non-goal Linux specialist stages must omit dco.md"
+        );
+
+        let mut disabled_state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        disabled_state.fixes_analysis.check_signed_off_by = false;
+        let rendered_goal_disabled = analysis_stage_user_prompt(goal_def, None)
+            .render_for_model(&disabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            !rendered_goal_disabled.contains("Signed-off-by"),
+            "disabled check_signed_off_by must omit dco.md from Linux goal user prompt"
+        );
     }
 }
