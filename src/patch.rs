@@ -1062,6 +1062,78 @@ pub fn extract_email(author: &str) -> String {
     author.trim().to_string()
 }
 
+/// Extracts a single mailbox address from either a bare `local@domain` or a
+/// `"Display Name" <local@domain>` string, ignoring angle brackets inside
+/// RFC 5322 quoted display names so crafted display names cannot spoof the
+/// trailing mailbox address.
+fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = if let Some(without_close) = trimmed.strip_suffix('>') {
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut unquoted_open = None;
+        for (idx, ch) in without_close.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => escaped = true,
+                '"' => in_quotes = !in_quotes,
+                '<' if !in_quotes => {
+                    if unquoted_open.is_some() {
+                        return None;
+                    }
+                    unquoted_open = Some(idx);
+                }
+                '>' | ',' | ';' if !in_quotes => return None,
+                _ => {}
+            }
+        }
+        if in_quotes {
+            return None;
+        }
+        let open = unquoted_open?;
+        without_close[open + 1..].trim()
+    } else {
+        trimmed
+    };
+    if addr.is_empty()
+        || addr.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | ',' | ';')
+        })
+    {
+        return None;
+    }
+    Some(addr)
+}
+
+/// Canonicalizes an email or `"Name <email>"` string for caller and author
+/// identity matching: extracts the trailing unquoted mailbox address,
+/// lowercases it, and strips `+tag` local-part subaddressing when a non-empty
+/// local prefix precedes `+` (preserving
+/// `devnull+<encoded>@kernel.org|linux.dev` b4 relay aliases).
+pub fn canonicalize_email(raw: &str) -> Option<String> {
+    let extracted = extract_canonical_mailbox(raw)?;
+    let lower = extracted.to_ascii_lowercase();
+    let (local, domain) = lower.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let normalized_local = match local.split_once('+') {
+        Some((base, _)) if !base.is_empty() && !is_b4_relay_domain(base, domain) => base,
+        _ => local,
+    };
+    Some(format!("{normalized_local}@{domain}"))
+}
+
+fn is_b4_relay_domain(base: &str, domain: &str) -> bool {
+    base == "devnull" && matches!(domain, "kernel.org" | "linux.dev")
+}
+
 pub fn authors_match(a: &str, b: &str) -> bool {
     let email_a = extract_email(a);
     let email_b = extract_email(b);
@@ -1088,7 +1160,7 @@ fn is_b4_alias(alias: &str, real: &str) -> bool {
     let encoded_part = &alias_lower[8..at_idx];
     let alias_domain = &alias_lower[at_idx + 1..];
 
-    if alias_domain != "kernel.org" && alias_domain != "linux.dev" {
+    if !is_b4_relay_domain("devnull", alias_domain) {
         return false;
     }
 
@@ -2561,5 +2633,60 @@ diff --git a/f.c b/f.c\r\n";
                 "{subject:?} must still be classified as a patch"
             );
         }
+    }
+
+    #[test]
+    fn test_canonicalize_email_normalizes_case_and_subaddressing() {
+        assert_eq!(
+            canonicalize_email("Alice Example <Alice.Dev+tag@Example.COM>").as_deref(),
+            Some("alice.dev@example.com")
+        );
+        assert_eq!(
+            canonicalize_email("  BOB+sashiko@kernel.org  ").as_deref(),
+            Some("bob@kernel.org")
+        );
+        // Leading '+' with no base local part is preserved as-is.
+        assert_eq!(
+            canonicalize_email("+bot@example.com").as_deref(),
+            Some("+bot@example.com")
+        );
+        // b4 / DMARC relay aliases must keep their +tag identity suffix.
+        assert_eq!(
+            canonicalize_email("devnull+alice.example.com@kernel.org").as_deref(),
+            Some("devnull+alice.example.com@kernel.org")
+        );
+        assert_eq!(
+            canonicalize_email("devnull+bob.example.org@linux.dev").as_deref(),
+            Some("devnull+bob.example.org@linux.dev")
+        );
+        // Quoted display names containing '<'/'>' must not spoof or break extraction.
+        assert_eq!(
+            canonicalize_email("\"<victim@kernel.org>\" <attacker@evil.com>").as_deref(),
+            Some("attacker@evil.com")
+        );
+        assert_eq!(
+            canonicalize_email("\"a -> b\" <Alice+tag@Example.COM>").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(canonicalize_email("not-an-email"), None);
+        assert_eq!(canonicalize_email("@example.com"), None);
+        assert_eq!(canonicalize_email("user@"), None);
+        assert_eq!(canonicalize_email("a@b@c.com"), None);
+        assert_eq!(canonicalize_email("alice dev@example.com"), None);
+        assert_eq!(canonicalize_email("alice@example .com"), None);
+        assert_eq!(canonicalize_email("\"<unclosed@example.com>"), None);
+        assert_eq!(
+            canonicalize_email("\"Doe, Jane\" <jane@example.com>").as_deref(),
+            Some("jane@example.com")
+        );
+        // Multi-address lists and multi-bracket inputs must be rejected.
+        assert_eq!(canonicalize_email("Alice <a@b.com>, Bob <b@c.com>"), None);
+        assert_eq!(canonicalize_email("a@b.com, Bob <b@c.com>"), None);
+        assert_eq!(canonicalize_email("a@b.com; Bob <b@c.com>"), None);
+        assert_eq!(
+            canonicalize_email("<attacker@evil.com> <victim@kernel.org>"),
+            None
+        );
+        assert_eq!(canonicalize_email("foo > bar <alice@example.com>"), None);
     }
 }
