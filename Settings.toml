@@ -135,6 +135,9 @@ worktree_dir = "review_trees"
 timeout_seconds = 7200
 max_retries = 3
 ignore_files = ["MAINTAINERS", ".mailmap", ".gitignore", "LICENSES/"]
+# Audit commit messages for valid DCO Signed-off-by trailers (default: true).
+# Set to false for internal or downstream trees that do not require DCO sign-offs.
+# check_signed_off_by = true
 # Reasoning effort on Gemini models: "low", "mid" (default on Gemini 4+),
 # "high", or "dynamic". Ignored on non-Gemini providers.
 # effort = "mid"

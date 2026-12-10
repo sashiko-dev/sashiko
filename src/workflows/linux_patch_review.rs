@@ -330,7 +330,7 @@ Target Commit:
     .with_var("custom_prompt_block", LinuxPatchReviewState::custom_prompt_block)
     .include_files_from_state(move |s: &LinuxPatchReviewState| {
         let mut paths = Vec::new();
-        if include_dco && use_log {
+        if include_dco && use_log && s.fixes_analysis.check_signed_off_by {
             paths.push(PathBuf::from("dco.md"));
         }
         if !s.selected_guides.is_empty() {
@@ -6943,5 +6943,47 @@ mod tests {
         })];
         let extra = extra_prompt_paths_for_items(&[], &perf_items, analysis_stage_by_name);
         assert_eq!(extra, vec![std::path::PathBuf::from("performance.md")]);
+    }
+
+    #[tokio::test]
+    async fn test_linux_system_prompt_gates_dco_md_on_check_signed_off_by() {
+        let prompts_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("projects/linux/prompts");
+
+        let enabled_state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        let rendered_dco_enabled = linux_system_prompt_with_dco(true, true)
+            .render_for_model(&enabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            rendered_dco_enabled.contains("Signed-off-by"),
+            "enabled check_signed_off_by must include dco.md on DCO stages"
+        );
+
+        let rendered_non_dco = linux_system_prompt(true)
+            .render_for_model(&enabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            !rendered_non_dco.contains("Signed-off-by"),
+            "non-DCO stages (planning, prior-feedback, specialist stages) must omit dco.md"
+        );
+
+        let mut disabled_state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        disabled_state.fixes_analysis.check_signed_off_by = false;
+        let rendered_disabled = linux_system_prompt_with_dco(true, true)
+            .render_for_model(&disabled_state, &prompts_dir)
+            .await
+            .unwrap();
+        assert!(
+            !rendered_disabled.contains("Signed-off-by"),
+            "disabled check_signed_off_by must omit dco.md even on DCO stages"
+        );
     }
 }

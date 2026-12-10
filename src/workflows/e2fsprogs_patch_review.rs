@@ -117,7 +117,7 @@ Target Commit:
     .with_var("custom_prompt_block", ReviewState::custom_prompt_block)
     .include_files_from_state(move |s: &ReviewState| {
         let mut paths = vec![PathBuf::from("review-core.md")];
-        if include_dco && use_log {
+        if include_dco && use_log && s.fixes_analysis.check_signed_off_by {
             paths.push(PathBuf::from("dco.md"));
         }
         if !s.selected_guides.is_empty() {

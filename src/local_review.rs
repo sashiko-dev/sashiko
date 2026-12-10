@@ -707,6 +707,7 @@ async fn review_single_patch(
                 effort: settings.effective_effort(),
                 use_code_notes: settings.review.use_code_notes,
                 code_notes_scope: settings.review.code_notes_scope,
+                check_signed_off_by: settings.review.check_signed_off_by,
             },
         );
 

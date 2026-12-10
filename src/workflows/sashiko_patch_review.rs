@@ -114,7 +114,7 @@ Target Commit:
     .with_var("custom_prompt_block", SashikoPatchReviewState::custom_prompt_block)
     .include_files_from_state(move |s: &SashikoPatchReviewState| {
         let mut paths = Vec::new();
-        if include_dco && use_log {
+        if include_dco && use_log && s.fixes_analysis.check_signed_off_by {
             paths.push(PathBuf::from("dco.md"));
         }
         if !s.selected_guides.is_empty() {
