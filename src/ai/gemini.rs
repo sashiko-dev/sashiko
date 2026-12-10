@@ -1609,6 +1609,78 @@ mod tests {
         assert!(!port_file.exists());
     }
 
+    #[tokio::test]
+    async fn test_proxy_helper_stops_proxy_when_killed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = dir.path().join("proxy");
+        let pid_file = dir.path().join("pid");
+        std::fs::write(
+            &proxy,
+            format!(
+                "#!/bin/sh\n\
+                 echo $$ > {}\n\
+                 for a in \"$@\"; do case \"$a\" in --port_file=*) echo 18433 > \"${{a#*=}}\";; esac; done\n\
+                 trap '' TERM\n\
+                 exec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `exec` makes the helper the child the guard kills, as it is where
+        // sh is bash.
+        let client = GeminiClient {
+            model: "gemini-2.5-pro".to_string(),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            api_key: String::new(),
+            proxy_command: Some(format!(
+                "GEMINI_PROXY_BIN='{}' exec '{}/scripts/gemini-proxy-helper.sh' --port-file {{port_file}}",
+                proxy.display(),
+                env!("CARGO_MANIFEST_DIR")
+            )),
+            auth_token_command: None,
+            thinking_level: None,
+            max_tokens: 131_072,
+            max_tokens_explicit: false,
+            max_tokens_unsupported: std::sync::atomic::AtomicBool::new(false),
+            proxy_url: tokio::sync::OnceCell::new(),
+            proxy_guard: tokio::sync::Mutex::new(None),
+            client: RwLock::new(Client::new()),
+        };
+
+        let resolved = client.effective_base_url().await.unwrap();
+        assert_eq!(resolved, "http://localhost:18433");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proxy_pid = rustix::process::Pid::from_raw(pid).unwrap();
+        assert!(rustix::process::test_kill_process(proxy_pid).is_ok());
+        let stat = format!("/proc/{pid}/stat");
+
+        drop(client);
+        // The watchdog polls once a second, then waits one more before SIGKILL.
+        // A killed orphan stays a zombie where nothing reaps it.
+        let mut gone = false;
+        for _ in 0..100 {
+            gone = rustix::process::test_kill_process(proxy_pid).is_err()
+                || std::fs::read_to_string(&stat).is_ok_and(|s| {
+                    s.rsplit(')')
+                        .next()
+                        .is_some_and(|state| state.trim_start().starts_with('Z'))
+                });
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the proxy outlived the helper");
+    }
+
     #[test]
     fn test_auth_token_command_resolution() {
         let client = GeminiClient {
