@@ -2549,7 +2549,7 @@ pub fn validate_planning_stage_efforts(
 }
 
 pub const COORDINATOR_STAGE_NAME: &str = "coordinator";
-pub const COORDINATOR_MAX_TURNS: usize = 6;
+const DEFAULT_COORDINATOR_MAX_TURNS: usize = 20;
 
 const COORDINATOR_SCOUTING_PREAMBLE: &str = r#"You are `coordinator`, the scouting coordinator for a parallel swarm of Linux kernel review specialists (`goal`, `implementation`, `execution-flow`, `resources`, `locking`, `security`, `performance`, `hardware`).
 
@@ -2612,14 +2612,14 @@ pub fn format_planning_feedback(violation: &str) -> String {
 }
 
 pub fn coordinator_stage() -> Stage<LinuxPatchReviewState, PlanningOutput> {
-    coordinator_stage_with_options(COORDINATOR_MAX_TURNS, 0.0, None)
+    coordinator_stage_with_options(DEFAULT_COORDINATOR_MAX_TURNS, 0.0, None)
 }
 
 pub fn coordinator_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, PlanningOutput> {
-    coordinator_stage_with_options(COORDINATOR_MAX_TURNS, temperature, effort)
+    coordinator_stage_with_options(DEFAULT_COORDINATOR_MAX_TURNS, temperature, effort)
 }
 
 pub fn coordinator_stage_with_options(
@@ -2628,7 +2628,7 @@ pub fn coordinator_stage_with_options(
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, PlanningOutput> {
     let dynamic_effort = effort == Some(crate::ai::EffortMode::Dynamic);
-    let bounded_max_turns = max_turns.clamp(1, COORDINATOR_MAX_TURNS);
+    let bounded_max_turns = max_turns.max(1);
 
     // Tool-enabled stages MUST use OutputFormat::json() without a JSON schema:
     // Gemini rejects responseSchema combined with function calling.
@@ -4990,7 +4990,7 @@ mod tests {
         let stage = coordinator_stage();
         assert_eq!(stage.name(), COORDINATOR_STAGE_NAME);
         assert_eq!(stage.policy.tools, ToolScope::All);
-        assert_eq!(stage.policy.max_turns, COORDINATOR_MAX_TURNS);
+        assert_eq!(stage.policy.max_turns, DEFAULT_COORDINATOR_MAX_TURNS);
         assert!(stage.swarm_board_fn.is_some());
         assert!(
             matches!(stage.output_format, OutputFormat::Json { schema: None, .. }),
@@ -5188,6 +5188,12 @@ mod tests {
             1.0
         );
         assert_eq!(
+            coordinator_stage_with_options(0, 0.0, None)
+                .policy
+                .max_turns,
+            1
+        );
+        assert_eq!(
             coordinator_stage_with_options(1, 0.0, None)
                 .policy
                 .max_turns,
@@ -5203,7 +5209,7 @@ mod tests {
             coordinator_stage_with_options(100, 0.0, None)
                 .policy
                 .max_turns,
-            COORDINATOR_MAX_TURNS
+            100
         );
         assert_eq!(
             verification_stage_with_effort(20, 0.0, Some(crate::ai::EffortMode::Mid))
