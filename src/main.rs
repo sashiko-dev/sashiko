@@ -1022,7 +1022,6 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         review_commit: review_commit.clone(),
                         reuse_worktree: reuse_worktree.clone(),
                         custom_prompt: custom_prompt.clone(),
-                        scratch_clone: false,
                         current_tree: false,
                         reviewing_head: false,
                         agent: *agent,

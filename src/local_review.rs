@@ -48,7 +48,6 @@ pub struct WorkerOptions {
     pub review_commit: Option<String>,
     pub reuse_worktree: Option<PathBuf>,
     pub custom_prompt: Option<String>,
-    pub scratch_clone: bool,
     pub current_tree: bool,
     /// Whether this local review is exactly `sashiko review HEAD` (a single
     /// commit at the checked-out tip). local_exec is only offered here, never
@@ -69,7 +68,6 @@ impl Default for WorkerOptions {
             review_commit: None,
             reuse_worktree: None,
             custom_prompt: None,
-            scratch_clone: false,
             current_tree: false,
             reviewing_head: false,
             agent: false,
@@ -385,24 +383,6 @@ pub async fn run_worker(
             GitWorktree::from_path(path.clone(), repo_path.clone()),
             baseline_sha,
         )
-    } else if options.scratch_clone {
-        let baseline_sha = get_commit_hash(&repo_path, &baseline_arg).await?;
-        emit(
-            progress,
-            ProgressEvent::BaselineResolved {
-                rev: baseline_arg.clone(),
-                sha: short_sha(&baseline_sha),
-            },
-        );
-        let worktree =
-            GitWorktree::new_scratch_clone(&repo_path, &baseline_sha, worktree_dir).await?;
-        emit(
-            progress,
-            ProgressEvent::WorktreeCreated {
-                path: worktree.path.clone(),
-            },
-        );
-        (worktree, baseline_sha)
     } else {
         let baseline_sha = get_commit_hash(&repo_path, &baseline_arg).await?;
         emit(
