@@ -15,7 +15,7 @@
 use crate::ReviewStatus;
 use crate::ai::quota::QuotaManager;
 use crate::ai::{
-    AiProvider, AiRequest, RemoteAiErrorPayload, classify_ai_error, create_provider_cached,
+    AiProvider, AiRequest, AiUsage, RemoteAiErrorPayload, classify_ai_error, create_provider_cached,
 };
 use crate::baseline::{BaselineRegistry, BaselineResolution, CommitId, extract_files_from_diff};
 use crate::db::{AiInteractionParams, Database, Finding, PatchsetRow, Severity};
@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -69,6 +69,19 @@ enum PatchResult {
     Success,
     ReviewFailed,
     Cancelled,
+}
+
+fn review_model_label(output: &Value, configured_model: &str) -> String {
+    let Some(models) = output["model_usage"].as_object() else {
+        return configured_model.to_string();
+    };
+    let mut names = models.keys().cloned().collect::<Vec<_>>();
+    names.sort();
+    match names.len() {
+        0 => configured_model.to_string(),
+        1 => names.remove(0),
+        _ => format!("mixed:{}", names.join("+")),
+    }
 }
 
 /// A patch waiting in a patchset's review queue.
@@ -347,6 +360,18 @@ impl Reviewer {
             };
             patchset.status = Some(ReviewStatus::InReview.as_str().to_string());
 
+            // Each claimed series shares one fresh Codex catalog across its
+            // stages. Keep the daemon's cache connection and statistics.
+            let provider = if self.settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+                let codex = crate::ai::codex_cli::CodexCliProvider::new(
+                    self.settings.ai.model.clone(),
+                    self.settings.ai.codex_cli.as_ref(),
+                );
+                crate::ai::decorate_uncached(self.provider.clone(), move |_| Arc::new(codex))
+            } else {
+                self.provider.clone()
+            };
+
             let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
             let context = ReviewContext {
                 semaphore: self.semaphore.clone(),
@@ -356,7 +381,7 @@ impl Reviewer {
                 baseline_registry: self.baseline_registry.clone(),
                 quota_manager: self.quota_manager.clone(),
                 target_review_count,
-                provider: self.provider.clone(),
+                provider,
                 worker_overrides: self.worker_overrides.clone(),
             };
 
@@ -2451,12 +2476,13 @@ impl Reviewer {
         interaction_id: Option<&str>,
         inline_review: Option<&str>,
         logs: Option<&str>,
+        model: Option<&str>,
     ) -> Result<()> {
         let mut last_err = None;
         for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
             match ctx
                 .db
-                .complete_review(
+                .complete_review_with_model(
                     review_id,
                     status,
                     result,
@@ -2464,6 +2490,7 @@ impl Reviewer {
                     interaction_id,
                     inline_review,
                     logs,
+                    model,
                 )
                 .await
             {
@@ -3126,6 +3153,7 @@ impl Reviewer {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -3203,6 +3231,7 @@ impl Reviewer {
                 review_id,
                 ReviewStatus::Skipped.as_str(),
                 &result,
+                None,
                 None,
                 None,
                 None,
@@ -3512,6 +3541,7 @@ impl Reviewer {
                             fv,
                         );
                     }
+                    let model_label = review_model_label(&json_output, &ctx.settings.ai.model);
                     let interaction_id = if let Some(tokens_in) = json_output["tokens_in"].as_u64()
                     {
                         let t_out = json_output["tokens_out"].as_u64().unwrap_or(0);
@@ -3539,7 +3569,7 @@ impl Reviewer {
                                 parent_id: None,
                                 workflow_id: None,
                                 provider: &ctx.settings.ai.provider,
-                                model: &ctx.settings.ai.model,
+                                model: &model_label,
                                 input: input_ctx,
                                 output: &output_raw,
                                 tokens_in: tokens_in as u32,
@@ -3582,6 +3612,7 @@ impl Reviewer {
                                 interaction_id.as_deref(),
                                 None,
                                 logs_str.as_deref(),
+                                Some(&model_label),
                             )
                             .await
                             {
@@ -3733,6 +3764,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     inline_review,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -3760,7 +3792,7 @@ impl Reviewer {
                                         review_id,
                                         patchset_id,
                                         &ctx.settings.ai.provider,
-                                        &ctx.settings.ai.model,
+                                        &model_label,
                                         ReviewStatus::Reviewed.as_str(),
                                         false,
                                         t_in as i64,
@@ -3909,7 +3941,7 @@ impl Reviewer {
                                         let discovery_db = ctx.db.with_bug_actor(
                                             ctx.settings.project.attribution(),
                                             review_tool,
-                                            Some(ctx.provider.get_capabilities().model_name),
+                                            Some(model_label.clone()),
                                         );
                                         if let Err(e) =
                                             crate::workflows::linux_bug::process_issue_for_project(
@@ -3987,6 +4019,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     None,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -4026,6 +4059,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     None,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -4073,6 +4107,7 @@ impl Reviewer {
                                 interaction_id.as_deref(),
                                 None,
                                 logs_str.as_deref(),
+                                Some(&model_label),
                             )
                             .await
                             {
@@ -4121,6 +4156,7 @@ impl Reviewer {
                             interaction_id.as_deref(),
                             None,
                             logs_str.as_deref(),
+                            Some(&model_label),
                         )
                         .await
                         {
@@ -4202,6 +4238,7 @@ impl Reviewer {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await
                     {
@@ -4240,13 +4277,16 @@ impl Reviewer {
                 v["tokens_cached"].as_u64().unwrap_or(0),
             )
         });
+        let model_label = json_output
+            .map(|output| review_model_label(output, &ctx.settings.ai.model))
+            .unwrap_or_else(|| ctx.settings.ai.model.clone());
         let _ = ctx
             .db
             .record_completed_review_telemetry(
                 review_id,
                 patchset_id,
                 &ctx.settings.ai.provider,
-                &ctx.settings.ai.model,
+                &model_label,
                 ReviewStatus::Failed.as_str(),
                 false,
                 t_in as i64,
@@ -4577,6 +4617,7 @@ async fn run_review_tool_with_cmd_and_overrides(
 
             let total_tokens_used = Arc::new(AtomicUsize::new(0));
             let total_output_tokens_used = Arc::new(AtomicUsize::new(0));
+            let model_usage = Arc::new(Mutex::new(HashMap::<String, AiUsage>::new()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
@@ -4666,6 +4707,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let stdin_clone = stdin_writer.clone();
                                         let total_tokens_used_clone = total_tokens_used.clone();
                                         let total_output_tokens_used_clone = total_output_tokens_used.clone();
+                                        let model_usage_clone = model_usage.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = tokio::spawn(async move {
@@ -4713,6 +4755,20 @@ async fn run_review_tool_with_cmd_and_overrides(
 
                                             let reply = match resp_payload {
                                                 Ok(p) => {
+                                                    let provenance = provider_clone.response_provenance(&req);
+                                                    let answer_model = provenance
+                                                        .as_ref()
+                                                        .map(|p| p.answer_model.clone())
+                                                        .unwrap_or_else(|| provider_clone.response_model(&req));
+                                                    let usage_by_model = provenance
+                                                        .map(|p| p.usage_by_model)
+                                                        .unwrap_or_else(|| vec![(answer_model.clone(), p.usage.clone().unwrap_or_default())]);
+                                                    {
+                                                        let mut totals = model_usage_clone.lock().unwrap_or_else(|poison| poison.into_inner());
+                                                        for (model, usage) in usage_by_model {
+                                                            totals.entry(model).or_default().accumulate(&usage);
+                                                        }
+                                                    }
                                                     if let Some(usage) = &p.usage {
                                                         let cached = usage.cached_tokens.unwrap_or(0);
                                                         let uncached_input = usage.prompt_tokens.saturating_sub(cached);
@@ -4739,7 +4795,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                                 .create_tool_usage(crate::db::ToolUsage {
                                                                     review_id,
                                                                     provider: settings_clone.ai.provider.clone(),
-                                                                    model: settings_clone.ai.model.clone(),
+                                                                    model: answer_model.clone(),
                                                                     tool_name: call.function_name.clone(),
                                                                     arguments: Some(
                                                                         call.arguments.to_string(),
@@ -4758,7 +4814,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                                 Err(e) => {
                                                     let class = classify_ai_error(&e);
-                                                    let message = e.to_string();
+                                                    let message = format!("{e:#}");
                                                     let payload = RemoteAiErrorPayload::new(message, class);
                                                     let reply = json!({
                                                         "type": "error",
@@ -4837,7 +4893,9 @@ async fn run_review_tool_with_cmd_and_overrides(
             }
 
             // Return result
-            if let Some(res) = final_result {
+            if let Some(mut res) = final_result {
+                let usage = model_usage.lock().unwrap_or_else(|poison| poison.into_inner());
+                res["model_usage"] = serde_json::to_value(&*usage)?;
                 Ok(res)
             } else {
                 Err(anyhow::anyhow!("Review tool finished without valid result"))
@@ -5963,6 +6021,22 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn review_label_reflects_the_models_that_answered_or_were_refused() {
+        assert_eq!(review_model_label(&json!({}), "primary"), "primary");
+        assert_eq!(
+            review_model_label(&json!({"model_usage": {"fallback": {}}}), "primary"),
+            "fallback"
+        );
+        assert_eq!(
+            review_model_label(
+                &json!({"model_usage": {"primary": {}, "fallback": {}}}),
+                "primary"
+            ),
+            "mixed:fallback+primary"
+        );
+    }
 
     #[test]
     fn interaction_ids_are_unique_with_the_same_timestamp() {
@@ -7971,7 +8045,9 @@ read -r ai_response || exit 1
 case "$ai_response" in *'"type":"error"'*) while read -r _; do :; done; exit 1 ;; esac
 echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
 "#;
-        run_mock_child(settings, provider, mock_script).await
+        run_mock_child(settings, provider, mock_script)
+            .await
+            .map(|_| ())
     }
 
     /// Runs the parent side of a review against a scripted child.
@@ -7979,7 +8055,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         settings: Settings,
         provider: Arc<dyn AiProvider>,
         mock_script: &str,
-    ) -> Result<()> {
+    ) -> Result<(Value, Arc<Database>)> {
         let temp_dir = tempdir()?;
         let bin_path = temp_dir.path().join("mock_review");
         crate::test_support::write_executable_script(&bin_path, mock_script);
@@ -8017,12 +8093,12 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             .create_review(ps_id, Some(p_id), "mock", "mock", None, None)
             .await?;
 
-        run_review_tool_with_cmd(
+        let output = run_review_tool_with_cmd(
             Command::new(&bin_path),
             ps_id,
             &json!({}),
             &settings,
-            db,
+            db.clone(),
             "HEAD",
             Some(1),
             None,
@@ -8032,8 +8108,98 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             provider,
             Arc::new(Semaphore::new(56)),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok((output, db))
+    }
+
+    #[tokio::test]
+    async fn parent_preserves_per_model_usage_tool_attribution_and_error_chains() -> Result<()> {
+        use crate::ai::{AiResponseProvenance, ToolCall};
+
+        fn usage(tokens: usize) -> AiUsage {
+            AiUsage {
+                prompt_tokens: tokens,
+                total_tokens: tokens,
+                ..Default::default()
+            }
+        }
+
+        struct RoutedProvider;
+        #[async_trait]
+        impl AiProvider for RoutedProvider {
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                if request.context_tag.as_deref() == Some("error") {
+                    return Err(anyhow::anyhow!("inner").context("middle").context("outer"));
+                }
+                Ok(AiResponse {
+                    content: None,
+                    thought: None,
+                    thought_signature: None,
+                    truncated: false,
+                    usage: Some(usage(8)),
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call".into(),
+                        function_name: "read".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    }]),
+                })
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "configured".into(),
+                    context_window_size: 1000,
+                }
+            }
+
+            fn response_model(&self, _: &AiRequest) -> String {
+                "primary".into()
+            }
+
+            fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+                (request.context_tag.as_deref() == Some("routed")).then(|| AiResponseProvenance {
+                    answer_model: "fallback".into(),
+                    usage_by_model: vec![
+                        ("primary".into(), usage(3)),
+                        ("fallback".into(), usage(5)),
+                    ],
+                })
+            }
+        }
+
+        let script = r#"#!/bin/bash
+read -r input || exit 1
+echo '{"type":"ai_request","tx_id":1,"payload":{"messages":[],"context_tag":"routed"}}'
+read -r first || exit 1
+echo '{"type":"ai_request","tx_id":2,"payload":{"messages":[],"context_tag":"direct"}}'
+read -r second || exit 1
+echo '{"type":"ai_request","tx_id":3,"payload":{"messages":[],"context_tag":"error"}}'
+read -r last || exit 1
+printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
+"#;
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".into();
+        let (output, db) = run_mock_child(settings, Arc::new(RoutedProvider), script).await?;
+        assert_eq!(output["last_reply"]["type"], "error");
+        assert_eq!(output["last_reply"]["tx_id"], 3);
+        assert_eq!(
+            output["last_reply"]["payload"]["message"],
+            "outer: middle: inner"
+        );
+        assert_eq!(
+            output["model_usage"],
+            json!({"primary": usage(11), "fallback": usage(5)})
+        );
+        let mut rows = db
+            .conn
+            .query("SELECT model FROM tool_usages ORDER BY id", ())
+            .await?;
+        for expected in ["fallback", "primary"] {
+            assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, expected);
+        }
+        assert!(rows.next().await?.is_none());
+        Ok(())
     }
 
     /// Records the conversation ID of every request the parent forwards.

@@ -702,6 +702,14 @@ impl AiUsage {
     }
 }
 
+/// Models and reported usage involved in one completed provider response.
+/// A refused attempt can consume tokens even when another model answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiResponseProvenance {
+    pub answer_model: String,
+    pub usage_by_model: Vec<(String, AiUsage)>,
+}
+
 /// Information about the capabilities and constraints of an AI provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
@@ -728,6 +736,13 @@ pub type AiProviderDecorator = Box<dyn FnOnce(Arc<dyn AiProvider>) -> Arc<dyn Ai
 pub trait AiProvider: Send + Sync {
     /// Generates content based on the provided request.
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse>;
+
+    /// Resolve run-scoped capabilities before cache lookup or request pacing.
+    /// Wrappers may call this repeatedly or concurrently, so share any setup
+    /// across calls. Providers without a preflight step can use the default no-op.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// If this provider is a `CachingAiProvider`, wraps its inner provider with
     /// `decorator` while keeping `CachingAiProvider` on the outside.
@@ -781,6 +796,19 @@ pub trait AiProvider: Send + Sync {
     /// instead of replaying them.
     fn cache_identity(&self) -> String {
         self.get_capabilities().model_name
+    }
+
+    /// Returns the model that answered a completed request. Providers that
+    /// route individual conversations to fallback models override this so
+    /// response-cache metadata names the actual source model.
+    fn response_model(&self, _request: &AiRequest) -> String {
+        self.get_capabilities().model_name
+    }
+
+    /// Returns route information for the most recent response to a stage.
+    /// Callers must read this immediately after `generate_content` completes.
+    fn response_provenance(&self, _request: &AiRequest) -> Option<AiResponseProvenance> {
+        None
     }
 
     /// Drops anything remembered for this request. The session runner calls
@@ -866,7 +894,20 @@ pub async fn create_provider_cached(
     ai: &AiSettings,
     database: Option<&str>,
 ) -> Result<Arc<dyn AiProvider>> {
-    let provider = create_provider_from_ai(ai)?;
+    create_provider_cached_with_inner(ai, database, None).await
+}
+
+/// Local patch attempts retain separate cache wrappers while sharing one
+/// run-scoped Codex provider and its refreshed model-capability snapshot.
+pub(crate) async fn create_provider_cached_with_inner(
+    ai: &AiSettings,
+    database: Option<&str>,
+    inner: Option<Arc<dyn AiProvider>>,
+) -> Result<Arc<dyn AiProvider>> {
+    let provider = match inner {
+        Some(provider) => provider,
+        None => create_provider_from_ai(ai)?,
+    };
     let replay = ai.response_cache || ai.resume;
     // A daemon-spawned worker reaches the model through a stdio provider, and
     // the daemon holds a cache on the far side of it. Caching here as well
@@ -1244,10 +1285,10 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 config: cfg.and_then(|c| c.config.clone()),
             }))
         }
-        "codex-cli" => Ok(Arc::new(codex_cli::CodexCliProvider {
-            model: ai.model.clone(),
-            effort: ai.codex_cli.as_ref().and_then(|c| c.effort.clone()),
-        })),
+        "codex-cli" => Ok(Arc::new(codex_cli::CodexCliProvider::new(
+            ai.model.clone(),
+            ai.codex_cli.as_ref(),
+        ))),
         "copilot-cli" => Ok(Arc::new(copilot_cli::CopilotCliProvider {
             model: ai.model.clone(),
         })),

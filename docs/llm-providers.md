@@ -499,7 +499,10 @@ Uses a local [Codex CLI](https://github.com/openai/codex) (OpenAI)
 installation as the completion backend. This uses your Codex
 subscription -- no per-token charge, no API key.
 
-**Prerequisites:** Install the `codex` CLI and authenticate.
+**Prerequisites:** Install the `codex` CLI and authenticate. For automatic
+cyber-tier selection, use a CLI version that supports `codex debug models`
+and `codex exec --cyber-access-program`. An older CLI can still use the
+account default when no tier is selected explicitly.
 
 **Apply the example config:**
 
@@ -527,6 +530,32 @@ enterprise-managed requirements layer, which substitutes its own value
 whatever the origin. A run whose effort that layer substitutes fails
 rather than record a review at an effort other than the one configured.
 Leave the setting unset to accept the account default.
+
+**Cyber-policy fallback:**
+
+```toml
+[ai.codex_cli]
+effort = "medium"
+
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+effort = "high"
+```
+
+Sashiko refreshes the available model tiers once per patch-series review.
+Each route defaults to `auto`, which selects the highest advertised tier
+for that model. Sashiko honors an explicit primary tier even in a settings
+file from the repository under review. For direct runs, configure fallback
+lists in the environment or in a file outside the invocation checkout,
+target repository and any reused worktree.
+
+If a stage receives a cyber-policy refusal, it retries only that turn on
+the next configured route, passing the complete visible JSON event stream
+as context. Later turns start again on the primary model. For `auto`, a
+failed catalog refresh leaves the CLI account default in effect. Private
+reasoning is not available in the event stream. See
+[the configuration reference](configuration.md#aicodex_cli) for route
+settings and limits.
 
 ## Devin CLI
 

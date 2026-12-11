@@ -83,7 +83,15 @@ impl ConcurrencyLimitedProvider {
 
 #[async_trait]
 impl AiProvider for ConcurrencyLimitedProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+        // Preparation may wait for a shared catalog refresh. It does not
+        // dispatch a request and must not reserve capacity or consume quota.
+        self.inner.prepare().await?;
+
         let _permit = {
             let _wait_guard = self.budget.as_ref().map(|b| {
                 b.on_wait_start();
@@ -185,6 +193,14 @@ impl AiProvider for ConcurrencyLimitedProvider {
         self.inner.cache_identity()
     }
 
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<super::AiResponseProvenance> {
+        self.inner.response_provenance(request)
+    }
+
     fn cache_stats(&self) -> Option<CacheStats> {
         self.inner.cache_stats()
     }
@@ -208,6 +224,32 @@ mod tests {
         // Above that, calls are allowed to run wider than the worktrees are.
         assert_eq!(llm_permits(2), 6);
         assert_eq!(llm_permits(16), 48);
+    }
+
+    #[tokio::test]
+    async fn preparation_error_precedes_permit_acquisition() {
+        struct Unprepared;
+        #[async_trait]
+        impl AiProvider for Unprepared {
+            async fn prepare(&self) -> Result<()> {
+                anyhow::bail!("preparation failed")
+            }
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                panic!("unexpected dispatch");
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                unreachable!()
+            }
+        }
+
+        let gate = Arc::new(Semaphore::new(0));
+        gate.close();
+        let provider = ConcurrencyLimitedProvider::new(Arc::new(Unprepared), gate);
+        let err = provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "preparation failed");
     }
 
     #[tokio::test]

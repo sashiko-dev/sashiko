@@ -486,9 +486,31 @@ where
 /// `parse_inner_response()`.
 pub async fn write_prompt_and_wait(
     provider: &str,
+    child: Child,
+    prompt: String,
+    idle_timeout: Duration,
+) -> std::result::Result<std::process::Output, CliIoError> {
+    write_prompt_and_wait_inner(provider, child, prompt, idle_timeout, None).await
+}
+
+/// Like `write_prompt_and_wait`, but stop an auxiliary command before either
+/// output pipe exceeds `max_bytes`. Review JSONL uses the unbounded version.
+pub async fn write_prompt_and_wait_bounded(
+    provider: &str,
+    child: Child,
+    prompt: String,
+    idle_timeout: Duration,
+    max_bytes: usize,
+) -> std::result::Result<std::process::Output, CliIoError> {
+    write_prompt_and_wait_inner(provider, child, prompt, idle_timeout, Some(max_bytes)).await
+}
+
+async fn write_prompt_and_wait_inner(
+    provider: &str,
     mut child: Child,
     prompt: String,
     idle_timeout: Duration,
+    max_bytes: Option<usize>,
 ) -> std::result::Result<std::process::Output, CliIoError> {
     use tokio::io::AsyncWriteExt;
 
@@ -544,8 +566,26 @@ pub async fn write_prompt_and_wait(
             match n {
                 0 if is_stdout => stdout = None,
                 0 => stderr = None,
-                n if is_stdout => out.extend_from_slice(&out_buf[..n]),
-                n => err.extend_from_slice(&err_buf[..n]),
+                n if is_stdout => {
+                    if max_bytes.is_some_and(|limit| out.len().saturating_add(n) > limit) {
+                        kill_and_reap(&mut child, &mut group).await;
+                        return Err(CliIoError::Read(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stdout exceeded auxiliary command output limit",
+                        )));
+                    }
+                    out.extend_from_slice(&out_buf[..n]);
+                }
+                n => {
+                    if max_bytes.is_some_and(|limit| err.len().saturating_add(n) > limit) {
+                        kill_and_reap(&mut child, &mut group).await;
+                        return Err(CliIoError::Read(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stderr exceeded auxiliary command output limit",
+                        )));
+                    }
+                    err.extend_from_slice(&err_buf[..n]);
+                }
             }
         }
 
@@ -1180,6 +1220,24 @@ mod tests {
                 .expect("EPIPE on a failed run must not discard the diagnostics");
         assert!(!output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auxiliary_output_limit_reaps_the_process_group() {
+        let child = spawn_sh("sleep 600 & head -c 16384 /dev/zero; wait");
+        let pgid = child.id().unwrap() as i32;
+        let error = write_prompt_and_wait_bounded(
+            "test-cli",
+            child,
+            String::new(),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CliIoError::Read(_)), "{error:?}");
+        assert_group_gone(pgid).await;
     }
 
     #[tokio::test]
