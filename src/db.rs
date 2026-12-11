@@ -2701,6 +2701,7 @@ impl Database {
         } else {
             None
         };
+        drop(rows);
 
         if let Some((
             id,
@@ -2783,6 +2784,7 @@ impl Database {
         } else {
             None
         };
+        drop(rows);
 
         if let Some(id) = id {
             self.get_message_details(id).await
@@ -4974,6 +4976,15 @@ impl Database {
         })
     }
 
+    async fn hydrate_bug(&self, mut bug: Bug) -> Result<Bug> {
+        bug.subsystems = self
+            .get_subsystems_for_bug(bug.id)
+            .await
+            .unwrap_or_default();
+        bug.enrichments = self.get_bug_enrichments(bug.id).await?;
+        Ok(bug)
+    }
+
     pub async fn get_bug(&self, id: i64) -> Result<Option<Bug>> {
         let mut rows = self
             .read_conn()
@@ -4983,16 +4994,16 @@ impl Database {
             )
             .await?;
 
-        if let Some(row) = rows.next().await? {
-            let mut bug = Self::parse_bug_row_core(&row)?;
-            bug.subsystems = self
-                .get_subsystems_for_bug(bug.id)
-                .await
-                .unwrap_or_default();
-            bug.enrichments = self.get_bug_enrichments(bug.id).await?;
-            Ok(Some(bug))
+        let parsed = if let Some(row) = rows.next().await? {
+            Some(Self::parse_bug_row_core(&row)?)
         } else {
-            Ok(None)
+            None
+        };
+        drop(rows);
+
+        match parsed {
+            Some(bug) => Ok(Some(self.hydrate_bug(bug).await?)),
+            None => Ok(None),
         }
     }
 
@@ -5005,16 +5016,16 @@ impl Database {
             )
             .await?;
 
-        if let Some(row) = rows.next().await? {
-            let mut bug = Self::parse_bug_row_core(&row)?;
-            bug.subsystems = self
-                .get_subsystems_for_bug(bug.id)
-                .await
-                .unwrap_or_default();
-            bug.enrichments = self.get_bug_enrichments(bug.id).await?;
-            Ok(Some(bug))
+        let parsed = if let Some(row) = rows.next().await? {
+            Some(Self::parse_bug_row_core(&row)?)
         } else {
-            Ok(None)
+            None
+        };
+        drop(rows);
+
+        match parsed {
+            Some(bug) => Ok(Some(self.hydrate_bug(bug).await?)),
+            None => Ok(None),
         }
     }
 
@@ -5678,9 +5689,15 @@ impl Database {
                 libsql::params![id],
             )
             .await?;
-        let mut family = Vec::new();
+        let mut family_ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            if let Some(mut bug) = self.get_bug(row.get(0)?).await? {
+            family_ids.push(row.get::<i64>(0)?);
+        }
+        drop(rows);
+
+        let mut family = Vec::new();
+        for member_id in family_ids {
+            if let Some(mut bug) = self.get_bug(member_id).await? {
                 if raw {
                     let mut records = self.read_conn().query("SELECT id, bug_id, kind, tool, model, author, created_at, content, data_json, tokens_in, tokens_out, tokens_cached, logs FROM bug_enrichments WHERE bug_id = ? ORDER BY created_at, id", libsql::params![bug.id]).await?;
                     bug.enrichments.clear();
@@ -5688,6 +5705,7 @@ impl Database {
                         bug.enrichments
                             .push(Self::parse_bug_enrichment_row(&record)?);
                     }
+                    drop(records);
                 }
                 family.push(bug);
             }
@@ -7883,6 +7901,7 @@ impl Database {
         } else {
             0
         };
+        drop(count_rows);
 
         let select_sql = format!(
             "SELECT {BUG_ROW_COLUMNS}
@@ -7901,6 +7920,7 @@ impl Database {
         while let Some(row) = rows.next().await? {
             bugs.push(Self::parse_bug_row_core(&row)?);
         }
+        drop(rows);
 
         self.hydrate_bugs_batch(&mut bugs).await?;
 
@@ -7933,6 +7953,7 @@ impl Database {
                 let sub: String = row.get(1)?;
                 subs_map.entry(bug_id).or_default().push(sub);
             }
+            drop(subs_rows);
 
             // Batch fetch enrichments (NULL as logs)
             let enrichments_sql = format!(
@@ -7957,6 +7978,7 @@ impl Database {
                     .or_default()
                     .push(enrichment);
             }
+            drop(enr_rows);
 
             for bug in chunk {
                 if let Some(subs) = subs_map.remove(&bug.id) {
@@ -8288,9 +8310,14 @@ impl Database {
                 libsql::params![canonical_id],
             )
             .await?;
-        let mut list = Vec::new();
+        let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            let id: i64 = row.get(0)?;
+            ids.push(row.get::<i64>(0)?);
+        }
+        drop(rows);
+
+        let mut list = Vec::new();
+        for id in ids {
             if let Some(bug) = self.get_bug(id).await? {
                 list.push(bug);
             }
@@ -8298,25 +8325,22 @@ impl Database {
         Ok(list)
     }
 
-    pub async fn list_bugs_for_review(&self, review_id: i64) -> Result<Vec<(Bug, bool)>> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT pb.id, rpb.is_newly_discovered
-                 FROM bugs pb
-                 JOIN bug_reviews rpb ON pb.id = rpb.bug_id
-                 WHERE rpb.review_id = ?
-                 ORDER BY pb.id ASC",
-                libsql::params![review_id],
-            )
-            .await?;
-
-        let mut list = Vec::new();
+    async fn collect_bugs_with_discovery_flags(
+        &self,
+        mut rows: libsql::Rows,
+    ) -> Result<Vec<(Bug, bool)>> {
+        let mut pairs = Vec::new();
         while let Some(row) = rows.next().await? {
             let bug_id: i64 = row.get(0)?;
             let is_newly_discovered: i64 = row.get(1).unwrap_or(1);
+            pairs.push((bug_id, is_newly_discovered != 0));
+        }
+        drop(rows);
+
+        let mut list = Vec::new();
+        for (bug_id, is_newly) in pairs {
             if let Some(bug) = self.get_bug(bug_id).await? {
-                list.push((bug, is_newly_discovered != 0));
+                list.push((bug, is_newly));
             }
         }
 
@@ -8329,8 +8353,23 @@ impl Database {
         Ok(list)
     }
 
+    pub async fn list_bugs_for_review(&self, review_id: i64) -> Result<Vec<(Bug, bool)>> {
+        let rows = self
+            .read_conn()
+            .query(
+                "SELECT pb.id, rpb.is_newly_discovered
+                 FROM bugs pb
+                 JOIN bug_reviews rpb ON pb.id = rpb.bug_id
+                 WHERE rpb.review_id = ?
+                 ORDER BY pb.id ASC",
+                libsql::params![review_id],
+            )
+            .await?;
+        self.collect_bugs_with_discovery_flags(rows).await
+    }
+
     pub async fn list_bugs_for_patchset(&self, patchset_id: i64) -> Result<Vec<(Bug, bool)>> {
-        let mut rows = self
+        let rows = self
             .read_conn()
             .query(
                 "SELECT DISTINCT pb.id, rpb.is_newly_discovered
@@ -8342,23 +8381,7 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-
-        let mut list = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let bug_id: i64 = row.get(0)?;
-            let is_newly_discovered: i64 = row.get(1).unwrap_or(1);
-            if let Some(bug) = self.get_bug(bug_id).await? {
-                list.push((bug, is_newly_discovered != 0));
-            }
-        }
-
-        list.sort_by(|(a, _), (b, _)| {
-            b.severity()
-                .cmp(&a.severity())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        Ok(list)
+        self.collect_bugs_with_discovery_flags(rows).await
     }
 
     /// Loads the deduplication corpus: every canonical bug that has completed
@@ -8413,6 +8436,7 @@ impl Database {
                 list.push(bug);
             }
         }
+        drop(rows);
 
         self.hydrate_bugs_batch(&mut list).await?;
 
@@ -11970,6 +11994,7 @@ impl Database {
             let mut previous_patchset_id: Option<i64> = row.get(21)?;
             let mut version_link_signal: Option<String> = row.get(22)?;
             let mr_number: Option<i64> = row.get(23)?;
+            drop(row);
             drop(rows);
             let baseline = self.get_baseline_json(baseline_id).await?;
             let effective_version = stored_version
@@ -12015,6 +12040,7 @@ impl Database {
             while let Ok(Some(row)) = sub_rows.next().await {
                 subsystems.push(row.get::<String>(0)?);
             }
+            drop(sub_rows);
 
             let mut total_patches = 0;
             let mut count_rows = self
@@ -12027,6 +12053,7 @@ impl Database {
             if let Ok(Some(row)) = count_rows.next().await {
                 total_patches = row.get::<i64>(0)?;
             }
+            drop(count_rows);
 
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -12120,6 +12147,7 @@ impl Database {
                     "previous_patch": previous_patch,
                 }));
             }
+            drop(patch_rows);
 
             let mut final_status = status;
             if is_embargoed && final_status.as_deref() == Some("Reviewed") {
@@ -12158,6 +12186,7 @@ impl Database {
                         "in_reply_to": m.get::<Option<String>>(5).ok(),
                     }));
                 }
+                drop(msg_rows);
             }
 
             let bugs = self.list_bugs_for_patchset(pid).await.unwrap_or_default();
@@ -12257,6 +12286,7 @@ impl Database {
             let mut previous_patchset_id: Option<i64> = row.get(21)?;
             let mut version_link_signal: Option<String> = row.get(22)?;
             let mr_number: Option<i64> = row.get(23)?;
+            drop(row);
             drop(rows);
             let baseline = self.get_baseline_json(baseline_id).await?;
             let effective_version = stored_version
@@ -12300,6 +12330,7 @@ impl Database {
             while let Ok(Some(row)) = sub_rows.next().await {
                 subsystems.push(row.get::<String>(0)?);
             }
+            drop(sub_rows);
 
             let mut total_patches = 0;
             let mut count_rows = self
@@ -12312,6 +12343,7 @@ impl Database {
             if let Ok(Some(row)) = count_rows.next().await {
                 total_patches = row.get::<i64>(0)?;
             }
+            drop(count_rows);
 
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -12405,6 +12437,7 @@ impl Database {
                     "previous_patch": previous_patch,
                 }));
             }
+            drop(patch_rows);
 
             let mut final_status = status;
             if is_embargoed && final_status.as_deref() == Some("Reviewed") {
@@ -12442,6 +12475,7 @@ impl Database {
                         "in_reply_to": m.get::<Option<String>>(5).ok(),
                     }));
                 }
+                drop(msg_rows);
             }
             let versions = self.get_patchset_version_chain(pid, now).await?;
 
@@ -39897,5 +39931,239 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .get(0)?;
         assert_eq!(summary_status, "Cancelled");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reader_pool_concurrent_reads_during_write_transaction() {
+        use tokio::time::{Duration, timeout};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("test_concurrent_reads.db");
+        let db_settings = crate::settings::DatabaseSettings {
+            url: db_path.to_str().unwrap().to_string(),
+            token: String::new(),
+        };
+
+        let db = Database::new(&db_settings).await.unwrap();
+        assert!(!db.read_pool.is_empty());
+        db.migrate().await.unwrap();
+
+        db.execute(
+            "INSERT INTO threads (id, root_message_id, subject, last_updated)
+             VALUES (100, 'msg-1', 'Initial Series', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO patchsets (id, subject, status, thread_id, author, date, total_parts, received_parts, version)
+             VALUES (1, 'Initial Series', 'Pending', 100, 'dev@example.org', 1000, 1, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO messages (id, message_id, thread_id, subject, author, date)
+             VALUES (10, 'msg-1', 100, 'Initial Series', 'dev@example.org', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index, status, diff, git_patch_id)
+             VALUES (20, 1, 'msg-1', 1, 'Pending', '--- a\n+++ b', 'git-patch-sha-123')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let new_bug = NewBug {
+            bugid: "linux-test-999".to_string(),
+            title: "Bug title".to_string(),
+            lifecycle_status: BugLifecycleStatus::Open,
+            pipeline_state: BugPipelineState::Succeeded,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 1000,
+            discovered_in_patchset_id: Some(1),
+            discovered_in_patch_id: Some(20),
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![],
+        };
+        let bug_id = db.create_bug(&new_bug).await.unwrap();
+
+        db.add_bug_enrichment(
+            bug_id,
+            &NewBugEnrichment {
+                kind: "report".to_string(),
+                tool: "sashiko".to_string(),
+                model: None,
+                author: None,
+                created_at: 1000,
+                content: None,
+                data_json: None,
+                tokens_in: None,
+                tokens_out: None,
+                tokens_cached: None,
+                logs: Some("[\"log line 1\"]".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Start an explicit write transaction with begin_immediate_transaction
+        // and perform an uncommitted update.
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute("UPDATE patchsets SET status = 'In Review' WHERE id = 1", ())
+            .await
+            .unwrap();
+
+        // Concurrently run read-only queries via the reader pool.
+        // Each query must execute immediately without blocking on the write transaction.
+        let read_timeout = Duration::from_millis(500);
+
+        let counts = timeout(read_timeout, db.get_patchset_counts_by_status())
+            .await
+            .expect("get_patchset_counts_by_status timed out during write transaction")
+            .expect("get_patchset_counts_by_status query failed");
+        assert_eq!(counts.get("Pending"), Some(&1));
+
+        let patch_info = timeout(
+            read_timeout,
+            db.get_patch_by_git_patch_id("git-patch-sha-123"),
+        )
+        .await
+        .expect("get_patch_by_git_patch_id timed out during write transaction")
+        .expect("get_patch_by_git_patch_id query failed");
+        assert!(patch_info.is_some());
+        let (msgid, diff, _, _, _) = patch_info.unwrap();
+        assert_eq!(msgid, "msg-1");
+        assert_eq!(diff, "--- a\n+++ b");
+
+        let logs = timeout(read_timeout, db.get_bug_logs(bug_id))
+            .await
+            .expect("get_bug_logs timed out during write transaction")
+            .expect("get_bug_logs query failed");
+        assert!(logs.is_some());
+        assert!(logs.unwrap().contains("log line 1"));
+
+        let patchsets = timeout(read_timeout, db.get_patchsets(10, 0, None, None))
+            .await
+            .expect("get_patchsets timed out during write transaction")
+            .expect("get_patchsets query failed");
+        assert_eq!(patchsets.len(), 1);
+        assert_eq!(patchsets[0].id, 1);
+
+        let bug = timeout(read_timeout, db.get_bug(bug_id))
+            .await
+            .expect("get_bug timed out during write transaction")
+            .expect("get_bug query failed")
+            .expect("bug exists");
+        assert_eq!(bug.bugid, "linux-test-999");
+
+        // Exercise nested async cursor-dropping paths on a reader connection during tx.
+        assert!(
+            timeout(read_timeout, db.get_message_details_by_msgid("msg-1"))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            timeout(read_timeout, db.get_patchset_details(1, None, None))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            timeout(read_timeout, db.get_patchset_summary(1, None, None))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            timeout(read_timeout, db.bug_family(bug_id, true))
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Commit the write transaction.
+        tx.commit().await.unwrap();
+
+        // After commit, tx_conn and pooled readers observe the new status.
+        assert_eq!(
+            db.get_patchset_status(1).await.unwrap(),
+            Some("In Review".to_string())
+        );
+
+        // Hold an active stepped cursor on every reader connection so all
+        // readers remain pinned to an older WAL snapshot, then verify
+        // write-connection read-after-write helpers still observe new commits.
+        let mut pinned_cursors = Vec::new();
+        for r_conn in db.read_pool.iter() {
+            let mut rows = r_conn
+                .query("SELECT id FROM patchsets ORDER BY id ASC", ())
+                .await
+                .unwrap();
+            assert!(rows.next().await.unwrap().is_some());
+            pinned_cursors.push(rows);
+        }
+
+        let new_bug_2 = NewBug {
+            bugid: "linux-test-pinned-1000".to_string(),
+            title: "Bug created while readers pinned".to_string(),
+            lifecycle_status: BugLifecycleStatus::New,
+            pipeline_state: BugPipelineState::Pending,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 2000,
+            discovered_in_patchset_id: Some(1),
+            discovered_in_patch_id: Some(20),
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![],
+        };
+        let new_bug_id = db.create_bug(&new_bug_2).await.unwrap();
+        assert!(db.get_bug(new_bug_id).await.unwrap().is_none());
+        let fetched_bug =
+            db.get_bug_on_write_conn(new_bug_id).await.unwrap().expect(
+                "get_bug_on_write_conn must find newly created bug when readers are pinned",
+            );
+        assert_eq!(fetched_bug.bugid, "linux-test-pinned-1000");
+
+        let fetching_ps_id = db
+            .create_fetching_patchset(
+                "pinned-fetch@sashiko.local",
+                "Fetching deadbeef from remote...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let fetching_status = db
+            .get_patchset_status(fetching_ps_id)
+            .await
+            .unwrap()
+            .expect("get_patchset_status must find placeholder when readers are pinned");
+        assert_eq!(fetching_status, "Fetching");
+
+        drop(pinned_cursors);
     }
 }

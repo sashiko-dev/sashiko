@@ -551,6 +551,7 @@ impl Database {
             let disclosure = disclosure_from_row(&row)?;
             found.insert(disclosure.id, disclosure);
         }
+        drop(rows);
         attach_files(self.read_conn(), &mut found).await?;
         Ok(found.into_values().collect())
     }
