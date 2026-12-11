@@ -13394,8 +13394,8 @@ impl Database {
         &self,
         patchset_id: i64,
     ) -> Result<PatchsetReviewOutcome> {
-        let mut rows = self
-            .read_conn()
+        let reader = self.read_conn();
+        let mut rows = reader
             .query(
                 "SELECT status, COALESCE(target_review_count, 1) FROM patchsets WHERE id = ?",
                 libsql::params![patchset_id],
@@ -13406,12 +13406,13 @@ impl Database {
         };
         let status: String = row.get(0).unwrap_or_default();
         let target_review_count: i64 = row.get(1).unwrap_or(1);
+        drop(row);
+        drop(rows);
         if status != ReviewStatus::Reviewed.as_str() {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut no_ai_rows = self
-            .read_conn()
+        let mut no_ai_rows = reader
             .query(
                 "SELECT 1 FROM reviews
                  WHERE patchset_id = ? AND status = 'Skipped'
@@ -13420,12 +13421,13 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if no_ai_rows.next().await?.is_some() {
+        let has_no_ai = no_ai_rows.next().await?.is_some();
+        drop(no_ai_rows);
+        if has_no_ai {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut incomplete_rows = self
-            .read_conn()
+        let mut incomplete_rows = reader
             .query(
                 "SELECT 1
                  FROM patches p
@@ -13448,12 +13450,13 @@ impl Database {
                 libsql::params![patchset_id, target_review_count],
             )
             .await?;
-        if incomplete_rows.next().await?.is_some() {
+        let has_incomplete = incomplete_rows.next().await?.is_some();
+        drop(incomplete_rows);
+        if has_incomplete {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut reviewed_rows = self
-            .read_conn()
+        let mut reviewed_rows = reader
             .query(
                 "SELECT 1 FROM reviews
                  WHERE patchset_id = ?
@@ -13465,12 +13468,13 @@ impl Database {
             .await?;
         // A series whose every patch inherited a clean verdict has no
         // Reviewed row of its own, and is clean all the same.
-        if reviewed_rows.next().await?.is_none() {
+        let has_reviewed = reviewed_rows.next().await?.is_some();
+        drop(reviewed_rows);
+        if !has_reviewed {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut finding_rows = self
-            .read_conn()
+        let mut finding_rows = reader
             .query(
                 "SELECT 1 FROM findings f
                  JOIN reviews r ON r.id = f.review_id
@@ -13479,14 +13483,15 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if finding_rows.next().await?.is_some() {
+        let has_finding = finding_rows.next().await?.is_some();
+        drop(finding_rows);
+        if has_finding {
             return Ok(PatchsetReviewOutcome::HasFindings);
         }
 
         // Mirrors CLEAN_PATCHSET_PREDICATE: an unmailed related pre-existing
         // bug is held like a finding.
-        let mut related_rows = self
-            .read_conn()
+        let mut related_rows = reader
             .query(
                 "SELECT 1 FROM patches pd
                  JOIN preexisting_disclosures d ON d.patch_message_id = pd.message_id
@@ -13495,7 +13500,9 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if related_rows.next().await?.is_some() {
+        let has_related = related_rows.next().await?.is_some();
+        drop(related_rows);
+        if has_related {
             Ok(PatchsetReviewOutcome::HasFindings)
         } else {
             Ok(PatchsetReviewOutcome::Clean)
