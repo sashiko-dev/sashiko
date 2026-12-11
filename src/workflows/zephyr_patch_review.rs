@@ -76,7 +76,7 @@ If tool output is truncated, page only if directly relevant to your active conce
 <global_review_guidelines>
 The following documents and any accompanying <maintainer_notes> blocks contain the official Zephyr architecture rules, component invariants, and cross-cutting driver and C discipline guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed codebase snapshot to help you understand surrounding component contracts, callers, and known invariants. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at Target Commit SHA (and Baseline SHA) is always authoritative: actively check modified functions, locks, device lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
 @includes
-</global_review_guidelines>{{{{maintainer_notes}}}}{{{{code_notes}}}}
+</global_review_guidelines>{{{{maintainer_notes}}}}{{{{external_docs}}}}{{{{code_notes}}}}
 
 === Active Git Metadata ===
 Target Commit SHA: {{{{target_commit_sha}}}}
@@ -96,6 +96,9 @@ Target Commit:
     .with_var("code_notes", |s: &ZephyrPatchReviewState| s.code_notes.clone())
     .with_var("maintainer_notes", |s: &ZephyrPatchReviewState| {
         s.maintainer_notes.clone()
+    })
+    .with_var("external_docs", |s: &ZephyrPatchReviewState| {
+        s.external_docs.clone()
     })
     .with_var("target_commit_diff", |s: &ZephyrPatchReviewState| {
         s.target_commit_diff.clone()

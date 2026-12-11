@@ -119,6 +119,7 @@ pub struct BugWorker {
     effort: Option<crate::ai::EffortMode>,
     max_interactions: usize,
     min_severity: Option<crate::db::SeverityFloor>,
+    spec_corpus: Option<Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
     /// Identifies this worker in the lease it takes, so that a lease which
     /// never gets released can be traced back to a process.
     worker_id: String,
@@ -140,6 +141,7 @@ impl BugWorker {
             effort: None,
             max_interactions: crate::workflows::linux_bug::DEFAULT_SECURITY_EVAL_MAX_TURNS,
             min_severity: None,
+            spec_corpus: None,
             worker_id: format!(
                 "{}:{}",
                 std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string()),
@@ -182,6 +184,28 @@ impl BugWorker {
     pub fn with_min_severity(mut self, min_severity: Option<crate::db::SeverityFloor>) -> Self {
         self.min_severity = min_severity;
         self
+    }
+
+    pub fn with_spec_corpus(
+        mut self,
+        spec_corpus: Option<Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
+    ) -> Self {
+        self.spec_corpus = spec_corpus;
+        self
+    }
+
+    fn build_verification_toolbox(&self, discovered_in_commit: Option<&str>) -> ToolBox {
+        let mut base_tb = ToolBox::new(std::path::PathBuf::from(&self.repo_path));
+        if let Some(sha) = discovered_in_commit {
+            base_tb.set_virtual_head(sha.to_string());
+        }
+        // Attach the corpus unconditionally here; `process_issue_worker_with_min_severity`
+        // hides `spec_*` from normalization/tracing and scopes verification tools after
+        // resolving stack-trace paths, file renames, and normalized `verified_files`.
+        if let Some(ref corpus) = self.spec_corpus {
+            base_tb.enable_spec_tools(Arc::clone(corpus));
+        }
+        base_tb
     }
     /// Runs a bounded two-phase sweep checking whether open bugs have been
     /// fixed in the upstream mainline tree:
@@ -1100,11 +1124,9 @@ impl BugWorker {
             min_severity: None,
         });
 
-        let mut tb = ToolBox::new(std::path::PathBuf::from(&self.repo_path));
-        if let Some(ref sha) = bug.discovered_in_commit {
-            tb.set_virtual_head(sha.clone());
-        }
-        let tools = Some(Arc::new(tb));
+        let tools = Some(Arc::new(
+            self.build_verification_toolbox(bug.discovered_in_commit.as_deref()),
+        ));
 
         let effective_min_severity = self.min_severity.or(input.min_severity);
         let analysis = run_while_leased(

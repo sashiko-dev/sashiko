@@ -33,6 +33,8 @@ pub mod git_ls;
 pub mod git_read_files;
 pub mod git_show;
 pub mod local_exec;
+pub mod spec_builder;
+pub mod spec_tools;
 
 /// A process-wide lock so local_exec builds never run concurrently, even across
 /// the per-patch ToolBox instances that share a worktree. local_exec is an
@@ -45,11 +47,14 @@ fn local_exec_lock() -> &'static tokio::sync::Mutex<()> {
 /// The Sashiko-specific context passed to LLM tools.
 ///
 /// It encapsulates the active worktree, currently reviewed files, the virtual head commit,
-/// and a shared cache to avoid redundant command executions across tool runs.
+/// optional indexed hardware specifications, and a shared cache to avoid redundant command
+/// executions across tool runs.
 pub struct SashikoToolContext {
     pub worktree_path: PathBuf,
     pub active_patch_files: RwLock<Vec<String>>,
+    pub active_patch_identifiers: RwLock<std::collections::HashSet<String>>,
     pub virtual_head: RwLock<Option<String>>,
+    pub spec_corpus: Option<Arc<spec_tools::IndexedSpecCorpus>>,
     pub(crate) cache: Arc<RwLock<std::collections::HashMap<String, Value>>>,
 }
 
@@ -73,6 +78,9 @@ impl SashikoToolContext {
 pub struct ToolBox {
     context: SashikoToolContext,
     registry: ToolRegistry<SashikoToolContext>,
+    /// Optional default stage enforced by `ToolBox::call` when callers do not
+    /// pass an explicit stage name (e.g. standalone scan verification or cartographer).
+    default_stage: Option<String>,
     /// Thread-safe cache of tool invocation results.
     /// Shared with the execution context so that tools can access it internally.
     pub(crate) cache: Arc<RwLock<std::collections::HashMap<String, Value>>>,
@@ -86,7 +94,9 @@ impl ToolBox {
         let context = SashikoToolContext {
             worktree_path,
             active_patch_files: RwLock::new(Vec::new()),
+            active_patch_identifiers: RwLock::new(std::collections::HashSet::new()),
             virtual_head: RwLock::new(None),
+            spec_corpus: None,
             cache: cache.clone(),
         };
 
@@ -103,6 +113,7 @@ impl ToolBox {
         Self {
             context,
             registry,
+            default_stage: None,
             cache,
         }
     }
@@ -151,7 +162,9 @@ impl ToolBox {
             let context = SashikoToolContext {
                 worktree_path: state.repo_path.clone(),
                 active_patch_files: RwLock::new(Vec::new()),
+                active_patch_identifiers: RwLock::new(std::collections::HashSet::new()),
                 virtual_head: RwLock::new(Some(state.baseline_sha.clone())),
+                spec_corpus: None,
                 cache: Arc::clone(&shared_cache),
             };
             let mut registry = ToolRegistry::new();
@@ -159,11 +172,166 @@ impl ToolBox {
             Self {
                 context,
                 registry,
+                default_stage: None,
                 cache: Arc::clone(&shared_cache),
             }
         };
 
         Ok((make_one(true), make_one(false)))
+    }
+
+    /// Attaches an indexed documentation/specification corpus and registers
+    /// `spec_list`, `spec_search`, and `spec_read`.
+    pub fn enable_spec_tools(&mut self, corpus: Arc<spec_tools::IndexedSpecCorpus>) {
+        self.context.spec_corpus = Some(corpus);
+        self.registry.register(spec_tools::SpecListTool);
+        self.registry.register(spec_tools::SpecSearchTool);
+        self.registry.register(spec_tools::SpecReadTool);
+    }
+
+    /// Creates a lightweight `ToolBox` clone sharing the same read-only cache
+    /// and virtual head, scoped to a specific target's files, identifiers, and
+    /// optional default stage.
+    ///
+    /// External documentation tools (`spec_*`) are attached only when the
+    /// parent's corpus matches `(active_files, active_identifiers)` (and
+    /// `default_stage`, when provided), keeping concurrent multi-file scans
+    /// isolated and zero-overhead on unmatched files.
+    pub fn scoped_for_target(
+        &self,
+        active_files: Vec<String>,
+        active_identifiers: std::collections::HashSet<String>,
+        default_stage: Option<&str>,
+    ) -> Self {
+        let virtual_head = self
+            .context
+            .virtual_head
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let attach_corpus = self.context.spec_corpus.as_ref().and_then(|corpus| {
+            let matches = match default_stage {
+                Some(stage) => corpus.has_docs_for_stage(stage, &active_files, &active_identifiers),
+                None => corpus.has_docs_for_patch(&active_files, &active_identifiers),
+            };
+            matches.then(|| Arc::clone(corpus))
+        });
+        let mut tb = Self::new(self.context.worktree_path.clone());
+        tb.cache = Arc::clone(&self.cache);
+        tb.context.cache = Arc::clone(&self.cache);
+        tb.default_stage = default_stage.map(str::to_string);
+        tb.set_active_patch_files(active_files);
+        tb.set_active_patch_identifiers(active_identifiers);
+        if let Some(vhead) = virtual_head {
+            tb.set_virtual_head(vhead);
+        }
+        if let Some(corpus) = attach_corpus {
+            tb.enable_spec_tools(corpus);
+        }
+        tb
+    }
+
+    /// Creates a lightweight `ToolBox` clone sharing the same read-only cache
+    /// and virtual head without any `spec_*` external documentation tools
+    /// attached (for normalization or git-only origin-tracing stages).
+    pub fn without_spec_tools(&self) -> Self {
+        let virtual_head = self
+            .context
+            .virtual_head
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_files = self
+            .context
+            .active_patch_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_idents = self
+            .context
+            .active_patch_identifiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut tb = Self::new(self.context.worktree_path.clone());
+        tb.cache = Arc::clone(&self.cache);
+        tb.context.cache = Arc::clone(&self.cache);
+        tb.set_active_patch_files(active_files);
+        tb.set_active_patch_identifiers(active_idents);
+        if let Some(vhead) = virtual_head {
+            tb.set_virtual_head(vhead);
+        }
+        tb
+    }
+
+    /// Whether on-demand documentation/specification tools are registered on this `ToolBox`.
+    pub fn has_spec_tools(&self) -> bool {
+        self.context.spec_corpus.is_some()
+    }
+
+    /// Whether any external documentation or path/symbol-matched specification source is
+    /// active for `stage_name` on the current patch.
+    pub fn has_docs_for_stage(&self, stage_name: &str) -> bool {
+        let Some(ref corpus) = self.context.spec_corpus else {
+            return false;
+        };
+        let active_files = self
+            .context
+            .active_patch_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active_idents = self
+            .context
+            .active_patch_identifiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        corpus.has_docs_for_stage(stage_name, &active_files, &active_idents)
+    }
+
+    /// Whether any documentation source in the attached corpus matches the current patch
+    /// on at least one stage.
+    pub fn has_docs_for_patch(&self) -> bool {
+        let Some(ref corpus) = self.context.spec_corpus else {
+            return false;
+        };
+        let active_files = self
+            .context
+            .active_patch_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active_idents = self
+            .context
+            .active_patch_identifiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        corpus.has_docs_for_patch(&active_files, &active_idents)
+    }
+
+    /// Builds the stage-scoped documentation prompt hint for `stage_name`, or `None`
+    /// when no documentation source applies to this stage and patch.
+    pub fn doc_prompt_hint_for_stage(&self, stage_name: &str) -> Option<String> {
+        let corpus = self.context.spec_corpus.as_ref()?;
+        let active_files = self
+            .context
+            .active_patch_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active_idents = self
+            .context
+            .active_patch_identifiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        corpus.prompt_hint_for_stage(stage_name, &active_files, &active_idents)
+    }
+
+    /// Returns a reference to the attached specification corpus, when present.
+    pub fn spec_corpus(&self) -> Option<&spec_tools::IndexedSpecCorpus> {
+        self.context.spec_corpus.as_deref()
+    }
+
+    /// Returns a cloned `Arc` handle to the attached specification corpus, when present.
+    pub fn spec_corpus_arc(&self) -> Option<Arc<spec_tools::IndexedSpecCorpus>> {
+        self.context.spec_corpus.clone()
     }
 
     /// Registers an extra tool. Test-only: the review toolbox is fixed, and
@@ -193,6 +361,17 @@ impl ToolBox {
         *active = files;
     }
 
+    /// Sets the set of identifiers touched by the patch diff currently under review
+    /// (used for symbol-triggered sliced maintainer specification notes).
+    pub fn set_active_patch_identifiers(&self, identifiers: std::collections::HashSet<String>) {
+        let mut active = self
+            .context
+            .active_patch_identifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = identifiers;
+    }
+
     /// Replaces occurrences of HEAD in a reference string with the virtualized head commit SHA.
     pub fn virtualize_ref(&self, r: &str) -> String {
         self.context.virtualize_ref(r)
@@ -209,18 +388,51 @@ impl ToolBox {
             .declarations()
             .into_iter()
             .map(|decl| AiTool {
-                name: decl["name"].as_str().unwrap().to_string(),
-                description: decl["description"].as_str().unwrap().to_string(),
+                name: decl["name"].as_str().unwrap_or_default().to_string(),
+                description: decl["description"].as_str().unwrap_or_default().to_string(),
                 parameters: decl["parameters"].clone(),
             })
             .collect()
     }
 
-    /// Invokes a tool by name with the given JSON arguments.
+    /// Generates LLM-facing tool declarations scoped to the current patch.
+    ///
+    /// External documentation tools (`spec_list`, `spec_search`, `spec_read`) are
+    /// omitted when no documentation source applies to the active patch. When at
+    /// least one source matches the patch, declarations stay uniform across parallel
+    /// `ToolScope::All` stages so provider prompt caching on `(tools, system)`
+    /// prefixes is never split; per-stage access and hints remain enforced
+    /// out-of-band via `StageSession::stage_allows_tool` and `call_for_stage`.
+    pub fn get_declarations_for_patch(&self) -> Vec<AiTool> {
+        let allow_specs = self.has_docs_for_patch();
+        self.get_declarations_generic()
+            .into_iter()
+            .filter(|tool| allow_specs || !spec_tools::is_spec_tool_name(&tool.name))
+            .collect()
+    }
+
+    /// Generates LLM-facing tool declarations scoped to `stage_name`.
+    pub fn get_declarations_for_stage(&self, stage_name: &str) -> Vec<AiTool> {
+        let allow_specs = self.has_docs_for_stage(stage_name);
+        self.get_declarations_generic()
+            .into_iter()
+            .filter(|tool| allow_specs || !spec_tools::is_spec_tool_name(&tool.name))
+            .collect()
+    }
+
+    /// Invokes a tool by name with the given JSON arguments (falling back to
+    /// `default_stage` when configured on this `ToolBox`).
     ///
     /// It handles argument normalization, caching of final results, and dispatches
     /// the execution to the corresponding tool struct.
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let stage = self.default_stage.as_deref().unwrap_or("");
+        self.call_for_stage(stage, name, args).await
+    }
+
+    /// Invokes a tool by name with out-of-band Rust stage enforcement for
+    /// external documentation tools (`spec_list`, `spec_search`, `spec_read`).
+    pub async fn call_for_stage(&self, stage_name: &str, name: &str, args: Value) -> Result<Value> {
         let name_normalized = name.trim().to_lowercase();
         if !self.registry.contains(&name_normalized) {
             anyhow::bail!("Tool not found in registry: {}", name_normalized);
@@ -229,11 +441,6 @@ impl ToolBox {
 
         let normalized_args = self.registry.normalize_tool_args(&name_normalized, &args);
 
-        let key = format!(
-            "{}:{}",
-            name_normalized,
-            serde_json::to_string(&normalized_args)?
-        );
         if name_normalized == "local_exec" {
             // Serialize builds, but never cache: an earlier allowlisted command
             // may have changed the tree, so any cached result would be stale.
@@ -243,8 +450,106 @@ impl ToolBox {
                 .call(&name_normalized, args, &self.context)
                 .await;
         }
+
+        if spec_tools::is_spec_tool_name(&name_normalized) {
+            let effective_stage = if stage_name.is_empty() {
+                self.default_stage.as_deref().unwrap_or("")
+            } else {
+                stage_name
+            };
+            if effective_stage.trim().is_empty() {
+                anyhow::bail!(
+                    "Tool '{}' requires an explicit stage scope.",
+                    name_normalized
+                );
+            }
+            // `spec_list` is an in-memory metadata summary whose per-group
+            // `matches_active_patch` flags depend on the caller's target files
+            // and identifiers; bypass the shared cache so concurrent targets
+            // never observe stale match booleans.
+            if name_normalized == "spec_list" {
+                return spec_tools::call_spec_tool_scoped_async(
+                    &name_normalized,
+                    args,
+                    &self.context,
+                    effective_stage,
+                )
+                .await;
+            }
+            let scope_key = match &self.context.spec_corpus {
+                Some(corpus) => {
+                    let active_files = self
+                        .context
+                        .active_patch_files
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let active_idents = self
+                        .context
+                        .active_patch_identifiers
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut names: Vec<String> = corpus
+                        .allowed_source_names(effective_stage, &active_files, &active_idents)
+                        .into_iter()
+                        .collect();
+                    names.sort();
+                    names.join(",")
+                }
+                None => String::new(),
+            };
+            let key = format!(
+                "{}[{}]:{}",
+                name_normalized,
+                scope_key,
+                serde_json::to_string(&normalized_args)?
+            );
+            {
+                let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(val) = cache.get(&key) {
+                    return Ok(val.clone());
+                }
+            }
+
+            let res = spec_tools::call_spec_tool_scoped_async(
+                &name_normalized,
+                args,
+                &self.context,
+                effective_stage,
+            )
+            .await?;
+
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, res.clone());
+            return Ok(res);
+        }
+
+        // `git_grep` ranks matches by proximity to `active_patch_files` before
+        // truncation, so include the canonical target file set in its cache key
+        // to avoid cross-target contamination on shared scan caches.
+        let key = if name_normalized == "git_grep" {
+            let mut active_files = self
+                .context
+                .active_patch_files
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            active_files.sort();
+            active_files.dedup();
+            format!(
+                "{}[{}]:{}",
+                name_normalized,
+                serde_json::to_string(&active_files)?,
+                serde_json::to_string(&normalized_args)?
+            )
+        } else {
+            format!(
+                "{}:{}",
+                name_normalized,
+                serde_json::to_string(&normalized_args)?
+            )
+        };
         {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(val) = cache.get(&key) {
                 return Ok(val.clone());
             }
@@ -255,7 +560,7 @@ impl ToolBox {
             .call(&name_normalized, args, &self.context)
             .await?;
 
-        let mut cache = self.cache.write().unwrap();
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, res.clone());
 
         Ok(res)

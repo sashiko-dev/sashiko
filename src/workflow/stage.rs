@@ -272,6 +272,26 @@ struct StageSession<'a, S, T> {
     last_tool_call: Option<(String, Value)>,
 }
 
+impl<S, T> StageSession<'_, S, T> {
+    fn stage_allows_tool(&self, name: &str) -> bool {
+        let normalized = name.trim().to_ascii_lowercase();
+        let allowed_by_scope = match &self.stage.policy.tools {
+            ToolScope::None => false,
+            ToolScope::All => true,
+            ToolScope::Selected(names) => names
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&normalized)),
+        };
+        if !allowed_by_scope {
+            return false;
+        }
+        if crate::toolbox::spec_tools::is_spec_tool_name(&normalized) {
+            return self.tools.has_docs_for_stage(self.stage.name);
+        }
+        true
+    }
+}
+
 #[async_trait]
 impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSession
     for StageSession<'a, S, T>
@@ -297,9 +317,9 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
     fn tools(&self) -> Option<Vec<AiTool>> {
         match &self.stage.policy.tools {
             ToolScope::None => None,
-            ToolScope::All => Some(self.tools.get_declarations_generic()),
+            ToolScope::All => Some(self.tools.get_declarations_for_patch()),
             ToolScope::Selected(names) => {
-                let all = self.tools.get_declarations_generic();
+                let all = self.tools.get_declarations_for_stage(self.stage.name);
                 Some(
                     all.into_iter()
                         .filter(|t| names.contains(&t.name))
@@ -346,7 +366,15 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             }));
         }
         self.last_tool_call = Some((name.to_string(), args.clone()));
-        match self.tools.call(name, args).await {
+        if !self.stage_allows_tool(name) {
+            return Ok(json!({
+                "error": format!(
+                    "Tool '{}' is not permitted in stage '{}'.",
+                    name, self.stage.name
+                )
+            }));
+        }
+        match self.tools.call_for_stage(self.stage.name, name, args).await {
             Ok(v) => Ok(v),
             Err(e) => Ok(json!({ "error": e.to_string() })),
         }
@@ -376,17 +404,33 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
                 ));
             } else {
                 self.last_tool_call = Some((call.function_name.clone(), call.arguments.clone()));
-                to_run.push((idx, call));
+                if !self.stage_allows_tool(&call.function_name) {
+                    results[idx] = Some((
+                        call.id,
+                        json!({
+                            "error": format!(
+                                "Tool '{}' is not permitted in stage '{}'.",
+                                call.function_name, self.stage.name
+                            )
+                        }),
+                    ));
+                } else {
+                    to_run.push((idx, call));
+                }
             }
         }
 
+        let stage_name = self.stage.name;
         let futures = to_run.into_iter().map(|(idx, call)| {
             let tools = self.tools.clone();
             async move {
                 // A rejected call is the model's to read and correct. The
                 // trait default propagates the error instead, which ends the
                 // stage and with it the review.
-                let res = match tools.call(&call.function_name, call.arguments).await {
+                let res = match tools
+                    .call_for_stage(stage_name, &call.function_name, call.arguments)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => json!({ "error": e.to_string() }),
                 };
@@ -491,11 +535,29 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
             String::new()
         };
 
-        let user_prompt = self
+        let mut user_prompt = self
             .user_prompt
             .render_for_model(state, env.base_dir)
             .await?;
-        let log_user_prompt = self.user_prompt.render_for_log(state);
+        let mut log_user_prompt = self.user_prompt.render_for_log(state);
+
+        // Append stage-scoped external documentation guidance to the user prompt
+        // rather than the shared system prompt so parallel stages keep an identical
+        // system-prompt prefix for provider prompt caching.
+        let scope_allows_specs = match &self.policy.tools {
+            ToolScope::None => false,
+            ToolScope::All => true,
+            ToolScope::Selected(names) => names
+                .iter()
+                .any(|n| crate::toolbox::spec_tools::is_spec_tool_name(&n.to_ascii_lowercase())),
+        };
+        if scope_allows_specs && let Some(doc_hint) = env.tools.doc_prompt_hint_for_stage(self.name)
+        {
+            user_prompt.push_str("\n\n");
+            user_prompt.push_str(&doc_hint);
+            log_user_prompt.push_str("\n\n");
+            log_user_prompt.push_str(&doc_hint);
+        }
 
         let stage_name = self.name;
         let result = {
@@ -1210,5 +1272,200 @@ mod tests {
                 .is_err(),
             "output validator must remain active after MALFORMED_FUNCTION_CALL retry"
         );
+    }
+
+    #[tokio::test]
+    async fn test_stage_scoped_external_docs_declarations_and_hints() {
+        use crate::toolbox::spec_tools::{IndexedSpecCorpus, LoadedDocSource, SpecChunkRecord};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let corpus = IndexedSpecCorpus::from_chunks_and_sources(
+            vec![
+                SpecChunkRecord {
+                    chunk_id: "hw-1".to_string(),
+                    subsystem: "HW Manual".to_string(),
+                    source_file: "hw.txt".to_string(),
+                    section_title: "PKTE_CFG Register".to_string(),
+                    page_range: "p.1".to_string(),
+                    paths: Vec::new(),
+                    symbols: Vec::new(),
+                    anchors: vec!["PKTE_CFG".to_string()],
+                    bridged_files: Vec::new(),
+                    bridged_symbols: Vec::new(),
+                    tokens: 20,
+                    body: "BIT(1) resets ring.".to_string(),
+                    doc_source: "hw_specs".to_string(),
+                    is_builtin_note: false,
+                },
+                SpecChunkRecord {
+                    chunk_id: "sec-1".to_string(),
+                    subsystem: "Threat Model".to_string(),
+                    source_file: "tm.md".to_string(),
+                    section_title: "Trust Boundary".to_string(),
+                    page_range: "L1-L10".to_string(),
+                    paths: Vec::new(),
+                    symbols: Vec::new(),
+                    anchors: Vec::new(),
+                    bridged_files: Vec::new(),
+                    bridged_symbols: Vec::new(),
+                    tokens: 20,
+                    body: "Untrusted guest DMA.".to_string(),
+                    doc_source: "threat_model".to_string(),
+                    is_builtin_note: false,
+                },
+            ],
+            vec![
+                LoadedDocSource {
+                    name: "hw_specs".to_string(),
+                    stages: vec!["hardware".to_string()],
+                    prompt_hint: Some("Consult hardware datasheets.".to_string()),
+                    paths: Vec::new(),
+                    is_builtin_note: false,
+                    skipped_toc_lines: 0,
+                },
+                LoadedDocSource {
+                    name: "threat_model".to_string(),
+                    stages: vec!["security".to_string()],
+                    prompt_hint: Some("Consult custom threat model.".to_string()),
+                    paths: Vec::new(),
+                    is_builtin_note: false,
+                    skipped_toc_lines: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut tb = ToolBox::new(tmp.path().to_path_buf());
+        tb.enable_spec_tools(corpus);
+        let tools = Arc::new(tb);
+
+        // 1. Security stage sees spec_* tools and ONLY the threat_model prompt hint.
+        let sec_provider = Arc::new(ToolCallingProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            calls: Vec::new(),
+            calling_turns: 0,
+        });
+        let sec_env = WorkflowEnv {
+            provider: sec_provider.clone(),
+            tools: tools.clone(),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let sec_stage: Stage<EmptyState, String> = Stage::builder("security")
+            .user_prompt(PromptTemplate::new("audit security"))
+            .output_format(OutputFormat::text())
+            .reduce(|_: &mut EmptyState, _: String| {})
+            .build();
+        let (_outcome, _mutation) = sec_stage
+            .execute_isolated(&sec_env, &EmptyState, None)
+            .await
+            .unwrap();
+        {
+            let seen = sec_provider.seen.lock().unwrap();
+            let req = &seen[0];
+            let tool_names: Vec<&str> = req
+                .tools
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert!(tool_names.contains(&"spec_search"));
+            let user_msg = req.messages[0].content.as_deref().unwrap_or("");
+            assert!(user_msg.contains("Consult custom threat model."));
+            assert!(!user_msg.contains("Consult hardware datasheets."));
+        }
+
+        // 2. Locking stage shares uniform ToolScope::All declarations (preserving
+        // provider prompt-cache prefixes), gets NO doc hint, and refuses hallucinated calls.
+        let lock_provider = Arc::new(ToolCallingProvider {
+            turn: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+            calls: vec![ToolCall {
+                id: "c1".to_string(),
+                function_name: "spec_list".to_string(),
+                arguments: json!({}),
+                thought_signature: None,
+            }],
+            calling_turns: 1,
+        });
+        let lock_env = WorkflowEnv {
+            provider: lock_provider.clone(),
+            tools,
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let lock_stage: Stage<EmptyState, String> = Stage::builder("locking")
+            .user_prompt(PromptTemplate::new("audit locking"))
+            .output_format(OutputFormat::text())
+            .reduce(|_: &mut EmptyState, _: String| {})
+            .build();
+        let (_outcome, _mutation) = lock_stage
+            .execute_isolated(&lock_env, &EmptyState, None)
+            .await
+            .unwrap();
+        {
+            let sec_seen = sec_provider.seen.lock().unwrap();
+            let lock_seen = lock_provider.seen.lock().unwrap();
+            let first = &lock_seen[0];
+            // Parallel ToolScope::All stages receive identical tool lists for prompt caching.
+            assert_eq!(
+                serde_json::to_value(&sec_seen[0].tools).unwrap(),
+                serde_json::to_value(&first.tools).unwrap()
+            );
+            let user_msg = first.messages[0].content.as_deref().unwrap_or("");
+            assert!(!user_msg.contains("external_documentation_tools"));
+
+            // Turn 2 received the refusal error for the hallucinated spec_list call.
+            let tool_reply = lock_seen[1]
+                .messages
+                .iter()
+                .find(|m| m.role == AiRole::Tool)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("");
+            assert!(
+                tool_reply.contains("not permitted in stage 'locking'"),
+                "expected stage refusal, got {tool_reply:?}"
+            );
+        }
+
+        // 3. When no documentation source matches the active patch, spec_* declarations are omitted.
+        let path_restricted = IndexedSpecCorpus::from_chunks_and_sources(
+            vec![SpecChunkRecord {
+                chunk_id: "gpu-1".to_string(),
+                subsystem: "GPU".to_string(),
+                source_file: "gpu.txt".to_string(),
+                section_title: "Reg".to_string(),
+                page_range: "p.1".to_string(),
+                paths: vec!["drivers/gpu/".to_string()],
+                symbols: Vec::new(),
+                anchors: Vec::new(),
+                bridged_files: Vec::new(),
+                bridged_symbols: Vec::new(),
+                tokens: 10,
+                body: "Body".to_string(),
+                doc_source: "gpu_only".to_string(),
+                is_builtin_note: false,
+            }],
+            vec![LoadedDocSource {
+                name: "gpu_only".to_string(),
+                stages: vec!["all".to_string()],
+                prompt_hint: None,
+                paths: vec!["drivers/gpu/".to_string()],
+                is_builtin_note: false,
+                skipped_toc_lines: 0,
+            }],
+        )
+        .unwrap();
+        let mut unmatched_tb = ToolBox::new(tmp.path().to_path_buf());
+        unmatched_tb.set_active_patch_files(vec!["fs/ext4/inode.c".to_string()]);
+        unmatched_tb.enable_spec_tools(path_restricted);
+        let unmatched_decls: Vec<String> = unmatched_tb
+            .get_declarations_for_patch()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!unmatched_decls.iter().any(|n| n.starts_with("spec_")));
     }
 }

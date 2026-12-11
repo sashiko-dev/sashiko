@@ -2168,6 +2168,7 @@ pub fn is_in_run_duplicate(existing: &[VerifiedScanBug], candidate: &VerifiedSca
 
 struct ChunkNotesContext {
     maintainer_notes: std::sync::Arc<Vec<crate::notes::maintainer_notes::MaintainerNote>>,
+    spec_corpus: Option<std::sync::Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
     code_notes_set: Option<std::sync::Arc<crate::notes::select::NotesSet>>,
     code_notes_scope: crate::settings::CodeNotesScope,
     kernel_threat_model: Option<crate::threat_model::KernelThreatModel>,
@@ -2177,19 +2178,44 @@ fn render_chunk_notes_blocking(
     notes_ctx: &ChunkNotesContext,
     file_path: &str,
     raw_source: &str,
-) -> (String, String) {
+) -> (String, String, String, std::collections::HashSet<String>) {
     let files = [file_path.to_string()];
+    let identifiers = if notes_ctx.maintainer_notes.is_empty() && notes_ctx.spec_corpus.is_none() {
+        std::collections::HashSet::new()
+    } else {
+        crate::notes::maintainer_notes::source_identifiers_all(raw_source)
+    };
 
     let maintainer_block = if notes_ctx.maintainer_notes.is_empty() {
         String::new()
     } else {
-        let identifiers = crate::notes::maintainer_notes::source_identifiers_all(raw_source);
-        let selected: Vec<_> = notes_ctx
+        let materialized: Vec<crate::notes::maintainer_notes::MaintainerNote> = notes_ctx
             .maintainer_notes
             .iter()
             .filter(|note| note.applies(&files, &identifiers))
+            .filter_map(|note| {
+                let body = crate::notes::maintainer_notes::slice_note_body_for_patch(
+                    note,
+                    &files,
+                    &identifiers,
+                    &identifiers,
+                )?;
+                let mut copy = note.clone();
+                copy.body = body;
+                Some(copy)
+            })
             .collect();
-        crate::notes::maintainer_notes::render_maintainer_notes(&selected)
+        let refs: Vec<&crate::notes::maintainer_notes::MaintainerNote> =
+            materialized.iter().collect();
+        crate::notes::maintainer_notes::render_maintainer_notes(&refs)
+    };
+
+    let external_docs_block = if let Some(ref corpus) = notes_ctx.spec_corpus {
+        let seeded =
+            corpus.seed_external_chunks_for_patch(&files, &identifiers, &identifiers, 2, 500);
+        crate::worker::prompts::render_external_docs(&seeded)
+    } else {
+        String::new()
     };
 
     let code_block = if let Some(ref set) = notes_ctx.code_notes_set {
@@ -2206,7 +2232,12 @@ fn render_chunk_notes_blocking(
         String::new()
     };
 
-    (maintainer_block, code_block)
+    (
+        maintainer_block,
+        external_docs_block,
+        code_block,
+        identifiers,
+    )
 }
 
 async fn preload_scan_notes(
@@ -2215,16 +2246,21 @@ async fn preload_scan_notes(
     target_sha: &str,
     use_code_notes: bool,
     code_notes_scope: crate::settings::CodeNotesScope,
+    doc_sources: Vec<crate::settings::ExternalDocSource>,
 ) -> ChunkNotesContext {
     let prompts_owned = prompts_dir.to_path_buf();
-    let (maintainer_notes, sets) = tokio::task::spawn_blocking(move || {
+    let (maintainer_notes, sets, spec_corpus) = tokio::task::spawn_blocking(move || {
         let maint = crate::notes::maintainer_notes::load_maintainer_notes(&prompts_owned);
         let sets = if use_code_notes {
             crate::notes::select::load_sets(&prompts_owned)
         } else {
             Vec::new()
         };
-        (maint, sets)
+        let corpus = crate::toolbox::spec_tools::IndexedSpecCorpus::load_sources(
+            &doc_sources,
+            Some(&prompts_owned),
+        );
+        (maint, sets, corpus)
     })
     .await
     .unwrap_or_default();
@@ -2258,6 +2294,7 @@ async fn preload_scan_notes(
 
     ChunkNotesContext {
         maintainer_notes: std::sync::Arc::new(maintainer_notes),
+        spec_corpus,
         code_notes_set,
         code_notes_scope,
         kernel_threat_model,
@@ -2377,9 +2414,17 @@ async fn scan_single_chunk(
         });
     }
 
-    let (maintainer_notes, code_notes) =
-        if notes_ctx.maintainer_notes.is_empty() && notes_ctx.code_notes_set.is_none() {
-            (String::new(), String::new())
+    let (maintainer_notes, external_docs, code_notes, chunk_identifiers) =
+        if notes_ctx.maintainer_notes.is_empty()
+            && notes_ctx.spec_corpus.is_none()
+            && notes_ctx.code_notes_set.is_none()
+        {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                std::collections::HashSet::new(),
+            )
         } else {
             let raw_source = chunk.raw_source_lines();
             let file_for_notes = chunk.file_path.clone();
@@ -2390,6 +2435,12 @@ async fn scan_single_chunk(
             .await
             .unwrap_or_default()
         };
+
+    let chunk_tools = std::sync::Arc::new(shared_tools.scoped_for_target(
+        vec![chunk.file_path.clone()],
+        chunk_identifiers,
+        None,
+    ));
 
     let maintainers_hint = maintainers.as_ref().and_then(|mindex| {
         let matched = mindex.match_files(std::slice::from_ref(&chunk.file_path));
@@ -2417,6 +2468,7 @@ async fn scan_single_chunk(
         prefetched_context: chunk.prefetched_headers.clone(),
         maintainers_hint,
         maintainer_notes,
+        external_docs,
         code_notes,
         kernel_threat_model: notes_ctx.kernel_threat_model.clone(),
         manual_stages,
@@ -2433,7 +2485,7 @@ async fn scan_single_chunk(
     );
     let env = crate::workflow::WorkflowEnv {
         provider,
-        tools: shared_tools,
+        tools: chunk_tools,
         base_dir: prompts_dir,
         context_tag: Some(format!("[scan:{chunk_id}] ")),
     };
@@ -2575,6 +2627,7 @@ async fn open_submit_bugs_db(
 async fn submit_scan_candidates(
     db: std::sync::Arc<crate::db::Database>,
     provider: std::sync::Arc<dyn crate::ai::AiProvider>,
+    spec_corpus: Option<std::sync::Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
     options: &ScanOptions,
     settings: &crate::settings::Settings,
     target_sha: &str,
@@ -2606,7 +2659,8 @@ async fn submit_scan_candidates(
         .with_settings(settings.linux_bug.clone())
         .with_effort(options.effort.or_else(|| settings.effective_effort()))
         .with_max_interactions(settings.ai.max_interactions)
-        .with_min_severity(Some(options.min_severity)),
+        .with_min_severity(Some(options.min_severity))
+        .with_spec_corpus(spec_corpus),
     );
     let attributed_db = std::sync::Arc::new(attributed_db);
     let verify_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(options.concurrency.max(1)));
@@ -2811,6 +2865,21 @@ fn merge_file_prefetched_headers(chunks: &[ScanChunk], max_chars: usize) -> Stri
     out
 }
 
+pub(crate) fn candidate_bug_identifiers(
+    input: &crate::api::BugInput,
+) -> std::collections::HashSet<String> {
+    let mut idents = crate::notes::maintainer_notes::source_identifiers_all(&input.problem);
+    idents.extend(crate::notes::maintainer_notes::source_identifiers_all(
+        &input.reasoning,
+    ));
+    if let Some(ref locations) = input.locations {
+        idents.extend(crate::notes::maintainer_notes::source_identifiers_all(
+            &locations.to_string(),
+        ));
+    }
+    idents
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_scan_candidates_standalone(
     provider: &dyn crate::ai::AiProvider,
@@ -2830,19 +2899,21 @@ async fn verify_scan_candidates_standalone(
     let min_severity = options.min_severity;
     let verify_futures = candidate_bugs.into_iter().enumerate().map(|(idx, input)| {
         let sem = verify_sem.clone();
+        // Pass the shared parent ToolBox so `run_standalone_bug_pipeline_with_options`
+        // hides `spec_*` from normalization/tracing and scopes verification tools and
+        // prompt hints after resolving stack-trace paths, renames, and `verified_files`.
         let tools = shared_tools.clone();
-        let extra_ctx = input
+        let extra_parts: Vec<String> = input
             .source_files
             .iter()
             .filter_map(|f| file_invariants_by_file.get(f))
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!("Synthesized File Invariants:\n{}", s.trim()))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let extra_context = if extra_ctx.is_empty() {
+            .collect();
+        let extra_context = if extra_parts.is_empty() {
             None
         } else {
-            Some(extra_ctx)
+            Some(extra_parts.join("\n\n"))
         };
         async move {
             let _permit = sem.acquire_owned().await;
@@ -3020,6 +3091,7 @@ pub async fn run_scan(
             &target_sha,
             settings.review.use_code_notes,
             settings.review.code_notes_scope,
+            settings.review.docs.clone(),
         )
         .await,
     );
@@ -3028,6 +3100,9 @@ pub async fn run_scan(
     let mut shared_tb = crate::toolbox::ToolBox::new(options.repo_path.clone());
     shared_tb.set_virtual_head(target_sha.clone());
     shared_tb.set_active_patch_files(files.clone());
+    if let Some(ref corpus) = notes_ctx.spec_corpus {
+        shared_tb.enable_spec_tools(std::sync::Arc::clone(corpus));
+    }
     let shared_tools = std::sync::Arc::new(shared_tb);
 
     let chunk_semaphore =
@@ -3074,18 +3149,30 @@ pub async fn run_scan(
                         Some(matched.join(", "))
                     }
                 });
-                let maint_notes = if notes.maintainer_notes.is_empty() {
-                    String::new()
+                let (maint_notes, ext_docs, cart_idents) = if notes.maintainer_notes.is_empty()
+                    && notes.spec_corpus.is_none()
+                {
+                    (
+                        String::new(),
+                        String::new(),
+                        std::collections::HashSet::new(),
+                    )
                 } else {
                     let fp = file_path.clone();
                     let rs = raw_source.clone();
                     let ctx = notes.clone();
                     tokio::task::spawn_blocking(move || {
-                        render_chunk_notes_blocking(&ctx, &fp, &rs).0
+                        let (m, ext, _code, idents) = render_chunk_notes_blocking(&ctx, &fp, &rs);
+                        (m, ext, idents)
                     })
                     .await
                     .unwrap_or_default()
                 };
+                let tools_for_cart = std::sync::Arc::new(tools_for_cart.scoped_for_target(
+                    vec![file_path.clone()],
+                    cart_idents,
+                    Some("contract-audit"),
+                ));
                 let lines: Vec<&str> = raw_source.lines().collect();
                 let numbered_full = format_numbered_lines(&lines, 1, lines.len(), None);
                 let res = crate::workflows::linux_scan::run_contract_cartographer_pass(
@@ -3095,6 +3182,7 @@ pub async fn run_scan(
                     &target_sha_owned,
                     maintainers_hint.as_deref(),
                     &maint_notes,
+                    &ext_docs,
                     &numbered_full,
                     &merged_headers,
                     &ext_callers,
@@ -3252,6 +3340,7 @@ pub async fn run_scan(
         submit_scan_candidates(
             db,
             provider,
+            shared_tools.spec_corpus_arc(),
             &options,
             settings,
             &target_sha,
@@ -3867,5 +3956,28 @@ pub fn second_fn() -> u32 {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_candidate_bug_identifiers_includes_reasoning_and_locations() {
+        let input = crate::api::BugInput {
+            problem: "wrong reset bit".to_string(),
+            reasoning: "Calls pci_reset_function before restoring BAR state.".to_string(),
+            locations: Some(serde_json::json!([
+                { "file": "drivers/nvme/host/pci.c", "function_or_symbol": "nvme_reset_work" }
+            ])),
+            subsystems: Vec::new(),
+            source_files: vec!["drivers/nvme/host/pci.c".to_string()],
+            commit_sha: None,
+            patchset_id: None,
+            patch_id: None,
+            baseline_sha: None,
+            review_id: None,
+            min_severity: None,
+        };
+        let idents = candidate_bug_identifiers(&input);
+        assert!(idents.contains("wrong"));
+        assert!(idents.contains("pci_reset_function"));
+        assert!(idents.contains("nvme_reset_work"));
     }
 }

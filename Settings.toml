@@ -178,6 +178,19 @@ ignore_files = ["MAINTAINERS", ".mailmap", ".gitignore", "LICENSES/"]
 # [[review.priority_rules]]
 # regex = "(?i)^(\\[PATCH[^\\]]*\\]\\s*)?(CRITICAL|FIX|URGENT):"
 # priority = 900
+# Stage-scoped external documentation (a directory of .md/.txt/.rst/.adoc files,
+# a single text/Markdown file, or a JSON corpus from `sashiko docs build`).
+# [[review.docs]]
+# name = "hw_specs"
+# path = "/path/to/hardware_specs"
+# stages = ["hardware"]
+# prompt_hint = "Hardware datasheets and errata for driver register and behavior checks."
+# paths = []
+# [[review.docs]]
+# name = "threat_model"
+# path = "/path/to/threat_model.md"
+# stages = ["security"]
+# prompt_hint = "Custom security threat model and trust boundaries."
 
 [linux_bug]
 # Pre-existing bug tracking and the background bug worker. When disabled,

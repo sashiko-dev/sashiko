@@ -112,6 +112,7 @@ See `docs/benchmarking.md` for full setup and CLI options (`sashiko [--project <
 - `benchmark_performance.json` (40 entries: 20 Linux performance regressions + 20 soak-verified `expect_clean` neutral commits)
 - `benchmark_preexisting.json` (known Linux bugs for testing the pre-existing bug pipeline)
 - `benchmark_versioned.json` (53 multi-version LKML patchset stories testing prior-version feedback verification, attribution, and suppression)
+- `benchmark_external_docs.json` (13 upstream Linux specification bugs: 12 Bluetooth Core Spec + 1 SafeXcel EIP-93 register bit; supply unbundled spec corpora via `sashiko benchmark --docs`)
 
 The QEMU project has its own suite in `projects/qemu/benchmarks/`:
 - `benchmark_riscv.json` (80 checked RISC-V bugs fixed in 2025-2026)
