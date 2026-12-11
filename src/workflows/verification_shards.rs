@@ -42,6 +42,8 @@ pub struct VerificationShardProfile {
     pub problem_rule: &'static str,
     /// Optional example output appended to the schema (may be empty).
     pub example_output: &'static str,
+    /// Linux author-premise conflicts require shared evidence and deep verification.
+    pub premise_conflicts: bool,
     pub wants_series_context: bool,
     pub system_prompt: fn(bool) -> PromptTemplate<LinuxPatchReviewState>,
     pub stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
@@ -69,6 +71,22 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
     } else {
         format!("\n\n{}", profile.example_output)
     };
+    let premise_section = if profile.premise_conflicts {
+        format!(
+            "\n\n{}\n<author_premise_disputes>\n{{{{author_premise_disputes}}}}\n</author_premise_disputes>",
+            super::premise_conflict::VERIFICATION_INSTRUCTION
+        )
+    } else {
+        String::new()
+    };
+    let inconclusive_rule = if profile.premise_conflicts {
+        INCONCLUSIVE_RULE.replace(
+            "\"series_interaction\", or \"other\"",
+            "\"series_interaction\", \"premise_conflict\", or \"other\"",
+        )
+    } else {
+        INCONCLUSIVE_RULE.to_string()
+    };
     format!(
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
@@ -77,7 +95,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
          {LINEAGE_RULES}\n\
          - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
-         {INCONCLUSIVE_RULE}{example}",
+         {inconclusive_rule}{example}{premise_section}",
         instruction = profile.instruction,
         problem_rule = profile.problem_rule,
     )
@@ -92,6 +110,7 @@ pub fn verification_shard_stage(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, VerificationOutput> {
+    let premise_conflicts = profile.premise_conflicts;
     let clusters_block = render_clusters_with_untrusted_prior_context(&shard_clusters);
     let clusters_for_prompts = shard_clusters.clone();
     let clusters_for_validate = shard_clusters.clone();
@@ -113,6 +132,10 @@ pub fn verification_shard_stage(
                 clusters_block.clone()
             })
             .with_var(
+                "author_premise_disputes",
+                super::premise_conflict::public_context,
+            )
+            .with_var(
                 "kernel_threat_model_section",
                 kernel_threat_model_severity_section,
             );
@@ -131,9 +154,15 @@ pub fn verification_shard_stage(
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
-                    validate_verification_shard_output(out, &clusters_for_validate)
-                })
+                .with_validator(
+                    move |out: &VerificationOutput, state: &LinuxPatchReviewState| {
+                        validate_verification_shard_output(out, &clusters_for_validate)?;
+                        if premise_conflicts {
+                            super::premise_conflict::validate_references(out, state)?;
+                        }
+                        Ok(())
+                    },
+                )
                 .with_feedback_formatter(format_verification_shard_feedback),
         )
         .policy(StagePolicy {

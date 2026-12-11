@@ -539,6 +539,9 @@ fn build_threads(state: &LinuxPatchReviewState) -> Vec<Value> {
         threads.push(json!({
             "outcome": outcome,
             "title": item_title(vf),
+            "premise_context": vf.get("premise_context"),
+            "premise_source_ids": extract_string_array(vf, "premise_source_ids"),
+            "finding_kind": vf.get("finding_kind"),
             "type": item_type(vf, state),
             "severity": item_severity(vf, &state.inconclusive_concerns),
             "preexisting": preexisting,
@@ -597,6 +600,9 @@ fn build_threads(state: &LinuxPatchReviewState) -> Vec<Value> {
         threads.push(json!({
             "outcome": outcome,
             "title": item_title(pvf),
+            "premise_context": pvf.get("premise_context"),
+            "premise_source_ids": extract_string_array(pvf, "premise_source_ids"),
+            "finding_kind": pvf.get("finding_kind"),
             "type": item_type(pvf, state),
             "severity": item_severity(pvf, &state.inconclusive_concerns),
             "preexisting": preexisting,
@@ -642,6 +648,8 @@ fn build_threads(state: &LinuxPatchReviewState) -> Vec<Value> {
         threads.push(json!({
             "outcome": "dismissed_post_verification",
             "title": item_title(pvd),
+            "premise_context": pvd.get("premise_context"),
+            "premise_source_ids": extract_string_array(pvd, "premise_source_ids"),
             "type": item_type(pvd, state),
             "severity": item_severity(pvd, &state.inconclusive_concerns),
             "preexisting": false,
@@ -675,6 +683,8 @@ fn build_threads(state: &LinuxPatchReviewState) -> Vec<Value> {
         threads.push(json!({
             "outcome": "unresolved_inconclusive",
             "title": item_title(ic),
+            "premise_context": ic.get("premise_context"),
+            "premise_source_ids": extract_string_array(ic, "premise_source_ids"),
             "type": item_type(ic, state),
             "severity": item_severity(ic, &state.inconclusive_concerns),
             "preexisting": ic.get("preexisting").and_then(Value::as_bool).unwrap_or(false),

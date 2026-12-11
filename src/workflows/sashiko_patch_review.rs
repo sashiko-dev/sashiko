@@ -1059,6 +1059,7 @@ pub static SASHIKO_VERIFICATION_PROFILE:
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: r#""problem" (a short naming string under 80 characters starting with a Sashiko component prefix like 'workflow:', 'db:', 'reviewer:', 'toolbox:', 'api:', 'cli:', NEVER using backquotes)"#,
         example_output: "",
+        premise_conflicts: false,
         wants_series_context: true,
         system_prompt: sashiko_system_prompt,
         stage_lookup: analysis_stage_by_name,
