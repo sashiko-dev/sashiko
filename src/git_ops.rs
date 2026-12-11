@@ -205,118 +205,6 @@ impl GitWorktree {
         Ok(worktree)
     }
 
-    pub async fn new_scratch_clone(
-        repo_path: &Path,
-        commit_hash: &str,
-        parent_dir: Option<&Path>,
-    ) -> Result<Self> {
-        if commit_hash.is_empty() || commit_hash.starts_with('-') {
-            return Err(anyhow!("Invalid commit revision: {}", commit_hash));
-        }
-        let parent_owned = parent_dir.map(|p| p.to_path_buf());
-        let temp_dir = tokio::task::spawn_blocking(move || -> Result<TempDir> {
-            if let Some(parent) = parent_owned {
-                if !parent.exists() {
-                    std::fs::create_dir_all(&parent)?;
-                }
-                Ok(tempfile::Builder::new()
-                    .prefix("sashiko-review-")
-                    .tempdir_in(parent)?)
-            } else {
-                Ok(tempfile::Builder::new()
-                    .prefix("sashiko-review-")
-                    .tempdir()?)
-            }
-        })
-        .await??;
-        let path = temp_dir.path().to_path_buf();
-        // Wrap temp_dir in GitWorktree immediately so any error or cancellation
-        // during clone or checkout offloads TempDir removal via remove/Drop.
-        let worktree = Self {
-            dir: Some(temp_dir),
-            path: path.clone(),
-            repo_path: repo_path.to_path_buf(),
-            is_managed: false,
-        };
-
-        debug!("Creating scratch clone at {:?}", path);
-
-        let output = match crate::git_cmd::detached_async()
-            .args(["-c", "safe.bareRepository=all"])
-            .arg("clone")
-            .arg("--shared")
-            .arg("--no-checkout")
-            .arg("--")
-            .arg(repo_path)
-            .arg(&path)
-            .output()
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                if let Err(cleanup_err) = worktree.remove().await {
-                    warn!(
-                        "Failed to clean up scratch clone {:?} after clone I/O error: {}",
-                        path, cleanup_err
-                    );
-                }
-                return Err(e.into());
-            }
-        };
-
-        if !output.status.success() {
-            let err = anyhow!(
-                "Failed to create scratch clone: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            if let Err(cleanup_err) = worktree.remove().await {
-                warn!(
-                    "Failed to clean up scratch clone {:?} after failed clone: {}",
-                    path, cleanup_err
-                );
-            }
-            return Err(err);
-        }
-
-        // `commit_hash` is verified not to start with `-` above, and trailing
-        // `--` prevents it from being interpreted as a pathspec on both
-        // Git 2.39 and newer releases (`git reset` on Git 2.39 rejects
-        // `--end-of-options`).
-        let output = match crate::git_cmd::in_dir_async(&path)
-            .args(["-c", "safe.bareRepository=all"])
-            .args(["reset", "--hard", commit_hash, "--"])
-            .output()
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                if let Err(cleanup_err) = worktree.remove().await {
-                    warn!(
-                        "Failed to clean up scratch clone {:?} after reset I/O error: {}",
-                        path, cleanup_err
-                    );
-                }
-                return Err(e.into());
-            }
-        };
-
-        if !output.status.success() {
-            let err = anyhow!(
-                "Failed to populate scratch clone: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            if let Err(cleanup_err) = worktree.remove().await {
-                warn!(
-                    "Failed to clean up scratch clone {:?} after failed reset: {}",
-                    path, cleanup_err
-                );
-            }
-            return Err(err);
-        }
-
-        Ok(worktree)
-    }
-
     async fn run_git_am(
         &self,
         patch_content: &str,
@@ -1048,8 +936,8 @@ pub fn schedule_commit_graph_rebuild(repo_path: &Path) {
 /// so they are most of what accumulates here.
 ///
 /// The pass takes no reachability walk, so it removes no object.  A
-/// commit-graph entry, a worktree, or a scratch clone borrowing from
-/// this store still finds what it named.  Disk goes unreclaimed for
+/// commit-graph entry or a worktree borrowing from this store still
+/// finds what it named.  Disk goes unreclaimed for
 /// the same reason: an object no ref can reach is rolled up with the
 /// rest.
 pub async fn repack_repository(repo_path: &Path) -> Result<()> {
@@ -1302,13 +1190,13 @@ pub async fn check_disk_usage(path: &Path) -> Result<String> {
 }
 
 impl Drop for GitWorktree {
-    /// Runs when a worktree or scratch clone is dropped. If `remove()` was
+    /// Runs when a worktree is dropped. If `remove()` was
     /// not called on a managed worktree (`is_managed` is true), logs a
     /// warning and leaves the `$GIT_DIR/worktrees` entry for
     /// `prune_worktrees` at the next start, since `git worktree remove` is
     /// async and cannot run here. Whenever `self.dir` is still `Some`
-    /// (either a managed worktree dropped without `remove()` or an
-    /// unmanaged `new_scratch_clone` whose `TempDir` owns a full checkout),
+    /// (a worktree dropped without `remove()`, or one whose setup failed
+    /// before it was registered),
     /// `dir.close()` is offloaded to `Handle::spawn_blocking` so
     /// `remove_dir_all` never blocks an async worker thread and any
     /// filesystem cleanup error is logged (`Handle::spawn_blocking` never
