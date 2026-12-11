@@ -1422,7 +1422,7 @@ fn default_max_total_output_tokens() -> usize {
 }
 
 fn default_max_lines_changed() -> usize {
-    10_000
+    15_000
 }
 
 fn default_max_files_touched() -> usize {
@@ -3668,5 +3668,12 @@ concurrency = 4
         settings.strip_untrusted_local_exec(true);
         assert!(settings.review.local_exec);
         assert!(settings.review.local_exec_commands.is_empty());
+    }
+
+    #[test]
+    fn test_review_size_limit_defaults() {
+        let review: ReviewSettings = toml::from_str("concurrency = 1").unwrap();
+        assert_eq!(review.max_lines_changed, 15_000);
+        assert_eq!(review.max_files_touched, 200);
     }
 }
