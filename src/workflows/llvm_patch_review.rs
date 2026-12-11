@@ -943,6 +943,7 @@ pub static LLVM_VERIFICATION_PROFILE:
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: r#""problem" (a short naming string under 80 characters starting with an LLVM component prefix like 'clang:', 'Sema:', 'CodeGen:', 'CIR:', 'InstCombine:', 'X86:', 'AArch64:', 'IR:', 'Verifier:', 'lld:', 'libc++:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)"#,
         example_output: "",
+        premise_conflicts: false,
         wants_series_context: true,
         system_prompt: llvm_system_prompt,
         stage_lookup: analysis_stage_by_name,

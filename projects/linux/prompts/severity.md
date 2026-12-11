@@ -99,6 +99,17 @@ Evaluate all three dimensions below and state them at the start of
 
 ## High
 
+- **Confirmed false premise**: A core factual premise behind the author's
+  proposed fix that is disproved by source code in the applicable baseline,
+  target version, configuration, lifecycle, and call paths is `High` when it
+  invalidates the patch's fix rationale. Verify it in post-verification and
+  report it separately with `finding_kind: "false_premise"`. Explain the
+  invalid rationale and cite the counterevidence; do not invent a runtime
+  failure to justify this level. Missing trigger evidence, ordinary factual
+  comment errors, and unverified suspicions do not qualify. Independent bugs
+  keep their own severity. Candidates necessarily depending on the disproved
+  premise belong in `dismissed_concerns`, with code proof of that dependency.
+
 - **Definition**: Serious, high-confidence kernel defects that crash, wedge,
   corrupt kernel state, leak resources continuously, or break primary
   functionality on realistic runtime or standard administrative paths.

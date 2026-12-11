@@ -922,6 +922,7 @@ pub static E2FSPROGS_VERIFICATION_PROFILE:
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: r#""problem" (a short naming string under 80 characters starting with an e2fsprogs component prefix like 'libext2fs:', 'e2fsck:', 'mke2fs:', 'tune2fs:', 'resize2fs:', 'debugfs:', 'fuse4fs:', 'dumpe2fs:', 'libe2p:', 'libss:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)"#,
         example_output: "",
+        premise_conflicts: false,
         wants_series_context: true,
         system_prompt: e2fsprogs_system_prompt,
         stage_lookup: analysis_stage_by_name,

@@ -464,20 +464,22 @@ PRE-EXISTING ISSUES: If any finding has `"preexisting": true`, place its `[Sever
 PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"` (for example `"As reported by Dan Carpenter on v2"`), begin that finding's comment with `<attribution_line> [N], ...` integrated naturally into the opening sentence (or `<attribution_line>, ...` when `reference_url` is absent). If the finding is also pre-existing, the attribution comes first. Number footnotes sequentially (`[1]`, `[2]`, ...) across the review and list all `[N] <reference_url>` entries together at the very bottom of the entire review email after all inline comments. Print only the reviewer's display name—never include their email address (`<...>`) in the comment text. Never distinguish between findings raised by fresh analysis vs prior-feedback in the email, never credit anyone else, never credit Sashiko or earlier Sashiko reviews, and use no backticks or markdown."#;
 
 const STAGE_JSON_SCHEMA_EXAMPLE: &str = r#"
+AUTHOR PREMISES: Verify the core factual assumptions behind the author's proposed fix. When you identify a disputed author premise, attach an optional "premise_context": {"claim": "the author's original factual proposition", "scope": "target/baseline versions, configurations, object lifecycle and call paths to which it applies"} to the concern or investigated dismissal. Explain competing evidence in reasoning and cite locations. This object contains only claim and scope: Rust assigns candidate IDs after your stage finishes. An absent trigger is not proof that a premise is false; distinguish different scopes even when they mention the same symbol.
+
 Checklists: guides may ask you to add tasks or suspected bugs to a checklist. Keep that checklist internal to your reasoning. If it identifies a concrete suspected bug, carry it forward as a JSON concern with file, function_or_symbol, line when known, triggering condition, and evidence. Do not output generic checklist progress as a concern.
 
 RUNNING CANDIDATE LEDGER: Across tool turns, maintain a short numbered list of every candidate bug you suspect or verify in your thoughts. Before emitting your final JSON, check every item on your numbered list to ensure none were forgotten during later tool calls.
 
 Once you have gathered sufficient information, return ONLY a JSON object with 'concerns' and 'dismissed_concerns' arrays.
 If you find no concerns and no dismissed concerns, return {"concerns": [], "dismissed_concerns": []}.
-Each object in the 'concerns' array MUST use exactly the following keys: "type", "description", "reasoning", "preexisting", "locations".
+Each object in the 'concerns' array MUST include the following keys: "type", "description", "reasoning", "preexisting", "locations".
 - "type": A short category string.
 - "description": A clear plain-text description of the problem (never use markdown backticks).
 - "reasoning": A step-by-step explanation. Never use markdown backticks.
 - "preexisting": true if this bug already existed in the codebase before these patches were applied, false if the issue was newly introduced by the reviewed patchset.
 - "locations": An array of objects, each containing "file", "function_or_symbol", "line", "code_snippet", "side" and "why_this_location_matters".
 - "side": "PARENT" if commenting on deleted or pre-patch code (e.g., '-' lines in the diff or baseline code), or "REVISION" if commenting on newly added or modified code (e.g., '+' lines in the diff or post-patch code). Default to "REVISION" when commenting on unchanged context lines.
-Each object in the 'dismissed_concerns' array MUST use exactly the following keys: "type", "description", "reasoning", "locations". They mean the same as above, except that "description" is the candidate concern that was investigated and disproved (plain text, never use markdown backticks), "reasoning" is the plain-text evidence proving it does not apply (never use markdown backticks), and "locations" MUST cite the concrete disproving code (the exact guard, lock, cleanup path, or caller/callee implementation that proves the issue cannot occur — not merely repeating the suspected line from the diff).
+Each object in the 'dismissed_concerns' array MUST include the following keys: "type", "description", "reasoning", "locations". They mean the same as above, except that "description" is the candidate concern that was investigated and disproved (plain text, never use markdown backticks), "reasoning" is the plain-text evidence proving it does not apply (never use markdown backticks), and "locations" MUST cite the concrete disproving code (the exact guard, lock, cleanup path, or caller/callee implementation that proves the issue cannot occur — not merely repeating the suspected line from the diff).
 
 Use the 'dismissed_concerns' array ONLY for candidate concerns that you considered plausible, investigated, and disproved with concrete evidence. This is especially important when you first suspect a concern and then follow the evidence chain proving that it does NOT apply.
 
@@ -615,6 +617,11 @@ fn validate_concerns_output(
     // per attempt and can run out of attempts with violations unreported.
     let mut errors = Vec::new();
     for (idx, concern) in output.concerns.iter().enumerate() {
+        errors.extend(
+            super::premise_conflict::context(concern)
+                .err()
+                .map(|e| format!("concerns[{idx}]: {e}")),
+        );
         let has_desc = concern
             .get("description")
             .and_then(Value::as_str)
@@ -637,6 +644,11 @@ fn validate_concerns_output(
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
+        errors.extend(
+            super::premise_conflict::context(dismissed)
+                .err()
+                .map(|e| format!("dismissed_concerns[{idx}]: {e}")),
+        );
         let has_desc = dismissed
             .get("description")
             .and_then(Value::as_str)
@@ -708,6 +720,8 @@ fn validate_inconclusive_concern_object(
     inconclusive_concern: &Value,
     idx: usize,
 ) -> Result<(), String> {
+    super::premise_conflict::validate_pending(inconclusive_concern)
+        .map_err(|e| format!("inconclusive_concerns[{idx}]: {e}"))?;
     let has_type = inconclusive_concern
         .get("type")
         .and_then(Value::as_str)
@@ -1051,6 +1065,7 @@ pub fn validate_verification_shard_output(
         .iter()
         .map(|i| (i.id, i.concern_ids.as_slice()))
         .collect();
+    super::premise_conflict::validate_routes(output, shard_clusters)?;
     validate_merged_concerns_kept(output, &merged)
 }
 
@@ -1186,6 +1201,8 @@ pub fn validate_verification_stage_output(
     }
 
     validate_verification_source_ids(output, state)?;
+    super::premise_conflict::validate_routes(output, &build_singleton_clusters(state))?;
+    super::premise_conflict::validate_references(output, state)?;
 
     Ok(())
 }
@@ -1391,6 +1408,12 @@ pub fn validate_post_verification_batch_items(
         ("dismissed_concerns", &output.dismissed_concerns),
     ] {
         for (idx, item) in items.iter().enumerate() {
+            super::premise_conflict::validate_post_context(item, batch)
+                .map_err(|e| format!("{collection_name}[{idx}]: {e}"))?;
+            if collection_name == "findings" {
+                super::premise_conflict::validate_post_finding(item, batch)
+                    .map_err(|e| format!("findings[{idx}]: {e}"))?;
+            }
             let sids = extract_non_empty_source_ids(collection_name, idx, item, &valid_label)?;
             for sid in sids {
                 if !expected_ids.contains(&sid) {
@@ -2197,6 +2220,7 @@ pub fn enrich_post_verification_output(
 ) {
     for finding in &mut out.findings {
         enrich_item_provenance(finding, batch, &[], selected_guides, stage_lookup);
+        super::premise_conflict::inherit_post_context(finding, batch);
         if let Some(map) = finding.as_object_mut() {
             map.remove("prior_discussion_context");
             map.remove("authority_evidence");
@@ -2204,6 +2228,7 @@ pub fn enrich_post_verification_output(
     }
     for dismissed in &mut out.dismissed_concerns {
         enrich_item_provenance(dismissed, batch, &[], selected_guides, stage_lookup);
+        super::premise_conflict::inherit_post_context(dismissed, batch);
         if let Some(map) = dismissed.as_object_mut() {
             map.remove("prior_discussion_context");
         }
@@ -3086,47 +3111,42 @@ fn estimated_severity_rank(item: &Value) -> u8 {
 /// `Medium` > `Low`): the highest-severity items receive dedicated 1-item
 /// stages and the lowest-severity items are batched together into the tail
 /// stages so total parallel stages never exceed [`MAX_POST_VERIFICATION_STAGES`].
+/// Related premise conflicts remain indivisible groups. The same severity
+/// policy gives the highest-priority groups dedicated stages and combines
+/// lower-priority groups only in the tail stages.
 pub fn batch_inconclusive_concerns_by_severity(inconclusive_concerns: &[Value]) -> Vec<Vec<Value>> {
-    if inconclusive_concerns.is_empty() {
-        return Vec::new();
-    }
-    if inconclusive_concerns.len() <= MAX_POST_VERIFICATION_STAGES {
-        return inconclusive_concerns
+    let mut groups = if inconclusive_concerns.iter().any(|item| {
+        item.get("signal_reason").and_then(Value::as_str)
+            == Some(super::premise_conflict::SIGNAL_REASON)
+    }) {
+        super::premise_conflict::related_groups(inconclusive_concerns)
+    } else {
+        inconclusive_concerns
             .iter()
             .map(|item| vec![item.clone()])
-            .collect();
+            .collect()
+    };
+    if groups.len() <= MAX_POST_VERIFICATION_STAGES {
+        return groups;
     }
-
-    let mut indexed: Vec<(usize, Value)> =
-        inconclusive_concerns.iter().cloned().enumerate().collect();
-    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
-        estimated_severity_rank(b)
-            .cmp(&estimated_severity_rank(a))
-            .then_with(|| idx_a.cmp(idx_b))
+    groups.sort_by_key(|group| {
+        std::cmp::Reverse(group.iter().map(estimated_severity_rank).max().unwrap_or(0))
     });
-    let sorted: Vec<Value> = indexed.into_iter().map(|(_, v)| v).collect();
-
-    let total = sorted.len();
+    let total = groups.len();
     let extra = total - MAX_POST_VERIFICATION_STAGES;
     let tail_stages = extra.min(MAX_POST_VERIFICATION_STAGES);
     let solo_stages = MAX_POST_VERIFICATION_STAGES - tail_stages;
 
-    let mut batches = Vec::with_capacity(MAX_POST_VERIFICATION_STAGES);
-    for item in sorted.iter().take(solo_stages) {
-        batches.push(vec![item.clone()]);
-    }
-
-    let remaining = &sorted[solo_stages..];
-    let rem_len = remaining.len();
+    let mut groups = groups.into_iter();
+    let mut batches: Vec<Vec<Value>> = groups.by_ref().take(solo_stages).collect();
+    let rem_len = total - solo_stages;
     let base_size = rem_len / tail_stages;
     let remainder = rem_len % tail_stages;
 
-    let mut offset = 0;
     for stage_idx in 0..tail_stages {
         let extra_one = usize::from(stage_idx >= tail_stages - remainder);
         let size = base_size + extra_one;
-        batches.push(remaining[offset..offset + size].to_vec());
-        offset += size;
+        batches.push(groups.by_ref().take(size).flatten().collect());
     }
 
     batches
@@ -3166,6 +3186,9 @@ pub(crate) fn record_verified_findings(state: &mut LinuxPatchReviewState, findin
                     "stage",
                     "stages",
                     "prompts",
+                    "premise_context",
+                    "premise_source_ids",
+                    "finding_kind",
                 ] {
                     if let Some(val) = finding.get(key).cloned() {
                         map.insert(key.to_string(), val);
@@ -3899,6 +3922,7 @@ pub static LINUX_VERIFICATION_PROFILE:
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: "\"problem\" (short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)",
         example_output: LINUX_VERIFICATION_EXAMPLE,
+        premise_conflicts: true,
         wants_series_context: true,
         system_prompt: linux_system_prompt,
         stage_lookup: analysis_stage_by_name,
@@ -3946,10 +3970,16 @@ pub fn verification_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, VerificationOutput> {
+    let premise_instruction = super::premise_conflict::VERIFICATION_INSTRUCTION;
     let series_context = series_context_placeholder(VERIFICATION.wants_series_context);
     let user_template = with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
             r#"{STAGE_VERIFICATION_INSTRUCTION}
+
+{premise_instruction}
+<author_premise_disputes>
+{{{{author_premise_disputes}}}}
+</author_premise_disputes>
 
 <false_positive_guide>
 @include("false-positive-guide.md")
@@ -3970,7 +4000,7 @@ Aggregated Dismissed Concerns:
 Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_concerns' arrays.
 - LINEAGE REQUIREMENT ('source_ids'): Every input item in Aggregated Concerns has an "id" ("C1", "C2", ...) and every input item in Aggregated Dismissed Concerns has an "id" ("D1", "D2", ...). Every output object across 'findings', 'inconclusive_concerns', and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the exact input "id" string(s) merged into that item (e.g. ["C1", "D2"]). Every input "id" (all C* and D* IDs) MUST appear in at least one output item's "source_ids". Category 1a 'findings' may ONLY reference C* IDs (any contested C* + D* or promoted D* must go to 'inconclusive_concerns'), and Category 1b 'dismissed_concerns' may ONLY reference D* IDs (never C* IDs).
 - Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of C* input IDs), "problem" (a short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause), "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed plain-text reasoning and proof, never using markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names that raised the merged concern) and "prompts" (array of prompt files from the merged concern).
-- Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (consolidated plain-text arguments for why the bug can occur, no backticks), "dismissal_arguments" (consolidated plain-text arguments/snippets from any competing or standalone dismissal, or "" if none, no backticks), "verification_question" (the specific plain-text code question post-verification must answer with tools, no backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
+- Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", "premise_conflict", or "other"), "concern_arguments" (consolidated plain-text arguments for why the bug can occur, no backticks), "dismissal_arguments" (consolidated plain-text arguments/snippets from any competing or standalone dismissal, or "" if none, no backticks), "verification_question" (the specific plain-text code question post-verification must answer with tools, no backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 - Each object in 'dismissed_concerns' (Category 1b: Well-Justified Dismissals) MUST use the keys: "source_ids" (non-empty array of D* input IDs), "type", "description" (plain text, never use markdown backticks), "reasoning" (plain text, never use markdown backticks), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 
 Example Output:
@@ -4032,6 +4062,7 @@ Example Output:
     .with_var("aggregated_concerns", |s: &LinuxPatchReviewState| {
         render_items_with_untrusted_prior_context(&s.all_concerns)
     })
+    .with_var("author_premise_disputes", super::premise_conflict::public_context)
     .with_var(
         "aggregated_dismissed_concerns",
         |s: &LinuxPatchReviewState| {
@@ -4080,6 +4111,7 @@ pub fn post_verification_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, PostVerificationOutput> {
+    let premise_instruction = super::premise_conflict::POST_VERIFICATION_INSTRUCTION;
     let candidate_json = render_items_with_untrusted_prior_context(&batch);
     let batch_for_prompts = batch.clone();
     let batch_for_validate = batch.clone();
@@ -4088,6 +4120,8 @@ pub fn post_verification_stage_with_effort(
     let user_template = with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
             r#"{STAGE_POST_VERIFICATION_INSTRUCTION}
+
+{premise_instruction}
 
 <false_positive_guide>
 @include("false-positive-guide.md")
@@ -4373,6 +4407,399 @@ pub fn build_linux_patch_review_workflow_with_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premise_conflict_cannot_be_confirmed_in_verification() {
+        let candidate = json!({
+            "id": "C1",
+            "description": "The author's NULL nodeinfo premise contradicts allocation",
+            "premise_context": {
+                "claim": "nodeinfo is NULL on late-onlined nodes",
+                "scope": "valid memcg; all possible nodes"
+            }
+        });
+        let clusters = vec![json!({
+            "id": "G1", "concerns": [candidate], "dismissed_concerns": []
+        })];
+        let output = VerificationOutput {
+            findings: vec![json!({
+                "source_ids": ["G1"], "problem": "mm: false nodeinfo premise",
+                "severity": "High", "severity_explanation": "All possible nodes are allocated",
+                "preexisting": false, "locations": []
+            })],
+            ..Default::default()
+        };
+        let error = validate_verification_shard_output(&output, &clusters)
+            .expect_err("a marked premise conflict requires post-verification");
+        assert!(error.contains("premise_conflict"));
+        for id in [" G1 ", " C1 "] {
+            let mut padded = output.clone();
+            padded.findings[0]["source_ids"] = json!([id]);
+            assert!(validate_verification_shard_output(&padded, &clusters).is_err());
+        }
+    }
+
+    #[test]
+    fn premise_conflict_batches_keep_dependencies_together() {
+        let related = |id, references| {
+            json!({
+                "id": id, "signal_reason": "premise_conflict", "estimated_severity": "Medium",
+                "premise_context": {"claim": "nodeinfo can be NULL", "scope": "valid memcg"},
+                "premise_source_ids": references
+            })
+        };
+        let items = vec![
+            related("I1", vec!["C1"]),
+            related("I2", vec![" C1 ", "C2"]),
+            json!({"id": "I3", "estimated_severity": "Critical"}),
+        ];
+        let batches = batch_inconclusive_concerns_by_severity(&items);
+        assert_eq!(batches.len(), 2);
+        let joint = batches
+            .iter()
+            .find(|batch| batch.iter().any(|i| i["id"] == "I1"))
+            .expect("the premise candidate must remain in a batch");
+        assert_eq!(
+            joint
+                .iter()
+                .map(|i| i["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["I1", "I2"]
+        );
+    }
+
+    #[test]
+    fn premise_conflict_references_must_belong_to_the_review() {
+        let state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            all_concerns: vec![json!({"id": "C1"})],
+            ..Default::default()
+        };
+        let output = VerificationOutput {
+            inconclusive_concerns: vec![json!({
+                "source_ids": ["C1"], "type": "Premise", "description": "Check nodeinfo",
+                "estimated_severity": "High", "signal_reason": "premise_conflict",
+                "concern_arguments": "The patch assumes NULL", "dismissal_arguments": "All possible nodes are allocated",
+                "verification_question": "Check allocation and all hotplug paths", "preexisting": false,
+                "locations": [], "premise_context": {"claim": "nodeinfo is NULL", "scope": "valid memcg"},
+                "premise_source_ids": ["C404"]
+            })],
+            ..Default::default()
+        };
+        let error = validate_verification_stage_output(&output, &state)
+            .expect_err("invented premise evidence IDs must be rejected");
+        assert!(error.contains("C404"));
+    }
+
+    #[test]
+    fn premise_conflict_confirmed_false_premise_requires_high() {
+        let batch = vec![json!({
+            "id": "I1", "signal_reason": "premise_conflict",
+            "premise_context": {"claim": "nodeinfo can be NULL", "scope": "valid memcg"},
+            "premise_source_ids": ["C1"]
+        })];
+        let output = PostVerificationOutput {
+            findings: vec![json!({
+                "source_ids": ["I1"], "finding_kind": "false_premise",
+                "problem": "mm: incorrect nodeinfo allocation premise", "severity": "Medium",
+                "severity_explanation": "The allocation loop covers every possible node",
+                "preexisting": false,
+                "locations": [{"file": "mm/memcontrol.c", "function_or_symbol": "mem_cgroup_alloc",
+                    "side": "REVISION", "code_snippet": "for_each_node(node)"}]
+            })],
+            ..Default::default()
+        };
+        let error = validate_post_verification_batch_items(&output, &batch)
+            .expect_err("confirmed false premises have High severity");
+        assert!(error.contains("High"));
+    }
+
+    #[test]
+    fn premise_conflict_nodeinfo_results_preserve_independent_bug_and_lineage() {
+        let premise = json!({"claim": "nodeinfo can be NULL on late-onlined nodes", "scope": "valid memcg; N_POSSIBLE"});
+        let proof = json!({"file": "mm/memcontrol.c", "function_or_symbol": "mem_cgroup_alloc",
+            "side": "REVISION", "code_snippet": "for_each_node(node)"});
+        let mut state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            ..Default::default()
+        };
+        let raw = vec![
+            json!({"description": "False nodeinfo premise", "premise_context": premise}),
+            json!({"description": "NULL fallback loses statistics"}),
+            json!({"description": "Other callers crash on NULL nodeinfo"}),
+            json!({"description": "Skipped pgdat initialization"}),
+        ];
+        append_stage_items_with_prompts(&mut state.all_concerns, &raw, "goal", "Bug", &[]);
+        let pending: Vec<Value> = (1..=3).map(|i| json!({
+            "source_ids": [format!("C{i}")], "type": "Premise", "description": raw[i - 1]["description"],
+            "estimated_severity": "High", "signal_reason": "premise_conflict",
+            "concern_arguments": "Depends on NULL nodeinfo", "dismissal_arguments": "All possible nodes are allocated",
+            "verification_question": "Verify allocation, hotplug and necessity of the NULL premise",
+            "preexisting": false, "locations": [proof], "premise_context": premise, "premise_source_ids": ["C1"]
+        })).collect();
+        let verification = VerificationOutput {
+            findings: vec![
+                json!({"source_ids": ["C4"], "problem": "mm: skipped pgdat initialization",
+                "severity": "Critical", "severity_explanation": "Direct lruvec access bypasses initialization",
+                "preexisting": false, "locations": [proof]}),
+            ],
+            inconclusive_concerns: pending,
+            ..Default::default()
+        };
+        validate_verification_stage_output(&verification, &state).unwrap();
+        apply_verification_stage_output(&mut state, verification, analysis_stage_by_name);
+        let batches = batch_inconclusive_concerns_by_severity(&state.inconclusive_concerns);
+        assert_eq!(batches.len(), 1);
+        let post = PostVerificationOutput {
+            findings: vec![json!({"source_ids": ["I1"], "finding_kind": "false_premise",
+                "problem": "mm: false nodeinfo allocation premise", "severity": "High",
+                "severity_explanation": "Allocation covers all possible nodes, so the fix rationale is false",
+                "preexisting": false, "locations": [proof]})],
+            dismissed_concerns: (2..=3).map(|i| json!({"source_ids": [format!("I{i}")],
+                "description": raw[i - 1]["description"], "reasoning": "The necessary NULL nodeinfo state is disproved",
+                "locations": [proof]})).collect(),
+        };
+        validate_post_verification_batch_items(&post, &batches[0]).unwrap();
+        apply_post_verification_stage_output(
+            &mut state,
+            "post-verification-1",
+            &batches[0],
+            post,
+            analysis_stage_by_name,
+        );
+        assert_eq!(state.findings.len(), 2);
+        assert_eq!(state.findings[0]["severity"], "Critical");
+        assert_eq!(state.findings[1]["severity"], "High");
+        assert_eq!(state.post_verification_dismissed.len(), 2);
+        assert_eq!(
+            state.post_verification_dismissed[0]["premise_source_ids"],
+            json!(["C1"])
+        );
+        let map = crate::workflows::review_map::build_review_map(
+            crate::project::ProjectId::Linux,
+            &state,
+            &[],
+            0,
+        );
+        let threads = map["threads"].as_array().unwrap();
+        assert_eq!(
+            threads.iter().filter(|t| t["outcome"] == "finding").count(),
+            2
+        );
+        let dismissed: Vec<&Value> = threads
+            .iter()
+            .filter(|t| t["outcome"] == "dismissed_post_verification")
+            .collect();
+        assert_eq!(dismissed.len(), 2);
+        assert_eq!(dismissed[0]["premise_source_ids"], json!(["C1"]));
+        #[cfg(feature = "server")]
+        {
+            let output = json!({"findings": state.findings, "review_map": map});
+            let stats =
+                crate::db::extract_review_pipeline_summary(crate::db::ExtractSummaryInput {
+                    review_id: 1,
+                    patchset_id: 1,
+                    created_at: 0,
+                    completed_at: 1,
+                    provider: "test",
+                    model: "test",
+                    status: "Reviewed",
+                    inherited: false,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    tokens_cached: 0,
+                    review_json: Some(&output),
+                    tool_rows: &[],
+                });
+            assert_eq!(
+                (
+                    stats.findings_patch,
+                    stats.verified_1a,
+                    stats.inconclusive,
+                    stats.verified_pv,
+                    stats.dismissed_pv
+                ),
+                (2, 1, 3, 1, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn premise_conflict_cross_shard_context_is_not_source_coverage() {
+        let premise = json!({"claim": "nodeinfo can be NULL", "scope": "valid memcg"});
+        let state = LinuxPatchReviewState {
+            project: "linux".to_string(),
+            all_concerns: vec![
+                json!({"id": "C1", "premise_context": premise, "reasoning": "Every possible node is allocated"}),
+                json!({"id": "C2", "description": "Statistics lost when nodeinfo is NULL"}),
+            ],
+            ..Default::default()
+        };
+        let clusters = vec![
+            json!({"id": "G2", "concerns": [state.all_concerns[1]], "dismissed_concerns": []}),
+        ];
+        let stage = verification_shard_stage_with_effort("verification-2", clusters, 2, 0.0, None);
+        let prompt = stage.user_prompt.render_for_log(&state);
+        assert!(prompt.contains("\"source_id\": \"C1\""));
+        assert!(prompt.contains("Every possible node is allocated"));
+        let mut output = json!({"findings": [], "dismissed_ids": [], "inconclusive_concerns": [{
+            "source_ids": ["G2"], "type": "Premise", "description": "Check statistics prerequisite",
+            "estimated_severity": "High", "signal_reason": "premise_conflict",
+            "concern_arguments": "NULL loses statistics", "dismissal_arguments": "Possible nodes allocated",
+            "verification_question": "Verify allocation and necessary NULL state", "preexisting": false,
+            "locations": [], "premise_context": premise, "premise_source_ids": ["C1"]
+        }]});
+        assert!(
+            stage
+                .output_format
+                .validate(&output.to_string(), &state)
+                .is_ok()
+        );
+        output["inconclusive_concerns"][0]["source_ids"] = json!(["C1"]);
+        assert!(
+            stage
+                .output_format
+                .validate(&output.to_string(), &state)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn premise_conflict_batching_preserves_scopes_and_large_groups() {
+        let make = |i, scope| {
+            json!({"id": format!("I{i}"), "estimated_severity": "Medium",
+            "signal_reason": "premise_conflict", "premise_context": {"claim": "nodeinfo NULL", "scope": scope},
+            "premise_source_ids": ["C1"]})
+        };
+        let mut items: Vec<Value> = (0..25).map(|i| make(i, "CONFIG_MEMCG=y")).collect();
+        items.push(make(25, "CONFIG_MEMCG=n"));
+        items
+            .extend((26..50).map(|i| json!({"id": format!("I{i}"), "estimated_severity": "High"})));
+        let batches = batch_inconclusive_concerns_by_severity(&items);
+        assert_eq!(batches.len(), MAX_POST_VERIFICATION_STAGES);
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 50);
+        let joint = batches
+            .iter()
+            .find(|b| b.iter().any(|i| i["id"] == "I0"))
+            .unwrap();
+        assert_eq!(
+            joint
+                .iter()
+                .filter(|i| i["premise_context"]["scope"] == "CONFIG_MEMCG=y")
+                .count(),
+            25
+        );
+        let separate = batch_inconclusive_concerns_by_severity(&items[..26]);
+        assert_eq!(separate.len(), 2);
+    }
+
+    #[test]
+    fn premise_conflict_public_context_preserves_prior_evidence_linkage() {
+        let state = LinuxPatchReviewState {
+            all_dismissed_concerns: vec![json!({
+                "id": "PD1",
+                "premise_context": {"claim": "nodeinfo can be NULL", "scope": "valid memcg"},
+                "prior_discussion_context": [{"source_ref": "HM1.1", "quote": "Prior allocation explanation"}],
+                "authority_evidence": [{"source_ref": "HM1.1", "quote": "Every possible node is allocated"}]
+            })],
+            ..Default::default()
+        };
+        let rendered = super::super::premise_conflict::public_context(&state);
+        assert!(rendered.contains("\"source_id\": \"PD1\""));
+        assert!(rendered.contains("entry 'PD1'"));
+        assert!(rendered.contains("\"authority_evidence\""));
+        assert!(rendered.contains("Every possible node is allocated"));
+        assert!(rendered.contains("Prior allocation explanation"));
+        assert!(!rendered.contains("entry 'item1'"));
+    }
+
+    #[test]
+    fn premise_conflict_batching_keeps_high_priority_groups_dedicated() {
+        let mut items: Vec<Value> = (0..8)
+            .map(|i| json!({"id": format!("I{i}"), "estimated_severity": "High"}))
+            .collect();
+        items.extend((8..12).map(|i| {
+            json!({
+                "id": format!("I{i}"), "estimated_severity": "Low"
+            })
+        }));
+        items.extend((12..14).map(|i| {
+            json!({
+                "id": format!("I{i}"), "estimated_severity": "Low",
+                "signal_reason": "premise_conflict",
+                "premise_context": {"claim": "nodeinfo NULL", "scope": "valid memcg"},
+                "premise_source_ids": ["C1"]
+            })
+        }));
+        let batches = batch_inconclusive_concerns_by_severity(&items);
+        assert_eq!(batches.len(), MAX_POST_VERIFICATION_STAGES);
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), items.len());
+        // Thirteen groups reserve seven independent stages for the top priorities.
+        assert!(batches[..7].iter().all(|batch| batch.len() == 1));
+        assert!(
+            batches[..7]
+                .iter()
+                .all(|batch| batch[0]["estimated_severity"] == "High")
+        );
+        let related = batches
+            .iter()
+            .find(|batch| batch.iter().any(|item| item["id"] == "I12"))
+            .unwrap();
+        assert!(related.iter().any(|item| item["id"] == "I13"));
+    }
+
+    #[test]
+    fn premise_conflict_expert_context_has_no_candidate_references() {
+        let state = LinuxPatchReviewState::default();
+        let mut output = StageConcernsOutput {
+            concerns: vec![json!({
+                "description": "Disputed premise", "reasoning": "Allocation disproves it", "locations": [],
+                "premise_context": {"claim": "nodeinfo NULL", "scope": "valid memcg"}
+            })],
+            ..Default::default()
+        };
+        assert!(validate_concerns_output(&output, &state).is_ok());
+        output.concerns[0]["premise_context"]["related_source_ids"] = json!(["C1"]);
+        assert!(validate_concerns_output(&output, &state).is_err());
+    }
+
+    #[test]
+    fn premise_conflict_dismissals_cannot_merge_distinct_scopes() {
+        let batch: Vec<Value> = ["CONFIG_MEMCG=y", "CONFIG_MEMCG=n"].iter().enumerate().map(|(i, scope)| json!({
+            "id": format!("I{i}"), "signal_reason": "premise_conflict",
+            "premise_context": {"claim": "nodeinfo NULL", "scope": scope}, "premise_source_ids": ["C1"]
+        })).collect();
+        let output = PostVerificationOutput {
+            dismissed_concerns: vec![json!({
+                "source_ids": ["I0", "I1"], "description": "Both depend on NULL", "reasoning": "Allocation prevents NULL",
+                "locations": [{"file": "mm/memcontrol.c", "function_or_symbol": "mem_cgroup_alloc", "side": "REVISION", "code_snippet": "for_each_node(node)"}]
+            })],
+            ..Default::default()
+        };
+        let error = validate_post_verification_batch_items(&output, &batch)
+            .expect_err("distinct premise scopes require separate results");
+        assert!(error.contains("scope"));
+    }
+
+    #[test]
+    fn premise_conflict_padded_post_ids_cannot_bypass_kind_validation() {
+        let batch = vec![json!({"id": "I1", "signal_reason": "premise_conflict",
+            "premise_context": {"claim": "nodeinfo NULL", "scope": "valid memcg"},
+            "premise_source_ids": [" C1 "]})];
+        let mut output = PostVerificationOutput {
+            findings: vec![json!({
+                "source_ids": [" I1 "], "problem": "mm: false premise", "severity": "High",
+                "severity_explanation": "Allocation disproves NULL", "preexisting": false,
+                "locations": [{"file": "mm/memcontrol.c", "function_or_symbol": "mem_cgroup_alloc", "side": "REVISION", "code_snippet": "for_each_node(node)"}]
+            })],
+            ..Default::default()
+        };
+        assert!(validate_post_verification_batch_items(&output, &batch).is_err());
+        output.findings[0]["finding_kind"] = json!("false_premise");
+        validate_post_verification_batch_items(&output, &batch).unwrap();
+        enrich_post_verification_output(&[], &batch, &mut output, analysis_stage_by_name);
+        assert_eq!(output.findings[0]["premise_source_ids"], json!(["C1"]));
+    }
 
     #[test]
     fn test_expand_keeps_per_item_concerns_when_a_cluster_is_split() {
