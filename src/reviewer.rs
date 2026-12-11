@@ -79,6 +79,34 @@ struct ValidJob {
     diff: String,
 }
 
+/// Maximum changed lines for a mechanical multi-file diff to bypass `max_files_touched`.
+const LOW_LINE_MULTI_FILE_MAX_LINES: usize = 2_000;
+/// Hard multiplier ceiling on `max_files_touched` even for low-line mechanical diffs.
+const LOW_LINE_MULTI_FILE_LIMIT_MULTIPLIER: usize = 3;
+
+/// Returns whether a patch exceeds review size limits.
+///
+/// Patches with more changed lines than `max_lines_changed` are always skipped.
+/// Patches exceeding `max_files_touched` are still allowed when they are small
+/// mechanical diffs (`patch_lines_changed <= 2_000`) within `3 * max_files_touched`
+/// files, while giant file-count diffs (e.g. tree imports) remain skipped.
+pub(crate) fn exceeds_patch_size_limits(
+    patch_lines_changed: usize,
+    patch_files_count: usize,
+    max_lines_changed: usize,
+    max_files_touched: usize,
+) -> bool {
+    if patch_lines_changed > max_lines_changed {
+        return true;
+    }
+    if patch_files_count <= max_files_touched {
+        return false;
+    }
+    patch_lines_changed > LOW_LINE_MULTI_FILE_MAX_LINES
+        || patch_files_count
+            > max_files_touched.saturating_mul(LOW_LINE_MULTI_FILE_LIMIT_MULTIPLIER)
+}
+
 /// Upper bound on a stored patchset failure reason, in bytes. The reason
 /// is shown in the web UI; the daemon log keeps the full errors.
 const MAX_FAILED_REASON_LEN: usize = 2000;
@@ -1377,9 +1405,12 @@ impl Reviewer {
                         })
                         .count();
 
-                    if patch_lines_changed > ctx.settings.review.max_lines_changed
-                        || patch_files_count > ctx.settings.review.max_files_touched
-                    {
+                    if exceeds_patch_size_limits(
+                        patch_lines_changed,
+                        patch_files_count,
+                        ctx.settings.review.max_lines_changed,
+                        ctx.settings.review.max_files_touched,
+                    ) {
                         debug!(
                             "Skipping patch {}/{} (exceeds size limits: {} lines, {} files)",
                             patchset_id, index, patch_lines_changed, patch_files_count
@@ -11641,5 +11672,37 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             "{emb_sum_body}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_exceeds_patch_size_limits_allows_low_line_multifile_and_blocks_giant_diffs() {
+        let max_lines = 15_000;
+        let max_files = 200;
+
+        // Borderline large driver patches within the raised 15,000-line cap pass.
+        assert!(!exceeds_patch_size_limits(10_384, 38, max_lines, max_files));
+        assert!(!exceeds_patch_size_limits(13_347, 14, max_lines, max_files));
+        assert!(!exceeds_patch_size_limits(
+            15_000, 200, max_lines, max_files
+        ));
+
+        // Mechanical low-line multi-file cleanups (e.g. 618 lines across 307 files) pass.
+        assert!(!exceeds_patch_size_limits(618, 307, max_lines, max_files));
+        assert!(!exceeds_patch_size_limits(2_000, 600, max_lines, max_files));
+
+        // Multi-file diffs exceeding either 2,000 lines or 3x max_files_touched are skipped.
+        assert!(exceeds_patch_size_limits(2_001, 201, max_lines, max_files));
+        assert!(exceeds_patch_size_limits(500, 601, max_lines, max_files));
+        assert!(exceeds_patch_size_limits(
+            6_718_755, 17_291, max_lines, max_files
+        ));
+
+        // Whole-driver imports above 15,000 lines remain skipped.
+        assert!(exceeds_patch_size_limits(15_001, 1, max_lines, max_files));
+        assert!(exceeds_patch_size_limits(40_575, 210, max_lines, max_files));
+        assert!(exceeds_patch_size_limits(53_316, 50, max_lines, max_files));
+
+        // Zero max_files_touched still skips any file-touching diff.
+        assert!(exceeds_patch_size_limits(10, 1, max_lines, 0));
     }
 }

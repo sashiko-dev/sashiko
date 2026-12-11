@@ -434,8 +434,8 @@ pass.
 | `worktree_dir` | string | -- | Directory for git worktrees used during daemon reviews. The daemon empties it on startup, so it must hold nothing else. |
 | `timeout_seconds` | integer | `3600` | Maximum time per review (seconds). Idle wait time spent parked on shared rate limits (RPS/TPM pacing or 429 backoff) while no requests of this review are in flight is credited back to the deadline. |
 | `max_retries` | integer | `3` | Retry count on transient failures. |
-| `max_lines_changed` | integer | `10000` | Skip patches with more changed lines than this. |
-| `max_files_touched` | integer | `200` | Skip patches touching more files than this. |
+| `max_lines_changed` | integer | `15000` | Skip patches with more changed lines than this. |
+| `max_files_touched` | integer | `200` | Skip patches touching more files than this (low-line mechanical diffs with `<= 2000` changed lines are allowed up to `3x` this limit). |
 | `ignore_files` | list | `[]` | File patterns to skip during review (e.g. `MAINTAINERS`). |
 | `email_policy_path` | string | `projects/<project>/mailing_lists.toml` | Path to the mailing list and email delivery policy file. The default, and the legacy values `"email_policy.toml"` and `"/app/email_policy.toml"`, resolve to the file of the project selected by `--project`; any other path is used as given. |
 | `max_total_tokens` | integer | `10000000` | Maximum cumulative uncached tokens (input + output, including thinking tokens) per review. Cached tokens are excluded. Set to 0 to disable. |
