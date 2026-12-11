@@ -589,6 +589,7 @@ async fn review_single_patch(
     quota: &Arc<crate::ai::quota::QuotaManager>,
     timeout_seconds: u64,
     local_exec_budget: &Arc<std::sync::atomic::AtomicUsize>,
+    run_provider: Option<&Arc<dyn crate::ai::AiProvider>>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
     // The AI section and the stage list as this process resolved them, command
@@ -623,9 +624,10 @@ async fn review_single_patch(
         }
 
         // No database, so the cache goes where the prompt bundle already lives.
-        let provider = crate::ai::create_provider_cached(ai, None)
-            .await
-            .context("Failed to create AI provider")?;
+        let provider =
+            crate::ai::create_provider_cached_with_inner(ai, None, run_provider.cloned())
+                .await
+                .context("Failed to create AI provider")?;
         let provider = decorate_provider(provider, ai, llm_semaphore, quota, &retry_budget);
         let mut patch_files = Vec::new();
         if let Some(sha) = patch_shas.get(&p.index).filter(|s| is_safe_git_rev(s)) {
@@ -913,6 +915,7 @@ async fn run_local_design_assessment(
     llm_semaphore: &Arc<Semaphore>,
     quota: &Arc<crate::ai::quota::QuotaManager>,
     timeout_seconds: u64,
+    run_provider: Option<&Arc<dyn crate::ai::AiProvider>>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<crate::workflows::design_assessment::DesignAssessmentExecution> {
     use crate::toolbox::design_tools::DesignToolState;
@@ -1020,9 +1023,10 @@ async fn run_local_design_assessment(
             );
         }
 
-        let provider = crate::ai::create_provider_cached(ai, None)
-            .await
-            .context("Failed to create AI provider")?;
+        let provider =
+            crate::ai::create_provider_cached_with_inner(ai, None, run_provider.cloned())
+                .await
+                .context("Failed to create AI provider")?;
         let provider = decorate_provider(provider, ai, llm_semaphore, quota, &retry_budget);
 
         let wf_cb = progress.map(|cb| {
@@ -1509,6 +1513,14 @@ async fn run_worker_in_worktree(
         }));
     }
 
+    // One patch-series review shares a single Codex capability refresh across
+    // its patches, stages, retries, and optional series design assessment.
+    // Each attempt still gets its own response-cache wrapper below.
+    let run_provider = if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+        Some(crate::ai::create_provider_from_ai(&settings.ai)?)
+    } else {
+        None
+    };
     let run_design = options.current_tree && settings.review.design;
 
     info!(
@@ -1608,6 +1620,7 @@ async fn run_worker_in_worktree(
             let llm_semaphore = &llm_semaphore;
             let quota = &quota;
             let local_exec_budget = &local_exec_budget;
+            let run_provider = run_provider.as_ref();
             async move {
                 let result = review_single_patch(
                     worktree,
@@ -1626,6 +1639,7 @@ async fn run_worker_in_worktree(
                     quota,
                     timeout_seconds,
                     local_exec_budget,
+                    run_provider,
                     progress,
                 )
                 .await;
@@ -1675,6 +1689,7 @@ async fn run_worker_in_worktree(
             &llm_semaphore,
             &quota,
             timeout_seconds,
+            run_provider.as_ref(),
             progress,
         )
         .await;

@@ -2,14 +2,15 @@ use anyhow::Result;
 use async_trait::async_trait;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 use super::{
-    AiProvider, AiProviderDecorator, AiRequest, AiResponse, CacheStats, ProviderCapabilities,
-    ReasoningEffort, get_log_prefix,
+    AiProvider, AiProviderDecorator, AiRequest, AiResponse, AiResponseProvenance, CacheStats,
+    ProviderCapabilities, ReasoningEffort, get_log_prefix,
 };
 
 /// A date as the workflows' system prompts state it ("%A, %B %d, %Y").
@@ -31,7 +32,12 @@ pub struct CachingAiProvider {
     store: Arc<ResponseCacheStore>,
     replay: bool,
     resume: bool,
+    response_provenance: Arc<Mutex<HashMap<uuid::Uuid, (AiResponseProvenance, Instant)>>>,
 }
+
+const MAX_RECORDED_STAGES: usize = 4096;
+const RESPONSE_PROVENANCE_IDLE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const CACHE_PROVENANCE_KEY: &str = "_sashiko_response_provenance";
 
 impl CachingAiProvider {
     pub async fn new(inner: Arc<dyn AiProvider>, cache_path: &str, ttl_days: u64) -> Result<Self> {
@@ -109,6 +115,7 @@ impl CachingAiProvider {
             store,
             replay: true,
             resume: false,
+            response_provenance: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -129,8 +136,11 @@ impl CachingAiProvider {
         // Strip nondeterministic fields
         if let serde_json::Value::Object(ref mut map) = val {
             map.remove("context_tag");
-            // Ignore the conversation ID so identical requests from different
-            // conversations share a cache key.
+            // Keep the pre-fallback key for normal SessionRunner turns.
+            // Requests without an ID cannot use a fallback response.
+            if request.conversation_id.is_none() {
+                map.insert("fallback_eligible".to_string(), false.into());
+            }
             map.remove("conversation_id");
             // The system prompt's date would make every day's keys differ. Only
             // the first date is today's: a later one is part of the patch.
@@ -192,27 +202,67 @@ impl CachingAiProvider {
         }
     }
 
-    async fn query_cache_row(&self, hash: &str) -> Result<Option<(String, i64, i64, String)>> {
+    async fn query_cache_row(
+        &self,
+        hash: &str,
+    ) -> Result<Option<(String, String, i64, i64, String)>> {
         let mut rows = self
             .store
             .conn
             .query(
-                "SELECT response_json, tokens_saved, created_at FROM response_cache WHERE request_hash = ?",
+                "SELECT response_json, model, tokens_saved, created_at FROM response_cache WHERE request_hash = ?",
                 libsql::params![hash.to_string()],
             )
             .await?;
         if let Some(row) = rows.next().await? {
             let response_json: String = row.get(0)?;
-            let tokens_saved: i64 = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
+            let model: String = row.get(1)?;
+            let tokens_saved: i64 = row.get(2)?;
+            let created_at: i64 = row.get(3)?;
             return Ok(Some((
                 response_json,
+                model,
                 tokens_saved,
                 created_at,
                 hash[..12].to_string(),
             )));
         }
         Ok(None)
+    }
+
+    fn record_provenance(&self, request: &AiRequest, provenance: AiResponseProvenance) {
+        if let Some(id) = request.conversation_id {
+            let mut recorded = self
+                .response_provenance
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if recorded.len() >= MAX_RECORDED_STAGES
+                && !recorded.contains_key(&id)
+                && let Some(oldest) = recorded
+                    .iter()
+                    .min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(id, _)| *id)
+            {
+                recorded.remove(&oldest);
+            }
+            recorded.insert(id, (provenance, Instant::now()));
+        }
+    }
+
+    fn last_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+        let id = request.conversation_id?;
+        let mut recorded = self
+            .response_provenance
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some((provenance, last_used)) = recorded.get_mut(&id)
+            && last_used.elapsed() < RESPONSE_PROVENANCE_IDLE_TTL
+        {
+            *last_used = Instant::now();
+            return Some(provenance.clone());
+        }
+        recorded.remove(&id);
+        None
     }
 
     async fn candidate_resume_hashes(
@@ -270,6 +320,10 @@ impl CachingAiProvider {
 
 #[async_trait]
 impl AiProvider for CachingAiProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     fn map_cached_inner(
         &self,
         decorator: &mut Option<AiProviderDecorator>,
@@ -280,6 +334,7 @@ impl AiProvider for CachingAiProvider {
             store: self.store.clone(),
             replay: self.replay,
             resume: self.resume,
+            response_provenance: self.response_provenance.clone(),
         }))
     }
 
@@ -288,6 +343,7 @@ impl AiProvider for CachingAiProvider {
     }
 
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+        self.inner.prepare().await?;
         let canonical = Self::canonical_request_json(&request);
         let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let hash_prefix = &hash[..12];
@@ -306,9 +362,17 @@ impl AiProvider for CachingAiProvider {
                 }
             }
 
-            if let Some((response_json, tokens_saved, created_at, hit_prefix)) = cached_entry
+            if let Some((response_json, model, tokens_saved, created_at, hit_prefix)) = cached_entry
                 && let Ok(mut resp) = serde_json::from_str::<AiResponse>(&response_json)
             {
+                let provenance = serde_json::from_str::<serde_json::Value>(&response_json)
+                    .ok()
+                    .and_then(|value| value.get(CACHE_PROVENANCE_KEY).cloned())
+                    .and_then(|value| serde_json::from_value::<AiResponseProvenance>(value).ok())
+                    .unwrap_or_else(|| AiResponseProvenance {
+                        answer_model: model.clone(),
+                        usage_by_model: vec![(model, resp.usage.clone().unwrap_or_default())],
+                    });
                 if is_cross_model {
                     Self::strip_response_thought_signatures(&mut resp);
                 }
@@ -340,6 +404,7 @@ impl AiProvider for CachingAiProvider {
                     // recorded with the response covers this same prompt.
                     usage.cached_tokens = Some(usage.prompt_tokens);
                 }
+                self.record_provenance(&request, provenance);
                 crate::metrics::inc_ai_cache_request(crate::metrics::CacheOutcome::Hit);
                 return Ok(resp);
             }
@@ -350,9 +415,24 @@ impl AiProvider for CachingAiProvider {
 
         let resp = self.inner.generate_content(request.clone()).await?;
 
-        let response_json = serde_json::to_string(&resp)?;
         let request_json = serde_json::to_string(&request)?;
-        let caps = self.inner.get_capabilities();
+        let provenance = self.inner.response_provenance(&request).unwrap_or_else(|| {
+            let model = self.inner.response_model(&request);
+            AiResponseProvenance {
+                answer_model: model.clone(),
+                usage_by_model: vec![(model, resp.usage.clone().unwrap_or_default())],
+            }
+        });
+        let response_model = provenance.answer_model.clone();
+        let mut response_json = serde_json::to_value(&resp)?;
+        if let serde_json::Value::Object(ref mut fields) = response_json {
+            fields.insert(
+                CACHE_PROVENANCE_KEY.to_string(),
+                serde_json::to_value(&provenance)?,
+            );
+        }
+        let response_json = serde_json::to_string(&response_json)?;
+        self.record_provenance(&request, provenance);
         let cache_id = self.inner.cache_identity();
         let tokens_saved = resp
             .usage
@@ -372,7 +452,7 @@ impl AiProvider for CachingAiProvider {
                 libsql::params![
                     hash,
                     cache_id,
-                    caps.model_name,
+                    response_model,
                     request_json,
                     response_json,
                     tokens_saved as i64,
@@ -392,6 +472,17 @@ impl AiProvider for CachingAiProvider {
         self.inner.cache_identity()
     }
 
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.last_provenance(request)
+            .map(|provenance| provenance.answer_model)
+            .unwrap_or_else(|| self.inner.response_model(request))
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+        self.last_provenance(request)
+            .or_else(|| self.inner.response_provenance(request))
+    }
+
     fn cache_stats(&self) -> Option<CacheStats> {
         Some(CacheStats {
             hits_this_session: self.store.hits_this.load(Ordering::Relaxed),
@@ -402,6 +493,13 @@ impl AiProvider for CachingAiProvider {
     }
 
     async fn forget(&self, request: &AiRequest) {
+        if let Err(error) = self.inner.prepare().await {
+            warn!(
+                "{}Cannot prepare response cache before forget: {error:#}",
+                get_log_prefix()
+            );
+            return;
+        }
         let canonical = Self::canonical_request_json(request);
         let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let mut hashes_to_delete = vec![hash];
@@ -442,6 +540,7 @@ impl AiProvider for CachingAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::AiUsage;
     use crate::ai::ProviderCapabilities;
     use crate::ai::session::{LlmSession, SessionRunner, ValidationError};
     use serde_json::Value;
@@ -836,6 +935,240 @@ mod tests {
         }
     }
 
+    struct PreparedIdentity {
+        prepared: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl AiProvider for PreparedIdentity {
+        async fn prepare(&self) -> Result<()> {
+            self.prepared.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AiResponse {
+                content: Some("{}".to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: None,
+                truncated: false,
+            })
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "mock".to_string(),
+                context_window_size: 100_000,
+            }
+        }
+
+        fn cache_identity(&self) -> String {
+            if self.prepared.load(Ordering::SeqCst) {
+                "prepared".to_string()
+            } else {
+                "unprepared".to_string()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_resolves_run_identity_before_first_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("response_cache.db");
+        let calls = Arc::new(AtomicU64::new(0));
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = Arc::new(PreparedIdentity {
+            prepared: prepared.clone(),
+            calls: calls.clone(),
+        });
+        let provider = CachingAiProvider::new(
+            Arc::new(crate::workflow::WarmTurnGateProvider::new(inner)),
+            path.to_str().unwrap(),
+            30,
+        )
+        .await
+        .unwrap();
+        provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap();
+        provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap();
+        assert!(prepared.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn replacing_the_provider_prepares_each_review_and_shares_cache_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let cache = Arc::new(
+            CachingAiProvider::new(
+                Arc::new(RejectedAnswers {
+                    calls: calls.clone(),
+                }),
+                dir.path().join("response_cache.db").to_str().unwrap(),
+                30,
+            )
+            .await
+            .unwrap(),
+        );
+        for _ in 0..2 {
+            let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let inner = PreparedIdentity {
+                prepared: prepared.clone(),
+                calls: calls.clone(),
+            };
+            let review = crate::ai::decorate_uncached(cache.clone(), move |_| Arc::new(inner));
+            review.prepare().await.unwrap();
+            assert!(prepared.load(Ordering::SeqCst));
+            review.generate_content(AiRequest::default()).await.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stats = cache.cache_stats().unwrap();
+        assert_eq!(stats.hits_this_session + stats.hits_prev_session, 1);
+    }
+
+    #[tokio::test]
+    async fn forget_resolves_run_identity_before_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("response_cache.db");
+        let calls = Arc::new(AtomicU64::new(0));
+        let new_provider = |prepared: Arc<std::sync::atomic::AtomicBool>| {
+            let calls = calls.clone();
+            let path = path.clone();
+            async move {
+                CachingAiProvider::new(
+                    Arc::new(PreparedIdentity { prepared, calls }),
+                    path.to_str().unwrap(),
+                    30,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let request = AiRequest::default();
+        new_provider(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .await
+            .generate_content(request.clone())
+            .await
+            .unwrap();
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = new_provider(prepared.clone()).await;
+        provider.forget(&request).await;
+        assert!(prepared.load(Ordering::SeqCst));
+        provider.generate_content(request).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct FallbackAnswer {
+        calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl AiProvider for FallbackAnswer {
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AiResponse {
+                content: Some("answer".to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: Some(AiUsage {
+                    prompt_tokens: 15,
+                    completion_tokens: 5,
+                    total_tokens: 20,
+                    cached_tokens: None,
+                }),
+                truncated: false,
+            })
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "primary".to_string(),
+                context_window_size: 100_000,
+            }
+        }
+
+        fn response_provenance(&self, _request: &AiRequest) -> Option<AiResponseProvenance> {
+            Some(AiResponseProvenance {
+                answer_model: "fallback".to_string(),
+                usage_by_model: vec![
+                    (
+                        "primary".to_string(),
+                        AiUsage {
+                            prompt_tokens: 8,
+                            completion_tokens: 2,
+                            total_tokens: 10,
+                            cached_tokens: None,
+                        },
+                    ),
+                    (
+                        "fallback".to_string(),
+                        AiUsage {
+                            prompt_tokens: 7,
+                            completion_tokens: 3,
+                            total_tokens: 10,
+                            cached_tokens: None,
+                        },
+                    ),
+                ],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_fallback_preserves_answer_model_and_attempt_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("response_cache.db");
+        let calls = Arc::new(AtomicU64::new(0));
+        let new_provider = || {
+            let calls = calls.clone();
+            let path = path.clone();
+            async move {
+                CachingAiProvider::new(
+                    Arc::new(FallbackAnswer { calls }),
+                    path.to_str().unwrap(),
+                    30,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let first = new_provider().await;
+        let first_request = AiRequest {
+            conversation_id: Some(uuid::Uuid::new_v4()),
+            ..AiRequest::default()
+        };
+        first.generate_content(first_request.clone()).await.unwrap();
+        assert_eq!(first.response_model(&first_request), "fallback");
+
+        let replay = new_provider().await;
+        let replay_request = AiRequest {
+            conversation_id: Some(uuid::Uuid::new_v4()),
+            ..AiRequest::default()
+        };
+        replay
+            .generate_content(replay_request.clone())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(replay.response_model(&replay_request), "fallback");
+        let provenance = replay.response_provenance(&replay_request).unwrap();
+        assert_eq!(provenance.usage_by_model.len(), 2);
+        assert_eq!(provenance.usage_by_model[0].0, "primary");
+        assert_eq!(provenance.usage_by_model[0].1.total_tokens, 10);
+        assert_eq!(provenance.usage_by_model[1].0, "fallback");
+        assert_eq!(provenance.usage_by_model[1].1.total_tokens, 10);
+    }
+
     #[tokio::test]
     async fn test_a_recording_run_asks_afresh_and_leaves_its_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,9 +1235,24 @@ mod tests {
             })
         };
 
-        let unset = key(None);
-        assert_eq!(key(Some(uuid::Uuid::new_v4())), unset);
-        assert_eq!(key(Some(uuid::Uuid::new_v4())), unset);
+        let mut legacy = serde_json::to_value(AiRequest {
+            system: Some("Review this.".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("context_tag");
+        fields.remove("conversation_id");
+        let eligible = key(Some(uuid::Uuid::new_v4()));
+        assert_eq!(
+            eligible,
+            CachingAiProvider::compute_cache_key_for_identity(
+                &provider.inner.cache_identity(),
+                &legacy.to_string()
+            )
+        );
+        assert_eq!(key(Some(uuid::Uuid::new_v4())), eligible);
+        assert_ne!(key(None), eligible);
     }
 
     #[tokio::test]

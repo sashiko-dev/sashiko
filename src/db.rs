@@ -4249,6 +4249,33 @@ impl Database {
         inline_review: Option<&str>,
         logs: Option<&str>,
     ) -> Result<()> {
+        self.complete_review_with_model(
+            review_id,
+            status,
+            result,
+            summary,
+            interaction_id,
+            inline_review,
+            logs,
+            None,
+        )
+        .await
+    }
+
+    /// Record the worker's model attribution with the same claim and
+    /// cancellation checks as the result, even without token telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn complete_review_with_model(
+        &self,
+        review_id: i64,
+        status: &str,
+        result: &str,
+        summary: Option<&str>,
+        interaction_id: Option<&str>,
+        inline_review: Option<&str>,
+        logs: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
         let (claim_ps_id, claim_gen) = self.claim_params();
         let compressed_inline_review =
             crate::compression::compress_opt_string_async(inline_review).await;
@@ -4256,7 +4283,8 @@ impl Database {
         let updated = self
             .execute(
                 "UPDATE reviews
-                    SET status = ?, result_description = ?, summary = ?, interaction_id = ?, inline_review = ?, logs = ?
+                    SET status = ?, result_description = ?, summary = ?, interaction_id = ?,
+                        inline_review = ?, logs = ?, model = COALESCE(?, model)
                   WHERE id = ?
                     AND (
                         (? = 'Cancelled' AND EXISTS (
@@ -4287,6 +4315,7 @@ impl Database {
                     interaction_id,
                     compressed_inline_review,
                     compressed_logs,
+                    model,
                     review_id,
                     status,
                     status,
@@ -37416,7 +37445,16 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         );
         assert!(
             worker1_db
-                .complete_review(rev2_id, "Failed", "stale fail", None, None, None, None)
+                .complete_review_with_model(
+                    rev2_id,
+                    "Failed",
+                    "stale fail",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("stale")
+                )
                 .await
                 .is_err()
         );
@@ -37437,9 +37475,26 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         // Worker 2's active claim, review row, and patch status are completely untouched.
         assert!(worker2_db.is_patchset_claim_active(ps_id).await?);
         assert!(worker2_db.mark_review_in_review_if_active(rev2_id).await?);
+        assert_eq!(
+            db.get_review_details(rev2_id).await?.unwrap()["model"],
+            "pro"
+        );
         worker2_db
-            .complete_review(rev2_id, "Reviewed", "clean", Some("ok"), None, None, None)
+            .complete_review_with_model(
+                rev2_id,
+                "Reviewed",
+                "clean",
+                Some("ok"),
+                None,
+                None,
+                None,
+                Some("mixed:pro+sol"),
+            )
             .await?;
+        assert_eq!(
+            db.get_review_details(rev2_id).await?.unwrap()["model"],
+            "mixed:pro+sol"
+        );
         worker2_db.update_patch_status(patch_id, "Reviewed").await?;
         assert!(
             worker2_db

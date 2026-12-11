@@ -193,10 +193,77 @@ Settings for the Google Antigravity CLI provider (`provider = "agy-cli"`).
 #### `[ai.codex_cli]`
 
 Settings for the Codex CLI provider (`provider = "codex-cli"`).
+Automatic tier detection requires a Codex CLI with `codex debug models`
+and `--cyber-access-program` support. Explicit tier selection requires
+`--cyber-access-program`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Passed as `-c model_reasoning_effort=<effort>`, which outranks `~/.codex/config.toml` but not an enterprise-managed requirements layer. A run whose effort that layer substitutes fails. |
+| `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier advertised for the model by `codex debug models`. Sashiko refreshes that catalog once per patch-series review and shares the result across its stages. If refresh fails or the model is absent, Sashiko warns and leaves the CLI account default in effect, without passing a tier flag. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
+| `fallbacks` | array of tables | `[]` | Ordered alternatives used only when Codex reports a cybersecurity-policy refusal. Sashiko tries each configured route once, including models at the same cyber tier. The fallback applies only to that refused turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
+
+For example, keep Astra for ordinary stages and retry a rejected stage on a
+Blue-capable model at a higher reasoning effort:
+
+```toml
+[ai]
+provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[ai.codex_cli]
+effort = "medium"
+
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+effort = "high"
+```
+
+Each fallback accepts `model`, `effort`, and `cyber_access_program`. The cyber
+tier defaults to `"auto"` independently for each model. A fallback with no
+`effort` uses that model's Codex account default rather than inheriting the
+primary model's effort. The refreshed catalog is held only for the current
+review, not cached by Sashiko across reviews. It is an advisory capability
+snapshot, not an authorization grant; a refusal at the highest available tier
+remains an error.
+
+If a stage is refused and no configured route remains, its error recommends
+configuring a fallback when the review's refreshed catalog advertises
+untried models with access to a higher cyber tier. It lists their model names
+and tiers, including an eligible primary model at a higher tier if its
+current tier was explicitly lowered. These are candidates, not automatic
+retries or guarantees of acceptance. No recommendation is inferred from a
+failed catalog refresh.
+
+On a cyber-policy refusal, the retry receives the original stage conversation
+and all visible JSON events from the refused attempt. It is instructed to use
+relevant observations and tool results as incomplete context, while verifying
+conclusions against source. Private model reasoning is not available through
+the CLI. A stage conversation ID is required for fallback; ordinary Sashiko
+review stages provide one. The fresh model catalog also supplies each
+model's context window for an advisory size warning. A large partial
+stream can exceed the fallback model's context limit; Sashiko still sends
+the complete stream and reports the provider's error instead of silently
+truncating it.
+
+The primary tier follows normal settings precedence, including for a
+repository's own settings file. `SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM`
+overrides the file. If neither specifies a tier, Sashiko uses `auto`, even
+if the file omits `[ai.codex_cli]`. A value other than `auto` requests that
+exact tier, not a minimum. Codex enforces the account's access.
+
+Fallbacks receive review context, so direct reviews, scans, benchmarks
+and bug evaluation ignore fallback lists from both the checkout where
+the command was invoked and the target repository. This applies even
+when `--repo` or the settings file selects a different target. Direct
+workers also check the worktree passed to `--reuse-worktree`. A plain
+directory outside a Git worktree does not count as a checkout.
+`benchmark --analyze-only` ignores `--repo`.
+Daemon workers using stdio leave model selection to the parent.
+Configure fallbacks outside these checkouts or in the environment.
+`SASHIKO__AI__CODEX_CLI__FALLBACKS` replaces the entire list with a JSON
+array, for example `[{"model":"gpt-6-sol","effort":"high"}]`. Set it to
+`[]` to clear the list.
 
 #### `[ai.gemini]`
 

@@ -10,6 +10,16 @@ model = "gpt-5-codex"
 # Reasoning effort: "none", "minimal", "low", "medium", "high", "xhigh",
 # "max". Unset accepts the account default.
 # effort = "xhigh"
+# The default "auto" tier uses the highest tier in the refreshed Codex
+# model catalog. If unavailable, the CLI account default remains in effect.
+# cyber_access_program = "auto"
+#
+# Retry only cyber-policy-refused turns on an alternative model. Each route
+# has its own effort and cyber tier; later turns return to the primary model.
+# Direct reviews ignore fallback lists from inside the reviewed checkout.
+# [[ai.codex_cli.fallbacks]]
+# model = "gpt-6-sol"
+# effort = "high"
 
 [review]
 concurrency = 4

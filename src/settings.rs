@@ -754,6 +754,55 @@ pub struct CodexCliSettings {
     /// whose effort that layer substitutes fails.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Cyber access requested for the primary model. `auto` selects the
+    /// highest tier advertised for this account and model by Codex's local
+    /// model catalog; if it cannot be determined, leave the CLI account
+    /// default in effect.
+    #[serde(default)]
+    pub cyber_access_program: CodexCyberAccess,
+    /// Ordered alternatives used only after a cybersecurity-policy rejection.
+    /// Each alternative has its own reasoning effort and cyber access tier.
+    #[serde(default, deserialize_with = "deserialize_codex_fallbacks")]
+    pub fallbacks: Vec<CodexCliFallback>,
+}
+
+// Environment overrides arrive as strings, whereas TOML supplies tables.
+fn deserialize_codex_fallbacks<'de, D>(deserializer: D) -> Result<Vec<CodexCliFallback>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Routes {
+        Tables(Vec<CodexCliFallback>),
+        Json(String),
+    }
+
+    match Routes::deserialize(deserializer)? {
+        Routes::Tables(routes) => Ok(routes),
+        Routes::Json(json) => serde_json::from_str(&json).map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexCyberAccess {
+    #[default]
+    Auto,
+    Standard,
+    DaybreakBlue,
+    DaybreakRed,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCliFallback {
+    pub model: String,
+    /// Leave unset to use this model's account default.
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub cyber_access_program: CodexCyberAccess,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -866,6 +915,16 @@ impl AiSettings {
             return Err(format!(
                 "invalid ai.max_rps: {r} (must be a non-negative finite number, or 0 to disable)"
             ));
+        }
+        if let Some(cfg) = &self.codex_cli {
+            for (index, fallback) in cfg.fallbacks.iter().enumerate() {
+                if fallback.model.trim().is_empty() {
+                    return Err(format!(
+                        "ai.codex_cli.fallbacks[{}].model must not be empty",
+                        index
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -2059,6 +2118,19 @@ impl Settings {
         self.review.local_exec_commands.clear();
     }
 
+    /// Only the operator can route review context to another model. The
+    /// primary model's tier follows ordinary settings precedence.
+    pub fn strip_untrusted_codex_fallbacks(&mut self, env_fallbacks: bool) -> bool {
+        if !env_fallbacks
+            && let Some(cfg) = self.ai.codex_cli.as_mut()
+            && !cfg.fallbacks.is_empty()
+        {
+            cfg.fallbacks.clear();
+            return true;
+        }
+        false
+    }
+
     /// Whether the settings path resolved for this process lives inside the
     /// checkout toplevel. Such a file is attacker-controlled on an untrusted
     /// checkout and must not be trusted for `local_exec`. A tracked link to an
@@ -2068,17 +2140,44 @@ impl Settings {
         // Decide trust from WHERE the settings path lives, not what a symlink
         // points at: a tracked `Settings.toml -> ../../evil.toml` is still a
         // file the checkout supplied.
-        let Ok(cwd) = std::env::current_dir() else {
-            return true;
-        };
         let path = match named {
             Some(path) => path.to_path_buf(),
             None => Self::resolve_path(None),
         };
-        Self::resolved_repo_local_with(&path, &cwd, Self::checkout_toplevel().as_deref())
+        Self::config_in_repository(&path, Path::new("."))
     }
 
-    /// Decides trust from an explicit cwd and checkout root, so the fallback
+    /// Resolve a relative settings path at the invocation site, but test
+    /// ownership against the target checkout, not its parent directory.
+    pub fn config_in_repository(path: &Path, repo: &Path) -> bool {
+        let (Ok(path), Ok(dir)) = (std::path::absolute(path), repo.canonicalize()) else {
+            return true;
+        };
+        Self::resolved_repo_local_with(&path, &dir, Self::checkout_toplevel_in(&dir).as_deref())
+    }
+
+    /// Check an optional worktree without treating a plain directory (such
+    /// as the operator's home) as a checkout. The .git directory or linked
+    /// worktree file marks the boundary even if Git refuses to open it.
+    pub fn config_in_worktree(path: &Path, dir: &Path) -> bool {
+        let dir = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(err) => return err.kind() != std::io::ErrorKind::NotFound,
+        };
+        let Ok(path) = std::path::absolute(path) else {
+            return true;
+        };
+        for root in dir.ancestors() {
+            match root.join(".git").try_exists() {
+                Ok(true) => return Self::config_path_is_repo_local(&path, &dir, root),
+                Ok(false) => continue,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Decides trust from an explicit checkout directory and root, so the fallback
     /// used when git cannot name a root is testable without touching the
     /// process environment.
     fn resolved_repo_local_with(path: &Path, cwd: &Path, toplevel: Option<&Path>) -> bool {
@@ -2133,13 +2232,6 @@ impl Settings {
             }
         }
         false
-    }
-
-    /// The checkout root (git toplevel) of the working directory, falling back
-    /// to the working directory itself when git is unavailable.
-    fn checkout_toplevel() -> Option<PathBuf> {
-        let cwd = std::env::current_dir().ok()?;
-        Self::checkout_toplevel_in(&cwd)
     }
 
     /// The checkout root containing `cwd`, resolved by running git there.
@@ -3713,6 +3805,14 @@ concurrency = 4
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("checkout");
         std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        // Keep the sibling operator file outside the checkout even when TMPDIR is in a repo.
+        assert!(
+            crate::git_cmd::in_dir(&cwd)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
         std::fs::write(cwd.join("Settings.toml"), "").unwrap();
         let toplevel = cwd.canonicalize().unwrap();
 
@@ -3722,6 +3822,17 @@ concurrency = 4
         let leaf = outside_dir.join("mine.toml");
         std::os::unix::fs::symlink(cwd.join("Settings.toml"), &leaf).unwrap();
         assert!(Settings::config_path_is_repo_local(&leaf, &cwd, &toplevel));
+        assert!(Settings::config_in_repository(&leaf, &cwd));
+        assert!(Settings::config_in_worktree(&leaf, &cwd));
+
+        let operator = outside_dir.join("operator.toml");
+        std::fs::write(&operator, "").unwrap();
+        let tracked = cwd.join("link.toml");
+        std::os::unix::fs::symlink(&operator, &tracked).unwrap();
+        assert!(!Settings::config_in_repository(&operator, &cwd));
+        assert!(Settings::config_in_repository(&tracked, &cwd));
+        assert!(!Settings::config_in_worktree(&operator, &cwd));
+        assert!(Settings::config_in_worktree(&tracked, &cwd));
 
         // A symlinked parent directory that resolves into the tree.
         let parent_link = tmp.path().join("checkout-link");
@@ -3810,5 +3921,87 @@ concurrency = 4
         settings.server.caller_identity_header = None;
         settings.server.allow_non_loopback_proxy_header = false;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn codex_fallbacks_env_replaces_the_entire_route_list() {
+        let load = |json: &str| {
+            Config::builder()
+                .add_source(File::from_str(
+                    r#"[ai.codex_cli]
+cyber_access_program = "daybreak_red"
+[[ai.codex_cli.fallbacks]]
+model = "from-checkout"
+cyber_access_program = "daybreak_red"
+"#,
+                    config::FileFormat::Toml,
+                ))
+                .add_source(
+                    Environment::with_prefix("SASHIKO")
+                        .separator("__")
+                        .source(Some(
+                            [
+                                ("SASHIKO__AI__CODEX_CLI__FALLBACKS".into(), json.to_string()),
+                                (
+                                    "SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM".into(),
+                                    "standard".into(),
+                                ),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )),
+                )
+                .build()
+                .unwrap()
+                .get::<CodexCliSettings>("ai.codex_cli")
+        };
+        let config = load(r#"[{"model":"first","effort":"high"},{"model":"second"}]"#).unwrap();
+        assert_eq!(config.cyber_access_program, CodexCyberAccess::Standard);
+        assert_eq!(config.fallbacks.len(), 2);
+        assert_eq!(config.fallbacks[0].model, "first");
+        assert_eq!(config.fallbacks[0].effort.as_deref(), Some("high"));
+        assert_eq!(
+            config.fallbacks[0].cyber_access_program,
+            CodexCyberAccess::Auto
+        );
+        assert_eq!(config.fallbacks[1].model, "second");
+        assert!(load("[]").unwrap().fallbacks.is_empty());
+        assert!(load(r#"[{"model":"test","typo":true}]"#).is_err());
+        assert!(load("invalid").is_err());
+    }
+
+    #[test]
+    fn checkout_codex_fallback_filter_preserves_the_primary_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            r#"[ai]
+provider = "codex-cli"
+model = "primary"
+[ai.codex_cli]
+cyber_access_program = "daybreak_red"
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+[review]
+concurrency = 2
+"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(!settings.strip_untrusted_codex_fallbacks(true));
+        assert_eq!(
+            settings.ai.codex_cli.as_ref().unwrap().fallbacks[0].model,
+            "gpt-6-sol"
+        );
+        assert!(settings.strip_untrusted_codex_fallbacks(false));
+        let codex = settings.ai.codex_cli.as_ref().unwrap();
+        assert_eq!(codex.cyber_access_program, CodexCyberAccess::DaybreakRed);
+        assert!(codex.fallbacks.is_empty());
+        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+
+        settings.ai.codex_cli = None;
+        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+        assert!(settings.ai.codex_cli.is_none());
     }
 }

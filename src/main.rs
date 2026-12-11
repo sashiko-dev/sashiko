@@ -716,6 +716,55 @@ async fn main() {
     sashiko::ai::claude_cli::remove_session_files();
 }
 
+fn configured_repository(settings: &Settings) -> Option<PathBuf> {
+    (!settings.git.repository_path.trim().is_empty())
+        .then(|| PathBuf::from(&settings.git.repository_path))
+}
+
+/// Check every checkout that can supply settings to a direct Codex run.
+/// A daemon's stdio worker leaves provider configuration to its parent.
+fn uses_checkout_codex_settings(
+    command: &Commands,
+    path: &Path,
+    settings: &Settings,
+    cwd: &Path,
+) -> bool {
+    if !settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+        return false;
+    }
+    let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
+    let in_worktree = |dir: &Path| Settings::config_in_worktree(path, dir);
+    let in_target = match command {
+        Commands::Init { .. } | Commands::Repo { .. } => return false,
+        Commands::Review { .. } | Commands::Notes { .. } => return in_repository(cwd),
+        Commands::Scan { repo, .. } => scan_repository(repo.as_deref(), settings)
+            .as_deref()
+            .is_some_and(in_repository),
+        Commands::Worker { reuse_worktree, .. } => {
+            // The worker resolves the baseline in the repository but may
+            // run the review in a separate, already populated worktree.
+            reuse_worktree.as_deref().is_some_and(in_repository)
+                || configured_repository(settings)
+                    .as_deref()
+                    .is_some_and(in_repository)
+        }
+        // Match configure_benchmark_settings: analysis ignores --repo, and
+        // a remote URL does not override the local repository path.
+        Commands::Benchmark {
+            repo: Some(repo),
+            analyze_only: false,
+            ..
+        } if Path::new(repo).exists() => in_worktree(Path::new(repo)),
+        // Database-only commands do not require a local repository.
+        Commands::Benchmark { .. } | Commands::Bugs { .. } => configured_repository(settings)
+            .as_deref()
+            .is_some_and(in_worktree),
+    };
+    // Settings.toml is discovered in the invocation directory regardless
+    // of which target the file or --repo selects.
+    in_target || in_worktree(cwd)
+}
+
 async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command line arguments
     let cli = Cli::parse();
@@ -782,7 +831,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // or the user config. Strip the repo-local fields before layering CLI
     // overrides, and only when the file actually set them.
     if matches!(cli.command, Some(Commands::Review { .. }))
-        && Settings::resolved_repo_local(named_settings.as_deref())
+        && Settings::resolved_repo_local(Some(&settings_path))
         && let Ok(settings) = settings_result.as_mut()
     {
         let had_local_exec = settings.review.local_exec;
@@ -806,7 +855,18 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!("{} (in {})", warning, settings_path.display());
                 }
             }
-            settings.apply_overrides(cli_overrides(&cli))
+            let overridden = settings.apply_overrides(cli_overrides(&cli));
+            if let Some(command) = &cli.command
+                && uses_checkout_codex_settings(command, &settings_path, settings, Path::new("."))
+            {
+                let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
+                if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
+                    warn!(
+                        "ignoring checkout-supplied Codex fallbacks; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS"
+                    );
+                }
+            }
+            overridden
         }
         Err(_) => Vec::new(),
     };
@@ -3730,6 +3790,12 @@ fn write_benchmark_report(
     Ok(())
 }
 
+fn scan_repository(repo: Option<&Path>, settings: &Settings) -> Option<PathBuf> {
+    repo.map(Path::to_path_buf)
+        .or_else(|| current_git_toplevel().ok())
+        .or_else(|| configured_repository(settings))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_scan_command(
     project: ProjectId,
@@ -3765,13 +3831,7 @@ async fn handle_scan_command(
         );
     }
 
-    let repo_path = if let Some(repo) = repo_override {
-        repo
-    } else if let Ok(top) = current_git_toplevel() {
-        top
-    } else if !settings.git.repository_path.trim().is_empty() {
-        PathBuf::from(&settings.git.repository_path)
-    } else {
+    let Some(repo_path) = scan_repository(repo_override.as_deref(), &settings) else {
         return Err(
             "could not determine git repository path; pass --repo <PATH> or run inside a git checkout"
                 .into(),
@@ -7021,6 +7081,184 @@ mod tests {
                 assert!(matches!(format, OutputFormat::Json));
             }
             _ => panic!("expected benchmark command"),
+        }
+    }
+
+    fn codex_test_checkout(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn codex_routes_restricted(args: &[&str], cwd: &Path, path: &Path, repo: &str) -> bool {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "ai": {"provider": "codex-cli", "model": "test"},
+            "git": {"repository_path": repo},
+            "review": {"concurrency": 1}
+        }))
+        .unwrap();
+        settings.apply_overrides(cli_overrides(&cli));
+        uses_checkout_codex_settings(cli.command.as_ref().unwrap(), path, &settings, cwd)
+    }
+
+    #[test]
+    fn codex_routes_follow_the_review_target_and_effective_provider() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let cwd = tmp.path().join("invocation");
+        let repo = tmp.path().join("target");
+        codex_test_checkout(&cwd);
+        codex_test_checkout(&repo);
+        let operator = tmp.path().join("Settings.toml");
+        let invocation = cwd.join("Settings.toml");
+        let local = repo.join("Settings.toml");
+        let restricted = |args: &[&str], path: &Path| {
+            let mut args = args.to_vec();
+            args.extend(["--repo", repo.to_str().unwrap()]);
+            codex_routes_restricted(&args, &cwd, path, cwd.to_str().unwrap())
+        };
+        for args in [
+            &["sashiko", "worker"][..],
+            &["sashiko", "scan", "drivers"],
+            &["sashiko", "bugs", "evaluate-security", "--all"],
+            &["sashiko", "benchmark", "suite.json"],
+        ] {
+            assert!(!restricted(args, &operator), "{args:?}");
+            assert!(restricted(args, &invocation), "{args:?}");
+            assert!(restricted(args, &local), "{args:?}");
+        }
+        for provider in ["stdio-claude", "stdio-gemini"] {
+            assert!(!restricted(
+                &["sashiko", "worker", "--ai-provider", provider],
+                &local
+            ));
+        }
+        // Analysis ignores --repo, so it does not read the target checkout.
+        assert!(!restricted(
+            &["sashiko", "benchmark", "suite.json", "--analyze-only"],
+            &local
+        ));
+    }
+
+    #[test]
+    fn codex_routes_worker_checks_the_reused_worktree() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let cwd = tmp.path().join("invocation");
+        let repo = tmp.path().join("repository");
+        let reused = tmp.path().join("reused");
+        for dir in [&cwd, &repo, &reused] {
+            codex_test_checkout(dir);
+        }
+        let args = [
+            "sashiko",
+            "worker",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--reuse-worktree",
+            reused.to_str().unwrap(),
+        ];
+        for dir in [&reused, &repo, &cwd] {
+            assert!(
+                codex_routes_restricted(&args, &cwd, &dir.join("Settings.toml"), ""),
+                "{dir:?}"
+            );
+        }
+        assert!(!codex_routes_restricted(
+            &args,
+            &cwd,
+            &tmp.path().join("operator.toml"),
+            ""
+        ));
+    }
+
+    const DATABASE_COMMANDS: &[&[&str]] = &[
+        &["sashiko", "benchmark", "suite.json", "--analyze-only"],
+        &["sashiko", "bugs", "evaluate-security", "--all"],
+    ];
+
+    #[test]
+    fn codex_routes_check_the_invocation_checkout_independently_of_the_target() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("invocation");
+        let cwd = checkout.join("subdir");
+        let target = tmp.path().join("target");
+        codex_test_checkout(&checkout);
+        codex_test_checkout(&target);
+        std::fs::create_dir(&cwd).unwrap();
+        let missing = tmp.path().join("third_party/linux");
+        let operator = tmp.path().join("operator.toml");
+        // A worker reads settings from the invocation checkout even if
+        // the file leaves the repository blank or names a different one.
+        for repo in ["", target.to_str().unwrap()] {
+            assert!(codex_routes_restricted(
+                &["sashiko", "worker"],
+                &cwd,
+                &checkout.join("Settings.toml"),
+                repo
+            ));
+        }
+        for args in DATABASE_COMMANDS {
+            for repo in ["", missing.to_str().unwrap(), target.to_str().unwrap()] {
+                for local in [cwd.join("Settings.toml"), checkout.join("Settings.toml")] {
+                    assert!(
+                        codex_routes_restricted(args, &cwd, &local, repo),
+                        "{args:?} {repo}"
+                    );
+                }
+                assert!(
+                    !codex_routes_restricted(args, &cwd, &operator, repo),
+                    "{args:?} {repo}"
+                );
+            }
+            assert!(codex_routes_restricted(
+                args,
+                &cwd,
+                &target.join("Settings.toml"),
+                target.to_str().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_routes_allow_operator_settings_outside_a_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        // TMPDIR can itself be in a checkout. Only test the paths, never
+        // read or write the operator file outside the temporary directory.
+        let home = dir
+            .ancestors()
+            .filter(|dir| dir.join(".git").exists())
+            .last()
+            .and_then(Path::parent)
+            .unwrap_or(&dir);
+        let operator = home.join(".config/sashiko.toml");
+        let checkout = tmp.path().join("invocation");
+        codex_test_checkout(&checkout);
+        let missing = tmp.path().join("third_party/linux");
+        for args in [&["sashiko", "worker"][..], &["sashiko", "scan", "drivers"]] {
+            let mut args = args.to_vec();
+            args.extend(["--repo", checkout.to_str().unwrap()]);
+            assert!(!codex_routes_restricted(&args, home, &operator, ""));
+        }
+        for args in DATABASE_COMMANDS {
+            // A checkout cannot grant itself trust by naming a plain directory.
+            assert!(codex_routes_restricted(
+                args,
+                &checkout,
+                &checkout.join("Settings.toml"),
+                home.to_str().unwrap()
+            ));
+            for repo in ["", missing.to_str().unwrap(), home.to_str().unwrap()] {
+                assert!(
+                    !codex_routes_restricted(args, home, &operator, repo),
+                    "{args:?} {repo}"
+                );
+            }
         }
     }
 

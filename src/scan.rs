@@ -2500,6 +2500,21 @@ struct TokenAccountingProvider {
 #[cfg(feature = "server")]
 #[async_trait::async_trait]
 impl crate::ai::AiProvider for TokenAccountingProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
+    fn response_model(&self, request: &crate::ai::AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(
+        &self,
+        request: &crate::ai::AiRequest,
+    ) -> Option<crate::ai::AiResponseProvenance> {
+        self.inner.response_provenance(request)
+    }
+
     async fn generate_content(
         &self,
         request: crate::ai::AiRequest,

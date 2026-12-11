@@ -28,7 +28,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::ai::{AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities};
+use crate::ai::{
+    AiProvider, AiRequest, AiResponse, AiResponseProvenance, CacheStats, ProviderCapabilities,
+};
 
 /// Wraps any [`AiProvider`], logging each request/response turn. All other
 /// behaviour is delegated unchanged to the inner provider.
@@ -48,6 +50,10 @@ impl LoggingProvider {
 
 #[async_trait]
 impl AiProvider for LoggingProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let turn = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
         // The worker tags requests with their patch context (e.g. "[ps:0 p:1] ").
@@ -120,6 +126,14 @@ impl AiProvider for LoggingProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+        self.inner.response_provenance(request)
     }
 
     fn cache_stats(&self) -> Option<CacheStats> {

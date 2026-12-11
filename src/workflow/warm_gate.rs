@@ -36,7 +36,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::ai::{AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities};
+use crate::ai::{
+    AiProvider, AiRequest, AiResponse, AiResponseProvenance, CacheStats, ProviderCapabilities,
+};
 
 /// Default maximum time waiting stages pause for the Turn-1 leader to populate
 /// the provider's KV cache before proceeding on their own.
@@ -218,6 +220,10 @@ impl WarmTurnGateProvider {
 
 #[async_trait]
 impl AiProvider for WarmTurnGateProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let key = self.gate.compute_prefix_key(&request);
         let is_turn_1 = request.messages.len() == 1;
@@ -273,6 +279,14 @@ impl AiProvider for WarmTurnGateProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+        self.inner.response_provenance(request)
     }
 
     fn cache_stats(&self) -> Option<CacheStats> {
