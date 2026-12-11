@@ -3849,6 +3849,7 @@ impl Database {
             }
             return Ok(());
         }
+        drop(rows);
 
         self.execute(
             "INSERT INTO meta (key, value) VALUES ('project', ?1)",
@@ -7114,6 +7115,7 @@ impl Database {
         while let Some(row) = rows.next().await? {
             bugs.push(Self::parse_bug_row_core(&row)?);
         }
+        drop(rows);
 
         if !bugs.is_empty() {
             let bug_ids: Vec<i64> = bugs.iter().map(|b| b.id).collect();
@@ -8624,6 +8626,7 @@ impl Database {
                 "tokens_cached": tokens_cached
             }));
         }
+        drop(rows);
 
         let bug_sql = "WITH last_bugs AS (
             SELECT id FROM bugs ORDER BY id DESC LIMIT 1000
@@ -9266,14 +9269,26 @@ impl Database {
             )
             .await?;
 
-        let mut matched_prior = false;
-        let mut max_version = 1u32;
+        let mut candidates = Vec::new();
         while let Some(row) = rows.next().await? {
             let ps_id: i64 = row.get(0)?;
             let cover_msg_id: Option<String> = row.get(1).ok();
             let existing_author: String = row.get(2).unwrap_or_default();
             let existing_subject: String = row.get(3).unwrap_or_default();
             let total_parts: u32 = row.get(4).unwrap_or(1);
+            candidates.push((
+                ps_id,
+                cover_msg_id,
+                existing_author,
+                existing_subject,
+                total_parts,
+            ));
+        }
+        drop(rows);
+
+        let mut matched_prior = false;
+        let mut max_version = 1u32;
+        for (ps_id, cover_msg_id, existing_author, existing_subject, total_parts) in candidates {
             let existing_version = crate::patch::parse_subject_version(&existing_subject);
 
             if cover_msg_id.as_deref() == Some(message_id)
@@ -9403,6 +9418,7 @@ impl Database {
             }
             return Ok(Some(idx));
         }
+        drop(rows);
 
         let mut ps_rows = self
             .read_conn()
@@ -11476,11 +11492,17 @@ impl Database {
                     libsql::params![clid.clone()],
                 )
                 .await?;
+            let mut existing_rows = Vec::new();
             while let Some(row) = rows.next().await? {
                 let existing_id: i64 = row.get(0)?;
                 let existing_subject: String = row.get::<Option<String>>(1)?.unwrap_or_default();
                 let stored_ver: Option<u32> = row.get(2)?;
                 let row_mr_url: Option<String> = row.get(3)?;
+                existing_rows.push((existing_id, existing_subject, stored_ver, row_mr_url));
+            }
+            drop(rows);
+
+            for (existing_id, existing_subject, stored_ver, row_mr_url) in existing_rows {
                 if mr_url.is_some() && !Self::mr_urls_share_repo(mr_url, row_mr_url.as_deref()) {
                     continue;
                 }
@@ -11956,6 +11978,8 @@ impl Database {
         let prompts_git_hash: Option<String> = ps_row.get(1)?;
         let baseline_id: Option<i64> = ps_row.get(2)?;
         let provider: Option<String> = ps_row.get(3)?;
+        drop(ps_row);
+        drop(ps_rows);
         let baseline = self.get_baseline_json(baseline_id).await?;
 
         let limit_val = limit.unwrap_or(50);
@@ -11975,6 +11999,7 @@ impl Database {
         while let Some(p) = patch_rows.next().await? {
             patch_ids.push(p.get::<i64>(0)?);
         }
+        drop(patch_rows);
 
         self.get_patchset_reviews_for_patches(
             patchset_id,
@@ -12099,6 +12124,7 @@ impl Database {
             let mut prev_id: Option<i64> = row.get(7)?;
             let mr_number: Option<i64> = row.get(8)?;
             let embargo_until: Option<i64> = row.get(9)?;
+            drop(row);
             drop(rows);
 
             if let Some(until) = embargo_until
@@ -12818,6 +12844,8 @@ impl Database {
             .await?;
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             return self.get_patchset_details(id, page, limit).await;
         }
 
@@ -12839,6 +12867,8 @@ impl Database {
             .await?;
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             return self.get_patchset_summary(id, page, limit).await;
         }
 
@@ -12875,6 +12905,33 @@ impl Database {
             .await?;
 
         if let Ok(Some(r)) = rows.next().await {
+            let row_id = r.get::<i64>(0)?;
+            let model = r.get::<Option<String>>(1).ok();
+            let summary = r.get::<Option<String>>(2).ok();
+            let created_at = r.get::<Option<i64>>(3).ok();
+            let input = crate::compression::get_compressed_string_opt(&r, 4).unwrap_or(None);
+            let output = crate::compression::get_compressed_string_opt(&r, 5).unwrap_or(None);
+            let repo_url = r.get::<Option<String>>(6).ok();
+            let branch = r.get::<Option<String>>(7).ok();
+            let commit = r.get::<Option<String>>(8).ok();
+            let provider = r.get::<Option<String>>(9).ok();
+            let prompts_hash = r.get::<Option<String>>(10).ok();
+            let result = r.get::<Option<String>>(11).ok();
+            let status = r.get::<Option<String>>(12).ok();
+            let inline_review =
+                crate::compression::get_compressed_string_opt(&r, 13).unwrap_or(None);
+            let logs = crate::compression::get_compressed_string_opt(&r, 14).unwrap_or(None);
+            let tokens_in = r.get::<Option<u32>>(15).ok();
+            let tokens_out = r.get::<Option<u32>>(16).ok();
+            let patch_id = r.get::<Option<i64>>(17).ok();
+            let tokens_cached = r.get::<Option<u32>>(18).ok();
+            let patchset_id = r.get::<Option<i64>>(19).ok();
+            let subject = r.get::<Option<String>>(20).ok();
+            let embargo_until = r.get::<Option<i64>>(21).ok();
+            let patchset_ref = r.get::<Option<String>>(22).ok();
+            drop(r);
+            drop(rows);
+
             let bugs = self.list_bugs_for_review(id).await.unwrap_or_default();
             let bugs_json = bugs
                 .into_iter()
@@ -12882,31 +12939,31 @@ impl Database {
                 .collect::<Vec<_>>();
 
             Ok(Some(serde_json::json!({
-                "id": r.get::<i64>(0)?,
-                "model": r.get::<Option<String>>(1).ok(),
-                "summary": r.get::<Option<String>>(2).ok(),
-                "created_at": r.get::<Option<i64>>(3).ok(),
-                "input": crate::compression::get_compressed_string_opt(&r, 4).unwrap_or(None),
-                "output": crate::compression::get_compressed_string_opt(&r, 5).unwrap_or(None),
+                "id": row_id,
+                "model": model,
+                "summary": summary,
+                "created_at": created_at,
+                "input": input,
+                "output": output,
                 "baseline": {
-                    "repo_url": r.get::<Option<String>>(6).ok(),
-                    "branch": r.get::<Option<String>>(7).ok(),
-                    "commit": r.get::<Option<String>>(8).ok(),
+                    "repo_url": repo_url,
+                    "branch": branch,
+                    "commit": commit,
                 },
-                "provider": r.get::<Option<String>>(9).ok(),
-                "prompts_hash": r.get::<Option<String>>(10).ok(),
-                "result": r.get::<Option<String>>(11).ok(),
-                "status": r.get::<Option<String>>(12).ok(),
-                "inline_review": crate::compression::get_compressed_string_opt(&r, 13).unwrap_or(None),
-                "logs": crate::compression::get_compressed_string_opt(&r, 14).unwrap_or(None),
-                "tokens_in": r.get::<Option<u32>>(15).ok(),
-                "tokens_out": r.get::<Option<u32>>(16).ok(),
-                "patch_id": r.get::<Option<i64>>(17).ok(),
-                "tokens_cached": r.get::<Option<u32>>(18).ok(),
-                "patchset_id": r.get::<Option<i64>>(19).ok(),
-                "subject": r.get::<Option<String>>(20).ok(),
-                "embargo_until": r.get::<Option<i64>>(21).ok(),
-                "patchset_ref": r.get::<Option<String>>(22).ok(),
+                "provider": provider,
+                "prompts_hash": prompts_hash,
+                "result": result,
+                "status": status,
+                "inline_review": inline_review,
+                "logs": logs,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "patch_id": patch_id,
+                "tokens_cached": tokens_cached,
+                "patchset_id": patchset_id,
+                "subject": subject,
+                "embargo_until": embargo_until,
+                "patchset_ref": patchset_ref,
                 "bugs": bugs_json,
             })))
         } else {
@@ -12928,6 +12985,8 @@ impl Database {
 
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             self.get_review_details(id).await
         } else {
             Ok(None)
@@ -13085,6 +13144,8 @@ impl Database {
             return Ok(None);
         };
         let first_mid: String = row.get(0)?;
+        drop(row);
+        drop(rows);
         self.get_message_details_by_msgid(&first_mid).await
     }
     /// Returns the Git patch ID stored for `patch_id`, if the ingest path
@@ -16264,6 +16325,7 @@ impl Database {
             if rows.next().await?.is_some() {
                 return Ok(true);
             }
+            drop(rows);
 
             let mut p_rows = self
                 .read_conn()
@@ -16275,6 +16337,7 @@ impl Database {
             if p_rows.next().await?.is_some() {
                 return Ok(true);
             }
+            drop(p_rows);
         }
         Ok(false)
     }
@@ -18356,6 +18419,7 @@ impl Database {
         if rows.next().await?.is_some() {
             return Ok(());
         }
+        drop(rows);
 
         let created_at = chrono::Utc::now().timestamp();
         let to_json = serde_json::to_string(&[to_address])
