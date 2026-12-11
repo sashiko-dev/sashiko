@@ -2,6 +2,7 @@
 title = "Database Schema Migrations and Query Scaling Policy"
 paths = [
     "src/db.rs",
+    "src/db/",
     "src/migrations/",
 ]
 symbols = [
@@ -38,5 +39,9 @@ symbols = [
 - Every multi-statement state transition in `src/db.rs` must execute inside an
   explicit transaction (`DatabaseTransaction`) and propagate errors with `?`
   rather than discarding partial write failures with `let _ =` or `.ok()`.
+- Never keep a `libsql::Rows` cursor or `libsql::Row` alive across a nested
+  `.await` query or write; both hold a handle to the underlying SQLite prepared
+  statement. Drain multi-row cursors into a `Vec` or drop both `row` and `rows`
+  (or close their scope) before follow-up queries or mutations.
 - Do not flag intentional best-effort telemetry or cache writes that explicitly
   document why write failures are non-fatal (such as `CachingAiProvider`).
