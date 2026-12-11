@@ -69,6 +69,7 @@ report_preexisting_bugs = true
 ["linux-bluetooth@vger.kernel.org"]
 ["linux-erofs@lists.ozlabs.org"]
 ["linux-f2fs-devel@lists.sourceforge.net"]
+["linux-fsdevel@vger.kernel.org"]
 ["linux-hardening@vger.kernel.org"]
 ["linux-iio@vger.kernel.org"]
 ["linux-integrity@vger.kernel.org"]
