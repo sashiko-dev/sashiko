@@ -171,6 +171,13 @@ Context window sizes:
   still apply, and managed MCP configurations can cause strict MCP mode to
   reject startup.
 - Prompt caching handled automatically by Claude Code.
+- `[review] effort` (or `--effort`) is honored: the stage effort is passed
+  per call as `--effort`. Low and medium stages get that level whatever
+  `[ai.claude_cli] effort` says; high stages get the configured effort
+  when it is `xhigh` or `max` and `high` otherwise. With `[review] effort`
+  unset every stage keeps `[ai.claude_cli] effort`, as before.
+  A configuration that already sets `[review] effort` (ignored on
+  claude-cli before) can now run some stages at a different effort.
 - `effort` controls the model's thinking budget. Opus 4.7 uses adaptive
   thinking; Sonnet 4.6 and Haiku 4.5 use extended thinking. If you need
   to pick the mode explicitly or disable thinking, use `provider = "claude"`
