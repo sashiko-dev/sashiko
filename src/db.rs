@@ -199,9 +199,9 @@ async fn write_patch_if_unchanged(
         .await?
     };
 
-    Ok(rows
-        .next()
-        .await?
+    let next_row = rows.next().await?;
+    drop(rows);
+    Ok(next_row
         .map(|row| row.get(0))
         .transpose()?
         .map(|patch_id| (patch_id, existing_in_patchset)))
@@ -2701,6 +2701,7 @@ impl Database {
         } else {
             None
         };
+        drop(rows);
 
         if let Some((
             id,
@@ -2783,6 +2784,7 @@ impl Database {
         } else {
             None
         };
+        drop(rows);
 
         if let Some(id) = id {
             self.get_message_details(id).await
@@ -4974,6 +4976,15 @@ impl Database {
         })
     }
 
+    async fn hydrate_bug(&self, mut bug: Bug) -> Result<Bug> {
+        bug.subsystems = self
+            .get_subsystems_for_bug(bug.id)
+            .await
+            .unwrap_or_default();
+        bug.enrichments = self.get_bug_enrichments(bug.id).await?;
+        Ok(bug)
+    }
+
     pub async fn get_bug(&self, id: i64) -> Result<Option<Bug>> {
         let mut rows = self
             .read_conn()
@@ -4983,16 +4994,16 @@ impl Database {
             )
             .await?;
 
-        if let Some(row) = rows.next().await? {
-            let mut bug = Self::parse_bug_row_core(&row)?;
-            bug.subsystems = self
-                .get_subsystems_for_bug(bug.id)
-                .await
-                .unwrap_or_default();
-            bug.enrichments = self.get_bug_enrichments(bug.id).await?;
-            Ok(Some(bug))
+        let parsed = if let Some(row) = rows.next().await? {
+            Some(Self::parse_bug_row_core(&row)?)
         } else {
-            Ok(None)
+            None
+        };
+        drop(rows);
+
+        match parsed {
+            Some(bug) => Ok(Some(self.hydrate_bug(bug).await?)),
+            None => Ok(None),
         }
     }
 
@@ -5005,16 +5016,16 @@ impl Database {
             )
             .await?;
 
-        if let Some(row) = rows.next().await? {
-            let mut bug = Self::parse_bug_row_core(&row)?;
-            bug.subsystems = self
-                .get_subsystems_for_bug(bug.id)
-                .await
-                .unwrap_or_default();
-            bug.enrichments = self.get_bug_enrichments(bug.id).await?;
-            Ok(Some(bug))
+        let parsed = if let Some(row) = rows.next().await? {
+            Some(Self::parse_bug_row_core(&row)?)
         } else {
-            Ok(None)
+            None
+        };
+        drop(rows);
+
+        match parsed {
+            Some(bug) => Ok(Some(self.hydrate_bug(bug).await?)),
+            None => Ok(None),
         }
     }
 
@@ -5678,9 +5689,15 @@ impl Database {
                 libsql::params![id],
             )
             .await?;
-        let mut family = Vec::new();
+        let mut family_ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            if let Some(mut bug) = self.get_bug(row.get(0)?).await? {
+            family_ids.push(row.get::<i64>(0)?);
+        }
+        drop(rows);
+
+        let mut family = Vec::new();
+        for member_id in family_ids {
+            if let Some(mut bug) = self.get_bug(member_id).await? {
                 if raw {
                     let mut records = self.read_conn().query("SELECT id, bug_id, kind, tool, model, author, created_at, content, data_json, tokens_in, tokens_out, tokens_cached, logs FROM bug_enrichments WHERE bug_id = ? ORDER BY created_at, id", libsql::params![bug.id]).await?;
                     bug.enrichments.clear();
@@ -5688,6 +5705,7 @@ impl Database {
                         bug.enrichments
                             .push(Self::parse_bug_enrichment_row(&record)?);
                     }
+                    drop(records);
                 }
                 family.push(bug);
             }
@@ -7883,6 +7901,7 @@ impl Database {
         } else {
             0
         };
+        drop(count_rows);
 
         let select_sql = format!(
             "SELECT {BUG_ROW_COLUMNS}
@@ -7901,6 +7920,7 @@ impl Database {
         while let Some(row) = rows.next().await? {
             bugs.push(Self::parse_bug_row_core(&row)?);
         }
+        drop(rows);
 
         self.hydrate_bugs_batch(&mut bugs).await?;
 
@@ -7933,6 +7953,7 @@ impl Database {
                 let sub: String = row.get(1)?;
                 subs_map.entry(bug_id).or_default().push(sub);
             }
+            drop(subs_rows);
 
             // Batch fetch enrichments (NULL as logs)
             let enrichments_sql = format!(
@@ -7957,6 +7978,7 @@ impl Database {
                     .or_default()
                     .push(enrichment);
             }
+            drop(enr_rows);
 
             for bug in chunk {
                 if let Some(subs) = subs_map.remove(&bug.id) {
@@ -8288,9 +8310,14 @@ impl Database {
                 libsql::params![canonical_id],
             )
             .await?;
-        let mut list = Vec::new();
+        let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            let id: i64 = row.get(0)?;
+            ids.push(row.get::<i64>(0)?);
+        }
+        drop(rows);
+
+        let mut list = Vec::new();
+        for id in ids {
             if let Some(bug) = self.get_bug(id).await? {
                 list.push(bug);
             }
@@ -8298,25 +8325,22 @@ impl Database {
         Ok(list)
     }
 
-    pub async fn list_bugs_for_review(&self, review_id: i64) -> Result<Vec<(Bug, bool)>> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT pb.id, rpb.is_newly_discovered
-                 FROM bugs pb
-                 JOIN bug_reviews rpb ON pb.id = rpb.bug_id
-                 WHERE rpb.review_id = ?
-                 ORDER BY pb.id ASC",
-                libsql::params![review_id],
-            )
-            .await?;
-
-        let mut list = Vec::new();
+    async fn collect_bugs_with_discovery_flags(
+        &self,
+        mut rows: libsql::Rows,
+    ) -> Result<Vec<(Bug, bool)>> {
+        let mut pairs = Vec::new();
         while let Some(row) = rows.next().await? {
             let bug_id: i64 = row.get(0)?;
             let is_newly_discovered: i64 = row.get(1).unwrap_or(1);
+            pairs.push((bug_id, is_newly_discovered != 0));
+        }
+        drop(rows);
+
+        let mut list = Vec::new();
+        for (bug_id, is_newly) in pairs {
             if let Some(bug) = self.get_bug(bug_id).await? {
-                list.push((bug, is_newly_discovered != 0));
+                list.push((bug, is_newly));
             }
         }
 
@@ -8329,8 +8353,23 @@ impl Database {
         Ok(list)
     }
 
+    pub async fn list_bugs_for_review(&self, review_id: i64) -> Result<Vec<(Bug, bool)>> {
+        let rows = self
+            .read_conn()
+            .query(
+                "SELECT pb.id, rpb.is_newly_discovered
+                 FROM bugs pb
+                 JOIN bug_reviews rpb ON pb.id = rpb.bug_id
+                 WHERE rpb.review_id = ?
+                 ORDER BY pb.id ASC",
+                libsql::params![review_id],
+            )
+            .await?;
+        self.collect_bugs_with_discovery_flags(rows).await
+    }
+
     pub async fn list_bugs_for_patchset(&self, patchset_id: i64) -> Result<Vec<(Bug, bool)>> {
-        let mut rows = self
+        let rows = self
             .read_conn()
             .query(
                 "SELECT DISTINCT pb.id, rpb.is_newly_discovered
@@ -8342,23 +8381,7 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-
-        let mut list = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let bug_id: i64 = row.get(0)?;
-            let is_newly_discovered: i64 = row.get(1).unwrap_or(1);
-            if let Some(bug) = self.get_bug(bug_id).await? {
-                list.push((bug, is_newly_discovered != 0));
-            }
-        }
-
-        list.sort_by(|(a, _), (b, _)| {
-            b.severity()
-                .cmp(&a.severity())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        Ok(list)
+        self.collect_bugs_with_discovery_flags(rows).await
     }
 
     /// Loads the deduplication corpus: every canonical bug that has completed
@@ -8413,6 +8436,7 @@ impl Database {
                 list.push(bug);
             }
         }
+        drop(rows);
 
         self.hydrate_bugs_batch(&mut list).await?;
 
@@ -9174,14 +9198,26 @@ impl Database {
             )
             .await?;
 
-        let mut matched_prior = false;
-        let mut max_version = 1u32;
+        let mut candidates = Vec::new();
         while let Some(row) = rows.next().await? {
             let ps_id: i64 = row.get(0)?;
             let cover_msg_id: Option<String> = row.get(1).ok();
             let existing_author: String = row.get(2).unwrap_or_default();
             let existing_subject: String = row.get(3).unwrap_or_default();
             let total_parts: u32 = row.get(4).unwrap_or(1);
+            candidates.push((
+                ps_id,
+                cover_msg_id,
+                existing_author,
+                existing_subject,
+                total_parts,
+            ));
+        }
+        drop(rows);
+
+        let mut matched_prior = false;
+        let mut max_version = 1u32;
+        for (ps_id, cover_msg_id, existing_author, existing_subject, total_parts) in candidates {
             let existing_version = crate::patch::parse_subject_version(&existing_subject);
 
             if cover_msg_id.as_deref() == Some(message_id)
@@ -9361,6 +9397,8 @@ impl Database {
         let existing_subject = row.get::<Option<String>>(3)?.unwrap_or_default();
         let existing_status = row.get::<Option<String>>(4)?.unwrap_or_default();
         let existing_received = row.get::<Option<u32>>(5)?.unwrap_or(0);
+        drop(row);
+        drop(rows);
 
         if current.as_deref() == Some(identity) {
             return Ok(());
@@ -9368,14 +9406,17 @@ impl Database {
 
         // Never adopt an identity that is already claimed as the cover letter
         // of another patchset row.
-        let mut owner_rows = self
-            .read_conn()
-            .query(
-                "SELECT 1 FROM patchsets WHERE cover_letter_message_id = ? AND id != ? LIMIT 1",
-                libsql::params![identity, patchset_id],
-            )
-            .await?;
-        if owner_rows.next().await?.is_some() {
+        let owned_by_other = {
+            let mut owner_rows = self
+                .read_conn()
+                .query(
+                    "SELECT 1 FROM patchsets WHERE cover_letter_message_id = ? AND id != ? LIMIT 1",
+                    libsql::params![identity, patchset_id],
+                )
+                .await?;
+            owner_rows.next().await?.is_some()
+        };
+        if owned_by_other {
             return Ok(());
         }
 
@@ -9398,16 +9439,22 @@ impl Database {
                                 || (existing_status == "Failed" && existing_received == 0);
                             if !is_placeholder && existing_total == 1 && existing_subject_index == 1
                             {
-                                let mut m_rows = self
-                                    .read_conn()
-                                    .query(
-                                        "SELECT subject FROM messages WHERE message_id = ? LIMIT 1",
-                                        libsql::params![identity],
-                                    )
-                                    .await?;
-                                if let Some(m_row) = m_rows.next().await? {
-                                    let msg_subj =
-                                        m_row.get::<Option<String>>(0)?.unwrap_or_default();
+                                let msg_subj = {
+                                    let mut m_rows = self
+                                        .read_conn()
+                                        .query(
+                                            "SELECT subject FROM messages WHERE message_id = ? LIMIT 1",
+                                            libsql::params![identity],
+                                        )
+                                        .await?;
+                                    match m_rows.next().await? {
+                                        Some(m_row) => Some(
+                                            m_row.get::<Option<String>>(0)?.unwrap_or_default(),
+                                        ),
+                                        None => None,
+                                    }
+                                };
+                                if let Some(msg_subj) = msg_subj {
                                     !Self::is_reply_subject(&msg_subj)
                                         && (Self::has_explicit_zero_index(&msg_subj)
                                             || self
@@ -9790,32 +9837,57 @@ impl Database {
             } else {
                 "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts FROM patchsets WHERE cover_letter_message_id = ?"
             };
-            let mut rows = if scope_to_thread {
-                self.read_conn()
-                    .query(query, libsql::params![clid.clone(), thread_id])
-                    .await?
-            } else {
-                self.read_conn()
-                    .query(query, libsql::params![clid.clone()])
-                    .await?
+            let existing_rows = {
+                let mut rows = if scope_to_thread {
+                    self.read_conn()
+                        .query(query, libsql::params![clid.clone(), thread_id])
+                        .await?
+                } else {
+                    self.read_conn()
+                        .query(query, libsql::params![clid.clone()])
+                        .await?
+                };
+                let mut collected = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    let id: i64 = row.get(0)?;
+                    let existing_author: String = row.get(2).unwrap_or_default();
+                    let existing_subject: String = row.get(3)?;
+                    let subject_index: u32 = row.get(4).unwrap_or(9999);
+                    let existing_total: u32 = row.get(5).unwrap_or(1);
+                    let existing_status: String =
+                        row.get(6).unwrap_or_else(|_| "Unknown".to_string());
+                    let existing_thread_id: Option<i64> = row.get(7).ok();
+                    let existing_received: u32 = row.get(8).unwrap_or(0);
+                    collected.push((
+                        id,
+                        existing_author,
+                        existing_subject,
+                        subject_index,
+                        existing_total,
+                        existing_status,
+                        existing_thread_id,
+                        existing_received,
+                    ));
+                }
+                collected
             };
-            while let Some(row) = rows.next().await? {
-                let id: i64 = row.get(0)?;
-                let existing_author: String = row.get(2).unwrap_or_default();
-                let existing_subject: String = row.get(3)?;
-                let subject_index: u32 = row.get(4).unwrap_or(9999);
-                let existing_total: u32 = row.get(5).unwrap_or(1);
-                let existing_status: String = row.get(6).unwrap_or_else(|_| "Unknown".to_string());
-                let existing_thread_id: Option<i64> = row.get(7).ok();
-                let existing_received: u32 = row.get(8).unwrap_or(0);
-
+            for (
+                id,
+                existing_author,
+                existing_subject,
+                subject_index,
+                existing_total,
+                existing_status,
+                existing_thread_id,
+                existing_received,
+            ) in existing_rows
+            {
                 let is_duplicate = self.patchset_holds_message(id, message_id).await?;
                 let is_synthetic_series = clid.ends_with("@sashiko.local");
 
                 if Self::is_closed_to_new_parts(&existing_status, existing_received, existing_total)
                 {
                     if is_duplicate {
-                        drop(rows);
                         return Ok(Some(id));
                     }
                     if !(is_synthetic_series
@@ -9857,7 +9929,9 @@ impl Database {
                             libsql::params![id, part_index, message_id],
                         )
                         .await?;
-                    p_rows.next().await?.is_some()
+                    let collision = p_rows.next().await?.is_some();
+                    drop(p_rows);
+                    collision
                 };
 
                 if (!is_duplicate && index_collision) || (!is_placeholder && !versions_compatible) {
@@ -9895,8 +9969,6 @@ impl Database {
                 } else {
                     existing_author.as_str()
                 };
-
-                drop(rows);
 
                 // We proceed to update this record with the full metadata
                 if is_reply_msg {
@@ -9959,15 +10031,47 @@ impl Database {
         // We expand the search window to finding ANY patchset by this author in the last 24h
         let window_start = date - 86400;
         let window_end = date + 86400;
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT id, date, author, subject, subject_index, total_parts, received_parts, cover_letter_message_id, thread_id, baseline_id, baseline_part_index, status FROM patchsets
-                 WHERE thread_id = ? OR (author = ? AND date BETWEEN ? AND ?)
-                 ORDER BY id ASC",
-                libsql::params![thread_id, author, window_start, window_end],
-            )
-            .await?;
+        let candidate_rows = {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT id, date, author, subject, subject_index, total_parts, received_parts, cover_letter_message_id, thread_id, baseline_id, baseline_part_index, status FROM patchsets
+                     WHERE thread_id = ? OR (author = ? AND date BETWEEN ? AND ?)
+                     ORDER BY id ASC",
+                    libsql::params![thread_id, author, window_start, window_end],
+                )
+                .await?;
+            let mut collected = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let id: i64 = row.get(0)?;
+                let existing_date: i64 = row.get::<Option<i64>>(1)?.unwrap_or(0);
+                let existing_author: String = row.get::<Option<String>>(2)?.unwrap_or_default();
+                let existing_subject: String = row.get::<Option<String>>(3)?.unwrap_or_default();
+                let existing_subject_index: u32 = row.get(4).unwrap_or(9999);
+                let existing_total: u32 = row.get(5).unwrap_or(1);
+                let existing_received: u32 = row.get(6).unwrap_or(0);
+                let existing_cover_id: Option<String> = row.get(7).ok();
+                let existing_thread_id: Option<i64> = row.get(8).ok();
+                let existing_baseline_id: Option<i64> = row.get(9).ok();
+                let existing_baseline_part: Option<u32> = row.get(10).ok();
+                let existing_status: String = row.get(11).unwrap_or_else(|_| "Unknown".to_string());
+                collected.push((
+                    id,
+                    existing_date,
+                    existing_author,
+                    existing_subject,
+                    existing_subject_index,
+                    existing_total,
+                    existing_received,
+                    existing_cover_id,
+                    existing_thread_id,
+                    existing_baseline_id,
+                    existing_baseline_part,
+                    existing_status,
+                ));
+            }
+            collected
+        };
 
         struct CandidateMatch {
             id: i64,
@@ -9983,20 +10087,21 @@ impl Database {
 
         let mut matches: Vec<CandidateMatch> = Vec::new();
 
-        while let Some(row) = rows.next().await? {
-            let id: i64 = row.get(0)?;
-            let existing_date: i64 = row.get::<Option<i64>>(1)?.unwrap_or(0);
-            let existing_author: String = row.get::<Option<String>>(2)?.unwrap_or_default();
-            let existing_subject: String = row.get::<Option<String>>(3)?.unwrap_or_default();
-            let existing_subject_index: u32 = row.get(4).unwrap_or(9999);
-            let existing_total: u32 = row.get(5).unwrap_or(1);
-            let existing_received: u32 = row.get(6).unwrap_or(0);
-            let existing_cover_id: Option<String> = row.get(7).ok();
-            let existing_thread_id: Option<i64> = row.get(8).ok();
-            let existing_baseline_id: Option<i64> = row.get(9).ok();
-            let existing_baseline_part: Option<u32> = row.get(10).ok();
-            let existing_status: String = row.get(11).unwrap_or_else(|_| "Unknown".to_string());
-
+        for (
+            id,
+            existing_date,
+            existing_author,
+            existing_subject,
+            existing_subject_index,
+            existing_total,
+            existing_received,
+            existing_cover_id,
+            existing_thread_id,
+            existing_baseline_id,
+            existing_baseline_part,
+            existing_status,
+        ) in candidate_rows
+        {
             // A message that this patchset already holds is being processed
             // again, rather than arriving for the first time.
             let is_duplicate = self.patchset_holds_message(id, message_id).await?;
@@ -10023,7 +10128,9 @@ impl Database {
                         libsql::params![id, part_index, message_id],
                     )
                     .await?;
-                p_rows.next().await?.is_some()
+                let collision = p_rows.next().await?.is_some();
+                drop(p_rows);
+                collision
             };
 
             let mut existing_msgid_prefix = None;
@@ -10042,6 +10149,7 @@ impl Database {
                     let pid: String = p_row.get(0)?;
                     existing_msgid_prefix = Some(pid.split('-').next().unwrap_or(&pid).to_string());
                 }
+                drop(p_rows);
             }
 
             let new_msgid_prefix = message_id.split('-').next().unwrap_or(message_id);
@@ -10102,7 +10210,6 @@ impl Database {
 
             if Self::is_closed_to_new_parts(&existing_status, existing_received, existing_total) {
                 if is_duplicate {
-                    drop(rows);
                     return Ok(Some(id));
                 }
                 let is_late_own_cover = part_index == 0
@@ -10117,7 +10224,6 @@ impl Database {
                     && author_or_series_match
                     && !index_collision;
                 if is_late_own_cover {
-                    drop(rows);
                     if let Some(clid) = cover_letter_message_id {
                         self.adopt_series_identity(id, clid, 0, false).await?;
                     }
@@ -10242,8 +10348,6 @@ impl Database {
                 });
             }
         }
-
-        drop(rows);
 
         if !matches.is_empty() {
             // Keep the row with the lowest ID (created first) as the primary target
@@ -11193,11 +11297,17 @@ impl Database {
                     libsql::params![clid.clone()],
                 )
                 .await?;
+            let mut existing_rows = Vec::new();
             while let Some(row) = rows.next().await? {
                 let existing_id: i64 = row.get(0)?;
                 let existing_subject: String = row.get::<Option<String>>(1)?.unwrap_or_default();
                 let stored_ver: Option<u32> = row.get(2)?;
                 let row_mr_url: Option<String> = row.get(3)?;
+                existing_rows.push((existing_id, existing_subject, stored_ver, row_mr_url));
+            }
+            drop(rows);
+
+            for (existing_id, existing_subject, stored_ver, row_mr_url) in existing_rows {
                 if mr_url.is_some() && !Self::mr_urls_share_repo(mr_url, row_mr_url.as_deref()) {
                     continue;
                 }
@@ -11673,6 +11783,8 @@ impl Database {
         let prompts_git_hash: Option<String> = ps_row.get(1)?;
         let baseline_id: Option<i64> = ps_row.get(2)?;
         let provider: Option<String> = ps_row.get(3)?;
+        drop(ps_row);
+        drop(ps_rows);
         let baseline = self.get_baseline_json(baseline_id).await?;
 
         let limit_val = limit.unwrap_or(50);
@@ -11692,6 +11804,7 @@ impl Database {
         while let Some(p) = patch_rows.next().await? {
             patch_ids.push(p.get::<i64>(0)?);
         }
+        drop(patch_rows);
 
         self.get_patchset_reviews_for_patches(
             patchset_id,
@@ -11816,6 +11929,7 @@ impl Database {
             let mut prev_id: Option<i64> = row.get(7)?;
             let mr_number: Option<i64> = row.get(8)?;
             let embargo_until: Option<i64> = row.get(9)?;
+            drop(row);
             drop(rows);
 
             if let Some(until) = embargo_until
@@ -11970,6 +12084,7 @@ impl Database {
             let mut previous_patchset_id: Option<i64> = row.get(21)?;
             let mut version_link_signal: Option<String> = row.get(22)?;
             let mr_number: Option<i64> = row.get(23)?;
+            drop(row);
             drop(rows);
             let baseline = self.get_baseline_json(baseline_id).await?;
             let effective_version = stored_version
@@ -12015,6 +12130,7 @@ impl Database {
             while let Ok(Some(row)) = sub_rows.next().await {
                 subsystems.push(row.get::<String>(0)?);
             }
+            drop(sub_rows);
 
             let mut total_patches = 0;
             let mut count_rows = self
@@ -12027,6 +12143,7 @@ impl Database {
             if let Ok(Some(row)) = count_rows.next().await {
                 total_patches = row.get::<i64>(0)?;
             }
+            drop(count_rows);
 
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -12120,6 +12237,7 @@ impl Database {
                     "previous_patch": previous_patch,
                 }));
             }
+            drop(patch_rows);
 
             let mut final_status = status;
             if is_embargoed && final_status.as_deref() == Some("Reviewed") {
@@ -12158,6 +12276,7 @@ impl Database {
                         "in_reply_to": m.get::<Option<String>>(5).ok(),
                     }));
                 }
+                drop(msg_rows);
             }
 
             let bugs = self.list_bugs_for_patchset(pid).await.unwrap_or_default();
@@ -12257,6 +12376,7 @@ impl Database {
             let mut previous_patchset_id: Option<i64> = row.get(21)?;
             let mut version_link_signal: Option<String> = row.get(22)?;
             let mr_number: Option<i64> = row.get(23)?;
+            drop(row);
             drop(rows);
             let baseline = self.get_baseline_json(baseline_id).await?;
             let effective_version = stored_version
@@ -12300,6 +12420,7 @@ impl Database {
             while let Ok(Some(row)) = sub_rows.next().await {
                 subsystems.push(row.get::<String>(0)?);
             }
+            drop(sub_rows);
 
             let mut total_patches = 0;
             let mut count_rows = self
@@ -12312,6 +12433,7 @@ impl Database {
             if let Ok(Some(row)) = count_rows.next().await {
                 total_patches = row.get::<i64>(0)?;
             }
+            drop(count_rows);
 
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -12405,6 +12527,7 @@ impl Database {
                     "previous_patch": previous_patch,
                 }));
             }
+            drop(patch_rows);
 
             let mut final_status = status;
             if is_embargoed && final_status.as_deref() == Some("Reviewed") {
@@ -12442,6 +12565,7 @@ impl Database {
                         "in_reply_to": m.get::<Option<String>>(5).ok(),
                     }));
                 }
+                drop(msg_rows);
             }
             let versions = self.get_patchset_version_chain(pid, now).await?;
 
@@ -12510,6 +12634,8 @@ impl Database {
             .await?;
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             return self.get_patchset_details(id, page, limit).await;
         }
 
@@ -12531,6 +12657,8 @@ impl Database {
             .await?;
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             return self.get_patchset_summary(id, page, limit).await;
         }
 
@@ -12567,6 +12695,33 @@ impl Database {
             .await?;
 
         if let Ok(Some(r)) = rows.next().await {
+            let row_id = r.get::<i64>(0)?;
+            let model = r.get::<Option<String>>(1).ok();
+            let summary = r.get::<Option<String>>(2).ok();
+            let created_at = r.get::<Option<i64>>(3).ok();
+            let input = crate::compression::get_compressed_string_opt(&r, 4).unwrap_or(None);
+            let output = crate::compression::get_compressed_string_opt(&r, 5).unwrap_or(None);
+            let repo_url = r.get::<Option<String>>(6).ok();
+            let branch = r.get::<Option<String>>(7).ok();
+            let commit = r.get::<Option<String>>(8).ok();
+            let provider = r.get::<Option<String>>(9).ok();
+            let prompts_hash = r.get::<Option<String>>(10).ok();
+            let result = r.get::<Option<String>>(11).ok();
+            let status = r.get::<Option<String>>(12).ok();
+            let inline_review =
+                crate::compression::get_compressed_string_opt(&r, 13).unwrap_or(None);
+            let logs = crate::compression::get_compressed_string_opt(&r, 14).unwrap_or(None);
+            let tokens_in = r.get::<Option<u32>>(15).ok();
+            let tokens_out = r.get::<Option<u32>>(16).ok();
+            let patch_id = r.get::<Option<i64>>(17).ok();
+            let tokens_cached = r.get::<Option<u32>>(18).ok();
+            let patchset_id = r.get::<Option<i64>>(19).ok();
+            let subject = r.get::<Option<String>>(20).ok();
+            let embargo_until = r.get::<Option<i64>>(21).ok();
+            let patchset_ref = r.get::<Option<String>>(22).ok();
+            drop(r);
+            drop(rows);
+
             let bugs = self.list_bugs_for_review(id).await.unwrap_or_default();
             let bugs_json = bugs
                 .into_iter()
@@ -12574,31 +12729,31 @@ impl Database {
                 .collect::<Vec<_>>();
 
             Ok(Some(serde_json::json!({
-                "id": r.get::<i64>(0)?,
-                "model": r.get::<Option<String>>(1).ok(),
-                "summary": r.get::<Option<String>>(2).ok(),
-                "created_at": r.get::<Option<i64>>(3).ok(),
-                "input": crate::compression::get_compressed_string_opt(&r, 4).unwrap_or(None),
-                "output": crate::compression::get_compressed_string_opt(&r, 5).unwrap_or(None),
+                "id": row_id,
+                "model": model,
+                "summary": summary,
+                "created_at": created_at,
+                "input": input,
+                "output": output,
                 "baseline": {
-                    "repo_url": r.get::<Option<String>>(6).ok(),
-                    "branch": r.get::<Option<String>>(7).ok(),
-                    "commit": r.get::<Option<String>>(8).ok(),
+                    "repo_url": repo_url,
+                    "branch": branch,
+                    "commit": commit,
                 },
-                "provider": r.get::<Option<String>>(9).ok(),
-                "prompts_hash": r.get::<Option<String>>(10).ok(),
-                "result": r.get::<Option<String>>(11).ok(),
-                "status": r.get::<Option<String>>(12).ok(),
-                "inline_review": crate::compression::get_compressed_string_opt(&r, 13).unwrap_or(None),
-                "logs": crate::compression::get_compressed_string_opt(&r, 14).unwrap_or(None),
-                "tokens_in": r.get::<Option<u32>>(15).ok(),
-                "tokens_out": r.get::<Option<u32>>(16).ok(),
-                "patch_id": r.get::<Option<i64>>(17).ok(),
-                "tokens_cached": r.get::<Option<u32>>(18).ok(),
-                "patchset_id": r.get::<Option<i64>>(19).ok(),
-                "subject": r.get::<Option<String>>(20).ok(),
-                "embargo_until": r.get::<Option<i64>>(21).ok(),
-                "patchset_ref": r.get::<Option<String>>(22).ok(),
+                "provider": provider,
+                "prompts_hash": prompts_hash,
+                "result": result,
+                "status": status,
+                "inline_review": inline_review,
+                "logs": logs,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "patch_id": patch_id,
+                "tokens_cached": tokens_cached,
+                "patchset_id": patchset_id,
+                "subject": subject,
+                "embargo_until": embargo_until,
+                "patchset_ref": patchset_ref,
                 "bugs": bugs_json,
             })))
         } else {
@@ -12620,6 +12775,8 @@ impl Database {
 
         if let Ok(Some(row)) = rows.next().await {
             let id: i64 = row.get(0)?;
+            drop(row);
+            drop(rows);
             self.get_review_details(id).await
         } else {
             Ok(None)
@@ -12777,6 +12934,8 @@ impl Database {
             return Ok(None);
         };
         let first_mid: String = row.get(0)?;
+        drop(row);
+        drop(rows);
         self.get_message_details_by_msgid(&first_mid).await
     }
     /// Returns the Git patch ID stored for `patch_id`, if the ingest path
@@ -13292,8 +13451,8 @@ impl Database {
         &self,
         patchset_id: i64,
     ) -> Result<PatchsetReviewOutcome> {
-        let mut rows = self
-            .read_conn()
+        let reader = self.read_conn();
+        let mut rows = reader
             .query(
                 "SELECT status, COALESCE(target_review_count, 1) FROM patchsets WHERE id = ?",
                 libsql::params![patchset_id],
@@ -13304,12 +13463,13 @@ impl Database {
         };
         let status: String = row.get(0).unwrap_or_default();
         let target_review_count: i64 = row.get(1).unwrap_or(1);
+        drop(row);
+        drop(rows);
         if status != ReviewStatus::Reviewed.as_str() {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut no_ai_rows = self
-            .read_conn()
+        let mut no_ai_rows = reader
             .query(
                 "SELECT 1 FROM reviews
                  WHERE patchset_id = ? AND status = 'Skipped'
@@ -13318,12 +13478,13 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if no_ai_rows.next().await?.is_some() {
+        let has_no_ai = no_ai_rows.next().await?.is_some();
+        drop(no_ai_rows);
+        if has_no_ai {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut incomplete_rows = self
-            .read_conn()
+        let mut incomplete_rows = reader
             .query(
                 "SELECT 1
                  FROM patches p
@@ -13346,12 +13507,13 @@ impl Database {
                 libsql::params![patchset_id, target_review_count],
             )
             .await?;
-        if incomplete_rows.next().await?.is_some() {
+        let has_incomplete = incomplete_rows.next().await?.is_some();
+        drop(incomplete_rows);
+        if has_incomplete {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut reviewed_rows = self
-            .read_conn()
+        let mut reviewed_rows = reader
             .query(
                 "SELECT 1 FROM reviews
                  WHERE patchset_id = ?
@@ -13363,12 +13525,13 @@ impl Database {
             .await?;
         // A series whose every patch inherited a clean verdict has no
         // Reviewed row of its own, and is clean all the same.
-        if reviewed_rows.next().await?.is_none() {
+        let has_reviewed = reviewed_rows.next().await?.is_some();
+        drop(reviewed_rows);
+        if !has_reviewed {
             return Ok(PatchsetReviewOutcome::Incomplete);
         }
 
-        let mut finding_rows = self
-            .read_conn()
+        let mut finding_rows = reader
             .query(
                 "SELECT 1 FROM findings f
                  JOIN reviews r ON r.id = f.review_id
@@ -13377,14 +13540,15 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if finding_rows.next().await?.is_some() {
+        let has_finding = finding_rows.next().await?.is_some();
+        drop(finding_rows);
+        if has_finding {
             return Ok(PatchsetReviewOutcome::HasFindings);
         }
 
         // Mirrors CLEAN_PATCHSET_PREDICATE: an unmailed related pre-existing
         // bug is held like a finding.
-        let mut related_rows = self
-            .read_conn()
+        let mut related_rows = reader
             .query(
                 "SELECT 1 FROM patches pd
                  JOIN preexisting_disclosures d ON d.patch_message_id = pd.message_id
@@ -13393,7 +13557,9 @@ impl Database {
                 libsql::params![patchset_id],
             )
             .await?;
-        if related_rows.next().await?.is_some() {
+        let has_related = related_rows.next().await?.is_some();
+        drop(related_rows);
+        if has_related {
             Ok(PatchsetReviewOutcome::HasFindings)
         } else {
             Ok(PatchsetReviewOutcome::Clean)
@@ -39897,5 +40063,379 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .get(0)?;
         assert_eq!(summary_status, "Cancelled");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reader_pool_concurrent_reads_during_write_transaction() {
+        use tokio::time::{Duration, timeout};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("test_concurrent_reads.db");
+        let db_settings = crate::settings::DatabaseSettings {
+            url: db_path.to_str().unwrap().to_string(),
+            token: String::new(),
+        };
+
+        let db = Database::new(&db_settings).await.unwrap();
+        assert!(!db.read_pool.is_empty());
+        db.migrate().await.unwrap();
+
+        db.execute(
+            "INSERT INTO threads (id, root_message_id, subject, last_updated)
+             VALUES (100, 'msg-1', 'Initial Series', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO patchsets (id, subject, status, thread_id, author, date, total_parts, received_parts, version)
+             VALUES (1, 'Initial Series', 'Pending', 100, 'dev@example.org', 1000, 1, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO messages (id, message_id, thread_id, subject, author, date)
+             VALUES (10, 'msg-1', 100, 'Initial Series', 'dev@example.org', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index, status, diff, git_patch_id)
+             VALUES (20, 1, 'msg-1', 1, 'Pending', '--- a\n+++ b', 'git-patch-sha-123')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let new_bug = NewBug {
+            bugid: "linux-test-999".to_string(),
+            title: "Bug title".to_string(),
+            lifecycle_status: BugLifecycleStatus::Open,
+            pipeline_state: BugPipelineState::Succeeded,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 1000,
+            discovered_in_patchset_id: Some(1),
+            discovered_in_patch_id: Some(20),
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![],
+        };
+        let bug_id = db.create_bug(&new_bug).await.unwrap();
+
+        db.add_bug_enrichment(
+            bug_id,
+            &NewBugEnrichment {
+                kind: "report".to_string(),
+                tool: "sashiko".to_string(),
+                model: None,
+                author: None,
+                created_at: 1000,
+                content: None,
+                data_json: None,
+                tokens_in: None,
+                tokens_out: None,
+                tokens_cached: None,
+                logs: Some("[\"log line 1\"]".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Start an explicit write transaction with begin_immediate_transaction
+        // and perform an uncommitted update.
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute("UPDATE patchsets SET status = 'In Review' WHERE id = 1", ())
+            .await
+            .unwrap();
+
+        // Concurrently run read-only queries via the reader pool.
+        // Each query must execute immediately without blocking on the write transaction.
+        let read_timeout = Duration::from_millis(500);
+
+        let counts = timeout(read_timeout, db.get_patchset_counts_by_status())
+            .await
+            .expect("get_patchset_counts_by_status timed out during write transaction")
+            .expect("get_patchset_counts_by_status query failed");
+        assert_eq!(counts.get("Pending"), Some(&1));
+
+        let patch_info = timeout(
+            read_timeout,
+            db.get_patch_by_git_patch_id("git-patch-sha-123"),
+        )
+        .await
+        .expect("get_patch_by_git_patch_id timed out during write transaction")
+        .expect("get_patch_by_git_patch_id query failed");
+        assert!(patch_info.is_some());
+        let (msgid, diff, _, _, _) = patch_info.unwrap();
+        assert_eq!(msgid, "msg-1");
+        assert_eq!(diff, "--- a\n+++ b");
+
+        let logs = timeout(read_timeout, db.get_bug_logs(bug_id))
+            .await
+            .expect("get_bug_logs timed out during write transaction")
+            .expect("get_bug_logs query failed");
+        assert!(logs.is_some());
+        assert!(logs.unwrap().contains("log line 1"));
+
+        let patchsets = timeout(read_timeout, db.get_patchsets(10, 0, None, None))
+            .await
+            .expect("get_patchsets timed out during write transaction")
+            .expect("get_patchsets query failed");
+        assert_eq!(patchsets.len(), 1);
+        assert_eq!(patchsets[0].id, 1);
+
+        let bug = timeout(read_timeout, db.get_bug(bug_id))
+            .await
+            .expect("get_bug timed out during write transaction")
+            .expect("get_bug query failed")
+            .expect("bug exists");
+        assert_eq!(bug.bugid, "linux-test-999");
+
+        // Exercise nested async cursor-dropping paths on a reader connection during tx.
+        assert!(
+            timeout(read_timeout, db.get_message_details_by_msgid("msg-1"))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            timeout(read_timeout, db.get_patchset_details(1, None, None))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            timeout(read_timeout, db.get_patchset_summary(1, None, None))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            timeout(read_timeout, db.bug_family(bug_id, true))
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Commit the write transaction.
+        tx.commit().await.unwrap();
+
+        // After commit, tx_conn and pooled readers observe the new status.
+        assert_eq!(
+            db.get_patchset_status(1).await.unwrap(),
+            Some("In Review".to_string())
+        );
+
+        // Hold an active stepped cursor on every reader connection so all
+        // readers remain pinned to an older WAL snapshot, then verify
+        // write-connection read-after-write helpers still observe new commits.
+        let mut pinned_cursors = Vec::new();
+        for r_conn in db.read_pool.iter() {
+            let mut rows = r_conn
+                .query("SELECT id FROM patchsets ORDER BY id ASC", ())
+                .await
+                .unwrap();
+            assert!(rows.next().await.unwrap().is_some());
+            pinned_cursors.push(rows);
+        }
+
+        let new_bug_2 = NewBug {
+            bugid: "linux-test-pinned-1000".to_string(),
+            title: "Bug created while readers pinned".to_string(),
+            lifecycle_status: BugLifecycleStatus::New,
+            pipeline_state: BugPipelineState::Pending,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 2000,
+            discovered_in_patchset_id: Some(1),
+            discovered_in_patch_id: Some(20),
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![],
+        };
+        let new_bug_id = db.create_bug(&new_bug_2).await.unwrap();
+        assert!(db.get_bug(new_bug_id).await.unwrap().is_none());
+        let fetched_bug =
+            db.get_bug_on_write_conn(new_bug_id).await.unwrap().expect(
+                "get_bug_on_write_conn must find newly created bug when readers are pinned",
+            );
+        assert_eq!(fetched_bug.bugid, "linux-test-pinned-1000");
+
+        let fetching_ps_id = db
+            .create_fetching_patchset(
+                "pinned-fetch@sashiko.local",
+                "Fetching deadbeef from remote...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let fetching_status = db
+            .get_patchset_status(fetching_ps_id)
+            .await
+            .unwrap()
+            .expect("get_patchset_status must find placeholder when readers are pinned");
+        assert_eq!(fetching_status, "Fetching");
+
+        drop(pinned_cursors);
+    }
+
+    #[tokio::test]
+    async fn test_write_transactions_isolated_from_shared_conn_cursors_and_concurrent_ingests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test_tx_isolation.db");
+        let settings = DatabaseSettings {
+            url: db_path.to_str().unwrap().to_string(),
+            token: String::new(),
+        };
+
+        let db = Arc::new(Database::new(&settings).await.unwrap());
+        db.migrate().await.unwrap();
+
+        // Seed multiple rows in threads so a cursor on db.conn remains open
+        // with SQLite VDBE still active after reading the first row.
+        for i in 1..=5 {
+            db.create_thread(&format!("seed-{i}@example.com"), "Seed", 1000 + i)
+                .await
+                .unwrap();
+        }
+
+        let ps_id = db
+            .create_fetching_patchset(
+                "abc1234@sashiko.local",
+                "Fetching abc1234...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut open_cursor = db
+            .conn
+            .query("SELECT id FROM threads ORDER BY id ASC", ())
+            .await
+            .unwrap();
+        assert!(open_cursor.next().await.unwrap().is_some());
+
+        // While open_cursor is still active on db.conn, transactions on tx_conn
+        // must commit cleanly without "cannot commit transaction - SQL statements in progress".
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "UPDATE patchsets SET status = 'Pending' WHERE id = ?",
+            libsql::params![ps_id],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            db.get_patchset_status(ps_id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+
+        drop(open_cursor);
+
+        // Run concurrent ingestion tasks (create_baseline + create_patchset_with_default_priority
+        // + create_patch_with_git_patch_id + explicit transaction commit) to verify that
+        // transactions never roll back concurrent autocommit baseline inserts or fail commit.
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let db = Arc::clone(&db);
+            handles.push(tokio::spawn(async move {
+                let sha = format!("commit_{i:04}");
+                let clid = format!("{sha}@sashiko.local");
+                let ps_id = db
+                    .create_fetching_patchset(
+                        &clid,
+                        &format!("Fetching {sha}..."),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+
+                let thread_id = db.ensure_thread_for_message(&sha, 2000 + i).await.unwrap();
+                let baseline_id = db
+                    .create_baseline(None, None, Some(&format!("parent_{i:04}")))
+                    .await
+                    .unwrap();
+                let resolved_ps_id = db
+                    .create_patchset_with_default_priority(
+                        thread_id,
+                        Some(&clid),
+                        &sha,
+                        &format!("[PATCH] subsystem: fix {i}"),
+                        "Dev <dev@example.com>",
+                        2000 + i,
+                        1,
+                        1,
+                        "",
+                        "",
+                        Some(1),
+                        1,
+                        Some(baseline_id),
+                        false,
+                        None,
+                        None,
+                        500,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resolved_ps_id, ps_id);
+
+                db.create_patch_with_git_patch_id(
+                    ps_id,
+                    &sha,
+                    1,
+                    &format!("diff --git a/f{i}.c b/f{i}.c\n--- a/f{i}.c\n+++ a/f{i}.c\n@@ -1 +1 @@\n-old\n+new\n"),
+                    Some(&format!("patchid_{i:04}")),
+                )
+                .await
+                .unwrap();
+
+                let tx = db.begin_immediate_transaction().await.unwrap();
+                tx.execute(
+                    "UPDATE patchsets SET status = 'Pending' WHERE id = ?",
+                    libsql::params![ps_id],
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+
+                let status = db.get_patchset_status(ps_id).await.unwrap();
+                assert_eq!(status.as_deref(), Some("Pending"));
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
     }
 }
