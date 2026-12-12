@@ -19,7 +19,10 @@
 //! typed content blocks, where the chain of thought arrives as `thinking`
 //! blocks next to `text` blocks instead of a `reasoning_content` string. This
 //! provider speaks that shape natively, mapping `thinking` blocks to the
-//! response `thought` and joining `text` blocks into the content.
+//! response `thought` and joining `text` blocks into the content. A chain of
+//! thought kept in the conversation travels back on the next assistant turn
+//! as a `thinking` block, so multi-round tool use stays stateful for
+//! reasoning models.
 
 use crate::ai::{
     AiErrorClass, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiUsage,
@@ -55,19 +58,104 @@ pub struct MistralRequest {
     pub response_format: Option<Value>,
 }
 
-/// One message of a request. Requests carry plain string content: the API
-/// accepts it for every role, including an assistant turn that also names
-/// tool calls, and a null content for an assistant turn that only calls
-/// tools.
+/// One message of a request. Content is either a plain string — every role
+/// accepts it, including an assistant turn that also names tool calls, and
+/// the absent form fits an assistant turn that only calls tools — or typed
+/// content blocks, which is how an assistant turn re-emits a chain of
+/// thought the conversation kept.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MistralMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<MistralRequestContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<MistralToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+impl MistralMessage {
+    /// The message's string content, creating an empty one when absent.
+    /// Only the roles that always carry plain text are appended to, so a
+    /// block-form message reports no text rather than being overwritten.
+    fn text_or_default_mut(&mut self) -> Option<&mut String> {
+        match self
+            .content
+            .get_or_insert_with(|| MistralRequestContent::Text(String::new()))
+        {
+            MistralRequestContent::Text(text) => Some(text),
+            MistralRequestContent::Blocks(_) => None,
+        }
+    }
+}
+
+/// A request message's content: the plain string every role accepts, or the
+/// typed blocks an assistant turn uses to carry a chain of thought.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum MistralRequestContent {
+    Text(String),
+    Blocks(Vec<MistralRequestBlock>),
+}
+
+impl From<String> for MistralRequestContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+/// A request-side content block. Only the two shapes the chat completions
+/// schema validates for assistant messages are produced: `text` and
+/// `thinking` (whose nested chunks carry the chain of thought).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct MistralRequestBlock {
+    #[serde(rename = "type")]
+    block_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Vec<MistralRequestThinkingPart>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct MistralRequestThinkingPart {
+    #[serde(rename = "type")]
+    part_type: String,
+    text: String,
+}
+
+/// Builds an assistant turn's content. A kept chain of thought is re-emitted
+/// as a `thinking` block ahead of the answer text, keeping reasoning models
+/// stateful across tool rounds; a turn without one stays a plain string, and
+/// a turn that only calls tools stays absent.
+fn assistant_content(
+    content: Option<String>,
+    thought: Option<String>,
+) -> Option<MistralRequestContent> {
+    let thought = thought.filter(|t| !t.trim().is_empty());
+    let text = content.filter(|c| !c.is_empty());
+    match (thought, text) {
+        (None, None) => None,
+        (None, text) => text.map(MistralRequestContent::Text),
+        (Some(thought), text) => {
+            let mut blocks = vec![MistralRequestBlock {
+                block_type: "thinking".to_string(),
+                text: None,
+                thinking: Some(vec![MistralRequestThinkingPart {
+                    part_type: "text".to_string(),
+                    text: thought,
+                }]),
+            }];
+            if let Some(text) = text {
+                blocks.push(MistralRequestBlock {
+                    block_type: "text".to_string(),
+                    text: Some(text),
+                    thinking: None,
+                });
+            }
+            Some(MistralRequestContent::Blocks(blocks))
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -392,7 +480,7 @@ impl MistralClient {
         if let Some(system_text) = request.system {
             messages.push(MistralMessage {
                 role: "system".to_string(),
-                content: Some(system_text),
+                content: Some(system_text.into()),
                 tool_calls: None,
                 tool_call_id: None,
             });
@@ -403,7 +491,7 @@ impl MistralClient {
                 AiRole::System => {
                     messages.push(MistralMessage {
                         role: "system".to_string(),
-                        content: msg.content,
+                        content: msg.content.map(MistralRequestContent::Text),
                         tool_calls: None,
                         tool_call_id: None,
                     });
@@ -411,7 +499,7 @@ impl MistralClient {
                 AiRole::User => {
                     messages.push(MistralMessage {
                         role: "user".to_string(),
-                        content: msg.content,
+                        content: msg.content.map(MistralRequestContent::Text),
                         tool_calls: None,
                         tool_call_id: None,
                     });
@@ -419,7 +507,7 @@ impl MistralClient {
                 AiRole::Assistant => {
                     messages.push(MistralMessage {
                         role: "assistant".to_string(),
-                        content: msg.content,
+                        content: assistant_content(msg.content, msg.thought),
                         tool_calls: msg.tool_calls.map(|tc| {
                             tc.into_iter()
                                 .map(|t| MistralToolCall {
@@ -439,7 +527,7 @@ impl MistralClient {
                 AiRole::Tool => {
                     messages.push(MistralMessage {
                         role: "tool".to_string(),
-                        content: msg.content,
+                        content: msg.content.map(MistralRequestContent::Text),
                         tool_calls: None,
                         tool_call_id: msg.tool_call_id,
                     });
@@ -479,14 +567,15 @@ impl MistralClient {
             .is_some_and(|rf| rf["type"] == "json_object")
         {
             if let Some(user_msg) = messages.iter_mut().find(|m| m.role == "user") {
-                let content = user_msg.content.get_or_insert_default();
-                if !content.to_lowercase().contains("json") {
+                if let Some(content) = user_msg.text_or_default_mut()
+                    && !content.to_lowercase().contains("json")
+                {
                     content.push_str("\nRespond in JSON format.");
                 }
             } else {
                 messages.push(MistralMessage {
                     role: "user".to_string(),
-                    content: Some("Respond in JSON format.".to_string()),
+                    content: Some("Respond in JSON format.".to_string().into()),
                     tool_calls: None,
                     tool_call_id: None,
                 });
@@ -1007,8 +1096,10 @@ mod tests {
             "json_object"
         );
         assert_eq!(
-            body.messages[0].content.as_deref(),
-            Some("list them\nRespond in JSON format.")
+            body.messages[0].content,
+            Some(MistralRequestContent::Text(
+                "list them\nRespond in JSON format.".to_string()
+            ))
         );
     }
 
@@ -1023,11 +1114,94 @@ mod tests {
 
         let body = c.translate_request(request);
         assert_eq!(
-            body.messages[0].content.as_deref(),
-            Some("produce JSON please")
+            body.messages[0].content,
+            Some(MistralRequestContent::Text(
+                "produce JSON please".to_string()
+            ))
         );
     }
 
+    #[test]
+    fn assistant_thought_travels_back_as_a_thinking_block() {
+        let c = client("https://api.mistral.ai");
+        let body = c.translate_request(AiRequest {
+            messages: vec![
+                message(AiRole::User, "hi"),
+                AiMessage {
+                    role: AiRole::Assistant,
+                    content: Some("mid answer".to_string()),
+                    thought: Some("hmm".to_string()),
+                    thought_signature: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                message(AiRole::User, "go on"),
+            ],
+            ..empty_request()
+        });
+
+        // The chain of thought the session kept is re-sent as a typed
+        // thinking block ahead of the answer text, keeping a reasoning model
+        // stateful across tool rounds.
+        let wire = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            wire["messages"][1]["content"],
+            json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                {"type": "text", "text": "mid answer"}
+            ])
+        );
+
+        // Without a thought the plain string form is used, and a blank
+        // thought is dropped rather than sent as an empty block.
+        let messages = c
+            .translate_request(AiRequest {
+                messages: vec![AiMessage {
+                    role: AiRole::Assistant,
+                    content: Some("answer".to_string()),
+                    thought: Some("   ".to_string()),
+                    thought_signature: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                }],
+                ..empty_request()
+            })
+            .messages;
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(wire[0]["content"], json!("answer"));
+
+        // The production tool round keeps the thought AND the tool calls on
+        // the same assistant turn: block-form content travels next to the
+        // calls array, which is the shape verified against the live chat
+        // completions endpoint.
+        let messages = c
+            .translate_request(AiRequest {
+                messages: vec![AiMessage {
+                    role: AiRole::Assistant,
+                    content: Some("checking".to_string()),
+                    thought: Some("hmm".to_string()),
+                    thought_signature: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".to_string(),
+                        function_name: "lookup".to_string(),
+                        arguments: json!({"q": "x"}),
+                        thought_signature: None,
+                    }]),
+                    tool_call_id: None,
+                }],
+                ..empty_request()
+            })
+            .messages;
+        assert_eq!(messages[0].tool_calls.as_ref().unwrap().len(), 1);
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(
+            wire[0]["content"],
+            json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                {"type": "text", "text": "checking"}
+            ])
+        );
+    }
 
     #[test]
     fn missing_api_key_builds_but_malformed_one_is_refused() {
