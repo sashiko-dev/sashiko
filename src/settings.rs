@@ -1057,6 +1057,8 @@ pub struct ServerSettings {
 
     #[serde(default)]
     pub acl: AclSettings,
+    #[serde(default = "default_tcp_backlog")]
+    pub tcp_backlog: u32,
 }
 
 impl std::fmt::Debug for ServerSettings {
@@ -1072,6 +1074,7 @@ impl std::fmt::Debug for ServerSettings {
             .field("log_sign_in_links", &self.log_sign_in_links)
             .field("analytics_id", &self.analytics_id)
             .field("acl", &self.acl)
+            .field("tcp_backlog", &self.tcp_backlog)
             .finish()
     }
 }
@@ -1082,6 +1085,10 @@ fn default_server_host() -> String {
 
 fn default_server_port() -> u16 {
     8080
+}
+
+fn default_tcp_backlog() -> u32 {
+    1024
 }
 
 /// The host and port the shipped Settings.toml names, so a file that omits the
@@ -1099,6 +1106,7 @@ impl Default for ServerSettings {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            tcp_backlog: default_tcp_backlog(),
         }
     }
 }
@@ -1776,6 +1784,9 @@ impl Settings {
             tracing::warn!(
                 "ignoring [review] local_exec for the daemon; it only applies to local sashiko review HEAD"
             );
+        }
+        if self.server.tcp_backlog == 0 {
+            return Err("[server] tcp_backlog must be at least 1".to_string());
         }
         #[cfg(feature = "server")]
         if let Err(e) = crate::email_policy::EmailPolicyConfig::load(&self.review.email_policy_path)
@@ -2764,6 +2775,7 @@ mod tests {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            tcp_backlog: 1024,
         };
         assert_eq!(server.sign_in_base_url(), "https://sashiko.example.org");
 
@@ -2786,6 +2798,7 @@ mod tests {
             log_sign_in_links: false,
             analytics_id: None,
             acl: AclSettings::default(),
+            tcp_backlog: 1024,
         };
         assert_eq!(
             server.mailed_link_base_url().as_deref(),
@@ -3668,5 +3681,26 @@ concurrency = 4
         settings.strip_untrusted_local_exec(true);
         assert!(settings.review.local_exec);
         assert!(settings.review.local_exec_commands.is_empty());
+    }
+
+    #[test]
+    fn test_tcp_backlog_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-2.5-pro\"\n[review]\nconcurrency = 1\nworktree_dir = \"review_trees\"\n[database]\nurl = \"sashiko.db\"\n[git]\nrepository_path = \"linux\"\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert_eq!(settings.server.tcp_backlog, 1024);
+        assert!(settings.validate_for_daemon().is_ok());
+
+        settings.server.tcp_backlog = 0;
+        let err = settings.validate_for_daemon().unwrap_err();
+        assert!(err.contains("[server] tcp_backlog"), "{err}");
+
+        settings.server.tcp_backlog = 2048;
+        assert!(settings.validate_for_daemon().is_ok());
     }
 }

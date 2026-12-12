@@ -27,7 +27,7 @@ use axum::{
     response::{IntoResponse, Redirect},
     routing::{get, get_service, post},
 };
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -1194,6 +1194,17 @@ async fn reject_invalid_authorization(
     Ok(next.run(request).await)
 }
 
+pub(crate) fn bind_with_backlog(addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog)
+}
+
 pub async fn run_server(
     settings: Arc<crate::settings::Settings>,
     db: Arc<Database>,
@@ -1203,14 +1214,34 @@ pub async fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router(settings.clone(), db, sender, fetch_sender, options);
 
-    let bind_addr = format!("{}:{}", settings.server.host, settings.server.port);
-    let addrs: Vec<SocketAddr> = bind_addr
-        .to_socket_addrs()
-        .map_err(|e| anyhow::anyhow!("invalid bind address '{}': {}", bind_addr, e))?
-        .collect();
-    info!("Web API listening on {:?}", addrs);
-
-    let listener = TcpListener::bind(addrs.as_slice()).await?;
+    let host = settings
+        .server
+        .host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(settings.server.host.trim());
+    let addr_str = format!("{}:{}", settings.server.host, settings.server.port);
+    let addrs = tokio::net::lookup_host((host, settings.server.port)).await?;
+    let mut last_err = None;
+    let mut bound_listener = None;
+    for addr in addrs {
+        match bind_with_backlog(addr, settings.server.tcp_backlog) {
+            Ok(l) => {
+                bound_listener = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let listener = bound_listener.ok_or_else(|| {
+        last_err.map(anyhow::Error::from).unwrap_or_else(|| {
+            anyhow::anyhow!("failed to resolve or bind to any address for {}", addr_str)
+        })
+    })?;
+    info!("Web API listening on {:?}", listener.local_addr()?);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -8807,6 +8838,62 @@ F:	net/
             &acl,
             Some(&with_grants)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_bind_with_backlog() {
+        let v4_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = bind_with_backlog(v4_addr, 1024).expect("IPv4 bind should succeed");
+        let bound_addr = listener.local_addr().expect("local addr");
+        assert_eq!(bound_addr.ip(), v4_addr.ip());
+        assert_ne!(bound_addr.port(), 0);
+
+        let timeout_dur = Duration::from_secs(2);
+        let ((accepted_socket, client_addr), client_stream) =
+            tokio::time::timeout(timeout_dur, async {
+                tokio::try_join!(
+                    listener.accept(),
+                    tokio::net::TcpStream::connect(bound_addr)
+                )
+            })
+            .await
+            .expect("IPv4 accept/connect timed out")
+            .expect("IPv4 accept/connect failed");
+        assert_eq!(
+            accepted_socket.peer_addr().unwrap(),
+            client_stream.local_addr().unwrap()
+        );
+        assert_eq!(client_addr, client_stream.local_addr().unwrap());
+
+        // Also test IPv6 loopback and dual-stack wildcard binding if supported.
+        let v6_addr: SocketAddr = "[::1]:0".parse().unwrap();
+        if let Ok(v6_listener) = bind_with_backlog(v6_addr, 1024) {
+            let bound_v6 = v6_listener.local_addr().expect("v6 local addr");
+            assert_eq!(bound_v6.ip(), v6_addr.ip());
+            assert_ne!(bound_v6.port(), 0);
+        }
+
+        let v6_any: SocketAddr = "[::]:0".parse().unwrap();
+        if let Ok(dual_listener) = bind_with_backlog(v6_any, 1024) {
+            let v4_target = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                dual_listener.local_addr().unwrap().port(),
+            );
+            if let Ok(Ok(((accepted_v4, _), client_v4))) =
+                tokio::time::timeout(timeout_dur, async {
+                    tokio::try_join!(
+                        dual_listener.accept(),
+                        tokio::net::TcpStream::connect(v4_target)
+                    )
+                })
+                .await
+            {
+                assert_eq!(
+                    accepted_v4.peer_addr().unwrap().ip().to_canonical(),
+                    client_v4.local_addr().unwrap().ip().to_canonical()
+                );
+            }
+        }
     }
 
     #[tokio::test]
