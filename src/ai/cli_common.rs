@@ -13,15 +13,12 @@
 // limitations under the License.
 
 //! Prompt construction and response parsing shared by the CLI-backed providers
-//! (claude-cli, codex-cli, copilot-cli, devin-cli, kiro-cli).
+//! (agy-cli, claude-cli, codex-cli, copilot-cli, devin-cli, kiro-cli).
 //!
-//! What these providers share is the wire format: each one hands the
-//! subprocess the prompt `build_prompt()` renders and feeds the model's reply
-//! back through `parse_inner_response()`. The three that take the prompt on
-//! stdin also share `write_prompt_and_wait()`. What differs is how the reply
-//! comes out — claude-cli reads one JSON document from stdout, codex-cli and
-//! copilot-cli read a JSONL event stream, devin-cli passes the prompt as a
-//! temp-file path with stdin closed, and kiro-cli speaks ACP over a session.
+//! The providers share a text prompt format and `parse_inner_response()`.
+//! Agy, Claude and Copilot use `write_prompt_and_wait()` to send the prompt
+//! on stdin. Codex uses JSON-RPC over the local app-server socket, Devin
+//! takes a temporary file path and Kiro speaks ACP over a session.
 //!
 //! Functions that log take the caller's provider name, since the message
 //! otherwise names whichever provider the code happens to live next to.
@@ -35,7 +32,7 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
-use crate::ai::{AiMessage, AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
+use crate::ai::{AiMessage, AiRequest, AiResponse, AiRole, AiTool, AiUsage, ToolCall};
 
 /// The tags `build_prompt` frames turns with.
 const FRAME_TAGS: [&str; 6] = [
@@ -96,15 +93,42 @@ pub fn build_prompt(request: &AiRequest) -> String {
 /// of TEXT_TOOL_REPLY, for a CLI that takes the reply some other way
 pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
     let mut out = String::new();
+    append_system(&mut out, request);
+    out.push_str(&build_turns_with(request, tool_reply));
+    out
+}
 
-    // System prompt
+fn append_system(out: &mut String, request: &AiRequest) {
     if let Some(sys) = &request.system {
         out.push_str("<system>\n");
         out.push_str(&render_system(sys));
         out.push_str("\n</system>\n\n");
     }
+}
 
-    out.push_str(&build_turns_with(request, tool_reply));
+fn append_tools(out: &mut String, tools: &[AiTool]) {
+    out.push_str("<available_tools>\n");
+    for tool in tools {
+        out.push_str(&format!(
+            "- name: {}\n  description: {}\n  parameters: {}\n\n",
+            tool.name, tool.description, tool.parameters
+        ));
+    }
+    out.push_str("</available_tools>\n\n");
+}
+
+/// For a persistent thread with its own reply instructions. Put the
+/// stable tool list before stage-specific text to maximize the shared
+/// prefix without promoting any request data to base instructions.
+pub(super) fn build_thread_prompt(request: &AiRequest) -> String {
+    let Some(tools) = request.tools.as_ref().filter(|tools| !tools.is_empty()) else {
+        return build_prompt(request);
+    };
+    let mut out = String::new();
+    append_tools(&mut out, tools);
+    append_system(&mut out, request);
+    out.push_str(&render_turns(&request.messages));
+    out.push_str(xml_retry_note(request).unwrap_or_default());
     out
 }
 
@@ -118,14 +142,7 @@ pub fn build_turns_with(request: &AiRequest, tool_reply: &str) -> String {
     if let Some(tools) = &request.tools
         && !tools.is_empty()
     {
-        out.push_str("<available_tools>\n");
-        for tool in tools {
-            out.push_str(&format!(
-                "- name: {}\n  description: {}\n  parameters: {}\n\n",
-                tool.name, tool.description, tool.parameters
-            ));
-        }
-        out.push_str("</available_tools>\n\n");
+        append_tools(&mut out, tools);
         out.push_str(tool_reply);
         if let Some(note) = xml_retry_note(request) {
             out.push_str(note);
@@ -350,8 +367,10 @@ pub fn unregister_live_group(pgid: i32) {
 /// a Ctrl-C aimed at the terminal no longer reaches it, and the drop path of
 /// `write_prompt_and_wait()` never runs on `std::process::exit`.
 pub fn kill_live_groups() {
-    let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()));
-    for pgid in groups {
+    // A concurrent emergency exit must not see an empty list before the
+    // normal shutdown has finished issuing the signals.
+    let mut groups = LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    for pgid in groups.drain(..) {
         kill_group(pgid);
     }
 }

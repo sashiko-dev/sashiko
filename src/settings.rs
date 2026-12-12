@@ -744,14 +744,14 @@ pub struct ClaudeCliSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-#[allow(unused)]
 pub struct CodexCliSettings {
-    /// Reasoning effort passed as `codex exec -c model_reasoning_effort=<v>`.
+    /// Allow Codex to start its daemon if it reports that it is stopped.
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    /// Reasoning effort passed in the thread config.
     /// Valid values: "none", "minimal", "low", "medium", "high", "xhigh",
-    /// "max". Leave unset for the account default. A `-c` override outranks
-    /// `~/.codex/config.toml`, but not an enterprise-managed requirements
-    /// layer, which substitutes its own value whatever the origin. A run
-    /// whose effort that layer substitutes fails.
+    /// "max". Leave unset for the account default. Fail if the daemon
+    /// reports a different effort than the one requested.
     #[serde(default)]
     pub effort: Option<String>,
     /// Cyber access requested for the primary model. `auto` selects the
@@ -2156,6 +2156,43 @@ impl Settings {
         Self::resolved_repo_local_with(&path, &dir, Self::checkout_toplevel_in(&dir).as_deref())
     }
 
+    /// Codex may start a persistent service. A required target has to
+    /// resolve to a known worktree or bare repository. Check the supplied
+    /// directory too: core.worktree can point outside it.
+    pub fn config_in_codex_target(path: &Path, repo: &Path) -> bool {
+        let (Ok(path), Ok(dir)) = (std::path::absolute(path), repo.canonicalize()) else {
+            return true;
+        };
+        // The operator explicitly selected this target, which can be a
+        // bare mirror. Limit the override to these read-only path probes.
+        let rev_parse = |arg: &str| {
+            let out = crate::git_cmd::in_dir(&dir)
+                .args(["-c", "safe.bareRepository=all", "rev-parse", arg])
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        let root = |arg: &str| {
+            let out = rev_parse(arg)?;
+            let name = std::str::from_utf8(&out).ok()?.trim_end_matches('\n');
+            let root = Path::new(name);
+            if !root.is_absolute() {
+                return None;
+            }
+            root.canonicalize().ok()
+        };
+        let top = root("--show-toplevel").or_else(|| {
+            if rev_parse("--is-bare-repository")? != b"true\n" {
+                return None;
+            }
+            root("--absolute-git-dir")
+        });
+        // A bare repository can be part of a larger checkout. Git stops
+        // there, but the enclosing worktree can still supply the settings.
+        Self::resolved_repo_local_with(&path, &dir, top.as_deref())
+            || Self::config_in_resolved_worktree(&path, &dir)
+    }
+
     /// Check an optional worktree without treating a plain directory (such
     /// as the operator's home) as a checkout. The .git directory or linked
     /// worktree file marks the boundary even if Git refuses to open it.
@@ -2167,11 +2204,29 @@ impl Settings {
         let Ok(path) = std::path::absolute(path) else {
             return true;
         };
+        Self::config_in_resolved_worktree(&path, &dir)
+    }
+
+    fn config_in_resolved_worktree(path: &Path, dir: &Path) -> bool {
         for root in dir.ancestors() {
             match root.join(".git").try_exists() {
-                Ok(true) => return Self::config_path_is_repo_local(&path, &dir, root),
-                Ok(false) => continue,
+                Ok(true) => return Self::config_path_is_repo_local(path, dir, root),
+                Ok(false) => {}
                 Err(_) => return true,
+            }
+            // HEAD and objects can also be ordinary tracked paths inside
+            // a worktree. They cannot rule out an enclosing checkout.
+            let Ok(head) = root.join("HEAD").try_exists() else {
+                return true;
+            };
+            if !head {
+                continue;
+            }
+            let Ok(objects) = root.join("objects").try_exists() else {
+                return true;
+            };
+            if objects && Self::config_path_is_repo_local(path, dir, root) {
+                return true;
             }
         }
         false

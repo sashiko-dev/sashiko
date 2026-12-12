@@ -81,6 +81,31 @@ impl ConcurrencyLimitedProvider {
     }
 }
 
+// A provider may need to finish cancelling an accepted request after the
+// caller goes away. Keep its permit and accounting together until then.
+pub(super) struct Admission {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    budget: Option<Arc<dyn crate::ai::backoff_provider::RetryBudget>>,
+    _outer: Option<Arc<Admission>>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        crate::metrics::dec_ai_inflight_requests();
+        if let Some(budget) = &self.budget {
+            budget.on_request_end();
+        }
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE: Arc<Admission>;
+}
+
+pub(super) fn retain_admission() -> Option<Arc<Admission>> {
+    ACTIVE.try_with(Arc::clone).ok()
+}
+
 #[async_trait]
 impl AiProvider for ConcurrencyLimitedProvider {
     async fn prepare(&self) -> Result<()> {
@@ -92,7 +117,7 @@ impl AiProvider for ConcurrencyLimitedProvider {
         // dispatch a request and must not reserve capacity or consume quota.
         self.inner.prepare().await?;
 
-        let _permit = {
+        let permit = {
             let _wait_guard = self.budget.as_ref().map(|b| {
                 b.on_wait_start();
                 crate::ai::backoff_provider::QuotaWaitGuard(b.as_ref())
@@ -108,7 +133,8 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
                 let permit = self
                     .semaphore
-                    .acquire()
+                    .clone()
+                    .acquire_owned()
                     .await
                     .map_err(|e| anyhow::anyhow!("concurrency semaphore closed: {e}"))?;
 
@@ -134,21 +160,18 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
         if let Some(budget) = &self.budget {
             budget.check()?;
-        }
-        let _active_guard = self.budget.as_ref().map(|b| {
-            b.on_request_start();
-            crate::ai::backoff_provider::RequestActiveGuard(b.as_ref())
-        });
-        struct AiInflightGuard;
-        impl Drop for AiInflightGuard {
-            fn drop(&mut self) {
-                crate::metrics::dec_ai_inflight_requests();
-            }
+            budget.on_request_start();
         }
         crate::metrics::inc_ai_inflight_requests();
-        let _inflight_guard = AiInflightGuard;
+        let active = Arc::new(Admission {
+            _permit: permit,
+            budget: self.budget.clone(),
+            _outer: retain_admission(),
+        });
         let call_started = std::time::Instant::now();
-        let res = self.inner.generate_content(request).await;
+        let res = ACTIVE
+            .scope(active, self.inner.generate_content(request))
+            .await;
         crate::metrics::observe_ai_request_duration(call_started.elapsed());
         if let Err(ref err) = res {
             crate::ai::backoff_provider::record_ai_error_metric(err);
