@@ -202,6 +202,28 @@ pub fn parse_json_from_text<T: DeserializeOwned>(raw_text: &str) -> Result<T, St
         return Ok(val);
     }
 
+    // Last resort on the whole unfenced payload, before any brace scanning:
+    // repair common LLM malformations (unescaped inner quotes, trailing
+    // commas) and re-parse strictly. Running this before find_json_candidates
+    // keeps an unfenced outer object from being skipped in favor of a nested
+    // brace object that matches a permissive schema, and repairs fenced or
+    // prose-wrapped payloads whose odd unescaped quotes hide the outer
+    // object from the brace scanner. The repair runs on the raw unfenced
+    // text and control-character escaping runs on the repaired output:
+    // clean_json_string tracks string state by quote count, so an odd
+    // unescaped quote would flip it and turn the structural newlines
+    // between fields into literal \\n sequences outside strings, which no
+    // repair recovers. A repaired candidate with duplicate object keys is
+    // rejected, so a string-breakout repair cannot overwrite an earlier
+    // field under last-key-wins when T itself is an untyped Value.
+    let repaired = crate::utils::clean_json_string(&crate::utils::repair_json(unfenced));
+    if repaired != cleaned
+        && !crate::utils::json_has_duplicate_keys(&repaired)
+        && let Ok(val) = serde_json::from_str::<T>(&repaired)
+    {
+        return Ok(val);
+    }
+
     // Try finding JSON objects in text (e.g. within ```json ``` blocks or braces)
     let candidates = find_json_candidates(raw_text);
     for cand in candidates.into_iter().rev() {
@@ -234,28 +256,80 @@ fn strip_leading_json_fence(text: &str) -> &str {
     }
 }
 
+/// How many full-tail repairs find_json_candidates may run. A bounded
+/// brace extraction is tried at every `{` first; only a failed scan falls
+/// back to repairing the remaining tail, and this cap keeps prose with many
+/// braces from triggering quadratic work on the async runtime.
+const MAX_TAIL_REPAIRS: usize = 8;
+
 fn find_json_candidates(text: &str) -> Vec<Value> {
     let mut candidates = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
+    let mut tail_repairs = 0;
 
     while i < chars.len() {
-        if chars[i] == '{'
-            && let Some(end) = find_matching_brace(&chars, i)
-        {
-            let candidate: String = chars[i..=end].iter().collect();
-            let clean_candidate = crate::utils::clean_json_string(&candidate);
-            if let Ok(v) =
-                serde_json::from_str(&clean_candidate).or_else(|_| serde_json::from_str(&candidate))
-            {
+        if chars[i] == '{' {
+            // Bounded extraction first: scan for the matching brace on the
+            // raw text and parse just that slice, repairing the slice only
+            // when the strict parse fails.
+            if let Some((v, next)) = brace_candidate_at(&chars, i) {
                 candidates.push(v);
-                i = end + 1;
+                i = next;
                 continue;
+            }
+            // The bounded scan failed - an odd number of unescaped inner
+            // quotes leaves the scanner's string state inverted at the
+            // closing brace. Repair the remaining tail once, map the
+            // repaired closing brace back onto the raw input through the
+            // repair's offset map, and extract from the repaired text.
+            if tail_repairs < MAX_TAIL_REPAIRS {
+                tail_repairs += 1;
+                let tail: String = chars[i..].iter().collect();
+                let (repaired, map) = crate::utils::repair_json_with_map(&tail);
+                let rchars: Vec<char> = repaired.chars().collect();
+                if let Some((v, end)) = parse_brace_object(&rchars, 0) {
+                    candidates.push(v);
+                    i = map.get(end).copied().map_or(i + 1, |raw| raw + 1);
+                    continue;
+                }
             }
         }
         i += 1;
     }
     candidates
+}
+
+/// Strictly parses the JSON object that starts at `chars[start]` without
+/// repairing: the balanced-brace scan plus a strict parse of the cleaned
+/// slice. Returns the value and the index just past the closing brace.
+fn parse_brace_object(chars: &[char], start: usize) -> Option<(Value, usize)> {
+    let end = find_matching_brace(chars, start)?;
+    let candidate: String = chars[start..=end].iter().collect();
+    let clean_candidate = crate::utils::clean_json_string(&candidate);
+    let v = serde_json::from_str::<Value>(&clean_candidate)
+        .or_else(|_| serde_json::from_str::<Value>(&candidate))
+        .ok()?;
+    Some((v, end + 1))
+}
+
+/// Parses the JSON object that starts at `chars[start]`, repairing the
+/// extracted slice when the strict parse fails. A repaired reading is
+/// accepted only when it strictly parses and contains no duplicate object
+/// keys, so a string-breakout repair fails closed instead of overwriting an
+/// earlier field under last-key-wins.
+fn brace_candidate_at(chars: &[char], start: usize) -> Option<(Value, usize)> {
+    if let Some((v, next)) = parse_brace_object(chars, start) {
+        return Some((v, next));
+    }
+    let end = find_matching_brace(chars, start)?;
+    let candidate: String = chars[start..=end].iter().collect();
+    let repaired = crate::utils::clean_json_string(&crate::utils::repair_json(&candidate));
+    if crate::utils::json_has_duplicate_keys(&repaired) {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(&repaired).ok()?;
+    Some((v, end + 1))
 }
 
 fn find_matching_brace(chars: &[char], start: usize) -> Option<usize> {
@@ -270,7 +344,22 @@ fn find_matching_brace(chars: &[char], start: usize) -> Option<usize> {
             } else if *c == '\\' {
                 escape = true;
             } else if *c == '"' {
-                in_string = false;
+                // Same lookahead as the repair pass: a quote closes the
+                // string only when a structural token follows it, so an
+                // unescaped inner quote followed by prose stays content
+                // and an odd quote count cannot invert the string state at
+                // the closing brace.
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let terminates = matches!(
+                    chars.get(j),
+                    None | Some('}') | Some(']') | Some(',') | Some(':')
+                );
+                if terminates {
+                    in_string = false;
+                }
             }
         } else if *c == '"' {
             in_string = true;
@@ -295,6 +384,85 @@ mod tests {
     struct DummyOutput {
         name: String,
         count: u32,
+    }
+
+    #[test]
+    fn test_parse_recovers_unescaped_inner_quotes() {
+        let raw = r#"{"name": "the driver sets "on" mode", "count": 3}"#;
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(
+            out,
+            DummyOutput {
+                name: "the driver sets \"on\" mode".to_string(),
+                count: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_recovers_trailing_commas() {
+        let raw = "{\n  \"name\": \"x\",\n  \"count\": 3,\n}\n";
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(
+            out,
+            DummyOutput {
+                name: "x".to_string(),
+                count: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_repairs_quotes_before_escaping_control_characters() {
+        // One unescaped quote inside the value is an odd count: escaping
+        // control characters first would flip the string state for the rest
+        // of the payload and turn the structural newlines between fields
+        // into literal \n sequences outside strings, which no repair
+        // recovers. Repairing the quotes first keeps every field intact.
+        let raw = "{\n  \"name\": \"a \"b c d\",\n  \"count\": 7\n}";
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(
+            out,
+            DummyOutput {
+                name: "a \"b c d".to_string(),
+                count: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_repairs_candidate_embedded_in_prose() {
+        let raw = r#"Verdict below.\n{"name": "handles "x" input", "count": 1}\nDone."#;
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(
+            out,
+            DummyOutput {
+                name: "handles \"x\" input".to_string(),
+                count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_repairs_fenced_output_with_odd_inner_quotes() {
+        // The fence is stripped first and the whole-payload repair runs
+        // before the brace scan, so the odd unescaped quote cannot hide the
+        // object from every fallback.
+        let raw = "```json\n{\"name\": \"a \"b c\", \"count\": 7}\n```";
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(out.name, "a \"b c");
+        assert_eq!(out.count, 7);
+    }
+
+    #[test]
+    fn test_parse_repairs_unfenced_object_before_nested_braces() {
+        // The outer object carries the odd quote; repairing the whole
+        // unfenced payload first keeps the nested object from matching the
+        // schema before the outer object is repaired.
+        let raw = r#"{"name": "a "b c", "extra": {"name": "nested", "count": 1}, "count": 5}"#;
+        let out: DummyOutput = parse_json_from_text(raw).unwrap();
+        assert_eq!(out.name, "a \"b c");
+        assert_eq!(out.count, 5);
     }
 
     #[test]

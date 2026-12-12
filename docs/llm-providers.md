@@ -847,3 +847,61 @@ lower. A request the account could not run on flex comes back on the
 and the debug-level "OpenAI response received" line reports the tier
 of every response in its `tier=` field. Only OpenAI's own API accepts
 the field, so `provider = "openai-compatible"` refuses it at startup.
+## Mistral AI
+
+Sashiko has a native Mistral provider (`provider = "mistral"`) for
+`https://api.mistral.ai` and Mistral-shaped gateways. The Mistral chat
+completions API is close to the OpenAI one but not close enough for the
+generic compatible client: replies carry the assistant text as an array of
+typed content blocks, where the chain of thought arrives as `thinking`
+blocks next to `text` blocks instead of a `reasoning_content` string. The
+provider speaks that shape natively, so a reasoning model's thinking is
+kept in the conversation across tool calls without extra settings.
+
+**Apply the example config:**
+
+```bash
+cp docs/examples/Settings.mistral.toml Settings.toml
+```
+
+Export the API key as `MISTRAL_API_KEY` (or `LLM_API_KEY`):
+
+```bash
+export MISTRAL_API_KEY=...
+```
+
+Third-party models hosted on Mistral, such as the `zai-glm-*` series, work
+the same way; their 1M-token context is picked up from the model name, so
+`max_input_tokens` in `[ai]` can be raised accordingly.
+
+```toml
+[ai]
+provider = "mistral"
+model = "zai-glm-5-3-flash"
+max_input_tokens = 400000
+
+[ai.mistral]
+# Sent when a stage does not ask for an effort level itself. The API also
+# accepts "none", "minimal", "xhigh" and "max".
+# effort = "medium"
+# max_tokens = 32768
+```
+
+`base_url` accepts the API host (`https://api.mistral.ai`), any `…/v1`
+root (the `/chat/completions` suffix is appended, which covers gateways
+behind a path prefix), or the full chat completions URL. Any other path is
+rejected at startup. Tool calling, JSON mode, and `reasoning_effort` are
+supported; an effort level the model rejects comes back as a 400, which
+ends the run as a fatal error.
+
+**Prompt caching** is on by default (`[ai.mistral] prompt_caching`).
+Mistral's chat completions API routes prompt caching by a client-chosen
+`prompt_cache_key`: requests carrying the same key land where their shared
+prefix is already cached, and the cached prefix bills at 10% of the input
+token price. Sashiko keys a request on its model, system prompt, and tool
+definitions. Because the system prompt embeds the reviewed patchset's
+commit SHAs, diff, and prefetched context, the key is shared by every
+tool round and stage of the same patchset rather than across patchsets,
+and the patch text is hashed into it — so a review's growing conversation
+is billed as one cached prefix instead of being re-paid in full on every
+round. The key is a digest, so no prompt content travels inside it.

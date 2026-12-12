@@ -516,6 +516,9 @@ fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
     if let Some(e) = error.downcast_ref::<gemini::GeminiError>() {
         return Some(e);
     }
+    if let Some(e) = error.downcast_ref::<mistral::MistralError>() {
+        return Some(e);
+    }
     if let Some(e) = error.downcast_ref::<crate::worker::prompts::ReviewError>() {
         return Some(e);
     }
@@ -652,6 +655,25 @@ where
             if !has_key && !has_custom_base_url && !has_extra_headers {
                 return Err(openai_common::OpenAiCompatError::AuthenticationError(
                     "OpenAI API key is not set. Set OPENAI_API_KEY (or LLM_API_KEY), or configure [ai.openai_compat] base_url or extra_headers.".to_string(),
+                )
+                .into());
+            }
+            Ok(())
+        }
+        "mistral" => {
+            let mistral_cfg = ai.mistral.as_ref();
+            let has_key =
+                non_empty_env(&env, "MISTRAL_API_KEY") || non_empty_env(&env, "LLM_API_KEY");
+            let has_custom_base_url = mistral_cfg
+                .and_then(|s| s.base_url.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .is_some_and(|u| {
+                    u != mistral::MistralClient::DEFAULT_BASE_URL && u != "https://api.mistral.ai"
+                });
+            if !has_key && !has_custom_base_url {
+                return Err(mistral::MistralError::AuthenticationError(
+                    "Mistral API key is not set. Set MISTRAL_API_KEY (or LLM_API_KEY), or configure [ai.mistral] base_url.".to_string(),
                 )
                 .into());
             }
@@ -1195,6 +1217,14 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 other => bail!("Unsupported openai api: {}", other),
             }
         }
+        "mistral" => {
+            let model = ai.model.clone();
+            Ok(Arc::new(mistral::MistralClient::new(
+                model,
+                ai.mistral.as_ref(),
+                ai.api_timeout_secs,
+            )?))
+        }
         "ollama" => {
             let model = ai.model.clone();
             let base_url = ai
@@ -1391,6 +1421,7 @@ pub mod gemini;
 pub mod goose_cli;
 pub mod kiro_cli;
 pub mod logging_provider;
+pub mod mistral;
 pub mod ollama;
 pub mod openai;
 pub mod openai_common;
