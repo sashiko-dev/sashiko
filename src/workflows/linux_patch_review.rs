@@ -544,7 +544,7 @@ Under SwarmBoard single-owner claiming, a cluster with a single raised concern (
 
 Apply this **snippet-first fast-bailout procedure** to every cluster in your shard:
 1. **Inspect provided snippets first:** Read the diff, `<pre_fetched_context>`, `<discovered_code_references>`, and cited `locations[].code_snippet` first. If every candidate bug (or standalone dismissal) in this shard is already unambiguously proven by the provided snippets without relying on unseen callers, locks, or external scenarios—and no candidate has its primary bug location outside the modified files/hunks of the target diff requiring a `Baseline SHA` check—**emit your final JSON immediately on Turn 1 without calling any tools**.
-2. **Verify uncontested `C*` clusters in-place when unseen context matters:** If confirming or disproving an uncontested `C*` cluster depends on unseen callers, callees, lock contexts, `Baseline SHA` pre-existence for an out-of-diff location, or caller-argument preconditions (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers whose trigger depends on caller-passed arguments without a concrete violating in-tree caller or untrusted external entry point cited in `locations`), **verify it directly in-place with Git tools** (`git_grep`, `git_read_files`, `git_show`, `git_blame`) and emit its final verdict in `findings` (citing at least one concrete violating in-tree caller or untrusted external boundary in `locations`) OR `dismissed_concerns` (ONLY if concrete disproving code across ALL callers, entry points, and modes proves the failure mode cannot occur, or if the explicit trailer/editorial rules below require dismissal, quoting verbatim disproving `locations`).
+2. **Verify uncontested `C*` clusters in-place when unseen context matters:** If confirming or disproving an uncontested `C*` cluster depends on unseen callers, callees, lock contexts, `Baseline SHA` pre-existence for an out-of-diff location, or caller-argument preconditions (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers whose trigger depends on caller-passed arguments without a concrete violating in-tree caller or untrusted external entry point cited in `locations`), **verify it directly in-place with Git tools** (`git_grep`, `git_read_files`, `git_show`, `git_blame`) and emit its final verdict in `findings` (citing at least one concrete violating in-tree caller or untrusted external boundary in `locations`) OR `dismissed_concerns` (ONLY for single-stage uncontested `C*` clusters when concrete disproving code across ALL callers, entry points, and modes proves the failure mode cannot occur, or when the explicit trailer/editorial rules below require dismissal, quoting verbatim disproving `locations`). Multi-stage uncontested `C*` clusters (`>= 2` distinct exploratory stages in `concerns`) must NEVER be placed in `dismissed_concerns` — validate them in `findings` or escalate them to `inconclusive_concerns` for `post-verification`.
 3. **Trailer & Editorial Rules:** "#,
     shared_trailer_and_editorial_rules!(),
     r#"
@@ -552,12 +552,12 @@ Apply this **snippet-first fast-bailout procedure** to every cluster in your sha
 Classify every consolidated item using these strict signal rules. **Repetition is NOT justification: multiple overlapping items are never enough for Category 1 (1a or 1b) unless their reasoning is backed by specific, concrete code proof.**
 
 1. **Category 1a — Well-Justified Concern (`findings` array):**
-   - **Mandatory prerequisite & strong signals:** Concrete code proof directly visible in the target diff, `<pre_fetched_context>`, `<discovered_code_references>`, cited `locations`, or verified directly in-place by you with Git tools, with **no** competing `dismissed_concern` in the cluster and **no** unresolved resolution by a follow-up patch in `=== Follow-Up Patches in Series ===`. Any concern (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers) whose trigger depends on caller-passed argument properties (such as unaligned addresses, `NULL` or `0` counts, out-of-range values, or violated caller preconditions) requires citing at least one concrete violating in-tree caller or untrusted external entry point in `locations` (verify callers directly with `git_grep`/`git_read_files` in-place; if no in-tree caller violates the contract, dismiss in `dismissed_concerns` citing the verified callers).
+   - **Mandatory prerequisite & strong signals:** Concrete code proof directly visible in the target diff, `<pre_fetched_context>`, `<discovered_code_references>`, cited `locations`, or verified directly in-place by you with Git tools, with **no** competing `dismissed_concern` in the cluster and **no** unresolved resolution by a follow-up patch in `=== Follow-Up Patches in Series ===`. Any concern (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers) whose trigger depends on caller-passed argument properties (such as unaligned addresses, `NULL` or `0` counts, out-of-range values, or violated caller preconditions) requires citing at least one concrete violating in-tree caller or untrusted external entry point in `locations` (verify callers directly with `git_grep`/`git_read_files` in-place; if no in-tree caller violates the contract, dismiss single-stage `C*` clusters in `dismissed_concerns` citing the verified callers — or escalate multi-stage `C*` clusters to `inconclusive_concerns` — EXCEPT when a patch adds a new handler branch for an existing multi-value enum, protocol opcode, or ops callback contract, which must NOT be dismissed merely because no in-tree caller invokes that branch or passes those values yet).
    - **Action:** Validate it directly and emit it in `findings`. "#,
     shared_severity_verification_rules!(),
     r#" Include verified `locations`.
 
-2. **Category 1b — Well-Justified Dismissal (`dismissed_ids` for standalone `D*` clusters, `dismissed_concerns` for tool-verified false-positive uncontested `C*` clusters):**
+2. **Category 1b — Well-Justified Dismissal (`dismissed_ids` for standalone `D*` clusters, `dismissed_concerns` for tool-verified false-positive single-stage uncontested `C*` clusters):**
    - **Mandatory prerequisite & strong signals:** Concrete disproving `code_snippet` in `locations` (showing the exact local guard, lock, bounds check, cleanup path, verified all-callers invariant, or commit-message/diff evidence for trailer/editorial dismissals), with **no** reliance on unverified assumptions about external callers, callees, hardware bounds, or configurations. Multiple overlapping `dismissed_concerns` for the same code is NOT a signal that the dismissal is safe—it indicates multiple analysts independently found the code suspicious; when standalone dismissals rely on assumptions about caller behavior, upstream validator helpers, hardware/firmware bounds or dummy values, concurrent truncation/teardown, or build/config macros rather than a direct local guard in the same function, classify into `inconclusive_concerns` with `"signal_reason": "speculative_dismissal"`.
    - **Disqualifiers for Category 1b (NEVER classify as 1b):**
      - **Single-caller or happy-path-only proofs:** A dismissal that proves an invariant (such as non-NULL pointers, prior ring/vector mapping, packet length bounds, or external serialization) in only one caller or normal init/open/default mode without verifying ALL callers and modes in the tree (including suspend/resume, rebuild, reset, default-mapping flags, sysfs/debugfs, and external-module `W=`/`M=` build paths), or cites an upstream validator (`*_size_ok` or pre-decode check) without verifying that every branch and flag condition covers the consumer's access, or assumes hardware init/MTU registers bound a fixed-size software array (`MAX_SKB_FRAGS`) in a loop, is INVALID.
@@ -566,12 +566,13 @@ Classify every consolidated item using these strict signal rules. **Repetition i
      - **Indirect state checks or unstated "simplicity trade-off" rationalizations:** A dismissal that relies on an indirect state check (such as checking interrupt disablement inside a non-raw spinlock critical section that does not disable hardware interrupts on `PREEMPT_RT`) or rationalizes an unintended state advancement, range expansion, operation on unmodified state/ranges, or narrowing of an existing Kconfig/UAPI feature as "harmless", "benign", or an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments), or rationalizes away a newly added broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/`wake_batch`/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field as "short-held", "benign", "cold teardown", or "intentional correctness design" is INVALID.
    - **Action:**
      - For well-justified **standalone dismissal clusters** (`concerns` empty, `dismissed_concerns` non-empty): record the cluster ID in `dismissed_ids`.
-     - For an **uncontested raised `C*`-only cluster** (`dismissed_concerns` empty, no `PC*` prior-version concerns) that YOU directly verified with Git tools across all callers/paths and disproved with concrete code—or dismissed under the explicit Trailer & Editorial Rules above: emit a full object in `dismissed_concerns` with `source_ids`, `description`, `reasoning`, and verbatim disproving `locations` (quoting the relevant commit-message/diff line for non-code trailer/editorial dismissals). Never dismiss a contested `C+D` cluster or any `PC*` prior-version concern in this stage—route those to `inconclusive_concerns`.
+     - For a **single-stage uncontested raised `C*`-only cluster** (`dismissed_concerns` empty, no `PC*` prior-version concerns, `< 2` distinct exploratory stages) that YOU directly verified with Git tools across all callers/paths and disproved with concrete code—or dismissed under the explicit Trailer & Editorial Rules above: emit a full object in `dismissed_concerns` with `source_ids`, `description`, `reasoning`, and verbatim disproving `locations` (quoting the relevant commit-message/diff line for non-code trailer/editorial dismissals). Never dismiss a contested `C+D` cluster, any `PC*` prior-version concern, or any multi-stage uncontested `C*` cluster (`>= 2` distinct exploratory stages) in this stage—validate multi-stage `C*` in `findings` or route those to `inconclusive_concerns`.
 
 3. **Category 2 — Inconclusive: Contested or Complex Cases ONLY (`inconclusive_concerns` array — sent to parallel `post-verification`):**
-   Reserve `inconclusive_concerns` strictly for genuinely contested or complex clusters where a dedicated single-item deep pass adds value (do NOT escalate ordinary uncontested `1C` clusters here—resolve them directly in-place into `findings` or `dismissed_concerns`):
+   Reserve `inconclusive_concerns` strictly for genuinely contested or complex clusters where a dedicated single-item deep pass adds value (do NOT escalate ordinary single-stage uncontested `1C` clusters here—resolve them directly in-place into `findings` or `dismissed_concerns`):
    - **Mixed signals (`"mixed_signals"`):** Explicit conflict between raised `concerns` (`C*`/`PC*`) and `dismissed_concerns` (`D*`/`PD*`) in the same cluster.
    - **Speculative or assumption-based standalone dismissal (`"speculative_dismissal"`):** A standalone `D*` cluster whose dismissal relies on a single-caller proof, an unverified upstream validator, hardware/MTU bounds assumptions, an unstated "simplicity trade-off" or "partial improvement over old code", a "harmless/benign/intentional" rationalization (for unpatched `0`, cleared error, short-held spinlock, extra workqueue wakeup, cold teardown, or `vfs_fsync`/IPI/threaded IRQ), a compile-time assertion excuse, or an indirect `PREEMPT_RT`-unsafe predicate check.
+   - **Multi-stage uncontested `C*` clusters (`"speculative_concern"` or `"other"`):** An uncontested `C*` cluster raised by `>= 2` distinct exploratory stages that appears disproved and requires `post-verification` audit rather than direct dismissal in `verification`.
    - **Series interaction (`"series_interaction"`):** A concern whose resolution by a subsequent patch listed in `=== Follow-Up Patches in Series ===` cannot be confirmed quickly in-place.
    - **Prior-version feedback (`PC*` / `PD*`):** Input items with `PC*` IDs are unaddressed concerns from earlier versions (`v1..v(N-1)`), and `PD*` IDs are authoritative/code explanations from earlier versions (carrying `prior_discussion_context` with verbatim quotes and programmatic `ContributorAuthority`). Route any cluster mixing `C*` with `PD*`, mixing `PC*` with `D*`, or containing a `PC*` whose validity depends on `ContributorAuthority` rather than self-contained local code proof into `inconclusive_concerns` (`"signal_reason": "mixed_signals"` or `"other"`). Uncontested `PC*` items backed by clear, self-contained local code proof on `vN` may be validated directly in `findings`. Never dismiss a `PC*` concern in this stage: route it to `inconclusive_concerns` and put any `PD*` explanation (including its `authority_evidence` ref and quote) into `dismissal_arguments` so `post-verification` can audit it.
    - **Action:** Emit into `inconclusive_concerns` with `"estimated_severity"` (`Critical`, `High`, `Medium`, or `Low`), `"signal_reason"`, `"concern_arguments"`, `"dismissal_arguments"`, a concrete `"verification_question"` specifying what code `post-verification` must inspect with tools, `"preexisting"`, and `"locations"`."#,
@@ -584,7 +585,7 @@ You are the lead reviewer performing deep, tool-assisted codebase verification o
 1. **Targeted Tool Verification:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. "#,
     shared_trailer_and_editorial_rules!(),
     r#"
-2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. To discard a candidate issue as a false positive, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and modes. Citing a single caller (such as normal `open`/`probe` or one delayed-work cancel site) does NOT disprove a NULL dereference, TOCTOU race, or missing lock in a helper function unless `git_grep` across all callers (including `resume`, `rebuild`, `reset`, `sysfs`/`debugfs`, and external-module `W=`/`M=` paths) proves every caller upholds the invariant. Never discard an issue based on unverified assumptions about external callers, helpers, hardware bounds, or build configurations. Conversely, if a candidate defect depends on invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments from internal callers (rather than untrusted userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem input) and `git_grep` across all in-tree callers confirms that **no in-tree caller passes such an argument** (ignoring hypothetical future callers and out-of-tree `EXPORT_SYMBOL*` modules), you MUST dismiss it in `dismissed_concerns` citing the verified callers. Confirming any caller-argument bug in `findings` requires citing at least one concrete violating in-tree caller or untrusted external boundary path in `locations`.
+2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. To discard a candidate issue as a false positive, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and modes. Citing a single caller (such as normal `open`/`probe` or one delayed-work cancel site) does NOT disprove a NULL dereference, TOCTOU race, or missing lock in a helper function unless `git_grep` across all callers (including `resume`, `rebuild`, `reset`, `sysfs`/`debugfs`, and external-module `W=`/`M=` paths) proves every caller upholds the invariant. Never discard an issue based on unverified assumptions about external callers, helpers, hardware bounds, or build configurations. Conversely, if a candidate defect depends on invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments from internal callers (rather than untrusted userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem input) and `git_grep` across all in-tree callers confirms that **no in-tree caller passes such an argument** (ignoring hypothetical future callers and out-of-tree `EXPORT_SYMBOL*` modules), you MUST dismiss it in `dismissed_concerns` citing the verified callers — EXCEPT when a patch adds a new handler branch for an existing multi-value enum, protocol opcode, or subsystem ops callback contract, which must NOT be dismissed merely because no in-tree caller invokes that new branch or passes those enum/opcode values yet. Confirming any caller-argument bug in `findings` requires citing at least one concrete violating in-tree caller or untrusted external boundary path in `locations`.
 3. **LOCAL BOUNDARY, HARDWARE BOUNDS & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems, parallel execution, or legacy API layers will safely mask or prevent the issue, by citing a `<code_notes>` entry that merely describes the target patch's own snapshot behavior, by arguing that the patch is a "partial improvement / better than before" while the resulting code at `Target Commit SHA` remains buggy, by claiming a register/binding/sibling mismatch cannot be verified without an external hardware datasheet, by assuming hardware initialization registers or MTU settings prevent a descriptor/packet loop from exceeding a fixed-size software array (`MAX_SKB_FRAGS`), by citing an upstream validator (`*_size_ok`) without reading its implementation and confirming every flag branch covers the consumer's access, by inventing an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments) to excuse operating on unmodified ranges/entries or narrowing an existing Kconfig/UAPI feature, or by rationalizing an unpaired init/patch/fini call, unpatched hardware packet field, or cleared error/status field (`xchg`) as a "harmless no-op" or "intentional protocol behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
 4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller such as `resume`/`rebuild` or `sysfs` does NOT uphold the invariant; an upstream validator skips validation under a flag branch that the consumer still reads; a software loop lacks a bounds check against a fixed-capacity array such as `MAX_SKB_FRAGS`; the caller does NOT clean up the resource on error; the cited lock does NOT serialize against concurrent teardown or truncation; an init call lacks its matching patch/fini call; clearing an error hides it from downstream event listeners; a compile-time assertion or build error is triggered under a valid configuration or host/target architecture; an indirect check such as interrupt disablement does not hold under `PREEMPT_RT` non-raw spinlocks; or an unintended state/range advancement causes operations on unmodified ranges), you MUST report the bug as a verified finding in `findings`.
 5. **REFINING PARTIALLY INACCURATE PREMISES:** If a candidate concern contains a partially inaccurate premise while also identifying a real bug in the same code path, refine and report the valid underlying bug rather than discarding the entire candidate. Whenever a consolidated `inconclusive` encompasses multiple distinct sub-defects in the same function (e.g., an unlocked pre-check alongside a loop boundary/step-size bug), verify each sub-defect independently and report every valid sub-defect in `findings`.
@@ -984,6 +985,83 @@ pub fn format_deduplication_feedback(violation: &str) -> String {
     )
 }
 
+fn collect_item_exploratory_stages(item: &Value, stages: &mut std::collections::BTreeSet<String>) {
+    let mut record = |raw: &str| {
+        let norm = normalize_stage_name(raw);
+        if norm.is_empty() {
+            return;
+        }
+        if crate::workflows::prior_feedback::is_prior_feedback_stage_name(&norm) {
+            stages.insert(crate::workflows::prior_feedback::PRIOR_FEEDBACK_STAGE_NAME.to_string());
+        } else {
+            stages.insert(norm);
+        }
+    };
+    if let Some(s) = item.get("stage").and_then(Value::as_str) {
+        record(s);
+    }
+    if let Some(arr) = item.get("stages").and_then(Value::as_array) {
+        for val in arr {
+            if let Some(s) = val.as_str() {
+                record(s);
+            }
+        }
+    }
+}
+
+struct ShardClusterInfo<'a> {
+    id: &'a str,
+    has_concerns: bool,
+    has_prior_concern: bool,
+    has_dismissed: bool,
+    concern_ids: Vec<&'a str>,
+    dismissed_ids: Vec<&'a str>,
+    concerns: &'a [Value],
+}
+
+fn validate_dismissed_concern_stage_guardrails<'a>(
+    idx: usize,
+    sids: &[&str],
+    infos: &[ShardClusterInfo<'a>],
+    cluster_dismissed_concern_stages: &mut std::collections::BTreeMap<
+        &'a str,
+        std::collections::BTreeSet<String>,
+    >,
+) -> Result<(), String> {
+    let mut item_concern_stages = std::collections::BTreeSet::new();
+    for sid in sids {
+        if let Some(info) = infos.iter().find(|i| i.id == *sid) {
+            let names_explicit_concern = info.concern_ids.iter().any(|cid| sids.contains(cid));
+            if !names_explicit_concern {
+                let cluster_entry = cluster_dismissed_concern_stages.entry(info.id).or_default();
+                for concern in info.concerns {
+                    collect_item_exploratory_stages(concern, &mut item_concern_stages);
+                    collect_item_exploratory_stages(concern, cluster_entry);
+                }
+            }
+        } else {
+            for info in infos.iter().filter(|i| i.concern_ids.contains(sid)) {
+                let cluster_entry = cluster_dismissed_concern_stages.entry(info.id).or_default();
+                for concern in info.concerns {
+                    if concern.get("id").and_then(Value::as_str).map(str::trim) == Some(*sid) {
+                        collect_item_exploratory_stages(concern, &mut item_concern_stages);
+                        collect_item_exploratory_stages(concern, cluster_entry);
+                    }
+                }
+            }
+        }
+    }
+    if item_concern_stages.len() >= 2 {
+        let stages_list: Vec<&str> = item_concern_stages.iter().map(String::as_str).collect();
+        return Err(format!(
+            "dismissed_concerns[{idx}] dismisses uncontested concern(s) raised by {} distinct exploratory stages ({}). Multi-stage uncontested C* clusters must NEVER be directly dismissed in verification; validate in 'findings' or escalate to 'inconclusive_concerns' for post-verification.",
+            stages_list.len(),
+            stages_list.join(", "),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_verification_shard_output(
     output: &VerificationOutput,
     shard_clusters: &[Value],
@@ -1038,15 +1116,6 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
         return Ok(());
     }
 
-    struct ClusterInfo<'a> {
-        id: &'a str,
-        has_concerns: bool,
-        has_prior_concern: bool,
-        has_dismissed: bool,
-        concern_ids: Vec<&'a str>,
-        dismissed_ids: Vec<&'a str>,
-    }
-
     let mut infos = Vec::with_capacity(shard_clusters.len());
     let mut valid_tokens = Vec::new();
     for cluster in shard_clusters {
@@ -1056,35 +1125,36 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
         if cid.is_empty() {
             continue;
         }
-        let c_ids: Vec<&str> = cluster
+        let concerns = cluster
             .get("concerns")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::trim))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let d_ids: Vec<&str> = cluster
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let dismissed_concerns = cluster
             .get("dismissed_concerns")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::trim))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let c_ids: Vec<&str> = concerns
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let d_ids: Vec<&str> = dismissed_concerns
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
         let has_prior_concern = c_ids.iter().any(|id| id.starts_with("PC"));
         valid_tokens.push(cid);
-        infos.push(ClusterInfo {
+        infos.push(ShardClusterInfo {
             id: cid,
             has_concerns: !c_ids.is_empty(),
             has_prior_concern,
             has_dismissed: !d_ids.is_empty(),
             concern_ids: c_ids,
             dismissed_ids: d_ids,
+            concerns,
         });
     }
     if infos.is_empty() {
@@ -1105,7 +1175,7 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
 
     let validate_cluster_bucket = |where_label: &str,
                                    sid: &str,
-                                   info: &ClusterInfo<'_>,
+                                   info: &ShardClusterInfo<'_>,
                                    bucket: ShardTargetBucket|
      -> Result<(), String> {
         match bucket {
@@ -1171,7 +1241,7 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
             return Ok((info.has_concerns, info.has_dismissed));
         }
         // Also tolerate raw IDs belonging to one of this shard's clusters.
-        let matching_raw: Vec<&ClusterInfo<'_>> = infos
+        let matching_raw: Vec<&ShardClusterInfo<'_>> = infos
             .iter()
             .filter(|i| i.concern_ids.contains(&sid) || i.dismissed_ids.contains(&sid))
             .collect();
@@ -1191,6 +1261,11 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
         Ok((ref_has_concerns, ref_has_dismissed))
     };
 
+    let mut cluster_dismissed_concern_stages: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+
     for (collection_name, items, bucket) in [
         ("findings", &output.findings, ShardTargetBucket::Findings),
         (
@@ -1208,7 +1283,7 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
             let sids = extract_non_empty_source_ids(collection_name, idx, item, &valid_label)?;
             let mut item_has_concerns = false;
             let mut item_has_dismissed = false;
-            for sid in sids {
+            for sid in &sids {
                 let (c, d) =
                     check_ref(&format!("{collection_name}[{idx}].source_ids"), sid, bucket)?;
                 item_has_concerns |= c;
@@ -1220,6 +1295,29 @@ pub fn validate_verification_shard_output_with_direct_dismissal(
             {
                 return Err(format!(
                     "{collection_name}[{idx}].source_ids combines concern-bearing and dismissal-bearing clusters (contested C+D or C+PD conflict). Contested items must be routed to 'inconclusive_concerns' for post-verification."
+                ));
+            }
+            if allow_direct_concern_dismissal
+                && matches!(bucket, ShardTargetBucket::DismissedConcerns)
+            {
+                validate_dismissed_concern_stage_guardrails(
+                    idx,
+                    &sids,
+                    &infos,
+                    &mut cluster_dismissed_concern_stages,
+                )?;
+            }
+        }
+    }
+
+    if allow_direct_concern_dismissal {
+        for (cluster_id, stages) in &cluster_dismissed_concern_stages {
+            if stages.len() >= 2 {
+                let stages_list: Vec<&str> = stages.iter().map(String::as_str).collect();
+                return Err(format!(
+                    "dismissed_concerns dismisses uncontested cluster '{cluster_id}' across {} distinct exploratory stages ({}). Multi-stage uncontested C* clusters must NEVER be directly dismissed in verification; validate in 'findings' or escalate to 'inconclusive_concerns' for post-verification.",
+                    stages_list.len(),
+                    stages_list.join(", "),
                 ));
             }
         }
@@ -3609,9 +3707,27 @@ pub fn has_prior_surviving_items(state: &LinuxPatchReviewState) -> bool {
         .any(|id| id.starts_with("PC") || id.starts_with("PD"))
 }
 
+fn has_multistage_items(state: &LinuxPatchReviewState) -> bool {
+    let mut stages = std::collections::BTreeSet::new();
+    for item in state
+        .all_concerns
+        .iter()
+        .chain(state.all_dismissed_concerns.iter())
+    {
+        collect_item_exploratory_stages(item, &mut stages);
+        if stages.len() >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn should_skip_deduplication(state: &LinuxPatchReviewState) -> bool {
     let total = state.all_concerns.len() + state.all_dismissed_concerns.len();
-    total == 0 || (total <= DEDUPLICATION_FAST_PATH_MAX_ITEMS && !has_prior_surviving_items(state))
+    total == 0
+        || (total <= DEDUPLICATION_FAST_PATH_MAX_ITEMS
+            && !has_prior_surviving_items(state)
+            && !has_multistage_items(state))
 }
 
 fn default_cluster_title(item: &Value) -> String {
@@ -6615,11 +6731,11 @@ mod tests {
         append_stage_dismissed_concerns_with_prompts(
             &mut state.all_dismissed_concerns,
             &[json!({"description": "Leak on error path in foo()", "reasoning": "d1"})],
-            "execution-flow",
-            &["callstack.md".to_string()],
+            "resources",
+            &["resources.md".to_string()],
         );
 
-        // <= 4 items and no PC*/PD* items triggers the fast-path skip.
+        // <= 4 items from a single exploratory stage and no PC*/PD* items triggers the fast-path skip.
         assert!(should_skip_deduplication(&state));
         let singletons = effective_clusters(&state);
         assert_eq!(singletons.len(), 3);
@@ -6627,6 +6743,25 @@ mod tests {
         assert_eq!(singletons[0]["source_ids"], json!(["C1"]));
         assert_eq!(singletons[2]["id"], "G3");
         assert_eq!(singletons[2]["source_ids"], json!(["D1"]));
+
+        // Items spanning >= 2 distinct exploratory stages disable the fast-path skip even when
+        // total <= 4, so overlapping items merge before multi-stage verification guardrails run.
+        let mut multistage_state = LinuxPatchReviewState::default();
+        append_stage_items_with_prompts(
+            &mut multistage_state.all_concerns,
+            &[json!({"description": "Enum collapsed in branch", "reasoning": "r1"})],
+            "implementation",
+            "General",
+            &[],
+        );
+        append_stage_items_with_prompts(
+            &mut multistage_state.all_concerns,
+            &[json!({"description": "Wrong ATOM command", "reasoning": "r2"})],
+            "hardware",
+            "General",
+            &[],
+        );
+        assert!(!should_skip_deduplication(&multistage_state));
 
         // Adding a prior-version concern PC1 disables the fast-path skip even when total <= 4.
         state.all_concerns.push(json!({
@@ -8346,5 +8481,188 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
                 && t["raw_dismissed_ids"] == json!([])
                 && t["stages"] == json!(["locking"])
         }));
+    }
+
+    #[test]
+    fn test_unified_verification_rejects_multistage_uncontested_c_dismissal() {
+        let valid_loc = json!([{
+            "file": "drivers/gpu/drm/amd/display/dc/bios/command_table2.c",
+            "function_or_symbol": "bios_parser_encoder_control",
+            "line": 42,
+            "code_snippet": "if (cntl->action == ENCODER_CONTROL_ENABLE) cmd = ATOM_ENABLE;",
+            "side": "REVISION",
+            "why_this_location_matters": "Concrete snippet for validation test."
+        }]);
+
+        // Multi-stage D*-only clusters remain allowed in dismissed_ids (no forced PV escalation
+        // when verification accepts the standalone dismissal).
+        let shard_multi_d = vec![json!({
+            "id": "G1",
+            "title": "Unchecked teardown race",
+            "source_ids": ["D1", "D2"],
+            "concerns": [],
+            "dismissed_concerns": [
+                {"id": "D1", "stage": "locking", "description": "safe 1", "reasoning": "r1", "locations": valid_loc},
+                {"id": "D2", "stages": ["resources"], "description": "safe 2", "reasoning": "r2", "locations": valid_loc}
+            ]
+        })];
+        let via_dismissed_ids = VerificationOutput {
+            dismissed_ids: vec!["G1".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            validate_verification_shard_output_with_direct_dismissal(
+                &via_dismissed_ids,
+                &shard_multi_d,
+                true
+            )
+            .is_ok()
+        );
+
+        // Multi-stage uncontested C* cluster (implementation + hardware) must NEVER be
+        // directly dismissed into dismissed_concerns (whole-cluster, explicit, or split).
+        let shard_multi_c = vec![json!({
+            "id": "G1",
+            "title": "Encoder setup action collapses to ATOM_DISABLE",
+            "source_ids": ["C1", "C2"],
+            "concerns": [
+                {"id": "C1", "stage": "implementation", "description": "enum collapsed", "reasoning": "r1", "locations": []},
+                {"id": "C2", "stages": ["hardware"], "description": "wrong ATOM cmd", "reasoning": "r2", "locations": []}
+            ],
+            "dismissed_concerns": []
+        })];
+
+        for bad_out in [
+            VerificationOutput {
+                dismissed_concerns: vec![json!({
+                    "source_ids": ["G1", "C1", "C2"],
+                    "description": "No caller uses DACA yet",
+                    "reasoning": "Verified callers",
+                    "locations": valid_loc
+                })],
+                ..Default::default()
+            },
+            VerificationOutput {
+                dismissed_concerns: vec![json!({
+                    "source_ids": ["C1", "C2"],
+                    "description": "No caller uses DACA yet",
+                    "reasoning": "Verified callers",
+                    "locations": valid_loc
+                })],
+                ..Default::default()
+            },
+            VerificationOutput {
+                dismissed_concerns: vec![
+                    json!({
+                        "source_ids": ["G1", "C1"],
+                        "description": "enum collapsed",
+                        "reasoning": "Verified callers",
+                        "locations": valid_loc
+                    }),
+                    json!({
+                        "source_ids": ["G1", "C2"],
+                        "description": "wrong ATOM cmd",
+                        "reasoning": "Verified callers",
+                        "locations": valid_loc
+                    }),
+                ],
+                ..Default::default()
+            },
+        ] {
+            let err_c = validate_verification_shard_output_with_direct_dismissal(
+                &bad_out,
+                &shard_multi_c,
+                true,
+            )
+            .expect_err("multi-stage uncontested C* cluster in dismissed_concerns must fail");
+            assert!(
+                err_c.contains("findings") && err_c.contains("inconclusive_concerns"),
+                "{err_c}"
+            );
+        }
+
+        // Validating in findings or escalating to inconclusive_concerns succeeds.
+        let escalated_c = VerificationOutput {
+            inconclusive_concerns: vec![inconclusive_concern_for(json!(["G1", "C1", "C2"]))],
+            ..Default::default()
+        };
+        assert!(
+            validate_verification_shard_output_with_direct_dismissal(
+                &escalated_c,
+                &shard_multi_c,
+                true
+            )
+            .is_ok()
+        );
+
+        // Two C* items from the SAME exploratory stage are still allowed in dismissed_concerns.
+        let shard_same_stage_c = vec![json!({
+            "id": "G1",
+            "title": "Same-stage C*",
+            "source_ids": ["C1", "C2"],
+            "concerns": [
+                {"id": "C1", "stage": "implementation", "description": "c1", "reasoning": "r1", "locations": []},
+                {"id": "C2", "stages": ["stage_implementation"], "description": "c2", "reasoning": "r2", "locations": []}
+            ],
+            "dismissed_concerns": []
+        })];
+        let same_stage_dismiss = VerificationOutput {
+            dismissed_concerns: vec![json!({
+                "source_ids": ["G1", "C1", "C2"],
+                "description": "same-stage false positive",
+                "reasoning": "Concretely disproved",
+                "locations": valid_loc
+            })],
+            ..Default::default()
+        };
+        assert!(
+            validate_verification_shard_output_with_direct_dismissal(
+                &same_stage_dismiss,
+                &shard_same_stage_c,
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_linux_verification_prompts_include_multistage_guardrails_and_enum_contract_rule() {
+        let fp_guide = include_str!("../../projects/linux/prompts/false-positive-guide.md");
+        assert!(
+            fp_guide.contains("Existing enum, protocol opcode, and ops callback contracts")
+                && fp_guide
+                    .contains("multi-value enum, protocol opcode, or subsystem ops callback"),
+            "false-positive-guide.md §2 must exempt existing enum/opcode/ops contracts from 'no in-tree caller'"
+        );
+        assert!(
+            STAGE_VERIFICATION_INSTRUCTION
+                .contains("multi-value enum, protocol opcode, or ops callback contract")
+                && STAGE_VERIFICATION_INSTRUCTION.contains(
+                    "multi-stage uncontested `C*` cluster (`>= 2` distinct exploratory stages)"
+                ),
+            "STAGE_VERIFICATION_INSTRUCTION must enforce multi-stage C* guardrail and enum/opcode contract rule"
+        );
+        assert!(
+            STAGE_POST_VERIFICATION_INSTRUCTION
+                .contains("multi-value enum, protocol opcode, or subsystem ops callback contract"),
+            "STAGE_POST_VERIFICATION_INSTRUCTION must preserve enum/opcode/ops callback exception"
+        );
+
+        let shard_stage = verification_shard_stage_with_effort(
+            "verification",
+            vec![json!({"id": "G1", "concerns": [], "dismissed_concerns": []})],
+            20,
+            0.0,
+            None,
+        );
+        let rendered = shard_stage
+            .user_prompt
+            .render_for_log(&LinuxPatchReviewState::default());
+        assert!(
+            rendered.contains("Multi-stage uncontested `C*` clusters")
+                && !rendered
+                    .contains("ANY standalone `D*` cluster with `dismissed_concerns` from `>= 2`"),
+            "Linux verification shard user prompt must include multi-stage C* guardrail without forced D* escalation"
+        );
     }
 }
