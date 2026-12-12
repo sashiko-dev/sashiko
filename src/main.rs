@@ -4351,7 +4351,6 @@ fn write_review_result(
         findings.iter().partition(|f| is_preexisting_finding(f));
 
     let counts = count_findings_slice(&patch_findings);
-    let total = counts.critical + counts.high + counts.medium + counts.low;
     let has_related = review
         .get("related_preexisting")
         .and_then(Value::as_array)
@@ -4363,7 +4362,7 @@ fn write_review_result(
         .and_then(Value::as_array)
         .is_some_and(|items| !items.is_empty());
 
-    if total == 0 && !result_is_incomplete(result) {
+    if patch_findings.is_empty() && !result_is_incomplete(result) {
         let msg = if has_preexisting {
             no_patch_findings_message(true)
         } else if has_design_concerns {
@@ -4372,7 +4371,7 @@ fn write_review_result(
             no_patch_findings_message(false)
         };
         write_colored(out, Color::Green, msg)?;
-    } else if total > 0 {
+    } else if !patch_findings.is_empty() {
         writeln!(out, "\nFindings:")?;
         write_finding_counts(out, &counts)?;
         write_grouped_findings(out, &patch_findings, false)?;
@@ -4443,6 +4442,9 @@ fn write_finding_counts(out: &mut impl WriteColor, counts: &FindingCounts) -> st
     write_colored(out, Color::Yellow, &counts.medium.to_string())?;
     write!(out, "  Low: ")?;
     write_colored(out, Color::Cyan, &counts.low.to_string())?;
+    if counts.unknown != 0 {
+        write!(out, "  Unknown: {}", counts.unknown)?;
+    }
     writeln!(out, "\n")
 }
 
@@ -4599,6 +4601,7 @@ struct FindingCounts {
     high: usize,
     medium: usize,
     low: usize,
+    unknown: usize,
 }
 
 fn no_patch_findings_message(report_preexisting: bool) -> &'static str {
@@ -4630,7 +4633,7 @@ fn count_findings_slice(findings: &[&Value]) -> FindingCounts {
             "high" => counts.high += 1,
             "medium" => counts.medium += 1,
             "low" => counts.low += 1,
-            _ => {}
+            _ => counts.unknown += 1,
         }
     }
     counts
@@ -5785,6 +5788,19 @@ mod tests {
     }
 
     use termcolor::Buffer;
+
+    #[test]
+    fn unknown_impact_is_still_a_verified_finding() {
+        let result = serde_json::json!({"review":{"findings":[{
+            "severity": "Unknown", "problem": "A verified defect"
+        }]}});
+        let mut buf = Buffer::no_color();
+        write_review_result(&mut buf, &result, "HEAD", false).unwrap();
+        let output = String::from_utf8(buf.into_inner()).unwrap();
+        assert!(output.contains("Unknown: 1"));
+        assert!(output.contains("A verified defect"));
+        assert!(!output.contains("No issues found."));
+    }
 
     /// The terminfo entry for `term`, where this machine has one.
     ///
