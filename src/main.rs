@@ -649,12 +649,12 @@ fn cli_overrides(cli: &Cli) -> Overrides {
 
 /// Ends a worker that failed, reporting why on stdout, where the daemon reads
 /// a worker's result whether it succeeded or not.
-fn exit_worker_with_error(error: String) -> ! {
-    let _ = print_worker_json(&serde_json::json!({
+async fn exit_worker_with_error(error: String) -> ! {
+    let _ = publish_worker_json(&serde_json::json!({
         "patchset_id": 0,
         "error": error
     }));
-    exit_dropping_sessions(1);
+    exit_dropping_sessions(1).await;
 }
 
 /// Formats a top-level CLI error chain using `Display` instead of `Debug`,
@@ -705,15 +705,100 @@ fn format_daemon_startup_error(settings_path: &Path, reason: &str) -> String {
     }
 }
 
+#[derive(Clone)]
+struct Interrupt {
+    code: i32,
+    display: Option<Arc<std::sync::Mutex<ProgressState>>>,
+}
+
+impl Interrupt {
+    fn finish_display(&self) {
+        if let Some(state) = &self.display {
+            finish_progress(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+static INTERRUPT: std::sync::LazyLock<tokio::sync::watch::Sender<Option<Interrupt>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(None));
+
+// Hold the read guard through the entire reply, including the flush.
+fn publish_worker_json(value: &serde_json::Value) -> anyhow::Result<()> {
+    let interrupted = INTERRUPT.borrow();
+    if interrupted.is_none() {
+        print_worker_json(value)?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
-    if let Err(err) = try_main().await {
-        eprintln!("Error: {}", format_cli_error(err.as_ref()));
-        exit_dropping_sessions(1);
+    let mut interrupt = INTERRUPT.subscribe();
+    // Drop the foreground command before STOP wakes its providers.
+    // It cannot print a cancelled result or start another batch iteration
+    // while the independent turn tasks drain.
+    let result = tokio::select! {
+        biased;
+        _ = interrupt.changed() => None,
+        result = try_main() => Some(result),
+    };
+    let signal = interrupt.borrow().clone();
+    if let Some(signal) = signal {
+        signal.finish_display();
+        exit_dropping_sessions(signal.code).await;
     }
+    if let Some(Err(err)) = result {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Error: {}",
+            format_cli_error(err.as_ref())
+        );
+        exit_dropping_sessions(1).await;
+    }
+    shutdown_cli().await;
+}
+
+async fn shutdown_cli() {
+    #[cfg(feature = "server")]
+    sashiko::worker::review_jobs::shutdown().await;
+    shutdown_providers().await;
+}
+
+async fn shutdown_providers() {
+    // Stop daemon discovery before sweeping the process groups. Other
+    // patches can still be starting while a turn waits for its interrupt.
+    sashiko::ai::codex_cli::shutdown().await;
+    cleanup_local_providers();
+}
+
+fn cleanup_local_providers() {
+    sashiko::ai::cli_common::kill_live_groups();
     // A provider dropped on the way out leaves its removals queued on the
     // blocking pool, which the runtime may shut down before running them
     sashiko::ai::claude_cli::remove_session_files();
+}
+
+// A checkout cannot opt into starting a daemon that outlives the command,
+// even when the file omits the Codex table or a flag selects the provider.
+fn restrict_codex_start(settings: &mut Settings, env_start: bool) {
+    if env_start {
+        return;
+    }
+    let config = settings
+        .ai
+        .codex_cli
+        .get_or_insert_with(|| sashiko::settings::CodexCliSettings {
+            auto_start: true,
+            effort: None,
+            cyber_access_program: Default::default(),
+            fallbacks: Vec::new(),
+        });
+    if config.auto_start {
+        config.auto_start = false;
+        warn!(
+            "disabling Codex daemon auto-start for checkout settings or an unresolved repository; use external settings or set SASHIKO__AI__CODEX_CLI__AUTO_START=true"
+        );
+    }
 }
 
 fn configured_repository(settings: &Settings) -> Option<PathBuf> {
@@ -732,10 +817,11 @@ fn uses_checkout_codex_settings(
     if !settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
         return false;
     }
-    let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
+    let in_repository = |repo: &Path| Settings::config_in_codex_target(path, repo);
     let in_worktree = |dir: &Path| Settings::config_in_worktree(path, dir);
     let in_target = match command {
         Commands::Init { .. } | Commands::Repo { .. } => return false,
+        // The required target check includes its enclosing worktree.
         Commands::Review { .. } | Commands::Notes { .. } => return in_repository(cwd),
         Commands::Scan { repo, .. } => scan_repository(repo.as_deref(), settings)
             .as_deref()
@@ -751,10 +837,16 @@ fn uses_checkout_codex_settings(
         // Match configure_benchmark_settings: analysis ignores --repo, and
         // a remote URL does not override the local repository path.
         Commands::Benchmark {
-            repo: Some(repo),
+            repo,
             analyze_only: false,
             ..
-        } if Path::new(repo).exists() => in_worktree(Path::new(repo)),
+        } => repo
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .or_else(|| configured_repository(settings))
+            .as_deref()
+            .is_none_or(in_repository),
         // Database-only commands do not require a local repository.
         Commands::Benchmark { .. } | Commands::Bugs { .. } => configured_repository(settings)
             .as_deref()
@@ -859,6 +951,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(command) = &cli.command
                 && uses_checkout_codex_settings(command, &settings_path, settings, Path::new("."))
             {
+                restrict_codex_start(
+                    settings,
+                    std::env::var("SASHIKO__AI__CODEX_CLI__AUTO_START").is_ok(),
+                );
                 let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
                 if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
                     warn!(
@@ -891,6 +987,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             Commands::Notes { command, prompts } => {
+                exit_on_interrupt(None);
                 let repo = current_git_toplevel()?;
                 let prompts_dir = resolve_prompts_path(prompts.clone(), project)?;
                 sashiko::notes::cli::run(
@@ -1003,16 +1100,19 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } => {
                 std::panic::set_hook(Box::new(|info| {
-                    eprintln!("CRITICAL ERROR: Panic detected: {}", info);
+                    let _ = writeln!(std::io::stderr(), "CRITICAL ERROR: Panic detected: {info}");
                 }));
 
                 let settings = match settings_result {
                     Ok(settings) => settings,
                     Err(e) => {
-                        exit_worker_with_error(format_settings_load_error(&settings_path, &e))
+                        exit_worker_with_error(format_settings_load_error(&settings_path, &e)).await
                     }
                 };
 
+                if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+                    exit_on_interrupt(None);
+                }
                 let result = run_worker_from_stdin(
                     WorkerOptions {
                         project,
@@ -1045,10 +1145,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             obj.insert("format_violations".to_string(), serde_json::json!(fv));
                         }
-                        print_worker_json(&val).map_err(Box::<dyn std::error::Error>::from)?;
+                        publish_worker_json(&val).map_err(Box::<dyn std::error::Error>::from)?;
                         return Ok(());
                     }
-                    Err(e) => exit_worker_with_error(e.to_string()),
+                    Err(e) => exit_worker_with_error(e.to_string()).await,
                 }
             }
             Commands::Repo {
@@ -1088,6 +1188,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "server")]
                 {
+                    exit_on_interrupt(None);
                     return handle_benchmark_command(
                         project,
                         benchmark_file,
@@ -2090,13 +2191,13 @@ async fn run_daemon(
     // Keep the main thread running
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        // The daemon must finish its own metrics flush and token cleanup
+        // rather than have main drop it on the first signal.
+        let (pending, mut interrupt) = tokio::sync::watch::channel(None);
+        for kind in [SignalKind::interrupt(), SignalKind::terminate()] {
+            listen_for_interrupt(kind, pending.clone(), None)?;
         }
+        interrupt.changed().await?;
     }
 
     #[cfg(not(unix))]
@@ -2127,6 +2228,8 @@ async fn run_daemon(
     sync_handle.abort();
     repack_handle.abort();
     reviewer_handle.abort();
+    // Stop detached reviews before waiting for the final metrics snapshot.
+    sashiko::worker::review_jobs::shutdown().await;
     // Serialize with any in-flight MetricsWorker flush before aborting it so
     // an already-committed DB write always updates FLUSH_WATERMARK before the
     // final shutdown flush reads it.
@@ -2158,8 +2261,7 @@ async fn run_daemon(
 
     // Each CLI runs in a process group of its own, so the terminal's signal
     // never reached it, and exit() runs no destructor that would.
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
+    shutdown_providers().await;
     info!("Shutdown complete.");
     std::process::exit(0);
 }
@@ -2654,8 +2756,8 @@ fn release_region_on_panic() {
 /// Exits with code once the work is done. std::process::exit drops nothing,
 /// so the claude-cli sessions the providers still hold would leave their
 /// transcripts behind
-fn exit_dropping_sessions(code: i32) -> ! {
-    sashiko::ai::claude_cli::remove_session_files();
+async fn exit_dropping_sessions(code: i32) -> ! {
+    shutdown_cli().await;
     std::process::exit(code);
 }
 
@@ -2667,41 +2769,70 @@ fn exit_dropping_sessions(code: i32) -> ! {
 /// it either, and a review nobody will read runs on and bills for it. With a
 /// reserved region the scroll region outlives the process as well: the shell
 /// that comes back is confined to the top of the screen until something resets
-/// it. So the signals that end a review are taken, the CLIs killed, the reset
-/// written when `release_region` is set, and the process left to exit with the
-/// status that signal would have given it.
-///
-/// Saves and restores the cursor around the reset, as the panic hook does, or a
-/// review interrupted mid-frame reports from the top of the screen.
+/// it. Stop repainting under the same lock as the resize and progress
+/// callbacks, then give back any reserved region before exiting.
 ///
 /// Taking them replaces the default action, so the exit status is put back by
 /// hand: the shell that started the review still sees it die of the signal it
-/// sent. The reset is four bytes and the exit follows it, so the window where a
-/// second interrupt would find nothing listening is not one worth covering.
-fn exit_on_interrupt(release_region: bool) {
+/// sent. Give active Codex turns a bounded interval to stop before exiting.
+fn exit_on_interrupt(display: Option<Arc<std::sync::Mutex<ProgressState>>>) {
     for kind in [
         SignalKind::interrupt(),
         SignalKind::terminate(),
         SignalKind::hangup(),
     ] {
-        let Ok(mut signalled) = signal(kind) else {
-            warn!("An interrupted review cannot stop the CLIs it spawned");
-            continue;
-        };
-
-        tokio::spawn(async move {
-            if signalled.recv().await.is_some() {
-                sashiko::ai::cli_common::kill_live_groups();
-                sashiko::ai::claude_cli::remove_session_files();
-                if release_region {
-                    // Scrolling back to the whole screen, leaving the cursor
-                    // where the output had reached, and a line to report from.
-                    let _ = std::io::stderr().write_all(b"\x1b7\x1b[r\x1b8\n");
-                }
-                std::process::exit(128 + kind.as_raw_value());
-            }
-        });
+        if let Err(e) = listen_for_interrupt(kind, INTERRUPT.clone(), display.clone()) {
+            warn!("An interrupted review cannot stop the CLIs it spawned: {e}");
+        }
     }
+}
+
+// Session cleanup can block on disk and progress can block on stderr.
+// Give both a chance to finish within one shared exit deadline.
+async fn emergency_cleanup(
+    remove_files: impl FnOnce() + Send + 'static,
+    restore_display: impl FnOnce() + Send + 'static,
+) {
+    let files = tokio::task::spawn_blocking(remove_files);
+    let display = tokio::task::spawn_blocking(restore_display);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        tokio::join!(files, display)
+    })
+    .await;
+}
+
+fn listen_for_interrupt(
+    kind: SignalKind,
+    pending: tokio::sync::watch::Sender<Option<Interrupt>>,
+    display: Option<Arc<std::sync::Mutex<ProgressState>>>,
+) -> std::io::Result<()> {
+    let mut signalled = signal(kind)?;
+    let code = 128 + kind.as_raw_value();
+    tokio::spawn(async move {
+        while signalled.recv().await.is_some() {
+            if !pending.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(Interrupt {
+                    code,
+                    display: display.clone(),
+                });
+                true
+            }) {
+                sashiko::ai::cli_common::kill_live_groups();
+                let first = pending.borrow().clone();
+                emergency_cleanup(sashiko::ai::claude_cli::remove_session_files, move || {
+                    if let Some(first) = first {
+                        first.finish_display();
+                    }
+                })
+                .await;
+                std::process::exit(code);
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Writes what `paint` produces to stderr, in one write.
@@ -3437,7 +3568,7 @@ async fn handle_review_command(
     if display.reservation_capable {
         release_region_on_panic();
     }
-    exit_on_interrupt(display.reservation_capable);
+    exit_on_interrupt(display.reservation_capable.then(|| progress_state.clone()));
 
     // Only a display that draws again has a size to be wrong about: appended
     // lines are never drawn twice.
@@ -3496,10 +3627,10 @@ async fn handle_review_command(
     }
 
     if result_is_incomplete(&result) {
-        exit_dropping_sessions(3);
+        exit_dropping_sessions(3).await;
     }
     if result_has_high_or_critical_findings(&result) {
-        exit_dropping_sessions(1);
+        exit_dropping_sessions(1).await;
     }
 
     Ok(())
@@ -3925,7 +4056,7 @@ async fn handle_scan_command(
         }
     };
 
-    exit_on_interrupt(false);
+    exit_on_interrupt(None);
 
     let summary = sashiko::scan::run_scan(
         sashiko::scan::ScanOptions {
@@ -3961,7 +4092,7 @@ async fn handle_scan_command(
 
     let code = scan_exit_code(&summary);
     if code != 0 {
-        exit_dropping_sessions(code);
+        exit_dropping_sessions(code).await;
     }
 
     Ok(())
@@ -4005,12 +4136,11 @@ async fn handle_bugs_evaluate_security_command(
     .with_effort(settings.effective_effort())
     .with_max_interactions(settings.ai.max_interactions);
 
-    exit_on_interrupt(false);
+    exit_on_interrupt(None);
 
     if let Some(bug_ref) = bug {
         let res = worker.evaluate_single_bug_security(&bug_ref).await;
-        sashiko::ai::cli_common::kill_live_groups();
-        sashiko::ai::claude_cli::remove_session_files();
+        cleanup_local_providers();
         let (updated_bug, evaluation) = res?;
         match format {
             OutputFormat::Json => {
@@ -4060,8 +4190,7 @@ async fn handle_bugs_evaluate_security_command(
     let (succeeded, failed) = worker
         .evaluate_bugs_security_batch(limit, concurrency)
         .await;
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
+    cleanup_local_providers();
     match format {
         OutputFormat::Json => {
             println!(
@@ -5777,6 +5906,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkout_cannot_start_codex_without_an_operator_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("caller");
+        let target = dir.path().join("target");
+        for root in [&cwd, &target] {
+            std::fs::create_dir(root).unwrap();
+            assert!(
+                sashiko::git_cmd::in_dir(root)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let outside = dir.path().join("user.toml");
+        let review = Cli::parse_from(["sashiko", "review"]);
+        let notes = Cli::parse_from([
+            "sashiko", "notes", "build", "--unit", "a", "--out", "out", "--set", "test",
+        ]);
+        let scan = Cli::parse_from(["sashiko", "scan", "src", "--repo", target.to_str().unwrap()]);
+        for (cli, path, local) in [
+            (&review, cwd.join("Settings.toml"), true),
+            (&notes, cwd.join("Settings.toml"), true),
+            (&scan, target.join("Settings.toml"), true),
+            (&scan, outside.clone(), false),
+            (&review, outside, false),
+        ] {
+            for file_start in [None, Some(true), Some(false)] {
+                let mut file = String::from(
+                    "[ai]\nprovider = \"codex-cli\"\nmodel = \"test\"\n[review]\nconcurrency = 2\n",
+                );
+                if let Some(start) = file_start {
+                    file.push_str(&format!(
+                        "[ai.codex_cli]\nauto_start = {start}\neffort = \"high\"\n"
+                    ));
+                }
+                for env_start in [None, Some(true), Some(false)] {
+                    let mut input = config::Config::builder()
+                        .add_source(config::File::from_str(&file, config::FileFormat::Toml));
+                    if let Some(start) = env_start {
+                        input = input
+                            .set_override("ai.codex_cli.auto_start", start)
+                            .unwrap();
+                    }
+                    let mut settings: Settings = input.build().unwrap().try_deserialize().unwrap();
+                    if uses_checkout_codex_settings(
+                        cli.command.as_ref().unwrap(),
+                        &path,
+                        &settings,
+                        &cwd,
+                    ) {
+                        restrict_codex_start(&mut settings, env_start.is_some());
+                    }
+                    let config = settings.ai.codex_cli.as_ref();
+                    assert_eq!(
+                        config.is_none_or(|c| c.auto_start),
+                        env_start.unwrap_or(!local && file_start.unwrap_or(true)),
+                        "{path:?}"
+                    );
+                    assert_eq!(
+                        config.and_then(|c| c.effort.as_deref()),
+                        file_start.map(|_| "high")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn preexisting_concerns_change_the_message_only_when_reported() {
         assert_eq!(no_patch_findings_message(false), "\nNo issues found.\n");
         assert_eq!(
@@ -5926,6 +6124,93 @@ mod tests {
             },
         )
         .expect("set the pty window size");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emergency_display_cleanup_does_not_wait_for_session_files() {
+        use std::time::Duration;
+
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, removing) = tokio::sync::oneshot::channel();
+        let (reset, restored) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(emergency_cleanup(
+            move || {
+                let _ = started.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            },
+            move || {
+                let _ = reset.send(());
+            },
+        ));
+        removing.await.unwrap();
+        restored.await.unwrap();
+        assert!(!cleanup.is_finished());
+        tokio::time::advance(Duration::from_millis(101)).await;
+        tokio::time::timeout(Duration::from_millis(1), cleanup)
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_interrupt_exits_during_cleanup() {
+        use rustix::process::{Signal, getpid, kill_process};
+        const CHILD: &str = "SASHIKO_TEST_SECOND_INTERRUPT";
+        if let Ok(second) = std::env::var(CHILD) {
+            let mut pending = INTERRUPT.subscribe();
+            let mut state = progress_state(reserving((24, 80)));
+            state.reserved = 1;
+            let display = Arc::new(std::sync::Mutex::new(state));
+            exit_on_interrupt(Some(display.clone()));
+            kill_process(getpid(), Signal::INT).unwrap();
+            pending.changed().await.unwrap();
+            assert_eq!(pending.borrow().as_ref().unwrap().code, 130);
+            // Race main's first-signal cleanup in both orders.
+            if second == "TERM" {
+                pending.borrow().as_ref().unwrap().finish_display();
+            } else if second == "LOCKED" {
+                let (locked, wait) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _guard = display.lock().unwrap();
+                    locked.send(()).unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                wait.await.unwrap();
+            }
+            let signal = if second == "INT" {
+                Signal::INT
+            } else {
+                Signal::TERM
+            };
+            kill_process(getpid(), signal).unwrap();
+            std::future::pending::<()>().await;
+        }
+
+        // Exercise process exit only in a separate copy of this test.
+        for (second, expected) in [("INT", 130), ("TERM", 143), ("LOCKED", 143)] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "tests::second_interrupt_exits_during_cleanup"])
+                .env(CHILD, second)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let resets = stderr.matches("\x1b[r").count();
+            match second {
+                "LOCKED" => assert_eq!(resets, 0, "{stderr:?}"),
+                "TERM" => assert_eq!(resets, 1, "{stderr:?}"),
+                // Only emergency cleanup runs here. It may time out.
+                "INT" => assert!(resets <= 1, "{stderr:?}"),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[tokio::test]
@@ -7220,6 +7505,142 @@ mod tests {
                 &cwd,
                 &target.join("Settings.toml"),
                 target.to_str().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_routes_check_the_checkout_containing_a_bare_repository() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("checkout");
+        codex_test_checkout(&checkout);
+        let bare = checkout.join("mirror.git");
+        assert!(
+            sashiko::git_cmd::in_dir(&checkout)
+                .args(["init", "-q", "--bare", "mirror.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let local = checkout.join("Settings.toml");
+        let operator = tmp.path().join("operator.toml");
+        for args in [
+            &["sashiko", "review"][..],
+            &[
+                "sashiko", "notes", "build", "--unit", "a", "--out", "out", "--set", "test",
+            ],
+        ] {
+            assert!(codex_routes_restricted(args, &bare, &local, ""));
+            assert!(!codex_routes_restricted(args, &bare, &operator, ""));
+        }
+        let cwd = tmp.path().join("invocation");
+        codex_test_checkout(&cwd);
+        let args = ["sashiko", "worker", "--repo", bare.to_str().unwrap()];
+        assert!(codex_routes_restricted(&args, &cwd, &local, ""));
+        assert!(!codex_routes_restricted(&args, &cwd, &operator, ""));
+    }
+
+    #[test]
+    fn codex_routes_check_past_nested_bare_markers() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("checkout");
+        codex_test_checkout(&checkout);
+        let sub = checkout.join("sub");
+        std::fs::create_dir_all(sub.join("objects")).unwrap();
+        std::fs::write(sub.join("HEAD"), "").unwrap();
+        assert!(Settings::config_in_worktree(
+            &checkout.join("Settings.toml"),
+            &sub
+        ));
+        assert!(Settings::config_in_worktree(
+            &sub.join("Settings.toml"),
+            &sub
+        ));
+        let operator = tmp.path().join("operator.toml");
+        assert!(!Settings::config_in_worktree(&operator, &sub));
+        let unreadable = checkout.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::os::unix::fs::symlink("HEAD", unreadable.join("HEAD")).unwrap();
+        assert!(Settings::config_in_worktree(&operator, &unreadable));
+    }
+
+    #[test]
+    fn codex_routes_resolve_local_roots_and_ignore_remote_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // TMPDIR can be in another checkout. Give the invocation its own
+        // boundary, separate from both the operator and target paths.
+        let cwd = root.join("invocation");
+        codex_test_checkout(&cwd);
+        let operator = root.join("operator.toml");
+        let bare = root.join("bare.git");
+        std::fs::create_dir(&bare).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(&bare)
+                .args(["init", "-q", "--bare"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let local = bare.join("Settings.toml");
+        let repo = bare.to_str().unwrap();
+        for args in [
+            &["sashiko", "scan", "drivers", "--repo", repo][..],
+            &["sashiko", "worker", "--repo", repo],
+            &[
+                "sashiko",
+                "benchmark",
+                "suite.json",
+                "--repo",
+                "https://example.com/repo.git",
+            ],
+        ] {
+            assert!(!codex_routes_restricted(args, &cwd, &operator, repo));
+            assert!(codex_routes_restricted(args, &cwd, &local, repo));
+        }
+        assert!(Settings::config_in_codex_target(
+            &operator,
+            &cwd.join("absent")
+        ));
+        let target = root.join("target");
+        let elsewhere = root.join("elsewhere");
+        codex_test_checkout(&target);
+        std::fs::create_dir(&elsewhere).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(&target)
+                .args(["config", "core.worktree"])
+                .arg(&elsewhere)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for dir in [&target, &elsewhere] {
+            assert!(Settings::config_in_codex_target(
+                &dir.join("Settings.toml"),
+                &target
+            ));
+        }
+        assert!(!Settings::config_in_codex_target(&operator, &target));
+        let benchmark = ["sashiko", "benchmark", "suite.json"];
+        let target = target.to_str().unwrap();
+        let local = elsewhere.join("Settings.toml");
+        for extra in [
+            &[][..],
+            &["--repo", "https://example.com/repo.git"],
+            &["--repo", target],
+        ] {
+            let args = [&benchmark[..], extra].concat();
+            let configured = if extra.last() == Some(&target) {
+                repo
+            } else {
+                target
+            };
+            assert!(codex_routes_restricted(&args, &cwd, &local, configured));
+            assert!(!codex_routes_restricted(&args, &cwd, &operator, configured));
+        }
+        for missing in ["", root.join("missing").to_str().unwrap()] {
+            assert!(codex_routes_restricted(
+                &benchmark, &cwd, &operator, missing
             ));
         }
     }

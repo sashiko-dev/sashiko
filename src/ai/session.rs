@@ -108,6 +108,11 @@ pub trait LlmSession: Send {
         None
     }
 
+    /// Stable workflow name for correlating usage with a conversation.
+    fn stage_name(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Optional expected response format.
     fn response_format(&self) -> Option<AiResponseFormat> {
         None
@@ -277,6 +282,10 @@ impl<'a> SessionRunner<'a> {
         // Reuse one ID for all turns and retries so the provider can send
         // them to the same replica.
         let conversation_id = uuid::Uuid::new_v4();
+        if let Some(stage) = session.stage_name() {
+            tracing::debug!(target: "sashiko::ai::usage", "stage_context {}",
+                serde_json::json!({"conversation":conversation_id, "stage":stage}));
+        }
 
         let make_failure = |message: String,
                             history: Vec<AiMessage>,

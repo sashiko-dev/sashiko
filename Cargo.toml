@@ -100,13 +100,13 @@ cvss = { version = "3.0.0", default-features = false, features = ["std", "v3", "
 google-cloud-auth = { version = "1.10", optional = true }
 fastrand = "2.4.1"
 flate2 = { version = "1.1.9", optional = true }
-futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std", "sink"] }
 lettre = { version = "0.11.7", default-features = false, features = ["aws-lc-rs", "builder", "hostname", "pool", "sendmail-transport", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots"], optional = true }
 libsql = { version = "0.10.0", default-features = false, features = ["core"], optional = true }
 mail-parser = "0.11.3"
 regex = "1.12.2"
 reqwest = { version = "0.13.1", default-features = false, features = ["default-tls", "http2", "system-proxy", "json", "query"] }
-rustix = { version = "1.1.4", features = ["process", "termios"] }
+rustix = { version = "1.1.4", features = ["event", "process", "termios"] }
 rustls-native-certs = { version = "0.8.4", optional = true }
 sashiko-linux-notes-6-18 = { version = "0.1.0", path = "projects/linux/prompts/notes/6.18" }
 sashiko-linux-notes-7-3 = { version = "0.1.0", path = "projects/linux/prompts/notes/7.3" }
@@ -120,6 +120,7 @@ terminfo = "0.9.0"
 thiserror = "2.0.17"
 tokio = { version = "1.52.3", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", optional = true }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.17", optional = true }
 toml = "1.0"
 tower-http = { version = "0.7.0", features = ["fs"], optional = true }

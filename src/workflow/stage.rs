@@ -392,6 +392,10 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
         self.context_tag.clone()
     }
 
+    fn stage_name(&self) -> Option<&'static str> {
+        Some(self.stage.name)
+    }
+
     fn response_format(&self) -> Option<AiResponseFormat> {
         if self.recitation_fallback_active {
             return None;

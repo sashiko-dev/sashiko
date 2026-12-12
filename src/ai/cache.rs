@@ -286,6 +286,14 @@ impl CachingAiProvider {
         let current_identity = self.inner.cache_identity();
         let current_model = self.inner.get_capabilities().model_name;
 
+        // Resume may change model or effort, but different transports
+        // can supply incompatible instructions outside the AiRequest.
+        // A fallback can make the stored answering model different
+        // from the primary model at the start of the identity.
+        fn transport(identity: &str) -> Option<&str> {
+            identity.rsplit_once('|')?.1.strip_prefix("transport=")
+        }
+        let current_transport = transport(&current_identity);
         let mut candidate_identities = vec![current_identity.clone()];
         let mut seen_identities = std::collections::HashSet::from([current_identity.clone()]);
 
@@ -296,6 +304,9 @@ impl CachingAiProvider {
                 other_model,
             ];
             for cand in candidates {
+                if transport(&cand) != current_transport {
+                    continue;
+                }
                 if seen_identities.insert(cand.clone()) {
                     candidate_identities.push(cand);
                 }
@@ -1455,5 +1466,30 @@ mod tests {
             .unwrap();
         assert_eq!(resp4.content.as_deref(), Some("answer from model-c"));
         assert_eq!(calls3.load(Ordering::SeqCst), 1);
+
+        // A new transport cannot resume the pre-migration answer, even
+        // with the same model and request. Subsequent daemon runs can
+        // still resume across models.
+        let daemon_calls = Arc::new(AtomicU64::new(0));
+        for name in ["model-c", "model-d"] {
+            let provider = Arc::new(MockModelProvider {
+                model: name.to_owned(),
+                identity: crate::ai::cache_identity_with(
+                    if name == "model-c" { "primary" } else { name },
+                    &[("transport", Some("daemon-v1"))],
+                ),
+                calls: daemon_calls.clone(),
+            });
+            let cached = CachingAiProvider::new(provider, path_str, 30)
+                .await
+                .unwrap()
+                .with_resume(true);
+            let reply = cached
+                .generate_content(request_no_effort.clone())
+                .await
+                .unwrap();
+            assert_eq!(daemon_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reply.content.as_deref(), Some("answer from model-c"));
+        }
     }
 }

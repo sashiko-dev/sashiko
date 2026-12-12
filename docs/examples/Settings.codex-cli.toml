@@ -1,5 +1,5 @@
 # Codex CLI (OpenAI subscription auth, no API key). Requires the codex
-# CLI installed, on $PATH, and authenticated.
+# CLI with app-server daemon support installed, on $PATH, and authenticated.
 # Setup: docs/llm-providers.md, section "Codex CLI".
 
 [ai]
@@ -7,11 +7,16 @@ provider = "codex-cli"
 model = "gpt-5-codex"
 
 [ai.codex_cli]
+# Set to false to require an already running local Codex daemon.
+# With checkout-local settings or an unresolved required repository root,
+# local commands need an environment opt-in to start the daemon:
+# SASHIKO__AI__CODEX_CLI__AUTO_START=true.
+# auto_start = true
 # Reasoning effort: "none", "minimal", "low", "medium", "high", "xhigh",
 # "max". Unset accepts the account default.
 # effort = "xhigh"
-# The default "auto" tier uses the highest tier in the refreshed Codex
-# model catalog. If unavailable, the CLI account default remains in effect.
+# The default "auto" tier uses the highest tier advertised by the Codex
+# daemon for each model. If unavailable, the account default applies.
 # cyber_access_program = "auto"
 #
 # Retry only cyber-policy-refused turns on an alternative model. Each route

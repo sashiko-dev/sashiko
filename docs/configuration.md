@@ -193,14 +193,15 @@ Settings for the Google Antigravity CLI provider (`provider = "agy-cli"`).
 #### `[ai.codex_cli]`
 
 Settings for the Codex CLI provider (`provider = "codex-cli"`).
-Automatic tier detection requires a Codex CLI with `codex debug models`
-and `--cyber-access-program` support. Explicit tier selection requires
-`--cyber-access-program`.
+Use a Codex CLI with local app-server daemon support. Sashiko reads
+the daemon's model catalog via `model/list` and requests the selected
+access program via `cyberAccessProgram` on each `turn/start`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Passed as `-c model_reasoning_effort=<effort>`, which outranks `~/.codex/config.toml` but not an enterprise-managed requirements layer. A run whose effort that layer substitutes fails. |
-| `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier advertised for the model by `codex debug models`. Sashiko refreshes that catalog once per patch-series review and shares the result across its stages. If refresh fails or the model is absent, Sashiko warns and leaves the CLI account default in effect, without passing a tier flag. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
+| `auto_start` | bool | `true` | Start the local Codex daemon with Codex defaults if stopped. Set to `false` to require a running daemon. When settings come from the invoking checkout, target repository or reused worktree, or Git cannot resolve a required repository root, local AI commands require a running daemon unless you set `SASHIKO__AI__CODEX_CLI__AUTO_START=true` in the environment. |
+| `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Set on each thread. A run whose effort is substituted by an enterprise-managed requirements layer fails. |
+| `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier the daemon advertises for the model in `availableAccessPrograms.cyber`. If the lookup fails or the model has no recognized tier, Sashiko warns and omits the field, leaving the account default in effect. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
 | `fallbacks` | array of tables | `[]` | Ordered alternatives used only when Codex reports a cybersecurity-policy refusal. Sashiko tries each configured route once, including models at the same cyber tier. The fallback applies only to that refused turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
 
 For example, keep Astra for ordinary stages and retry a rejected stage on a
@@ -222,13 +223,13 @@ effort = "high"
 Each fallback accepts `model`, `effort`, and `cyber_access_program`. The cyber
 tier defaults to `"auto"` independently for each model. A fallback with no
 `effort` uses that model's Codex account default rather than inheriting the
-primary model's effort. The refreshed catalog is held only for the current
-review, not cached by Sashiko across reviews. It is an advisory capability
-snapshot, not an authorization grant; a refusal at the highest available tier
-remains an error.
+primary model's effort. Sashiko reads the daemon's catalog once per
+patch-series review and shares the result across stages. Codex controls
+when the daemon refreshes its catalog. The result describes capabilities,
+not an authorization grant; Codex can still refuse a request.
 
 If a stage is refused and no configured route remains, its error recommends
-configuring a fallback when the review's refreshed catalog advertises
+configuring a fallback when the daemon's catalog advertises
 untried models with access to a higher cyber tier. It lists their model names
 and tiers, including an eligible primary model at a higher tier if its
 current tier was explicitly lowered. These are candidates, not automatic
@@ -236,15 +237,13 @@ retries or guarantees of acceptance. No recommendation is inferred from a
 failed catalog refresh.
 
 On a cyber-policy refusal, the retry receives the original stage conversation
-and all visible JSON events from the refused attempt. It is instructed to use
+and the visible assistant messages from the refused attempt. It is instructed to use
 relevant observations and tool results as incomplete context, while verifying
 conclusions against source. Private model reasoning is not available through
-the CLI. A stage conversation ID is required for fallback; ordinary Sashiko
-review stages provide one. The fresh model catalog also supplies each
-model's context window for an advisory size warning. A large partial
-stream can exceed the fallback model's context limit; Sashiko still sends
-the complete stream and reports the provider's error instead of silently
-truncating it.
+the provider. A stage conversation ID is required for fallback; ordinary Sashiko
+review stages provide one. A large partial answer can exceed the fallback
+model's context limit. Sashiko sends the complete visible text and reports
+the provider's error instead of silently truncating it.
 
 The primary tier follows normal settings precedence, including for a
 repository's own settings file. `SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM`
