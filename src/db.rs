@@ -4358,9 +4358,19 @@ impl Database {
     }
 
     pub async fn create_tool_usage(&self, usage: ToolUsage) -> Result<()> {
+        self.create_tool_usages_batch(std::slice::from_ref(&usage))
+            .await
+    }
+
+    pub async fn create_tool_usages_batch(&self, usages: &[ToolUsage]) -> Result<()> {
+        if usages.is_empty() {
+            return Ok(());
+        }
         let (claim_ps_id, claim_gen) = self.claim_params();
-        self.execute(
-            "INSERT INTO tool_usages (review_id, provider, model, tool_name, arguments, output_length, created_at)
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        const SQL: &str = "INSERT INTO tool_usages (review_id, provider, model, tool_name, arguments, output_length, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
              FROM reviews
              WHERE id = ?1
@@ -4378,20 +4388,48 @@ impl Database {
                          AND ps_claim.status = 'In Review'
                          AND CAST(m_claim.value AS INTEGER) = ?9
                    )
-               ))",
-            libsql::params![
-                usage.review_id,
-                usage.provider,
-                usage.model,
-                usage.tool_name,
-                usage.arguments,
-                usage.output_length,
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
-                claim_ps_id,
-                claim_gen
-            ],
-        ).await?;
-        Ok(())
+               ))";
+
+        if usages.len() == 1 || self.in_transaction {
+            for usage in usages {
+                self.execute(
+                    SQL,
+                    libsql::params![
+                        usage.review_id,
+                        usage.provider.as_str(),
+                        usage.model.as_str(),
+                        usage.tool_name.as_str(),
+                        usage.arguments.as_deref(),
+                        usage.output_length,
+                        created_at,
+                        claim_ps_id,
+                        claim_gen
+                    ],
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let tx = self.begin_immediate_transaction().await?;
+        for usage in usages {
+            tx.execute(
+                SQL,
+                libsql::params![
+                    usage.review_id,
+                    usage.provider.as_str(),
+                    usage.model.as_str(),
+                    usage.tool_name.as_str(),
+                    usage.arguments.as_deref(),
+                    usage.output_length,
+                    created_at,
+                    claim_ps_id,
+                    claim_gen
+                ],
+            )
+            .await?;
+        }
+        tx.commit().await
     }
 
     pub async fn update_tool_usage_length(
@@ -4401,18 +4439,57 @@ impl Database {
         arguments: &str,
         output_length: usize,
     ) -> Result<()> {
-        self.execute(
-            "UPDATE tool_usages 
-             SET output_length = ? 
+        let single = [(tool_name.to_string(), arguments.to_string(), output_length)];
+        self.update_tool_usage_lengths_batch(review_id, &single)
+            .await
+    }
+
+    pub async fn update_tool_usage_lengths_batch(
+        &self,
+        review_id: i64,
+        updates: &[(String, String, usize)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        const SQL: &str = "UPDATE tool_usages
+             SET output_length = ?1
              WHERE id = (
-                 SELECT id FROM tool_usages 
-                 WHERE review_id = ? AND tool_name = ? AND arguments = ? AND output_length = 0
+                 SELECT id FROM tool_usages
+                 WHERE review_id = ?2 AND tool_name = ?3 AND arguments = ?4 AND output_length = 0
                  ORDER BY id DESC LIMIT 1
-             )",
-            libsql::params![output_length as i64, review_id, tool_name, arguments],
-        )
-        .await?;
-        Ok(())
+             )";
+
+        if updates.len() == 1 || self.in_transaction {
+            for (tool_name, arguments, output_length) in updates {
+                self.execute(
+                    SQL,
+                    libsql::params![
+                        *output_length as i64,
+                        review_id,
+                        tool_name.as_str(),
+                        arguments.as_str()
+                    ],
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let tx = self.begin_immediate_transaction().await?;
+        for (tool_name, arguments, output_length) in updates {
+            tx.execute(
+                SQL,
+                libsql::params![
+                    *output_length as i64,
+                    review_id,
+                    tool_name.as_str(),
+                    arguments.as_str()
+                ],
+            )
+            .await?;
+        }
+        tx.commit().await
     }
 
     pub async fn create_finding(&self, finding: Finding) -> Result<()> {
@@ -23866,6 +23943,69 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         let length: i64 = row.get(0).unwrap();
         assert_eq!(length, 456);
+
+        // Batch insert and batch update populate multiple rows in a single pass.
+        db.create_tool_usages_batch(&[
+            ToolUsage {
+                review_id,
+                provider: "test_prov".to_string(),
+                model: "test_model".to_string(),
+                tool_name: "git_show".to_string(),
+                arguments: Some("{\"object\":\"HEAD\"}".to_string()),
+                output_length: 0,
+            },
+            ToolUsage {
+                review_id,
+                provider: "test_prov".to_string(),
+                model: "test_model".to_string(),
+                tool_name: "git_diff".to_string(),
+                arguments: Some(
+                    "{\"base_revision\":\"HEAD~1\",\"target_revision\":\"HEAD\"}".to_string(),
+                ),
+                output_length: 0,
+            },
+        ])
+        .await
+        .unwrap();
+
+        db.update_tool_usage_lengths_batch(
+            review_id,
+            &[
+                (
+                    "git_show".to_string(),
+                    "{\"object\":\"HEAD\"}".to_string(),
+                    789,
+                ),
+                (
+                    "git_diff".to_string(),
+                    "{\"base_revision\":\"HEAD~1\",\"target_revision\":\"HEAD\"}".to_string(),
+                    1024,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let stmt = db
+            .conn
+            .prepare(
+                "SELECT tool_name, output_length FROM tool_usages WHERE review_id = ? ORDER BY id",
+            )
+            .await
+            .unwrap();
+        let mut rows = stmt.query(libsql::params![review_id]).await.unwrap();
+        let mut collected = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            collected.push((row.get::<String>(0).unwrap(), row.get::<i64>(1).unwrap()));
+        }
+        assert_eq!(
+            collected,
+            vec![
+                ("git_grep".to_string(), 456),
+                ("git_show".to_string(), 789),
+                ("git_diff".to_string(), 1024),
+            ]
+        );
     }
 
     #[tokio::test]
