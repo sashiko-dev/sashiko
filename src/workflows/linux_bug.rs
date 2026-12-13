@@ -40,7 +40,8 @@ use crate::ai::ToolCall;
 use crate::ai::session::{LlmSession, SessionRunner, ValidationError};
 #[cfg(feature = "server")]
 use crate::ai::vector_search::{
-    DEFAULT_SIMILARITY_THRESHOLD, DEFAULT_TOP_CANDIDATES, extract_bug_vector, find_top_candidates,
+    DEFAULT_SIMILARITY_THRESHOLD, DEFAULT_TOP_CANDIDATES, extract_bug_vector,
+    rank_candidate_scores, score_fallback_bugs, score_vector_entries,
 };
 use crate::ai::{AiProvider, AiResponse, AiResponseFormat, AiTool};
 use crate::db::{AttributedSubsystem, Bug, Severity};
@@ -3808,25 +3809,78 @@ struct DedupAttemptContext<'a> {
 
 #[cfg(feature = "server")]
 impl DedupAttemptContext<'_> {
+    async fn retrieve_top_candidates(
+        &self,
+        known_entries: Vec<crate::db::BugVectorEntry>,
+    ) -> Result<Vec<Bug>> {
+        if known_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let query_vector = self.query_vector.clone();
+        let mut scored = tokio::task::spawn_blocking(move || {
+            score_vector_entries(&query_vector, &known_entries, DEFAULT_SIMILARITY_THRESHOLD)
+        })
+        .await
+        .context("vector scoring task failed")?;
+
+        let mut hydrated_by_id: std::collections::HashMap<i64, Bug> =
+            std::collections::HashMap::new();
+        if !scored.fallback_ids.is_empty() {
+            let fallback_bugs = self.db.get_bugs_by_ids(&scored.fallback_ids).await?;
+            let query_vector = self.query_vector.clone();
+            let (fallback_scores, fallback_bugs) = tokio::task::spawn_blocking(move || {
+                let scores = score_fallback_bugs(
+                    &query_vector,
+                    &fallback_bugs,
+                    DEFAULT_SIMILARITY_THRESHOLD,
+                );
+                (scores, fallback_bugs)
+            })
+            .await
+            .context("fallback vector scoring task failed")?;
+            scored.matches.extend(fallback_scores);
+            for bug in fallback_bugs {
+                hydrated_by_id.insert(bug.id, bug);
+            }
+        }
+
+        rank_candidate_scores(&mut scored.matches, DEFAULT_TOP_CANDIDATES);
+        if scored.matches.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let missing_ids: Vec<i64> = scored
+            .matches
+            .iter()
+            .map(|m| m.bug_id)
+            .filter(|id| !hydrated_by_id.contains_key(id))
+            .collect();
+        if !missing_ids.is_empty() {
+            for bug in self.db.get_bugs_by_ids(&missing_ids).await? {
+                hydrated_by_id.insert(bug.id, bug);
+            }
+        }
+
+        Ok(scored
+            .matches
+            .into_iter()
+            .filter_map(|m| hydrated_by_id.remove(&m.bug_id))
+            .collect())
+    }
+
     async fn check_and_fold(
         &self,
-        known_bugs: &[Bug],
+        known_entries: Vec<crate::db::BugVectorEntry>,
         full_history: &mut Vec<crate::ai::AiMessage>,
     ) -> Result<Option<BugOutcome>> {
-        let candidate_matches = find_top_candidates(
-            self.query_vector,
-            known_bugs,
-            DEFAULT_TOP_CANDIDATES,
-            DEFAULT_SIMILARITY_THRESHOLD,
-        );
+        let candidate_bugs = self.retrieve_top_candidates(known_entries).await?;
         debug!(
             "Deduplication: found {} potential candidates.",
-            candidate_matches.len()
+            candidate_bugs.len()
         );
 
-        let duplicate_match = if !candidate_matches.is_empty() {
-            let candidate_bugs: Vec<Bug> = candidate_matches.into_iter().map(|m| m.bug).collect();
-
+        let duplicate_match = if !candidate_bugs.is_empty() {
             let mut dedup_session = DedupSession {
                 candidate_problem: self.canonical_title,
                 candidate_description: self.canonical_description,
@@ -4232,11 +4286,11 @@ pub async fn process_issue_worker_with_min_severity(
     };
 
     let (seen_bug_ids, early_dup_outcome) = run_with_bug_dedup_lease(db, &dedup_owner, async {
-        let mut known_bugs = db.list_all_bugs_for_vector_search().await?;
-        known_bugs.retain(|b| b.id != bug_row.id);
-        let seen_ids: std::collections::HashSet<i64> = known_bugs.iter().map(|b| b.id).collect();
+        let mut known_entries = db.list_bug_vectors_for_search().await?;
+        known_entries.retain(|e| e.id != bug_row.id);
+        let seen_ids: std::collections::HashSet<i64> = known_entries.iter().map(|e| e.id).collect();
         let outcome = dedup_ctx
-            .check_and_fold(&known_bugs, &mut full_history)
+            .check_and_fold(known_entries, &mut full_history)
             .await?;
         Ok((seen_ids, outcome))
     })
@@ -4380,11 +4434,11 @@ pub async fn process_issue_worker_with_min_severity(
     debug!("--- Final database write ---");
 
     let late_dup_outcome = run_with_bug_dedup_lease(db, &dedup_owner, async {
-        let mut newly_arrived_bugs = db.list_all_bugs_for_vector_search().await?;
-        newly_arrived_bugs.retain(|b| b.id != bug_row.id && !seen_bug_ids.contains(&b.id));
-        let late_dup = if !newly_arrived_bugs.is_empty() {
+        let mut newly_arrived = db.list_bug_vectors_for_search().await?;
+        newly_arrived.retain(|e| e.id != bug_row.id && !seen_bug_ids.contains(&e.id));
+        let late_dup = if !newly_arrived.is_empty() {
             dedup_ctx
-                .check_and_fold(&newly_arrived_bugs, &mut full_history)
+                .check_and_fold(newly_arrived, &mut full_history)
                 .await?
         } else {
             None
