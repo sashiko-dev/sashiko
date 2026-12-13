@@ -4768,33 +4768,14 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                             };
 
-                                            let mut tool_calls_map = std::collections::HashMap::new();
-                                            for msg in &req.messages {
-                                                if let Some(ref calls) = msg.tool_calls {
-                                                    for call in calls {
-                                                        tool_calls_map.insert(
-                                                            call.id.clone(),
-                                                            (call.function_name.clone(), call.arguments.to_string()),
-                                                        );
-                                                    }
-                                                }
-                                            }
-
-                                            for msg in &req.messages {
-                                                if msg.role == crate::ai::AiRole::Tool
-                                                    && let Some(ref tool_call_id) = msg.tool_call_id
-                                                    && let Some((tool_name, arguments)) = tool_calls_map.get(tool_call_id)
-                                                    && let Some(ref content) = msg.content
-                                                {
-                                                    let _ = db_clone
-                                                        .update_tool_usage_length(
-                                                            review_id,
-                                                            tool_name,
-                                                            arguments,
-                                                            content.len(),
-                                                        )
-                                                        .await;
-                                                }
+                                            let updates = extract_new_tool_output_updates(&req.messages);
+                                            if !updates.is_empty() {
+                                                let _ = db_clone
+                                                    .update_tool_usage_lengths_batch(
+                                                        review_id,
+                                                        &updates,
+                                                    )
+                                                    .await;
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
@@ -4838,21 +4819,31 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                         }
                                                     }
 
-                                                    if let Some(tool_calls) = &p.tool_calls {
-                                                        for call in tool_calls {
-                                                            let _ = db_clone
-                                                                .create_tool_usage(crate::db::ToolUsage {
+                                                    if let Some(tool_calls) = &p.tool_calls
+                                                        && !tool_calls.is_empty()
+                                                    {
+                                                        let usages: Vec<crate::db::ToolUsage> =
+                                                            tool_calls
+                                                                .iter()
+                                                                .map(|call| crate::db::ToolUsage {
                                                                     review_id,
-                                                                    provider: settings_clone.ai.provider.clone(),
+                                                                    provider: settings_clone
+                                                                        .ai
+                                                                        .provider
+                                                                        .clone(),
                                                                     model: answer_model.clone(),
-                                                                    tool_name: call.function_name.clone(),
+                                                                    tool_name: call
+                                                                        .function_name
+                                                                        .clone(),
                                                                     arguments: Some(
                                                                         call.arguments.to_string(),
                                                                     ),
                                                                     output_length: 0,
                                                                 })
-                                                                .await;
-                                                        }
+                                                                .collect();
+                                                        let _ = db_clone
+                                                            .create_tool_usages_batch(&usages)
+                                                            .await;
                                                     }
 
                                                     Some(json!({
@@ -6053,6 +6044,50 @@ fn classify_worker_stderr_line(line: &str, log_turns: bool) -> (WorkerStderrLeve
     } else {
         (WorkerStderrLevel::Debug, body)
     }
+}
+
+/// Extracts `(tool_name, arguments, output_length)` updates only for
+/// `AiRole::Tool` results produced since the most recent `AiRole::Assistant`
+/// message, capturing penultimate-turn tool outputs even when a final-turn
+/// `User` budget prompt follows them while avoiding `O(T^2)` re-scans.
+fn extract_new_tool_output_updates(
+    messages: &[crate::ai::AiMessage],
+) -> Vec<(String, String, usize)> {
+    let Some(last_assistant_idx) = messages
+        .iter()
+        .rposition(|m| m.role == crate::ai::AiRole::Assistant)
+    else {
+        return Vec::new();
+    };
+    let tail = &messages[last_assistant_idx + 1..];
+    if !tail.iter().any(|m| m.role == crate::ai::AiRole::Tool) {
+        return Vec::new();
+    }
+    let Some(calls) = messages[last_assistant_idx].tool_calls.as_ref() else {
+        return Vec::new();
+    };
+
+    let tool_calls_map: std::collections::HashMap<&str, (&str, String)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.id.as_str(),
+                (call.function_name.as_str(), call.arguments.to_string()),
+            )
+        })
+        .collect();
+
+    let mut updates = Vec::with_capacity(tail.len());
+    for msg in tail {
+        if msg.role == crate::ai::AiRole::Tool
+            && let Some(ref tool_call_id) = msg.tool_call_id
+            && let Some((tool_name, arguments)) = tool_calls_map.get(tool_call_id.as_str())
+            && let Some(ref content) = msg.content
+        {
+            updates.push(((*tool_name).to_string(), arguments.clone(), content.len()));
+        }
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -11952,5 +11987,93 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert!(!default_args.iter().any(|a| a == "--ignore-file-docs"));
         assert!(!default_args.iter().any(|a| a == "--trust-daemon-file-docs"));
         assert!(!default_args.iter().any(|a| a == "--docs"));
+    }
+
+    #[test]
+    fn test_extract_new_tool_output_updates_ignores_prior_turns() {
+        use crate::ai::{AiMessage, AiRole, ToolCall};
+
+        let make_assistant = |calls: Vec<(&str, &str, Value)>| AiMessage {
+            role: AiRole::Assistant,
+            content: None,
+            thought: None,
+            thought_signature: None,
+            tool_calls: Some(
+                calls
+                    .into_iter()
+                    .map(|(id, name, args)| ToolCall {
+                        id: id.to_string(),
+                        function_name: name.to_string(),
+                        arguments: args,
+                        thought_signature: None,
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+        };
+        let make_tool = |id: &str, body: &str| AiMessage {
+            role: AiRole::Tool,
+            content: Some(body.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+        };
+        let user_msg = |text: &str| AiMessage {
+            role: AiRole::User,
+            content: Some(text.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+
+        // Turn 1: initial user prompt has no tool outputs.
+        let mut history = vec![user_msg("review patch")];
+        assert!(extract_new_tool_output_updates(&history).is_empty());
+
+        // Turn 2: trailing tool response from turn 1 is emitted once.
+        history.push(make_assistant(vec![(
+            "c1",
+            "git_grep",
+            serde_json::json!({"pattern": "foo"}),
+        )]));
+        history.push(make_tool("c1", "old-output"));
+        let turn2 = extract_new_tool_output_updates(&history);
+        assert_eq!(turn2.len(), 1);
+        assert_eq!(turn2[0].0, "git_grep");
+        assert_eq!(turn2[0].2, "old-output".len());
+
+        // Turn 3: prior turn's c1 must not be re-emitted; only c2 and c3 are emitted.
+        history.push(make_assistant(vec![
+            ("c2", "git_show", serde_json::json!({"object": "HEAD"})),
+            ("c3", "git_read_files", serde_json::json!({"files": []})),
+        ]));
+        history.push(make_tool("c2", "12345"));
+        history.push(make_tool("c3", "1234567"));
+        let turn3 = extract_new_tool_output_updates(&history);
+        assert_eq!(turn3.len(), 2);
+        assert_eq!(turn3[0].0, "git_show");
+        assert_eq!(turn3[0].2, 5);
+        assert_eq!(turn3[1].0, "git_read_files");
+        assert_eq!(turn3[1].2, 7);
+
+        // Penultimate-turn tools followed by a final-turn budget user prompt are still captured.
+        history.push(make_assistant(vec![(
+            "c4",
+            "git_diff",
+            serde_json::json!({"target_revision": "HEAD"}),
+        )]));
+        history.push(make_tool("c4", "final-tool-output"));
+        history.push(user_msg("TURN BUDGET EXHAUSTED"));
+        let final_turn = extract_new_tool_output_updates(&history);
+        assert_eq!(final_turn.len(), 1);
+        assert_eq!(final_turn[0].0, "git_diff");
+        assert_eq!(final_turn[0].2, "final-tool-output".len());
+
+        // Nudge / validation feedback after tools yields zero updates.
+        history.push(make_assistant(vec![]));
+        history.push(user_msg("format error, retry"));
+        assert!(extract_new_tool_output_updates(&history).is_empty());
     }
 }
