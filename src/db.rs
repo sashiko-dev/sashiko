@@ -213,7 +213,7 @@ const READ_POOL_SIZE: usize = 8;
 /// Latest SQLite schema migration version (`PRAGMA user_version`) applied by
 /// [`Database::migrate`].
 #[cfg(feature = "server")]
-pub const LATEST_SCHEMA_VERSION: u32 = 25;
+pub const LATEST_SCHEMA_VERSION: u32 = 26;
 
 #[cfg(feature = "server")]
 pub struct Database {
@@ -3706,6 +3706,64 @@ impl Database {
             }
         }
 
+        if current_version < 26 {
+            info!("Applying database migration version 26 (bug_files index)...");
+            // Create table, indexes, and triggers in a short write transaction
+            // and capture the snapshot MAX(id) under the same lock so concurrent
+            // writes are not blocked across the full backfill. Any row inserted
+            // after this transaction commits is indexed by the new triggers.
+            let backfill_max_id: Option<i64> = {
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    }
+                };
+                if locked_version >= 26 {
+                    debug!(
+                        "Database already at version {} under the migration lock; skipping version 26.",
+                        locked_version
+                    );
+                    tx.rollback().await?;
+                    None
+                } else {
+                    tx.execute_batch(include_str!("migrations/026_bug_files.sql"))
+                        .await?;
+                    let max_id: i64 = {
+                        let mut rows = tx
+                            .query("SELECT COALESCE(MAX(id), 0) FROM bug_enrichments", ())
+                            .await?;
+                        match rows.next().await? {
+                            Some(row) => row.get(0)?,
+                            None => 0,
+                        }
+                    };
+                    tx.commit().await?;
+                    Some(max_id)
+                }
+            };
+
+            if let Some(max_id) = backfill_max_id {
+                self.backfill_bug_files_chunked(max_id).await?;
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    }
+                };
+                if locked_version < 26 {
+                    tx.execute("PRAGMA user_version = 26", ()).await?;
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+            }
+        }
+
         let has_patchwork_outbox = {
             let mut rows = self
                 .read_conn()
@@ -3777,6 +3835,118 @@ impl Database {
         );
 
         Ok(())
+    }
+
+    /// Backfills `bug_files` for existing `bug_enrichments` rows up to `max_id`
+    /// in bounded row-count primary-key chunks so each write transaction stays
+    /// short and never triggers `SQLITE_BUSY` for concurrent readers or CLI
+    /// tools.
+    async fn backfill_bug_files_chunked(&self, max_id: i64) -> Result<()> {
+        self.backfill_bug_files_with_chunk_size(max_id, 10_000)
+            .await
+            .map(|_| ())
+    }
+
+    async fn backfill_bug_files_with_chunk_size(
+        &self,
+        max_id: i64,
+        chunk_rows: i64,
+    ) -> Result<usize> {
+        let mut last_id: i64 = 0;
+        let mut chunks_processed = 0usize;
+        while last_id < max_id {
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 26 {
+                tx.rollback().await?;
+                break;
+            }
+
+            let next_upper: Option<i64> = {
+                let mut rows = tx
+                    .query(
+                        "SELECT MAX(id) FROM (
+                            SELECT id FROM bug_enrichments
+                             WHERE id > ?1 AND id <= ?2
+                             ORDER BY id ASC
+                             LIMIT ?3
+                         )",
+                        libsql::params![last_id, max_id, chunk_rows],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0).ok().flatten(),
+                    None => None,
+                }
+            };
+            let Some(upper_id) = next_upper else {
+                tx.rollback().await?;
+                break;
+            };
+
+            // Unary `+e.kind` suppresses `idx_bug_enrichments_kind` so SQLite
+            // scans only this chunk's `INTEGER PRIMARY KEY` rowid range rather
+            // than re-scanning every matching kind entry on every chunk.
+            tx.execute(
+                "INSERT OR IGNORE INTO bug_files (enrichment_id, bug_id, file_path)
+                 SELECT e.id, e.bug_id, trim(sf.value, char(9, 10, 13, 32))
+                 FROM bug_enrichments e
+                 JOIN bugs b ON b.id = e.bug_id,
+                      json_each(
+                          CASE
+                              WHEN +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                               AND json_valid(e.data_json) = 1
+                               AND json_type(e.data_json) = 'object'
+                               AND json_type(e.data_json, '$.source_files') = 'array'
+                              THEN json_extract(e.data_json, '$.source_files')
+                              ELSE '[]'
+                          END
+                      ) sf
+                 WHERE e.id > ?1
+                   AND e.id <= ?2
+                   AND +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                   AND sf.type = 'text'
+                   AND trim(sf.value, char(9, 10, 13, 32)) != ''",
+                libsql::params![last_id, upper_id],
+            )
+            .await?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO bug_files (enrichment_id, bug_id, file_path)
+                 SELECT e.id, e.bug_id, trim(json_extract(loc.value, '$.file'), char(9, 10, 13, 32))
+                 FROM bug_enrichments e
+                 JOIN bugs b ON b.id = e.bug_id,
+                      json_each(
+                          CASE
+                              WHEN +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                               AND json_valid(e.data_json) = 1
+                               AND json_type(e.data_json) = 'object'
+                               AND json_type(e.data_json, '$.locations') = 'array'
+                              THEN json_extract(e.data_json, '$.locations')
+                              ELSE '[]'
+                          END
+                      ) loc
+                 WHERE e.id > ?1
+                   AND e.id <= ?2
+                   AND +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                   AND loc.type = 'object'
+                   AND json_type(loc.value, '$.file') = 'text'
+                   AND trim(json_extract(loc.value, '$.file'), char(9, 10, 13, 32)) != ''",
+                libsql::params![last_id, upper_id],
+            )
+            .await?;
+
+            tx.commit().await?;
+            last_id = upper_id;
+            chunks_processed += 1;
+        }
+        Ok(chunks_processed)
     }
 
     /// Atomically marks a sign-in link token hash as consumed so each magic
