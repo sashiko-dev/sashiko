@@ -281,11 +281,17 @@ impl LlmTool<SashikoToolContext> for DesignGitGrepTool {
         };
 
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
+        crate::toolbox::git_grep::apply_grep_threads(&mut cmd);
+        let pattern_flag = if crate::toolbox::git_grep::is_plain_literal(pattern) {
+            "-F"
+        } else {
+            "-E"
+        };
         cmd.args([
             "grep",
             "-n",
             "-I",
-            "-E",
+            pattern_flag,
             "-e",
             pattern,
             &self.0.baseline_sha,
