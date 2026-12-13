@@ -210,6 +210,11 @@ async fn write_patch_if_unchanged(
 #[cfg(feature = "server")]
 const READ_POOL_SIZE: usize = 8;
 
+/// Latest SQLite schema migration version (`PRAGMA user_version`) applied by
+/// [`Database::migrate`].
+#[cfg(feature = "server")]
+pub const LATEST_SCHEMA_VERSION: u32 = 25;
+
 #[cfg(feature = "server")]
 pub struct Database {
     pub conn: libsql::Connection,
@@ -3766,7 +3771,10 @@ impl Database {
         )
         .await?;
 
-        debug!("Database schema is up to date at version 23.");
+        debug!(
+            "Database schema is up to date at version {}.",
+            LATEST_SCHEMA_VERSION
+        );
 
         Ok(())
     }
@@ -18400,7 +18408,7 @@ mod tests {
         db.conn.execute("PRAGMA user_version = 18", ()).await?;
         db.migrate().await?;
 
-        let version: i64 = db
+        let version: u32 = db
             .conn
             .query("PRAGMA user_version", ())
             .await?
@@ -18408,7 +18416,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -32918,7 +32926,7 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         for (table, expected_cols) in [
             (
@@ -40218,7 +40226,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.migrate().await?;
         let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
         let version: u32 = ver_rows.next().await?.unwrap().get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         // Merging a later row into a pre-existing anonymous/NNTP target row
         // must NOT copy merge_from_id.submitter_email onto target_id.
