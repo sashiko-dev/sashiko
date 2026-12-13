@@ -991,6 +991,14 @@ pub struct Bug {
     pub enrichments: Vec<BugEnrichment>,
 }
 
+/// Lightweight projection of a bug's stored similarity vector used for
+/// deduplication scoring before hydrating only the top candidate matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BugVectorEntry {
+    pub id: i64,
+    pub vector_json: Option<String>,
+}
+
 impl std::fmt::Debug for Bug {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bug")
@@ -8743,48 +8751,119 @@ impl Database {
         Ok(list)
     }
 
-    /// Loads the deduplication corpus: every canonical bug that has completed
-    /// triage or verification, together with its embedding.
+    /// Shared FROM/WHERE/ORDER clause defining the canonical triaged corpus
+    /// eligible for vector deduplication.
     ///
     /// Unverified `'new'` candidates and Stage-2 AI-refuted `'dismissed'` rows
     /// are excluded so that a verified bug cannot be folded into an unverified
     /// candidate or swallowed by a transient verification refutation, while
     /// `'closed'` and human-`'dismissed'` bugs are retained so maintainer
     /// triage decisions are not re-opened by later reviews.
-    ///
-    /// This is the only read path that pulls vectors, which is why they live in
-    /// a side table rather than on the core row.
-    pub async fn list_all_bugs_for_vector_search(&self) -> Result<Vec<Bug>> {
-        self.run_blocking_read(move |conn| async move {
-            let mut rows = conn
-                .query(
-                    "SELECT b.id, b.bugid, b.title, b.lifecycle_status, b.pipeline_state,
-                            b.reporter, b.reported_at, b.assignee, b.assigned_at,
-                            b.discovered_in_patchset_id, b.discovered_in_patch_id, b.discovered_in_commit,
-                            b.source_ref, b.duplicate_of_id, b.created_at, b.updated_at,
-                            v.vector_json
-                     FROM bugs b
-                     LEFT JOIN bug_vectors v ON v.bug_id = b.id
-                     WHERE b.duplicate_of_id IS NULL
-                       AND (
-                           b.lifecycle_status IN ('open', 'fixed', 'closed')
-                           OR (
-                               b.lifecycle_status = 'dismissed'
-                               AND (
-                                   v.vector_json IS NOT NULL
-                                   OR NOT EXISTS (
-                                       SELECT 1 FROM bug_enrichments e
-                                       WHERE e.bug_id = b.id
-                                         AND e.kind = 'verification'
-                                         AND json_extract(e.data_json, '$.is_valid') = 0
-                                   )
+    const VECTOR_SEARCH_CORPUS_FROM_WHERE: &'static str = "
+                 FROM bugs b
+                 LEFT JOIN bug_vectors v ON v.bug_id = b.id
+                 WHERE b.duplicate_of_id IS NULL
+                   AND (
+                       b.lifecycle_status IN ('open', 'fixed', 'closed')
+                       OR (
+                           b.lifecycle_status = 'dismissed'
+                           AND (
+                               v.vector_json IS NOT NULL
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM bug_enrichments e
+                                   WHERE e.bug_id = b.id
+                                     AND e.kind = 'verification'
+                                     AND json_extract(e.data_json, '$.is_valid') = 0
                                )
                            )
                        )
-                     ORDER BY b.id ASC, v.created_at DESC, v.model DESC",
-                    (),
-                )
-                .await?;
+                   )
+                 ORDER BY b.id ASC, v.created_at DESC, v.model DESC";
+
+    /// Returns lightweight `(id, vector_json)` entries for every triaged
+    /// canonical bug eligible for vector deduplication without hydrating core
+    /// rows, subsystems, or enrichments.
+    ///
+    /// Runs on Tokio's blocking pool so scanning the vector table never stalls
+    /// async worker threads.
+    pub async fn list_bug_vectors_for_search(&self) -> Result<Vec<BugVectorEntry>> {
+        self.run_blocking_read(move |conn| async move {
+            let sql = format!(
+                "SELECT b.id, v.vector_json {}",
+                Self::VECTOR_SEARCH_CORPUS_FROM_WHERE
+            );
+            let mut rows = conn.query(&sql, ()).await?;
+            let mut list: Vec<BugVectorEntry> = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let id: i64 = row.get(0)?;
+                if list.last().map(|e| e.id) != Some(id) {
+                    let vector_json: Option<String> = row.get(1).ok().flatten();
+                    list.push(BugVectorEntry { id, vector_json });
+                }
+            }
+            Ok(list)
+        })
+        .await
+    }
+
+    /// Fetches and hydrates the bugs matching `ids` in chunks, preserving the
+    /// caller's ordering (deduplicated by first occurrence, omitting missing
+    /// IDs).
+    pub async fn get_bugs_by_ids(&self, ids: &[i64]) -> Result<Vec<Bug>> {
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.run_blocking_read(move |conn| async move {
+            const CHUNK_SIZE: usize = 200;
+            let mut fetched = Vec::with_capacity(unique_ids.len());
+            for chunk in unique_ids.chunks(CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT {BUG_ROW_COLUMNS} FROM bugs WHERE id IN ({})",
+                    placeholders
+                );
+                let params: Vec<libsql::Value> =
+                    chunk.iter().map(|&id| libsql::Value::Integer(id)).collect();
+                let mut rows = conn.query(&sql, params).await?;
+                while let Some(row) = rows.next().await? {
+                    fetched.push(Self::parse_bug_row_core(&row)?);
+                }
+            }
+            Self::hydrate_bugs_batch_on_conn(&conn, &mut fetched).await?;
+
+            let mut by_id: std::collections::HashMap<i64, Bug> =
+                fetched.into_iter().map(|bug| (bug.id, bug)).collect();
+            Ok(unique_ids
+                .into_iter()
+                .filter_map(|id| by_id.remove(&id))
+                .collect())
+        })
+        .await
+    }
+
+    /// Loads the full deduplication corpus as hydrated `Bug` records together
+    /// with their embeddings. Prefer [`Self::list_bug_vectors_for_search`] plus
+    /// [`Self::get_bugs_by_ids`] on production deduplication paths to avoid
+    /// hydrating enrichments for bugs that never enter the top candidates.
+    pub async fn list_all_bugs_for_vector_search(&self) -> Result<Vec<Bug>> {
+        self.run_blocking_read(move |conn| async move {
+            let sql = format!(
+                "SELECT b.id, b.bugid, b.title, b.lifecycle_status, b.pipeline_state,
+                        b.reporter, b.reported_at, b.assignee, b.assigned_at,
+                        b.discovered_in_patchset_id, b.discovered_in_patch_id, b.discovered_in_commit,
+                        b.source_ref, b.duplicate_of_id, b.created_at, b.updated_at,
+                        v.vector_json {}",
+                Self::VECTOR_SEARCH_CORPUS_FROM_WHERE
+            );
+            let mut rows = conn.query(&sql, ()).await?;
 
             let mut list = Vec::new();
             let mut seen = std::collections::HashSet::new();
@@ -27751,6 +27830,158 @@ mod tests {
             corpus_ids,
             vec![open_id, human_dismissed_id, closed_id, fixed_id]
         );
+
+        let entries = db.list_bug_vectors_for_search().await.unwrap();
+        let entry_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(entry_ids, corpus_ids);
+        let entry_vecs: Vec<Option<&str>> =
+            entries.iter().map(|e| e.vector_json.as_deref()).collect();
+        let corpus_vecs: Vec<Option<&str>> =
+            corpus.iter().map(|b| b.vector_json.as_deref()).collect();
+        assert_eq!(entry_vecs, corpus_vecs);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_list_bug_vectors_for_search_picks_latest_vector_and_get_bugs_by_ids() {
+        let db = setup_db().await;
+        let worker_db = db.with_bug_actor(
+            "sashiko.dev",
+            "sashiko:linux_bug",
+            Some("gemini-2.5-pro".to_string()),
+        );
+
+        let mut ids = Vec::new();
+        for i in 0..205 {
+            let bug_id = create_pending_bug(&worker_db, &format!("linux-batch-{i}")).await;
+            worker_db
+                .update_bug_outcome(
+                    bug_id,
+                    UpdateBugOutcomeParams {
+                        lifecycle_status: BugLifecycleStatus::Open,
+                        problem: Some(&format!("net: bug {i}")),
+                        subsystems: Some(&[AttributedSubsystem::from_maintainers(format!(
+                            "NET-{i}"
+                        ))]),
+                        vector_json: Some(&format!("{{\"tok:bug{i}\":1.0}}")),
+                        verified_on_sha: Some("deadbeef"),
+                        inline_review: "Verified bug.",
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(bug_id);
+        }
+
+        // Insert a newer vector row for the first bug and verify latest wins.
+        db.execute(
+            "INSERT INTO bug_vectors (bug_id, model, vector_json, created_at)
+             VALUES (?, 'newer-model', '{\"tok:newest\":1.0}', 9999999999)",
+            libsql::params![ids[0]],
+        )
+        .await
+        .unwrap();
+
+        let entries = db.list_bug_vectors_for_search().await.unwrap();
+        assert_eq!(entries.len(), 205);
+        assert_eq!(entries[0].id, ids[0]);
+        assert_eq!(
+            entries[0].vector_json.as_deref(),
+            Some("{\"tok:newest\":1.0}")
+        );
+
+        // Empty input returns empty without touching the database.
+        assert!(db.get_bugs_by_ids(&[]).await.unwrap().is_empty());
+
+        // Request across >200 chunk boundary in reverse order with duplicates and a missing ID.
+        let mut requested: Vec<i64> = ids.iter().copied().rev().collect();
+        requested.insert(1, ids[204]); // duplicate of first element
+        requested.insert(3, 999_999); // missing ID
+
+        let fetched = db.get_bugs_by_ids(&requested).await.unwrap();
+        let expected_order: Vec<i64> = ids.iter().copied().rev().collect();
+        let actual_order: Vec<i64> = fetched.iter().map(|b| b.id).collect();
+        assert_eq!(actual_order, expected_order);
+        assert_eq!(fetched[0].subsystems, vec!["NET-204"]);
+        assert!(
+            !fetched[0].enrichments.is_empty(),
+            "get_bugs_by_ids must hydrate enrichments"
+        );
+        assert_eq!(fetched[204].subsystems, vec!["NET-0"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_blocking_read_pool_sees_latest_wal_when_read_pool_is_pinned() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("dedup_wal.db");
+        let settings = DatabaseSettings {
+            url: db_path.to_string_lossy().into_owned(),
+            token: String::new(),
+        };
+        let db = Database::new(&settings).await?;
+        db.migrate().await?;
+        let blocking_pool = db
+            .blocking_read_pool
+            .as_ref()
+            .expect("file-backed db must initialize blocking_read_pool");
+        assert_eq!(blocking_pool.size, BLOCKING_READ_POOL_SIZE);
+
+        // Seed an initial row so every read_pool slot can hold an open cursor
+        // pinned to the WAL snapshot prior to committing a new canonical bug.
+        db.ensure_mailing_list("lkml", "org.kernel.vger.linux-kernel")
+            .await?;
+        let mut pinned_cursors = Vec::with_capacity(db.read_pool.len());
+        for reader in db.read_pool.iter() {
+            let mut rows = reader
+                .query("SELECT id FROM mailing_lists ORDER BY id ASC", ())
+                .await?;
+            assert!(rows.next().await?.is_some());
+            pinned_cursors.push(rows);
+        }
+
+        let worker_db = db.with_bug_actor(
+            "sashiko.dev",
+            "sashiko:linux_bug",
+            Some("gemini-2.5-pro".to_string()),
+        );
+        let bug_id = create_pending_bug(&worker_db, "linux-wal-fresh").await;
+        worker_db
+            .update_bug_outcome(
+                bug_id,
+                UpdateBugOutcomeParams {
+                    lifecycle_status: BugLifecycleStatus::Open,
+                    problem: Some("mm: fresh canonical bug after read_pool pinned"),
+                    vector_json: Some("{\"tok:fresh\":1.0}"),
+                    verified_on_sha: Some("deadbeef"),
+                    inline_review: "Verified fresh bug.",
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Both vector scanning and candidate hydration use the dedicated
+        // blocking_read_pool and must immediately observe the committed bug
+        // even while every async read_pool connection is pinned on an older WAL snapshot.
+        let entries = db.list_bug_vectors_for_search().await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, bug_id);
+        assert_eq!(
+            entries[0].vector_json.as_deref(),
+            Some("{\"tok:fresh\":1.0}")
+        );
+
+        let hydrated = db.get_bugs_by_ids(&[bug_id]).await?;
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].id, bug_id);
+        assert_eq!(hydrated[0].lifecycle_status, BugLifecycleStatus::Open);
+        assert!(!hydrated[0].enrichments.is_empty());
+        assert_eq!(
+            blocking_pool.sem.available_permits(),
+            BLOCKING_READ_POOL_SIZE
+        );
+
+        drop(pinned_cursors);
+        Ok(())
     }
 
     /// Builds a bug that is ready to be claimed for analysis.
