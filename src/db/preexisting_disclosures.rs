@@ -464,51 +464,56 @@ impl Database {
     /// whose verified or candidate locations touch any of `files`, formatted as
     /// candidate items for the related pre-existing bug selection stage.
     pub async fn open_bugs_in_files(&self, files: &[String]) -> Result<Vec<serde_json::Value>> {
-        let unique_files: BTreeSet<&str> = files
+        let unique_files: BTreeSet<String> = files
             .iter()
             .map(|f| f.trim())
             .filter(|f| !f.is_empty())
+            .map(str::to_string)
             .collect();
         if unique_files.is_empty() {
             return Ok(Vec::new());
         }
-        let file_list: Vec<&str> = unique_files.iter().copied().collect();
-        let mut found: BTreeMap<i64, super::Bug> = BTreeMap::new();
-        for chunk in file_list.chunks(FILE_CHUNK_SIZE) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            // Unary `+` on `lifecycle_status` and `duplicate_of_id` suppresses
-            // secondary indexes on `bugs` so SQLite always drives from the
-            // clustered `bug_files` primary key into `bugs` by rowid even for
-            // 100-file chunks without ANALYZE statistics.
-            let sql = format!(
-                "SELECT {cols}
-                   FROM bugs
-                  WHERE +lifecycle_status = 'open'
-                    AND +duplicate_of_id IS NULL
-                    AND id IN (
-                        SELECT bf.bug_id
-                          FROM bug_files bf
-                         WHERE bf.file_path IN ({placeholders})
-                    )
-                  ORDER BY id ASC",
-                cols = super::BUG_ROW_COLUMNS,
-            );
-            let params: Vec<libsql::Value> = chunk
-                .iter()
-                .map(|f| libsql::Value::Text((*f).to_string()))
-                .collect();
-            let mut rows = self.read_conn().query(&sql, params).await?;
-            while let Some(row) = rows.next().await? {
-                let bug = Self::parse_bug_row_core(&row)?;
-                found.insert(bug.id, bug);
+        let file_list: Vec<String> = unique_files.iter().cloned().collect();
+        self.run_blocking_read(move |conn| async move {
+            let mut found: BTreeMap<i64, super::Bug> = BTreeMap::new();
+            for chunk in file_list.chunks(FILE_CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                // Unary `+` on `lifecycle_status` and `duplicate_of_id` suppresses
+                // secondary indexes on `bugs` so SQLite always drives from the
+                // clustered `bug_files` primary key into `bugs` by rowid even for
+                // 100-file chunks without ANALYZE statistics.
+                let sql = format!(
+                    "SELECT {cols}
+                       FROM bugs
+                      WHERE +lifecycle_status = 'open'
+                        AND +duplicate_of_id IS NULL
+                        AND id IN (
+                            SELECT bf.bug_id
+                              FROM bug_files bf
+                             WHERE bf.file_path IN ({placeholders})
+                        )
+                      ORDER BY id ASC",
+                    cols = super::BUG_ROW_COLUMNS,
+                );
+                let params: Vec<libsql::Value> = chunk
+                    .iter()
+                    .map(|f| libsql::Value::Text(f.clone()))
+                    .collect();
+                let mut rows = conn.query(&sql, params).await?;
+                while let Some(row) = rows.next().await? {
+                    let bug = Self::parse_bug_row_core(&row)?;
+                    found.insert(bug.id, bug);
+                }
             }
-        }
-        let mut bugs: Vec<super::Bug> = found.into_values().collect();
-        self.hydrate_bugs_batch(&mut bugs).await?;
-        Ok(bugs
-            .iter()
-            .filter_map(|bug| bug_to_related_candidate(bug, &unique_files))
-            .collect())
+            let mut bugs: Vec<super::Bug> = found.into_values().collect();
+            Self::hydrate_bugs_batch_on_conn(&conn, &mut bugs).await?;
+            let target_files: BTreeSet<&str> = unique_files.iter().map(String::as_str).collect();
+            Ok(bugs
+                .iter()
+                .filter_map(|bug| bug_to_related_candidate(bug, &target_files))
+                .collect())
+        })
+        .await
     }
 
     /// Disclosures pointing at any of `files`, for showing a review which
@@ -517,7 +522,15 @@ impl Database {
         &self,
         files: &[String],
     ) -> Result<Vec<PreexistingDisclosure>> {
-        disclosures_in_files_on(self.read_conn(), files, chrono::Utc::now().timestamp()).await
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned_files = files.to_vec();
+        let now = chrono::Utc::now().timestamp();
+        self.run_blocking_read(move |conn| async move {
+            disclosures_in_files_on(&conn, &owned_files, now).await
+        })
+        .await
     }
 
     /// The live disclosures of the review of `patch_message_id` (mailed, or
@@ -1402,6 +1415,114 @@ mod tests {
         assert!(
             !joined_backfill_plan.contains("idx_bug_enrichments_kind"),
             "chunked backfill must not use idx_bug_enrichments_kind:\n{joined_backfill_plan}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_offloaded_bug_and_disclosure_reads_on_file_backed_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("offloaded_reads.db");
+        let settings = crate::settings::DatabaseSettings {
+            url: db_path.to_string_lossy().into_owned(),
+            token: String::new(),
+        };
+        let db = Arc::new(Database::new(&settings).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let blocking_pool = db
+            .blocking_read_pool
+            .as_ref()
+            .expect("file-backed db must initialize blocking_read_pool");
+        assert_eq!(blocking_pool.size, crate::db::BLOCKING_READ_POOL_SIZE);
+
+        db.execute(
+            "INSERT INTO bugs (id, bugid, title, lifecycle_status, pipeline_state, reporter,
+                               reported_at, created_at, updated_at)
+             VALUES (301, 'linux-mt-301', 'Multithread bug', 'open', 'succeeded', 'r', 0, 0, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO bug_enrichments (bug_id, kind, tool, created_at, data_json)
+               VALUES (301, 'verification', 'verify', 0, '{"severity":"High","locations":[{"file":"mm/page_alloc.c"}]}')"#,
+            (),
+        )
+        .await
+        .unwrap();
+        db.reserve_preexisting_disclosures(
+            "mt-p1@x",
+            &[candidate("mt-fp", &["mm/page_alloc.c"])],
+            same_fingerprint,
+        )
+        .await
+        .unwrap();
+
+        // Spawn more concurrent offloaded reads than BLOCKING_READ_POOL_SIZE
+        // across all four offloaded read paths to exercise semaphore queueing,
+        // exclusive query_only connection checkout, and RAII permit return.
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let db_open = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let open = db_open
+                    .open_bugs_in_files(&["mm/page_alloc.c".to_string()])
+                    .await
+                    .unwrap();
+                assert_eq!(open.len(), 1);
+                assert_eq!(open[0]["bug_id"], serde_json::json!(301));
+            }));
+
+            let db_disc = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let disclosures = db_disc
+                    .preexisting_disclosures_in_files(&["mm/page_alloc.c".to_string()])
+                    .await
+                    .unwrap();
+                assert_eq!(disclosures.len(), 1);
+                assert_eq!(disclosures[0].fingerprint, "mt-fp");
+            }));
+
+            let db_list = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let (listed, total) = db_list
+                    .list_bugs(crate::db::ListBugsParams {
+                        visibility: crate::db::BugVisibility::Unrestricted,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(total, 1);
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].id, 301);
+                assert!(
+                    listed[0]
+                        .enrichments
+                        .iter()
+                        .any(|e| e.kind == "verification")
+                );
+            }));
+
+            let db_vec = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let corpus = db_vec.list_all_bugs_for_vector_search().await.unwrap();
+                assert_eq!(corpus.len(), 1);
+                assert_eq!(corpus[0].id, 301);
+                assert!(
+                    corpus[0]
+                        .enrichments
+                        .iter()
+                        .any(|e| e.kind == "verification")
+                );
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            blocking_pool.sem.available_permits(),
+            crate::db::BLOCKING_READ_POOL_SIZE
         );
     }
 }
