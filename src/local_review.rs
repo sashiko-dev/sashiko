@@ -392,7 +392,8 @@ pub async fn run_worker(
                 sha: short_sha(&baseline_sha),
             },
         );
-        let worktree = GitWorktree::new(&repo_path, &baseline_sha, worktree_dir).await?;
+        let worktree =
+            GitWorktree::new_no_checkout(&repo_path, &baseline_sha, worktree_dir).await?;
         emit(
             progress,
             ProgressEvent::WorktreeCreated {
@@ -1415,7 +1416,15 @@ async fn run_worker_in_worktree(
         );
         let mut applied = true;
 
-        for p in &patches {
+        let is_sha_patch = |patch: &PatchInput| {
+            patch.commit_id.is_some()
+                || patch
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|m| m.len() == 40 && m.chars().all(|c| c.is_ascii_hexdigit()))
+        };
+
+        for (i, p) in patches.iter().enumerate() {
             emit(
                 progress,
                 ProgressEvent::ApplyingPatch {
@@ -1425,9 +1434,11 @@ async fn run_worker_in_worktree(
                 },
             );
 
-            let success = apply_single_patch(
+            let skip_checkout = patches.get(i + 1).is_none_or(is_sha_patch);
+            let success = apply_single_patch_with_mode(
                 worktree,
                 p,
+                skip_checkout,
                 &mut patch_shas,
                 &mut patch_shows,
                 &mut patch_messages,
@@ -2137,9 +2148,31 @@ pub fn format_agent_review_output(result: &Value) -> Value {
     out
 }
 
+#[allow(dead_code)]
 async fn apply_single_patch(
     worktree: &GitWorktree,
     p: &PatchInput,
+    patch_shas: &mut HashMap<i64, String>,
+    patch_shows: &mut HashMap<i64, String>,
+    patch_messages: &mut HashMap<i64, String>,
+    patch_results: &mut Vec<Value>,
+) -> bool {
+    apply_single_patch_with_mode(
+        worktree,
+        p,
+        false,
+        patch_shas,
+        patch_shows,
+        patch_messages,
+        patch_results,
+    )
+    .await
+}
+
+async fn apply_single_patch_with_mode(
+    worktree: &GitWorktree,
+    p: &PatchInput,
+    skip_checkout: bool,
     patch_shas: &mut HashMap<i64, String>,
     patch_shows: &mut HashMap<i64, String>,
     patch_messages: &mut HashMap<i64, String>,
@@ -2155,6 +2188,7 @@ async fn apply_single_patch(
             p,
             sha,
             "checkout",
+            skip_checkout,
             patch_shas,
             patch_shows,
             patch_messages,
@@ -2176,6 +2210,7 @@ async fn apply_single_patch(
             p,
             sha,
             "checkout",
+            skip_checkout,
             patch_shas,
             patch_shows,
             patch_messages,
@@ -2248,12 +2283,18 @@ async fn checkout_patch(
     p: &PatchInput,
     sha: &str,
     method: &str,
+    skip_checkout: bool,
     patch_shas: &mut HashMap<i64, String>,
     patch_shows: &mut HashMap<i64, String>,
     patch_messages: &mut HashMap<i64, String>,
     patch_results: &mut Vec<Value>,
 ) -> bool {
-    match worktree.reset_hard(sha).await {
+    let resolved = if skip_checkout {
+        get_commit_hash(&worktree.path, sha).await.map(|_| ())
+    } else {
+        worktree.reset_hard(sha).await
+    };
+    match resolved {
         Ok(_) => {
             if let Ok(show) = worktree.get_commit_show(sha).await {
                 patch_shows.insert(p.index, show);
@@ -2807,6 +2848,47 @@ mod tests {
         assert_eq!(patch_results[0]["status"], "applied");
         assert_eq!(patch_results[0]["method"], "checkout");
         assert!(std::fs::read_to_string(worktree.path.join("file.txt"))?.contains("Change"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_apply_single_patch_skip_checkout_fast_path() -> Result<()> {
+        let (_temp, repo_path, initial_sha, feature_sha) = test_repo().await?;
+        let worktree = GitWorktree::new_no_checkout(&repo_path, &initial_sha, None).await?;
+
+        let patch = PatchInput {
+            index: 1,
+            diff: "INVALID".to_string(),
+            subject: Some("Feature".to_string()),
+            author: Some("Test User <test@example.com>".to_string()),
+            date: None,
+            message_id: Some("some-msg-id".to_string()),
+            commit_id: Some(feature_sha.clone()),
+            prior_version_context: None,
+        };
+
+        let mut patch_shas = HashMap::new();
+        let mut patch_shows = HashMap::new();
+        let mut patch_messages = HashMap::new();
+        let mut patch_results = Vec::new();
+
+        let success = apply_single_patch_with_mode(
+            &worktree,
+            &patch,
+            true,
+            &mut patch_shas,
+            &mut patch_shows,
+            &mut patch_messages,
+            &mut patch_results,
+        )
+        .await;
+
+        assert!(success);
+        assert_eq!(patch_shas.get(&1), Some(&feature_sha));
+        assert!(patch_shows.contains_key(&1));
+        assert!(!worktree.path.join("file.txt").exists());
+        worktree.remove().await?;
 
         Ok(())
     }
