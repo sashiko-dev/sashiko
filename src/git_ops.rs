@@ -70,6 +70,7 @@ pub struct GitWorktree {
     pub path: PathBuf,
     pub repo_path: PathBuf,
     pub is_managed: bool,
+    needs_checkout: tokio::sync::Mutex<bool>,
 }
 
 impl GitWorktree {
@@ -80,6 +81,7 @@ impl GitWorktree {
             path,
             repo_path,
             is_managed: false,
+            needs_checkout: tokio::sync::Mutex::new(false),
         }
     }
 
@@ -88,6 +90,29 @@ impl GitWorktree {
         repo_path: &Path,
         commit_hash: &str,
         parent_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::init_worktree(repo_path, commit_hash, parent_dir, true).await
+    }
+
+    /// Creates a detached worktree without populating working-tree files.
+    ///
+    /// Object-store tools (`git show`, `git grep <rev>`, `git log`, etc.) run
+    /// directly without checking out any files. If `apply_patch` or
+    /// `reset_hard` is called later, the checkout happens lazily.
+    #[allow(dead_code)]
+    pub async fn new_no_checkout(
+        repo_path: &Path,
+        commit_hash: &str,
+        parent_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::init_worktree(repo_path, commit_hash, parent_dir, false).await
+    }
+
+    async fn init_worktree(
+        repo_path: &Path,
+        commit_hash: &str,
+        parent_dir: Option<&Path>,
+        checkout: bool,
     ) -> Result<Self> {
         if commit_hash.is_empty() || commit_hash.starts_with('-') {
             return Err(anyhow!("Invalid commit revision: {}", commit_hash));
@@ -115,13 +140,14 @@ impl GitWorktree {
             path: path.clone(),
             repo_path: repo_path.to_path_buf(),
             is_managed: false,
+            needs_checkout: tokio::sync::Mutex::new(true),
         };
 
-        debug!("Creating worktree at {:?}", path);
+        debug!("Creating worktree at {:?} (checkout={})", path, checkout);
 
         // Split worktree creation into two phases:
         // 1) metadata update (under lock, fast)
-        // 2) file checkout (no lock, parallelizable)
+        // 2) optional file checkout (no lock, parallelizable)
         let add_res = {
             let lock = get_worktree_lock();
             let _guard = lock.lock().await;
@@ -166,36 +192,10 @@ impl GitWorktree {
             return Err(err);
         }
 
-        // `commit_hash` is verified not to start with `-` above, and trailing
-        // `--` prevents it from being interpreted as a pathspec on both
-        // Git 2.39 and newer releases (`git reset` on Git 2.39 rejects
-        // `--end-of-options`).
-        let output = match crate::git_cmd::in_dir_async(&path)
-            .args(["-c", "safe.bareRepository=all"])
-            .args(["reset", "--hard", commit_hash, "--"])
-            .output()
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                if let Err(cleanup_err) = worktree.remove().await {
-                    warn!(
-                        "Failed to clean up worktree {:?} after reset I/O error: {}",
-                        path, cleanup_err
-                    );
-                }
-                return Err(e.into());
-            }
-        };
-
-        if !output.status.success() {
-            let err = anyhow!(
-                "Failed to populate worktree: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+        if checkout && let Err(err) = worktree.ensure_checked_out().await {
             if let Err(cleanup_err) = worktree.remove().await {
                 warn!(
-                    "Failed to clean up worktree {:?} after failed reset: {}",
+                    "Failed to clean up worktree {:?} after failed checkout: {}",
                     path, cleanup_err
                 );
             }
@@ -203,6 +203,27 @@ impl GitWorktree {
         }
 
         Ok(worktree)
+    }
+
+    /// Populates the working tree from `HEAD` if it was created with `--no-checkout`.
+    pub async fn ensure_checked_out(&self) -> Result<()> {
+        let mut pending = self.needs_checkout.lock().await;
+        if !*pending {
+            return Ok(());
+        }
+        let output = crate::git_cmd::in_dir_async(&self.path)
+            .args(["-c", "safe.bareRepository=all"])
+            .args(["reset", "--hard", "HEAD", "--"])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Failed to populate worktree: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        *pending = false;
+        Ok(())
     }
 
     pub async fn new_scratch_clone(
@@ -237,6 +258,7 @@ impl GitWorktree {
             path: path.clone(),
             repo_path: repo_path.to_path_buf(),
             is_managed: false,
+            needs_checkout: tokio::sync::Mutex::new(false),
         };
 
         debug!("Creating scratch clone at {:?}", path);
@@ -360,6 +382,7 @@ impl GitWorktree {
     #[allow(dead_code)]
     pub async fn apply_patch(&self, patch_content: &str) -> Result<()> {
         debug!("Applying patch in {:?}", self.path);
+        self.ensure_checked_out().await?;
 
         let before_head = get_commit_hash(&self.path, "HEAD").await?;
         let output = self.run_git_am(patch_content, false).await?;
@@ -484,6 +507,7 @@ impl GitWorktree {
             ));
         }
 
+        *self.needs_checkout.lock().await = false;
         Ok(())
     }
 
@@ -2925,6 +2949,59 @@ mod tests {
         );
         assert_eq!(get_commit_hash(&worktree.path, "HEAD").await?, applied_head);
         worktree.remove().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_new_no_checkout_skips_files_until_apply_patch() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        run_test_git(repo.path(), &["init", "-q", "-b", "main"]).await?;
+        run_test_git(repo.path(), &["config", "user.name", "Test User"]).await?;
+        run_test_git(repo.path(), &["config", "user.email", "test@example.com"]).await?;
+
+        std::fs::write(repo.path().join("value.txt"), "base\n")?;
+        run_test_git(repo.path(), &["add", "value.txt"]).await?;
+        run_test_git(repo.path(), &["commit", "-q", "-s", "-m", "base"]).await?;
+        let base_sha = get_commit_hash(repo.path(), "HEAD").await?;
+
+        std::fs::write(repo.path().join("value.txt"), "patched\n")?;
+        run_test_git(repo.path(), &["commit", "-q", "-a", "-s", "-m", "patch"]).await?;
+        let mbox = run_test_git(repo.path(), &["format-patch", "--stdout", "-1", "HEAD"]).await?;
+        run_test_git(repo.path(), &["reset", "--hard", &base_sha]).await?;
+
+        let worktree = GitWorktree::new_no_checkout(repo.path(), &base_sha, None).await?;
+        assert!(!worktree.path.join("value.txt").exists());
+        assert_eq!(get_commit_hash(&worktree.path, "HEAD").await?, base_sha);
+
+        // Object-store operations work even without checked-out files.
+        let blob = read_blob(&worktree.path, &format!("{base_sha}:value.txt")).await?;
+        assert_eq!(String::from_utf8_lossy(&blob), "base\n");
+
+        // Lazy checkout happens transparently if git am is invoked later.
+        worktree.apply_patch(&mbox).await?;
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("value.txt"))?,
+            "patched\n"
+        );
+        worktree.remove().await?;
+
+        // Mixed SHA-then-mbox transition: reset_hard populates a no-checkout
+        // worktree and clears needs_checkout so a subsequent apply_patch runs
+        // directly on the reset target without re-running checkout.
+        let worktree2 = GitWorktree::new_no_checkout(repo.path(), &base_sha, None).await?;
+        assert!(!worktree2.path.join("value.txt").exists());
+        worktree2.reset_hard(&base_sha).await?;
+        assert_eq!(
+            std::fs::read_to_string(worktree2.path.join("value.txt"))?,
+            "base\n"
+        );
+        assert!(!*worktree2.needs_checkout.lock().await);
+        worktree2.apply_patch(&mbox).await?;
+        assert_eq!(
+            std::fs::read_to_string(worktree2.path.join("value.txt"))?,
+            "patched\n"
+        );
+        worktree2.remove().await?;
         Ok(())
     }
 
