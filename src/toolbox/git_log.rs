@@ -17,7 +17,7 @@ use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
 use crate::toolbox::framework::LlmTool;
 use crate::toolbox::utils::validate_path;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -39,6 +39,9 @@ fn parse_paths(args: &Value, worktree: &Path) -> Result<Vec<String>> {
     let arr = paths_val
         .as_array()
         .ok_or_else(|| anyhow!("Invalid paths parameter: expected array of strings"))?;
+    let canonical_worktree = worktree
+        .canonicalize()
+        .context("Failed to canonicalize worktree directory")?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
         let p = entry
@@ -47,10 +50,15 @@ fn parse_paths(args: &Value, worktree: &Path) -> Result<Vec<String>> {
         if p.is_empty() || p == "." {
             continue;
         }
-        if p.starts_with('-') {
-            return Err(anyhow!("Invalid path parameter: {}", p));
+        if p.starts_with('-') || p.starts_with(':') {
+            return Err(anyhow!(
+                "Invalid path parameter '{}': options and git pathspec magic are not allowed",
+                p
+            ));
         }
-        validate_path(p, worktree)?;
+        if validate_path(p, worktree)? == canonical_worktree {
+            continue;
+        }
         out.push(p.to_string());
     }
     Ok(out)
@@ -71,8 +79,11 @@ fn parse_line_range(args: &Value, worktree: &Path) -> Result<Option<LineRangeSpe
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("line_range requires a non-empty path"))?;
-    if path.starts_with('-') {
-        return Err(anyhow!("Invalid line_range path: {}", path));
+    if path.starts_with('-') || path.starts_with(':') {
+        return Err(anyhow!(
+            "Invalid line_range path '{}': options and git pathspec magic are not allowed",
+            path
+        ));
     }
     validate_path(path, worktree)?;
 
@@ -133,47 +144,79 @@ fn parse_pickaxe_flag(args: &Value) -> Result<Option<String>> {
     Ok(Some(format!("{prefix}{raw}")))
 }
 
-/// Maximum commit ancestry depth walked by an unscoped `git log -S`/`-G`
-/// pickaxe query when neither `paths` nor an explicit `A..B` range is given.
+/// Maximum commit count permitted for an unscoped `git log -S`/`-G` pickaxe
+/// query when neither `paths` nor `line_range` is provided.
 ///
-/// Without a pathspec or lower-bound commit, git diffs every ancestor tree back
-/// to the root commit whenever fewer than `limit` commits match, burning a full
-/// CPU core and gigabytes of RSS across 1.4M+ kernel commits.
-const UNSCOPED_PICKAXE_MAX_COMMITS: usize = 10_000;
+/// Without a pathspec or a tight revision window, `-S`/`-G` diffs every tree
+/// across full kernel history (1.4M+ commits), pinning a CPU core and consuming
+/// gigabytes of RSS. When both a path scope and a small revision window are
+/// absent, return an actionable error showing how to scope the search.
+const UNSCOPED_PICKAXE_MAX_COMMITS: usize = 500;
 
-async fn bound_unscoped_pickaxe_range(
+fn is_concrete_pickaxe_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with(':') && !path.contains(['*', '?', '['])
+}
+
+fn unscoped_pickaxe_error(range: &str, max_commits: usize) -> anyhow::Error {
+    anyhow!(
+        "git_log pickaxe (-S/-G) without concrete 'paths' or 'line_range' is limited to {max_commits} \
+         commits, and range '{range}' is broader or unbounded. To keep searches fast, pass concrete \
+         non-wildcard 'paths' (e.g. ['drivers/net/']) or 'line_range' to search deeper history, or \
+         narrow 'range' to at most {max_commits} commits (e.g. 'HEAD~200..HEAD')."
+    )
+}
+
+async fn ensure_pickaxe_scoped(
     worktree_path: &Path,
     range: &str,
-    window: usize,
-) -> (String, bool) {
-    if window == 0
-        || range.contains("..")
-        || range.starts_with(":/")
+    max_commits: usize,
+) -> Result<()> {
+    if max_commits == 0
+        || range.contains(":/")
         || range.contains("^{/")
         || range.chars().any(char::is_whitespace)
     {
-        return (range.to_string(), false);
+        return Err(unscoped_pickaxe_error(range, max_commits));
     }
-    let ancestor = format!("{range}~{window}^{{commit}}");
+
+    let cap = max_commits.saturating_add(1).to_string();
     let mut cmd = crate::git_cmd::in_dir_async(worktree_path);
     cmd.args([
         "-c",
         "core.commitGraph=true",
-        "rev-parse",
-        "--verify",
-        "--quiet",
+        "rev-list",
+        "--count",
+        "--max-count",
+        &cap,
         "--end-of-options",
-        &ancestor,
+        range,
+        "--",
     ]);
-    let exists = capped_output(&mut cmd)
-        .await
-        .is_ok_and(|out| out.status.success());
-
-    if exists {
-        (format!("{range}~{window}..{range}"), true)
-    } else {
-        (range.to_string(), false)
+    let output = match capped_output(&mut cmd).await {
+        Ok(out) => out,
+        Err(e)
+            if e.downcast_ref::<crate::toolbox::command::TimedOut>()
+                .is_some() =>
+        {
+            return Err(unscoped_pickaxe_error(range, max_commits));
+        }
+        Err(e) => return Err(e),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(anyhow!(
+            "Invalid revision range '{range}' for git_log pickaxe: {stderr}"
+        ));
     }
+
+    let count = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(usize::MAX);
+    if count > max_commits {
+        return Err(unscoped_pickaxe_error(range, max_commits));
+    }
+    Ok(())
 }
 
 async fn execute_git_log(
@@ -208,12 +251,11 @@ async fn execute_git_log(
         }
     }
 
-    let (effective_range, bounded_pickaxe) =
-        if pickaxe_flag.is_some() && paths.is_empty() && line_range.is_none() {
-            bound_unscoped_pickaxe_range(&context.worktree_path, range, pickaxe_window).await
-        } else {
-            (range.to_string(), false)
-        };
+    let has_concrete_path_scope =
+        !paths.is_empty() && paths.iter().all(|p| is_concrete_pickaxe_path(p));
+    if pickaxe_flag.is_some() && !has_concrete_path_scope && line_range.is_none() {
+        ensure_pickaxe_scoped(&context.worktree_path, range, pickaxe_window).await?;
+    }
 
     let limit_str = limit.to_string();
     let mut cmd = crate::git_cmd::in_dir_async(&context.worktree_path);
@@ -227,9 +269,13 @@ async fn execute_git_log(
     if let Some(ref pf) = pickaxe_flag {
         cmd.arg(pf);
     }
-    cmd.arg(&effective_range);
-    if !paths.is_empty() {
-        cmd.arg("--").args(&paths);
+    cmd.arg(range);
+    if line_range.is_none() {
+        // Keep range before `--` so non-revisions such as `.` cannot act as pathspecs.
+        cmd.arg("--");
+        if !paths.is_empty() {
+            cmd.args(&paths);
+        }
     }
     cmd.kill_on_drop(true);
 
@@ -241,11 +287,6 @@ async fn execute_git_log(
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
     if raw_stdout.trim().is_empty() {
-        if bounded_pickaxe {
-            return Ok(Value::String(format!(
-                "No commits found in the last {pickaxe_window} commits. Pass 'paths' or an explicit 'A..B' range to search older history."
-            )));
-        }
         return Ok(Value::String("No commits found.".to_string()));
     }
 
@@ -255,10 +296,6 @@ async fn execute_git_log(
         out.push_str(
             "\n[Truncated: log output exceeded token budget. Use a smaller commit range or set a lower limit.]",
         );
-    } else if bounded_pickaxe {
-        out.push_str(&format!(
-            "\n[Unscoped pickaxe search bounded to the last {pickaxe_window} commits. Pass 'paths' or an explicit 'A..B' range to search older history.]"
-        ));
     }
 
     Ok(Value::String(out))
@@ -296,7 +333,7 @@ impl LlmTool<SashikoToolContext> for GitLogTool {
                     },
                     "required": ["path"]
                 },
-                "pickaxe": { "type": "string", "description": "Filter commits that add/remove occurrences of this string (-S) or match this diff regex (-G when pickaxe_regex is true)." },
+                "pickaxe": { "type": "string", "description": "Filter commits that add/remove occurrences of this string (-S) or match this diff regex (-G when pickaxe_regex is true). Requires 'paths' or 'line_range', or a 'range' spanning at most 500 commits." },
                 "pickaxe_regex": { "type": "boolean", "description": "If true, treat pickaxe as a diff regex (-G) instead of a literal count search (-S). Default: false." },
                 "oneline": { "type": "boolean", "description": "If true, format commit headers concisely with --oneline. Default: false." }
             },
@@ -415,40 +452,142 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unscoped_pickaxe_bounds_deep_history_while_paths_and_ranges_search_all() {
+    async fn pickaxe_requires_path_scope_or_bounded_window() {
         let temp = tempfile::tempdir().unwrap();
         setup_six_commit_repo(temp.path()).await;
         let ctx = make_context(temp.path());
 
-        // With window = 3 on a 6-commit repo, unscoped pickaxe only walks HEAD~3..HEAD (commits 4..=6).
-        let miss = execute_git_log(
+        // Unbounded single-ref history exceeding window returns an actionable error.
+        let err = execute_git_log(
             json!({"range": "HEAD", "pickaxe": "ANCIENT_TOKEN_1", "oneline": true}),
             &ctx,
             3,
         )
         .await
-        .unwrap();
-        let miss_str = miss.as_str().unwrap();
-        assert!(
-            miss_str.contains("No commits found in the last 3 commits"),
-            "unexpected miss output: {miss_str}"
-        );
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("paths"), "{err}");
+        assert!(err.contains("line_range"), "{err}");
+        assert!(err.contains("3 commits"), "{err}");
 
-        let hit = execute_git_log(
-            json!({"range": "HEAD", "pickaxe": "RECENT_TOKEN_5", "oneline": true}),
+        // Wide explicit A..B range without paths also returns an actionable error.
+        let wide_err = execute_git_log(
+            json!({
+                "range": "HEAD~5..HEAD",
+                "pickaxe": "FILLER",
+                "oneline": true
+            }),
+            &ctx,
+            3,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(wide_err.contains("paths"), "{wide_err}");
+        assert!(wide_err.contains("3 commits"), "{wide_err}");
+
+        // Root-equivalent paths such as ".", "./", and "./." do not satisfy scoping.
+        for root_path in [".", "./", "./."] {
+            let dot_err = execute_git_log(
+                json!({
+                    "range": "HEAD",
+                    "pickaxe": "ANCIENT_TOKEN_1",
+                    "paths": [root_path]
+                }),
+                &ctx,
+                3,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(dot_err.contains("paths"), "{root_path}: {dot_err}");
+        }
+
+        // Git pathspec magic is rejected outright and cannot bypass scoping.
+        for magic in [":/", ":(top)", ":(glob)**", ":!code.c", ":^code.c"] {
+            let magic_err = execute_git_log(
+                json!({
+                    "range": "HEAD",
+                    "pickaxe": "ANCIENT_TOKEN_1",
+                    "paths": [magic]
+                }),
+                &ctx,
+                3,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(magic_err.contains("pathspec magic"), "{magic}: {magic_err}");
+        }
+
+        // Wildcard pathspecs cannot bypass pickaxe scoping across wide ranges,
+        // including when paired with a concrete path.
+        for wildcard_paths in [
+            vec!["*"],
+            vec!["**"],
+            vec!["*.c"],
+            vec!["?"],
+            vec!["[a-z]*"],
+            vec!["*", "code.c"],
+        ] {
+            let wild_err = execute_git_log(
+                json!({
+                    "range": "HEAD",
+                    "pickaxe": "ANCIENT_TOKEN_1",
+                    "paths": wildcard_paths
+                }),
+                &ctx,
+                3,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(wild_err.contains("paths"), "{wild_err}");
+        }
+
+        // Wildcards are still allowed when paired with a bounded commit window.
+        let bounded_wild = execute_git_log(
+            json!({
+                "range": "HEAD~3..HEAD",
+                "pickaxe": "RECENT_TOKEN_5",
+                "paths": ["*.c"],
+                "oneline": true
+            }),
             &ctx,
             3,
         )
         .await
         .unwrap();
-        let hit_str = hit.as_str().unwrap();
-        assert!(hit_str.contains("commit 5"), "{hit_str}");
+        assert!(bounded_wild.as_str().unwrap().contains("commit 5"));
+
+        // Worktree path passed as range (".") must fail closed instead of scanning implicit HEAD.
+        let dot_range_err = execute_git_log(
+            json!({
+                "range": ".",
+                "pickaxe": "ANCIENT_TOKEN_1"
+            }),
+            &ctx,
+            3,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
-            hit_str.contains("Unscoped pickaxe search bounded to the last 3 commits"),
-            "{hit_str}"
+            dot_range_err.contains("Invalid revision range"),
+            "{dot_range_err}"
         );
 
-        // Passing paths bypasses the unscoped cap and finds commit 1.
+        // Bounded revision window within the limit succeeds without paths.
+        let bounded_hit = execute_git_log(
+            json!({"range": "HEAD~3..HEAD", "pickaxe": "RECENT_TOKEN_5", "oneline": true}),
+            &ctx,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(bounded_hit.as_str().unwrap().contains("commit 5"));
+
+        // Passing paths allows searching full history.
         let path_hit = execute_git_log(
             json!({
                 "range": "HEAD",
@@ -463,11 +602,12 @@ mod tests {
         .unwrap();
         assert!(path_hit.as_str().unwrap().contains("commit 1"));
 
-        // Passing an explicit A..B range also bypasses the unscoped cap.
-        let range_hit = execute_git_log(
+        // Passing line_range also scopes history search cleanly.
+        let lr_hit = execute_git_log(
             json!({
-                "range": "HEAD~5..HEAD",
-                "pickaxe": "FILLER",
+                "range": "HEAD",
+                "pickaxe": "ANCIENT_TOKEN_1",
+                "line_range": { "path": "code.c", "start_line": 1, "end_line": 1 },
                 "oneline": true
             }),
             &ctx,
@@ -475,9 +615,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(range_hit.as_str().unwrap().contains("commit 2"));
+        assert!(lr_hit.as_str().unwrap().contains("commit 1"));
 
-        // Repositories smaller than UNSCOPED_PICKAXE_MAX_COMMITS search full history unchanged.
+        // Repositories smaller than UNSCOPED_PICKAXE_MAX_COMMITS stay directly searchable.
         let small_repo_hit = GitLogTool
             .call(
                 json!({"range": "HEAD", "pickaxe": "ANCIENT_TOKEN_1", "oneline": true}),
@@ -485,8 +625,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let small_str = small_repo_hit.as_str().unwrap();
-        assert!(small_str.contains("commit 1"), "{small_str}");
-        assert!(!small_str.contains("bounded to the last"), "{small_str}");
+        assert!(small_repo_hit.as_str().unwrap().contains("commit 1"));
     }
 }
