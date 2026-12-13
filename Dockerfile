@@ -74,7 +74,11 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 RUN mkdir -p /data/db /data/logs /tmp/sashiko_worktrees /app/third_party/linux
 
 # Default environment variables
-ENV SASHIKO__DATABASE__URL=/data/db/sashiko.db \
+# Cap glibc per-thread malloc arenas so freed allocations from Tokio worker
+# threads do not accumulate across hundreds of 64 MiB arenas in long-lived
+# containers.
+ENV MALLOC_ARENA_MAX=4 \
+    SASHIKO__DATABASE__URL=/data/db/sashiko.db \
     SASHIKO__GIT__REPOSITORY_PATH=/app/third_party/linux \
     SASHIKO__REVIEW__WORKTREE_DIR=/tmp/sashiko_worktrees \
     SASHIKO__SERVER__HOST=0.0.0.0 \
