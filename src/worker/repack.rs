@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::git_ops::repack_repository;
+use crate::git_ops::{DEFAULT_REPACK_STALE_MAX_AGE, repack_repository_with_stale_age};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -36,11 +36,22 @@ const FIRST_PASS_DELAY: Duration = Duration::from_secs(15 * 60);
 
 pub struct RepackWorker {
     repo_path: PathBuf,
+    stale_max_age: Option<Duration>,
 }
 
 impl RepackWorker {
     pub fn new(repo_path: PathBuf) -> Self {
-        Self { repo_path }
+        Self {
+            repo_path,
+            stale_max_age: Some(DEFAULT_REPACK_STALE_MAX_AGE),
+        }
+    }
+
+    pub fn with_stale_max_age(repo_path: PathBuf, stale_max_age: Option<Duration>) -> Self {
+        Self {
+            repo_path,
+            stale_max_age,
+        }
     }
 
     pub async fn run(&self) {
@@ -55,7 +66,9 @@ impl RepackWorker {
             sleep(delay).await;
             delay = REPACK_INTERVAL;
 
-            if let Err(e) = repack_repository(&self.repo_path).await {
+            if let Err(e) =
+                repack_repository_with_stale_age(&self.repo_path, self.stale_max_age).await
+            {
                 error!("RepackWorker failed to repack: {}", e);
             }
         }
