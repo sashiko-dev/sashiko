@@ -916,9 +916,11 @@ pub async fn drop_commit_graph(repo_path: &Path) -> Result<()> {
 
 /// Runs one `git commit-graph write` with incremental changed-path Bloom
 /// filters bounded per pass so startup and maintenance walks stay fast on
-/// repositories with over a million commits.
+/// repositories with over a million commits. Pins `LC_ALL=C` so stderr error
+/// detection for stale locks and stale commit-graphs is locale-independent.
 async fn run_commit_graph_write(repo_path: &Path) -> Result<std::process::Output> {
     Ok(crate::git_cmd::in_dir_async(repo_path)
+        .env("LC_ALL", "C")
         .args([
             "-c",
             "core.commitGraph=true",
@@ -959,23 +961,134 @@ pub async fn pack_stats(repo_path: &Path) -> Result<(usize, u64)> {
     Ok((packs, bytes))
 }
 
+/// Minimum unmodified age before a leftover `commit-graph.lock` or
+/// `commit-graph-chain.lock` file is treated as orphaned from a killed writer
+/// and removed under the object-store lock. A bounded incremental write on
+/// Linux typically finishes in a few minutes, so 30 minutes avoids colliding
+/// with any concurrent external `git commit-graph write`.
+const STALE_COMMIT_GRAPH_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// True when git rejected `commit-graph write` because a commit-graph lock
+/// file already exists on disk.
+pub fn is_commit_graph_lock_error(message: &str) -> bool {
+    message.lines().any(|line| {
+        let Some((_, rest)) = line.split_once("Unable to create '") else {
+            return false;
+        };
+        let Some((path, _)) = rest.split_once("': File exists") else {
+            return false;
+        };
+        matches!(
+            Path::new(path).file_name().and_then(|name| name.to_str()),
+            Some("commit-graph.lock" | "commit-graph-chain.lock")
+        )
+    })
+}
+
+/// Removes regular commit-graph lock files whose last modification time is at
+/// least `min_age` old. Symlinks, non-regular files, and files with future or
+/// fresh timestamps are left untouched.
+async fn remove_stale_commit_graph_locks(
+    repo_path: &Path,
+    min_age: std::time::Duration,
+) -> Result<usize> {
+    let info_dir = object_dir(repo_path, "info").await?;
+    let candidates = [
+        info_dir.join("commit-graph.lock"),
+        info_dir
+            .join("commit-graphs")
+            .join("commit-graph-chain.lock"),
+    ];
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+
+    for lock_path in candidates {
+        let meta = match tokio::fs::symlink_metadata(&lock_path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(anyhow!("Failed to inspect {:?}: {}", lock_path, e)),
+        };
+        if !meta.file_type().is_file() {
+            warn!(
+                "Skipping non-regular commit-graph lock path {:?}",
+                lock_path
+            );
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok());
+        match age {
+            Some(elapsed) if elapsed >= min_age => match tokio::fs::remove_file(&lock_path).await {
+                Ok(()) => {
+                    warn!(
+                        "Removed stale commit-graph lock {:?} (age {}s, {} bytes)",
+                        lock_path,
+                        elapsed.as_secs(),
+                        meta.len()
+                    );
+                    removed += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("Failed to remove {:?}: {}", lock_path, e)),
+            },
+            Some(elapsed) => {
+                warn!(
+                    "Keeping recent commit-graph lock {:?} (age {}s < {}s)",
+                    lock_path,
+                    elapsed.as_secs(),
+                    min_age.as_secs()
+                );
+            }
+            None => {
+                warn!(
+                    "Keeping commit-graph lock {:?} with unreadable or future mtime",
+                    lock_path
+                );
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 async fn write_commit_graph_locked(repo_path: &Path) -> Result<()> {
+    write_commit_graph_locked_with_stale_age(repo_path, STALE_COMMIT_GRAPH_LOCK_AGE).await
+}
+
+async fn write_commit_graph_locked_with_stale_age(
+    repo_path: &Path,
+    min_lock_age: std::time::Duration,
+) -> Result<()> {
     debug!("Writing commit-graph for {:?}", repo_path);
     let started = std::time::Instant::now();
+    let mut removed_stale_lock = false;
+    let mut dropped_stale_graph = false;
 
-    let mut output = run_commit_graph_write(repo_path).await?;
-
-    if !output.status.success() {
+    let output = loop {
+        let output = run_commit_graph_write(repo_path).await?;
+        if output.status.success() {
+            break output;
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if is_stale_commit_graph(&stderr) {
+        if !removed_stale_lock && is_commit_graph_lock_error(&stderr) {
+            removed_stale_lock = true;
+            if remove_stale_commit_graph_locks(repo_path, min_lock_age).await? > 0 {
+                continue;
+            }
+        }
+        if !dropped_stale_graph && is_stale_commit_graph(&stderr) {
+            dropped_stale_graph = true;
             warn!(
                 "Commit-graph in {:?} outlived the objects it names; dropping it",
                 repo_path
             );
             drop_commit_graph(repo_path).await?;
-            output = run_commit_graph_write(repo_path).await?;
+            continue;
         }
-    }
+        break output;
+    };
 
     if !output.status.success() {
         return Err(anyhow!(
@@ -3954,6 +4067,133 @@ mod tests {
             verify.status.success(),
             "git commit-graph verify failed: {}",
             String::from_utf8_lossy(&verify.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_commit_graph_lock_error_matches_git_wording() {
+        assert!(is_commit_graph_lock_error(
+            "fatal: Unable to create '/repo/.git/objects/info/commit-graph.lock': File exists.\n\
+             \n\
+             Another git process seems to be running in this repository."
+        ));
+        assert!(is_commit_graph_lock_error(
+            "fatal: Unable to create '/repo/.git/objects/info/commit-graphs/commit-graph-chain.lock': File exists."
+        ));
+        assert!(!is_commit_graph_lock_error(
+            "fatal: Unable to create '/repo/.git/index.lock': File exists."
+        ));
+        assert!(!is_commit_graph_lock_error(
+            "fatal: Unable to create '/repo/.git/objects/info/other.lock': File exists.\n\
+             commit-graph.lock mentioned on another line"
+        ));
+        assert!(!is_commit_graph_lock_error(
+            "fatal: Unable to create '/repo/commit-graph.lock/index.lock': File exists."
+        ));
+    }
+
+    async fn init_single_commit_repo(repo_path: &Path) -> Result<()> {
+        crate::git_cmd::in_dir_async(repo_path)
+            .args(["init"])
+            .output()
+            .await?;
+        crate::git_cmd::in_dir_async(repo_path)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .await?;
+        crate::git_cmd::in_dir_async(repo_path)
+            .args(["config", "user.name", "Test User"])
+            .output()
+            .await?;
+        std::fs::write(repo_path.join("a.c"), "int a(void) { return 1; }\n")?;
+        assert!(
+            crate::git_cmd::in_dir_async(repo_path)
+                .args(["add", "a.c"])
+                .output()
+                .await?
+                .status
+                .success()
+        );
+        assert!(
+            crate::git_cmd::in_dir_async(repo_path)
+                .args(["commit", "--no-gpg-sign", "-m", "initial"])
+                .output()
+                .await?
+                .status
+                .success()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_commit_graph_removes_stale_lock_and_succeeds() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let repo_path = temp_dir.path().to_path_buf();
+        init_single_commit_repo(&repo_path).await?;
+
+        let info_dir = object_dir(&repo_path, "info").await?;
+        std::fs::create_dir_all(&info_dir)?;
+        let lock_path = info_dir.join("commit-graph.lock");
+        std::fs::write(&lock_path, b"stale partial graph")?;
+
+        write_commit_graph_locked_with_stale_age(&repo_path, std::time::Duration::ZERO).await?;
+
+        assert!(!lock_path.exists(), "stale lock file should be removed");
+        assert!(
+            info_dir.join("commit-graph").exists() || info_dir.join("commit-graphs").exists(),
+            "commit-graph should be written after removing stale lock"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_commit_graph_preserves_fresh_lock() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let repo_path = temp_dir.path().to_path_buf();
+        init_single_commit_repo(&repo_path).await?;
+
+        let info_dir = object_dir(&repo_path, "info").await?;
+        std::fs::create_dir_all(&info_dir)?;
+        let lock_path = info_dir.join("commit-graph.lock");
+        std::fs::write(&lock_path, b"fresh lock")?;
+
+        let err = write_commit_graph_locked_with_stale_age(
+            &repo_path,
+            std::time::Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("fresh lock must not be deleted");
+        assert!(
+            is_commit_graph_lock_error(&err.to_string()),
+            "unexpected error: {err}"
+        );
+        assert!(lock_path.exists(), "fresh lock file must remain intact");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_remove_stale_commit_graph_locks_ignores_symlink() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let repo_path = temp_dir.path().to_path_buf();
+        init_single_commit_repo(&repo_path).await?;
+
+        let target = temp_dir.path().join("do-not-delete.txt");
+        std::fs::write(&target, b"keep")?;
+
+        let info_dir = object_dir(&repo_path, "info").await?;
+        std::fs::create_dir_all(&info_dir)?;
+        let lock_path = info_dir.join("commit-graph.lock");
+        std::os::unix::fs::symlink(&target, &lock_path)?;
+
+        let removed =
+            remove_stale_commit_graph_locks(&repo_path, std::time::Duration::ZERO).await?;
+        assert_eq!(removed, 0);
+        assert!(target.exists(), "symlink target must not be deleted");
+        assert!(
+            std::fs::symlink_metadata(&lock_path).is_ok(),
+            "symlink lock path must not be removed"
         );
         Ok(())
     }
