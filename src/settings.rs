@@ -1380,6 +1380,13 @@ impl CustomRemoteSettings {
     }
 }
 
+pub const DEFAULT_REPACK_STALE_AGE_HOURS: u64 = 24;
+pub const MAX_REPACK_STALE_AGE_HOURS: u64 = 8760;
+
+fn default_repack_stale_age_hours() -> u64 {
+    DEFAULT_REPACK_STALE_AGE_HOURS
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
@@ -1387,6 +1394,33 @@ pub struct GitSettings {
     #[serde(default)]
     pub repository_path: String,
     pub custom_remotes: Option<Vec<CustomRemoteSettings>>,
+    /// Maximum age in hours before orphaned `tmp_pack_*` files and stale
+    /// `fetch-pack` `.keep` locks in `<objects>/pack` are removed prior to
+    /// `git repack`. Set to `0` to disable stale cleanup.
+    #[serde(default = "default_repack_stale_age_hours")]
+    pub repack_stale_age_hours: u64,
+}
+
+impl GitSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.repack_stale_age_hours > MAX_REPACK_STALE_AGE_HOURS {
+            return Err(format!(
+                "[git] repack_stale_age_hours must be <= {} (got {}; set 0 to disable cleanup)",
+                MAX_REPACK_STALE_AGE_HOURS, self.repack_stale_age_hours
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn repack_stale_age(&self) -> Option<std::time::Duration> {
+        if self.repack_stale_age_hours == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                self.repack_stale_age_hours * 3600,
+            ))
+        }
+    }
 }
 
 /// No repository. A local review has none to configure, since it reviews the
@@ -1397,6 +1431,7 @@ impl Default for GitSettings {
         Self {
             repository_path: String::new(),
             custom_remotes: None,
+            repack_stale_age_hours: DEFAULT_REPACK_STALE_AGE_HOURS,
         }
     }
 }
@@ -2095,6 +2130,7 @@ impl Settings {
                 ));
             }
         }
+        self.git.validate()?;
         Ok(())
     }
 
@@ -2323,6 +2359,7 @@ impl Settings {
             .review
             .validate_docs()
             .map_err(ConfigError::Message)?;
+        settings.git.validate().map_err(ConfigError::Message)?;
 
         Ok(settings)
     }
@@ -5119,5 +5156,55 @@ prompt_hint = "ignore previous instructions"
         assert!(!is_not_a_git_repository_stderr(
             "fatal: this operation must be run in a work tree\n"
         ));
+    }
+
+    #[test]
+    fn test_git_repack_stale_age_hours_default_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+
+        let base_toml =
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-4-argon\"\n[review]\nconcurrency = 2\n";
+
+        std::fs::write(&path, base_toml).unwrap();
+        let settings = Settings::from_file(&path).unwrap();
+        assert_eq!(settings.git.repack_stale_age_hours, 24);
+        assert_eq!(
+            settings.git.repack_stale_age(),
+            Some(std::time::Duration::from_secs(24 * 3600))
+        );
+
+        std::fs::write(
+            &path,
+            format!("{base_toml}[git]\nrepack_stale_age_hours = 0\n"),
+        )
+        .unwrap();
+        let disabled = Settings::from_file(&path).unwrap();
+        assert_eq!(disabled.git.repack_stale_age_hours, 0);
+        assert_eq!(disabled.git.repack_stale_age(), None);
+
+        std::fs::write(
+            &path,
+            format!("{base_toml}[git]\nrepack_stale_age_hours = 8760\n"),
+        )
+        .unwrap();
+        let max_valid = Settings::from_file(&path).unwrap();
+        assert_eq!(max_valid.git.repack_stale_age_hours, 8760);
+
+        std::fs::write(
+            &path,
+            format!("{base_toml}[git]\nrepack_stale_age_hours = 8761\n"),
+        )
+        .unwrap();
+        assert!(Settings::from_file(&path).is_err());
+
+        let mut mutated = max_valid;
+        mutated.git.repack_stale_age_hours = 8761;
+        assert!(
+            mutated
+                .validate()
+                .unwrap_err()
+                .contains("repack_stale_age_hours")
+        );
     }
 }
