@@ -18,7 +18,7 @@
 //! files, directory hierarchies, subsystem identifiers, and code symbols to perform
 //! sub-millisecond candidate retrieval before LLM verification.
 
-use crate::db::Bug;
+use crate::db::{Bug, BugVectorEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -89,6 +89,25 @@ pub struct CandidateMatch {
     pub bug: Bug,
     /// The computed similarity score (0.0 to 1.0).
     pub similarity: f32,
+}
+
+/// A scored candidate bug ID from sparse vector similarity search.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CandidateScore {
+    /// Database row ID of the matched bug.
+    pub bug_id: i64,
+    /// Computed cosine similarity score (0.0 to 1.0).
+    pub similarity: f32,
+}
+
+/// Result of scoring lightweight stored bug vectors before hydrating candidates.
+#[derive(Debug, Clone, Default)]
+pub struct ScoredVectorEntries {
+    /// Stored vectors whose similarity met the threshold.
+    pub matches: Vec<CandidateScore>,
+    /// Bug IDs whose stored vector was absent or unparseable and require
+    /// hydration to extract a fallback vector from bug fields.
+    pub fallback_ids: Vec<i64>,
 }
 
 /// Generates a normalized sparse feature vector for a bug given its problem description,
@@ -306,6 +325,73 @@ fn is_stop_word(word: &str) -> bool {
             | "should"
             | "now"
     )
+}
+
+/// Scores lightweight stored bug vectors without hydrating full `Bug` rows.
+///
+/// Entries with a missing or unparseable `vector_json` are returned in
+/// `fallback_ids` so callers can hydrate only those legacy rows and score them
+/// via [`score_fallback_bugs`].
+pub fn score_vector_entries(
+    query_vector: &BugVector,
+    entries: &[BugVectorEntry],
+    threshold: f32,
+) -> ScoredVectorEntries {
+    let mut result = ScoredVectorEntries::default();
+
+    for entry in entries {
+        if let Some(ref v_json) = entry.vector_json
+            && let Some(bug_vec) = BugVector::from_json(v_json)
+        {
+            let sim = query_vector.cosine_similarity(&bug_vec);
+            if sim >= threshold {
+                result.matches.push(CandidateScore {
+                    bug_id: entry.id,
+                    similarity: sim,
+                });
+            }
+        } else {
+            result.fallback_ids.push(entry.id);
+        }
+    }
+
+    result
+}
+
+/// Scores hydrated fallback bugs whose stored vector was missing or corrupt by
+/// extracting their sparse feature vector from bug fields.
+pub fn score_fallback_bugs(
+    query_vector: &BugVector,
+    fallback_bugs: &[Bug],
+    threshold: f32,
+) -> Vec<CandidateScore> {
+    let mut matches = Vec::new();
+    for bug in fallback_bugs {
+        let files = bug.source_files().unwrap_or_default();
+        let locs = bug.locations();
+        let bug_vec = extract_bug_vector(bug.problem(), &bug.subsystems, &files, locs.as_ref());
+        let sim = query_vector.cosine_similarity(&bug_vec);
+        if sim >= threshold {
+            matches.push(CandidateScore {
+                bug_id: bug.id,
+                similarity: sim,
+            });
+        }
+    }
+    matches
+}
+
+/// Sorts candidate scores descending by similarity (with deterministic `bug_id`
+/// tie-breaking) and retains at most `top_n` entries.
+pub fn rank_candidate_scores(scores: &mut Vec<CandidateScore>, top_n: usize) {
+    scores.sort_by(|a, b| {
+        b.similarity
+            .total_cmp(&a.similarity)
+            .then_with(|| a.bug_id.cmp(&b.bug_id))
+    });
+    if scores.len() > top_n {
+        scores.truncate(top_n);
+    }
 }
 
 /// Searches a collection of known pre-existing bugs and returns the top matching candidates.
@@ -570,5 +656,110 @@ mod tests {
             matches.iter().all(|m| m.bug.id != 3),
             "Unrelated bug 3 should not match"
         );
+    }
+
+    #[test]
+    fn test_score_vector_entries_and_fallback_ranking() {
+        let vec_exact = extract_bug_vector(
+            "Null pointer dereference in e1000_clean_rx_irq",
+            &["net".to_string()],
+            &["drivers/net/ethernet/intel/e1000/e1000_main.c".to_string()],
+            Some(&json!([{
+                "file": "drivers/net/ethernet/intel/e1000/e1000_main.c",
+                "function_or_symbol": "e1000_clean_rx_irq"
+            }])),
+        );
+        // Use a single shared feature so both stored entries produce a
+        // bit-identical f32 dot product independent of HashMap iteration order,
+        // strictly below the full-match fallback bug (id 30).
+        let partial_json = r#"{"file:drivers/net/ethernet/intel/e1000/e1000_main.c":1.0}"#;
+        let vec_unrelated = extract_bug_vector(
+            "Deadlock in btrfs_mount",
+            &["btrfs".to_string()],
+            &["fs/btrfs/super.c".to_string()],
+            None,
+        );
+
+        let entries = vec![
+            BugVectorEntry {
+                id: 10,
+                vector_json: Some(partial_json.to_string()),
+            },
+            BugVectorEntry {
+                id: 5,
+                vector_json: Some(partial_json.to_string()),
+            },
+            BugVectorEntry {
+                id: 20,
+                vector_json: Some(vec_unrelated.to_json()),
+            },
+            BugVectorEntry {
+                id: 30,
+                vector_json: None,
+            },
+            BugVectorEntry {
+                id: 40,
+                vector_json: Some("not-valid-json".to_string()),
+            },
+        ];
+
+        let mut scored = score_vector_entries(&vec_exact, &entries, DEFAULT_SIMILARITY_THRESHOLD);
+        assert_eq!(scored.fallback_ids, vec![30, 40]);
+
+        let fallback_bug = Bug {
+            id: 30,
+            bugid: "linux-fallback-30".to_string(),
+            title: "e1000_clean_rx_irq null pointer dereference".to_string(),
+            lifecycle_status: crate::db::BugLifecycleStatus::Open,
+            pipeline_state: crate::db::BugPipelineState::Succeeded,
+            assignee: None,
+            assigned_at: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 0,
+            discovered_in_patchset_id: None,
+            discovered_in_patch_id: None,
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            created_at: 0,
+            updated_at: 0,
+            subsystems: vec!["net".to_string()],
+            enrichments: vec![crate::db::BugEnrichment {
+                id: 1,
+                bug_id: 30,
+                kind: "verification".to_string(),
+                tool: "verify".to_string(),
+                model: None,
+                author: Some("sashiko".to_string()),
+                created_at: 0,
+                content: None,
+                data_json: Some(json!({
+                    "is_valid": true,
+                    "locations": [{
+                        "file": "drivers/net/ethernet/intel/e1000/e1000_main.c",
+                        "function_or_symbol": "e1000_clean_rx_irq"
+                    }],
+                    "source_files": ["drivers/net/ethernet/intel/e1000/e1000_main.c"],
+                })),
+                tokens_in: None,
+                tokens_out: None,
+                tokens_cached: None,
+                logs: None,
+            }],
+        };
+
+        scored.matches.extend(score_fallback_bugs(
+            &vec_exact,
+            &[fallback_bug],
+            DEFAULT_SIMILARITY_THRESHOLD,
+        ));
+        rank_candidate_scores(&mut scored.matches, 2);
+
+        // Fallback bug (30) ranks first; tied stored entries (5 vs 10) break
+        // deterministically by ascending bug_id; top_n truncates the rest.
+        assert_eq!(scored.matches.len(), 2);
+        assert_eq!(scored.matches[0].bug_id, 30);
+        assert_eq!(scored.matches[1].bug_id, 5);
     }
 }
