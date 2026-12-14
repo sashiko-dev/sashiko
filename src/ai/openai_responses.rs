@@ -538,7 +538,7 @@ fn translate_input(messages: Vec<AiMessage>) -> Vec<ResponsesItem> {
 
     for msg in messages {
         match msg.role {
-            AiRole::System => input.push(input_message("system", msg.content)),
+            AiRole::System => {} // system prompt lives in `instructions`, not a valid input item
             AiRole::User => input.push(input_message("user", msg.content)),
             AiRole::Assistant => push_assistant_turn(
                 &mut input,
@@ -595,7 +595,7 @@ fn translate_ai_request(request: AiRequest, max_tokens: u32) -> Result<Responses
         && !mentions_json(&input)
     {
         input.push(input_message(
-            "system",
+            "user",
             Some("Respond in JSON format.".to_string()),
         ));
     }
@@ -960,6 +960,36 @@ mod tests {
     }
 
     #[test]
+    fn test_translate_input_skips_system_messages() -> Result<()> {
+        // The system prompt is carried both in `system` and as a System
+        // message at messages[0]; the Responses API has no system role in the
+        // input array, so that message must not become an input item.
+        let mut request = sample_request();
+        request.system = Some("You are helpful.".to_string());
+        request.messages = vec![
+            AiMessage {
+                role: AiRole::System,
+                content: Some("You are helpful.".to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            user_message("hi"),
+        ];
+
+        let req = translate_ai_request(request, 4096)?;
+        let json = serde_json::to_value(&req)?;
+
+        assert_eq!(req.instructions.as_deref(), Some("You are helpful."));
+        assert_eq!(req.input.len(), 1);
+        assert_eq!(json["input"][0]["role"], "user");
+        assert_eq!(json["input"][0]["content"], "hi");
+
+        Ok(())
+    }
+
+    #[test]
     fn test_translate_request_tools_are_flat() -> Result<()> {
         let mut request = sample_request();
         request.tools = Some(vec![AiTool {
@@ -1018,6 +1048,24 @@ mod tests {
         let req = translate_ai_request(request, 4096)?;
         assert_eq!(req.instructions.as_deref(), Some("Answer in JSON."));
         assert_eq!(req.input.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_marker_uses_a_user_role() -> Result<()> {
+        // The marker is appended to `input` because the endpoint scans only
+        // the input for the word "json", but a "system" role there is
+        // rejected by Responses-style backends; it must be a user item.
+        let mut request = sample_request();
+        request.response_format = Some(AiResponseFormat::Json { schema: None });
+
+        let req = translate_ai_request(request, 4096)?;
+        let json = serde_json::to_value(&req)?;
+
+        assert_eq!(req.input.len(), 2);
+        assert_eq!(json["input"][1]["role"], "user");
+        assert_eq!(json["input"][1]["content"], "Respond in JSON format.");
 
         Ok(())
     }
