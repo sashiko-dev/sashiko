@@ -371,6 +371,10 @@ impl AiProvider for BackoffProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         // A shared catalog refresh can outlast several pacing intervals.
         // Reserve each slot and start request timing only after it finishes.

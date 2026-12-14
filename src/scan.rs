@@ -2504,6 +2504,10 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     fn response_model(&self, request: &crate::ai::AiRequest) -> String {
         self.inner.response_model(request)
     }
@@ -3299,6 +3303,67 @@ pub async fn run_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn decorated_scan_prepares_only_the_cache_identity() -> Result<()> {
+        use crate::ai::{
+            AiProvider, AiRequest, AiResponse, ProviderCapabilities, quota::QuotaManager,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Default)]
+        struct Probe {
+            full: AtomicUsize,
+            cache: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AiProvider for Probe {
+            async fn prepare(&self) -> Result<()> {
+                self.full.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn prepare_cache(&self) -> Result<()> {
+                self.cache.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                panic!("cache setup cannot dispatch a request")
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "probe".into(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let probe = Arc::new(Probe::default());
+        let mut ai = crate::settings::Settings::new()?.ai;
+        ai.provider = "codex-cli".into();
+        ai.log_turns = true;
+        let decorated = crate::local_review::decorate_provider(
+            probe.clone(),
+            &ai,
+            &Arc::new(tokio::sync::Semaphore::new(1)),
+            &Arc::new(QuotaManager::new()),
+            &None,
+        );
+        let provider =
+            crate::workflow::WarmTurnGateProvider::new(Arc::new(TokenAccountingProvider {
+                inner: decorated,
+                tokens_in: AtomicUsize::new(0),
+                tokens_out: AtomicUsize::new(0),
+                tokens_cached: AtomicUsize::new(0),
+            }));
+        provider.prepare_cache().await?;
+        assert_eq!(probe.cache.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.full.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_sanitize_scan_path_valid_and_invalid() {

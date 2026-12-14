@@ -737,11 +737,17 @@ pub trait AiProvider: Send + Sync {
     /// Generates content based on the provided request.
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse>;
 
-    /// Resolve run-scoped capabilities before cache lookup or request pacing.
+    /// Resolve run-scoped capabilities before request pacing and admission.
     /// Wrappers may call this repeatedly or concurrently, so share any setup
     /// across calls. Providers without a preflight step can use the default no-op.
     async fn prepare(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Resolve just the capabilities needed to key a cached response.
+    /// A cache hit need not start a provider with a static identity.
+    async fn prepare_cache(&self) -> Result<()> {
+        self.prepare().await
     }
 
     /// If this provider is a `CachingAiProvider`, wraps its inner provider with

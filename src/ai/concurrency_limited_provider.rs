@@ -89,6 +89,10 @@ impl AiProvider for ConcurrencyLimitedProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         // Preparation may wait for a shared catalog refresh. It does not
         // dispatch a request and must not reserve capacity or consume quota.
