@@ -28,6 +28,8 @@ const INTERVAL: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Default)]
 struct Progress {
     last: Option<(&'static str, Instant)>,
+    delta_count: u64,
+    delta_bytes: u64,
 }
 
 tokio::task_local! {
@@ -40,10 +42,22 @@ pub(super) fn event(label: &'static str) {
     let _ = PROGRESS.try_with(|p| {
         p.set(Progress {
             last: Some((label, Instant::now())),
+            ..p.get()
         })
     });
 }
 
+pub(super) fn deltas(delta_count: u64, delta_bytes: u64) {
+    let _ = PROGRESS.try_with(|p| {
+        p.set(Progress {
+            delta_count,
+            delta_bytes,
+            ..p.get()
+        })
+    });
+}
+
+#[derive(Clone)]
 pub(super) struct Wait {
     pub id: u64,
     operation: &'static str,
@@ -122,6 +136,7 @@ impl Active {
             "elapsed_ms": self.started.elapsed().as_millis(),
             "last_event": progress.last.map(|(label, _)| label),
             "event_age_ms": progress.last.map(|(_, at)| at.elapsed().as_millis()),
+            "delta_count": progress.delta_count, "delta_bytes": progress.delta_bytes,
         }));
     }
 }
