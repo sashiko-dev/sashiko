@@ -17,6 +17,7 @@
 mod daemon;
 mod protocol;
 mod usage;
+mod warm_gate;
 
 pub use protocol::shutdown;
 use usage::{Attempt, Tokens};
@@ -81,6 +82,7 @@ struct ModelSnapshot {
 #[derive(Debug)]
 struct CyberPolicyRejection {
     message: String,
+    usage: Option<AiUsage>,
 }
 
 impl std::fmt::Display for CyberPolicyRejection {
@@ -94,6 +96,9 @@ impl std::error::Error for CyberPolicyRejection {}
 pub struct CodexCliProvider {
     connector: daemon::Connector,
     routes: Arc<Mutex<Vec<CodexRoute>>>,
+    /// Pace a shared cache-cold prompt prefix once across all patches in a
+    /// local review, without restricting unrelated stages or follow-ups.
+    warm_gate: Arc<warm_gate::WarmGate>,
     /// Catalog-advertised access is retained for actionable refusal errors.
     /// It is a suggestion source, not permission to switch routes implicitly.
     available_models: Mutex<Vec<(String, CyberTier)>>,
@@ -141,6 +146,7 @@ impl CodexCliProvider {
         Self {
             connector: daemon::Connector::new(settings.is_none_or(|s| s.auto_start)),
             routes: Arc::new(Mutex::new(routes)),
+            warm_gate: Arc::new(warm_gate::WarmGate::default()),
             available_models: Mutex::new(Vec::new()),
             catalog_refresh: Default::default(),
             prepared: OnceCell::new(),
@@ -251,12 +257,29 @@ impl AiProvider for CodexCliProvider {
             let turn = daemon.take_turn(&request, index);
             index = turn.index;
             let route = &routes[index];
+            let (waited, warm_group) = if index == 0 {
+                warm_gate::current_admission(route)
+            } else {
+                (StdDuration::ZERO, None)
+            };
             let mut attempt = Attempt::new(route, &request);
             attempt.has_next_route = index + 1 < routes.len();
             usage.track(&mut attempt);
+            attempt.warm_wait_ms = waited.as_millis();
+            attempt.warm_group = warm_group;
             let result = daemon
                 .generate(&self.connector, route, request.clone(), turn, attempt)
                 .await;
+            if index == 0 {
+                let warmed = match &result {
+                    Ok(_) => true,
+                    Err(error) => error
+                        .downcast_ref::<CyberPolicyRejection>()
+                        .and_then(|rejection| rejection.usage.as_ref())
+                        .is_some_and(|usage| usage.prompt_tokens > 0),
+                };
+                warm_gate::finish_primary(route, &request, warmed);
+            }
             match result {
                 Ok(mut response) => {
                     let usage_by_model = usage.finish(&mut response);
@@ -338,6 +361,19 @@ impl AiProvider for CodexCliProvider {
             // model/list omits the window. Codex enforces the actual limit.
             context_window_size: 200_000,
         }
+    }
+
+    fn wrap_before_dispatch(
+        &self,
+        inner: Arc<dyn AiProvider>,
+        budget: Option<Arc<dyn crate::ai::backoff_provider::RetryBudget>>,
+    ) -> Arc<dyn AiProvider> {
+        Arc::new(warm_gate::ColdPrefixGateProvider::new(
+            inner,
+            Arc::clone(&self.warm_gate),
+            Arc::clone(&self.routes),
+            budget,
+        ))
     }
 
     fn cache_identity(&self) -> String {

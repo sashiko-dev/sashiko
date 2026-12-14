@@ -594,6 +594,20 @@ can probe again after two seconds. If the socket disappears or refuses
 a connection, Sashiko repeats discovery once before submitting a turn.
 The probe and start commands each have a 1 MiB output limit.
 
+Across a local patch-series review, initial turns on the primary Codex
+model first warm the shared instructions (the same tools and the first
+8 KiB of system text). One turn per distinct full system prompt can
+then run in parallel to warm the patch or scan chunk for its other
+stages. Each successful primary first turn refreshes both groups, even
+when they were already warm. After four minutes without a refresh, the
+gate treats a group as cold again. Waiting turns do not occupy dispatch
+slots; other prefixes and follow-up turns remain
+parallel. This reduces simultaneous cold-cache requests but does not
+guarantee a cache hit. Debug usage records include `warm_wait_ms`,
+`warm_group`, and the daemon's
+cached-input count for checking the effect. A fallback does not mark the
+primary model's prefix warm unless that primary turn consumed prompt tokens.
+
 Set `auto_start = false` under `[ai.codex_cli]` to require an already
 running daemon. When settings come from the invoking checkout, target
 repository or reused worktree, or Git cannot resolve a required
@@ -739,9 +753,11 @@ discovery has no conversation. Each process-local `wait_id` starts with
 `start`, reports `waiting` every 15 seconds and ends with `ok`, `error`
 or `dropped` (for example, on cancellation or an outer timeout).
 
-Look at `operation` to identify waits for a `concurrency` slot, dispatch
-`pacing`, quota `cooldown`, retry `backoff`, connection setup or a
-specific daemon RPC. A `turn/start` with `last_event` set to `sent` is waiting
+Look at `operation` to tell a `cold_prefix` wait from a `concurrency`
+slot, dispatch `pacing`, quota `cooldown`, retry `backoff`, connection
+setup or a specific daemon RPC.
+Match `warm_group` to `codex_warm_leader` to find the stage warming
+that prefix. A `turn/start` with `last_event` set to `sent` is waiting
 for an acknowledgement. After that, `turn` reports the last matching
 event type and `event_age_ms`, or nulls if no matching event has arrived.
 Unknown event types appear as `other`. These records contain no review
