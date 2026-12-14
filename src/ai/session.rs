@@ -108,6 +108,11 @@ pub trait LlmSession: Send {
         None
     }
 
+    /// Stable workflow name for correlating usage with a conversation.
+    fn stage_name(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Optional expected response format.
     fn response_format(&self) -> Option<AiResponseFormat> {
         None
@@ -246,7 +251,16 @@ impl<'a> SessionRunner<'a> {
         S: LlmSession,
     {
         // Retain one native conversation through turns and validation retries.
-        let mut conversation_id = uuid::Uuid::new_v4();
+        let stage = session.stage_name();
+        let new_conversation = || {
+            let id = uuid::Uuid::new_v4();
+            if let Some(stage) = stage {
+                tracing::debug!(target: "sashiko::ai::usage", "stage_context {}",
+                    serde_json::json!({"conversation":id, "stage":stage}));
+            }
+            id
+        };
+        let mut conversation_id = new_conversation();
         let agent_tools = self.provider.uses_agent_tools();
         let mut _conversation =
             agent_tools.then(|| super::conversation::Guard::new(self.provider, conversation_id));
@@ -436,7 +450,7 @@ impl<'a> SessionRunner<'a> {
                                 // a new ID, so a daemon close cannot cancel
                                 // the replacement's requests.
                                 if agent_tools {
-                                    conversation_id = uuid::Uuid::new_v4();
+                                    conversation_id = new_conversation();
                                     _conversation = Some(super::conversation::Guard::new(
                                         self.provider,
                                         conversation_id,
@@ -735,6 +749,10 @@ mod tests {
     impl LlmSession for StrictSession {
         type Output = String;
 
+        fn stage_name(&self) -> Option<&'static str> {
+            Some("strict")
+        }
+
         fn system_prompt(&self) -> String {
             "system".to_string()
         }
@@ -826,6 +844,60 @@ mod tests {
             assert_eq!(usage.cached_tokens, Some(8));
             assert_eq!(usage.reasoning_tokens, Some(5));
         }
+    }
+
+    #[tokio::test]
+    async fn feedback_retry_traces_both_conversations_for_the_same_stage() -> Result<()> {
+        use tracing::instrument::WithSubscriber;
+
+        struct RetryOnce(RecordingProvider);
+        #[async_trait]
+        impl AiProvider for RetryOnce {
+            fn uses_agent_tools(&self) -> bool {
+                true
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                self.0.get_capabilities()
+            }
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                let response = self.0.generate_content(request).await?;
+                if self.0.conversation_ids().len() == 1 {
+                    anyhow::bail!("MALFORMED_FUNCTION_CALL");
+                }
+                Ok(response)
+            }
+        }
+
+        // Parallel sessions share the stage_context callsite. Keep interest
+        // per dispatch even if a thread without a subscriber gets there first.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("sashiko::ai::usage=debug")
+            .with_ansi(false)
+            .with_writer(log.reopen()?)
+            .finish();
+        let provider = RetryOnce(RecordingProvider::new(vec![text_response("valid"); 2]));
+        SessionRunner::new(&provider)
+            .run(&mut StrictSession)
+            .with_subscriber(subscriber)
+            .await?;
+
+        let ids = provider.0.conversation_ids();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let contexts = std::fs::read_to_string(log.path())?
+            .lines()
+            .filter_map(|line| line.split_once("stage_context "))
+            .map(|(_, json)| serde_json::from_str::<Value>(json))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(
+            contexts,
+            ids.iter()
+                .map(|id| serde_json::json!({"conversation":id, "stage":"strict"}))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

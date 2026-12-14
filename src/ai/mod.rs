@@ -1466,6 +1466,7 @@ pub mod vector_search;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 pub mod vllm;
+mod wait_trace;
 pub use session::{ErrorAction, LlmSession, SessionFailure, SessionRunner, ValidationError};
 
 /// Recursively removes `thought_signature` and `thoughtSignature` fields from a JSON value.

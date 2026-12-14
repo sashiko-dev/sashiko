@@ -4774,6 +4774,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                     (WorkerStderrLevel::Error, msg) => error!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Warn, msg) => warn!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Info, msg) => info!("[review-bin] {}", msg),
+                    (WorkerStderrLevel::StageContext, msg) => {
+                        debug!(target: "sashiko::ai::usage", "{}", msg)
+                    }
                     (WorkerStderrLevel::Debug, msg) => debug!("[review-bin] {}", msg),
                     (WorkerStderrLevel::AcpTrace, msg) => {
                         tracing::trace!(target: "sashiko::ai::acp_events", "[review-bin] {}", msg)
@@ -6246,6 +6249,7 @@ enum WorkerStderrLevel {
     Error,
     Warn,
     Info,
+    StageContext,
     Debug,
 }
 
@@ -6258,6 +6262,11 @@ fn classify_worker_stderr_line(line: &str, log_turns: bool) -> (WorkerStderrLeve
         return (WorkerStderrLevel::Warn, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("DEBUG ") {
+        // Level-only worker logs lose the tracing target. Keep the stage
+        // and conversation mapping visible under the parent's usage filter.
+        if rest.starts_with("stage_context {") {
+            return (WorkerStderrLevel::StageContext, rest);
+        }
         return (WorkerStderrLevel::Debug, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("TRACE ") {
@@ -11205,6 +11214,17 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
     #[test]
     fn test_classify_worker_stderr_line_routes_levels_and_panics() {
+        let context = r#"stage_context {"conversation":"id","stage":"Planning"}"#;
+        for log_turns in [false, true] {
+            assert_eq!(
+                classify_worker_stderr_line(&format!("DEBUG {context}"), log_turns),
+                (WorkerStderrLevel::StageContext, context)
+            );
+            assert_eq!(
+                classify_worker_stderr_line("DEBUG other stage_context {}", log_turns).0,
+                WorkerStderrLevel::Debug
+            );
+        }
         assert_eq!(
             classify_worker_stderr_line("ERROR Failed to parse patch", false),
             (WorkerStderrLevel::Error, "Failed to parse patch")
