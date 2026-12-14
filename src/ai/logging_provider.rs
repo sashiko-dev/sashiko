@@ -130,6 +130,10 @@ impl AiProvider for LoggingProvider {
         self.inner.cache_identity()
     }
 
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
+    }
+
     fn response_model(&self, request: &AiRequest) -> String {
         self.inner.response_model(request)
     }
