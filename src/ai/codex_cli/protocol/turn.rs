@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 
 use super::{
-    Attempt, CLEANUP, Instant, Result, Tokens, Value, check_program, ensure, refused, tools,
+    Attempt, CLEANUP, Instant, Result, Tokens, Value, check_settings, ensure, refused, tools,
     wait_trace,
 };
 
@@ -28,6 +28,8 @@ pub(super) fn addressed<'a>(
     event: &'a Value,
     thread: &str,
     explicit: bool,
+    model: &str,
+    effort: Option<&str>,
 ) -> Result<Option<&'a str>> {
     let p = &event["params"];
     if event["method"] == "item/tool/call" {
@@ -40,7 +42,7 @@ pub(super) fn addressed<'a>(
         );
     }
     if p["threadId"].is_null() || p["threadId"] == thread {
-        check_program(event, explicit)?;
+        check_settings(event, explicit, Some(model), effort)?;
     }
     if p["threadId"] != thread {
         return Ok(None);
@@ -68,12 +70,14 @@ struct Meter {
 pub(super) struct Usage {
     tokens: Option<Tokens>,
     last_call: Option<Tokens>,
+    unattributed: bool,
 }
 
 impl Usage {
     pub(super) fn apply(self, attempt: &mut Attempt) {
         attempt.tokens = self.tokens;
         attempt.last_call = self.last_call;
+        attempt.unattributed = self.unattributed;
     }
 }
 
@@ -82,6 +86,7 @@ impl Meter {
         Usage {
             tokens: self.total.and_then(|n| n.since(thread.usage)),
             last_call: self.last,
+            unattributed: thread.usage_gap,
         }
     }
 }
@@ -105,6 +110,7 @@ pub(super) struct Turn {
     id: String,
     pub(super) request_id: u64,
     explicit: bool,
+    effort: Option<String>,
     calls: tools::Calls,
     ready: VecDeque<(tools::Call, Meter)>,
     progress: Progress,
@@ -120,6 +126,7 @@ impl Turn {
             id: id.to_owned(),
             request_id,
             explicit: attempt.program.is_some(),
+            effort: attempt.requested_effort.clone(),
             calls: tools::Calls::default(),
             ready: VecDeque::new(),
             progress: Progress::default(),
@@ -146,8 +153,16 @@ impl Turn {
         self.ready.front().map_or(&self.progress.meter, |(_, m)| m)
     }
 
-    pub(super) fn receive(&mut self, event: Value, thread: &str, names: &[String]) -> Result<bool> {
-        if addressed(&event, thread, self.explicit)? != Some(self.id.as_str()) {
+    pub(super) fn receive(
+        &mut self,
+        event: Value,
+        thread: &str,
+        model: &str,
+        names: &[String],
+    ) -> Result<bool> {
+        if addressed(&event, thread, self.explicit, model, self.effort.as_deref())?
+            != Some(self.id.as_str())
+        {
             ensure!(
                 event["method"] != "item/tool/call",
                 "unexpected Codex tool request"

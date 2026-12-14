@@ -89,8 +89,10 @@ enum PatchResult {
 #[derive(Default)]
 struct ReviewUsage {
     by_model: HashMap<String, AiUsage>,
+    total: AiUsage,
     uncached: usize,
     output: usize,
+    charged: bool,
 }
 
 impl ReviewUsage {
@@ -104,6 +106,8 @@ impl ReviewUsage {
             self.by_model.entry(model).or_default().accumulate(&count);
         }
         if let Some(usage) = usage {
+            self.charged = true;
+            self.total.accumulate(usage);
             self.uncached = self.uncached.saturating_add(usage.uncached_tokens());
             self.output = self.output.saturating_add(usage.completion_tokens);
         }
@@ -127,7 +131,11 @@ fn review_model_label(output: &Value, configured_model: &str) -> String {
     let Some(models) = output["model_usage"].as_object() else {
         return configured_model.to_string();
     };
-    let mut names = models.keys().cloned().collect::<Vec<_>>();
+    let mut names = models
+        .keys()
+        .filter(|name| *name != crate::ai::UNATTRIBUTED_USAGE)
+        .cloned()
+        .collect::<Vec<_>>();
     names.sort();
     match names.len() {
         0 => configured_model.to_string(),
@@ -4912,6 +4920,19 @@ async fn run_review_tool_with_cmd_and_overrides(
             let review_usage = Arc::new(Mutex::new(ReviewUsage::default()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
+            let report_failure = {
+                let totals = review_usage.clone();
+                let limits = settings.review.clone();
+                let abort = abort_tx.clone();
+                Arc::new(move |model, count: AiUsage| {
+                    let result = totals.lock().unwrap_or_else(|p| p.into_inner())
+                        .charge([(model, count.clone())], Some(&count), &limits);
+                    if let Err(err) = result {
+                        // A full channel already has an abort queued.
+                        let _ = abort.try_send(err.into());
+                    }
+                })
+            };
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
             cancel_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -5014,6 +5035,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let settings_clone = settings.clone();
                                         let stdin_clone = stdin_writer.clone();
                                         let usage = review_usage.clone();
+                                        let report_failure = report_failure.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = tokio::spawn(async move {
@@ -5038,9 +5060,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
-                                            let generation = generate_for_worker(
+                                            let generation = crate::ai::FAILED_USAGE.scope(report_failure, generate_for_worker(
                                                 provider_clone.as_ref(), &req, endpoint, ctx_tag,
-                                            );
+                                            ));
                                             let resp_payload = match conversation_stop {
                                                 Some(stop) => tokio::select! {
                                                     biased;
@@ -5193,6 +5215,11 @@ async fn run_review_tool_with_cmd_and_overrides(
             if let Some(mut res) = final_result {
                 let usage = review_usage.lock().unwrap_or_else(|poison| poison.into_inner());
                 res["model_usage"] = serde_json::to_value(&usage.by_model)?;
+                if usage.charged {
+                    res["tokens_in"] = json!(usage.total.prompt_tokens);
+                    res["tokens_out"] = json!(usage.total.completion_tokens);
+                    res["tokens_cached"] = json!(usage.total.cached_tokens.unwrap_or(0));
+                }
                 Ok(res)
             } else {
                 Err(anyhow::anyhow!("Review tool finished without valid result"))
@@ -6383,7 +6410,7 @@ mod tests {
         );
         assert_eq!(
             review_model_label(
-                &json!({"model_usage": {"primary": {}, "fallback": {}}}),
+                &json!({"model_usage": {"primary": {}, "fallback": {}, "(unattributed)": {}}}),
                 "primary"
             ),
             "mixed:fallback+primary"
@@ -8955,11 +8982,13 @@ exit 0
     async fn parent_preserves_per_model_usage_tool_attribution_and_error_chains() -> Result<()> {
         use crate::ai::{AiResponseProvenance, ToolCall};
 
-        fn usage(tokens: usize) -> AiUsage {
+        fn usage(prompt: usize, completion: usize, cached: usize) -> AiUsage {
             AiUsage {
-                prompt_tokens: tokens,
-                total_tokens: tokens,
-                ..Default::default()
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: prompt + completion,
+                cached_tokens: Some(cached),
+                reasoning_tokens: None,
             }
         }
 
@@ -8968,6 +8997,8 @@ exit 0
         impl AiProvider for RoutedProvider {
             async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
                 if request.context_tag.as_deref() == Some("error") {
+                    crate::ai::report_failed_usage("primary".into(), usage(4, 1, 2));
+                    crate::ai::report_failed_usage("fallback".into(), usage(2, 1, 1));
                     return Err(anyhow::anyhow!("inner").context("middle").context("outer"));
                 }
                 Ok(AiResponse {
@@ -8975,7 +9006,7 @@ exit 0
                     thought: None,
                     thought_signature: None,
                     truncated: false,
-                    usage: Some(usage(8)),
+                    usage: Some(usage(8, 2, 3)),
                     tool_calls: Some(vec![ToolCall {
                         id: "call".into(),
                         function_name: "read".into(),
@@ -9000,8 +9031,8 @@ exit 0
                 (request.context_tag.as_deref() == Some("routed")).then(|| AiResponseProvenance {
                     answer_model: "fallback".into(),
                     usage_by_model: vec![
-                        ("primary".into(), usage(3)),
-                        ("fallback".into(), usage(5)),
+                        ("primary".into(), usage(3, 1, 1)),
+                        ("fallback".into(), usage(5, 1, 2)),
                     ],
                 })
             }
@@ -9015,7 +9046,7 @@ echo '{"type":"ai_request","tx_id":2,"payload":{"messages":[],"context_tag":"dir
 read -r second || exit 1
 echo '{"type":"ai_request","tx_id":3,"payload":{"messages":[],"context_tag":"error"}}'
 read -r last || exit 1
-printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
+printf '{"patchset_id":1,"tokens_in":16,"tokens_out":4,"tokens_cached":6,"last_reply":%s}\n' "$last"
 "#;
         let mut settings = Settings::new()?;
         settings.database.url = ":memory:".into();
@@ -9028,8 +9059,35 @@ printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
         );
         assert_eq!(
             output["model_usage"],
-            json!({"primary": usage(11), "fallback": usage(5)})
+            json!({"primary": usage(15, 4, 6), "fallback": usage(7, 2, 3)})
         );
+        assert_eq!(output["tokens_in"], 22);
+        assert_eq!(output["tokens_out"], 6);
+        assert_eq!(output["tokens_cached"], 9);
+
+        // A worker that fails after parent-side failed attempts still reports
+        // the charged totals rather than the worker's zero success-only sums.
+        let failed_only_script = r#"#!/bin/bash
+read -r input || exit 1
+echo '{"type":"ai_request","tx_id":1,"payload":{"messages":[],"context_tag":"error"}}'
+read -r last || exit 1
+printf '{"patchset_id":1,"error":"failed","tokens_in":0,"tokens_out":0,"tokens_cached":0}\n'
+"#;
+        let mut failed_settings = Settings::new()?;
+        failed_settings.database.url = ":memory:".into();
+        let (failed_output, _) = run_mock_child(
+            failed_settings,
+            Arc::new(RoutedProvider),
+            failed_only_script,
+        )
+        .await?;
+        assert_eq!(
+            failed_output["model_usage"],
+            json!({"primary": usage(4, 1, 2), "fallback": usage(2, 1, 1)})
+        );
+        assert_eq!(failed_output["tokens_in"], 6);
+        assert_eq!(failed_output["tokens_out"], 2);
+        assert_eq!(failed_output["tokens_cached"], 3);
         let mut rows = db
             .conn
             .query("SELECT model FROM tool_usages ORDER BY id", ())
@@ -9090,6 +9148,58 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
 
         let ids = provider.ids.lock().unwrap().clone();
         assert_eq!(ids, vec![Some(id), None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_calls_can_exhaust_either_budget_before_backoff() -> Result<()> {
+        struct FailedProvider;
+        #[async_trait]
+        impl AiProvider for FailedProvider {
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                crate::ai::report_failed_usage(
+                    "primary".into(),
+                    AiUsage {
+                        prompt_tokens: 20,
+                        cached_tokens: Some(15),
+                        completion_tokens: 4,
+                        total_tokens: 24,
+                        reasoning_tokens: None,
+                    },
+                );
+                // The parent must not wait for another response to enforce the limit.
+                std::future::pending().await
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "primary".into(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        for (total, output, expected) in [
+            (8, 0, "9 uncached input + output tokens used"),
+            (9, 3, "4 output tokens used"),
+        ] {
+            let mut settings = Settings::new()?;
+            settings.database.url = ":memory:".into();
+            settings.review.max_total_tokens = total;
+            settings.review.max_total_output_tokens = output;
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_two_request_mock(settings, Arc::new(FailedProvider)),
+            )
+            .await?
+            .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<ReviewError>(),
+                    Some(ReviewError::BudgetExceeded(message)) if message.contains(expected)
+                ),
+                "{err:#}"
+            );
+        }
         Ok(())
     }
 

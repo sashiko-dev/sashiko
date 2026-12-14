@@ -801,18 +801,14 @@ pub struct ClaudeCliSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-#[allow(unused)]
 pub struct CodexCliSettings {
     /// Allow Codex to start its daemon if it reports that it is stopped.
-    #[cfg(test)]
     #[serde(default = "default_true")]
     pub auto_start: bool,
-    /// Reasoning effort passed as `codex exec -c model_reasoning_effort=<v>`.
+    /// Reasoning effort passed in the thread config.
     /// Valid values: "none", "minimal", "low", "medium", "high", "xhigh",
-    /// "max". Leave unset for the account default. A `-c` override outranks
-    /// `~/.codex/config.toml`, but not an enterprise-managed requirements
-    /// layer, which substitutes its own value whatever the origin. A run
-    /// whose effort that layer substitutes fails.
+    /// "max". Leave unset for the account default. Fail if the daemon
+    /// reports a different effort than the one requested.
     #[serde(default)]
     pub effort: Option<String>,
     /// Cyber access requested for the primary model. `auto` selects the
@@ -859,7 +855,8 @@ pub enum CodexCyberAccess {
 #[serde(deny_unknown_fields)]
 pub struct CodexCliFallback {
     pub model: String,
-    /// Leave unset to use this model's account default.
+    /// Leave unset to use the model catalog's default reasoning effort.
+    /// A route change needs an explicit effort if no default is advertised.
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]

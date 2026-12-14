@@ -36,7 +36,6 @@ tokio::task_local! {
     static PROGRESS: Cell<Progress>;
 }
 
-#[cfg(test)]
 pub(super) fn event(label: &'static str) {
     let _ = PROGRESS.try_with(|p| {
         p.set(Progress {

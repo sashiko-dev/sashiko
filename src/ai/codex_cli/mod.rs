@@ -18,6 +18,7 @@ mod daemon;
 mod protocol;
 mod usage;
 
+pub use protocol::shutdown;
 use usage::{Attempt, Tokens};
 
 use anyhow::{Context, Result};
@@ -28,12 +29,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration as StdDuration;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::claude_cli::log_and_redact_stderr;
 use crate::ai::{
-    AiProvider, AiRequest, AiResponse, AiResponseProvenance, AiUsage, ProviderCapabilities,
-    cache_identity_with, get_log_prefix, wait_trace::Wait,
+    AiErrorClass, AiProvider, AiRequest, AiResponse, AiResponseProvenance, AiUsage,
+    ProviderCapabilities, cache_identity_with, classify_ai_error, get_log_prefix, wait_trace::Wait,
 };
 use crate::settings::{CodexCliSettings, CodexCyberAccess};
 use crate::utils::redact_secret;
@@ -241,41 +242,91 @@ impl AiProvider for CodexCliProvider {
         }
         let routes = lock_unpoisoned(&self.routes).clone();
         let request = Arc::new(request);
-        let route = &routes[0];
-        let daemon = Wait::new("daemon_resolve", request.conversation_id)
-            .run(self.connector.resolve())
-            .await?;
-        let result = daemon
-            .generate(&self.connector, route, request.clone())
-            .await;
-        match result {
-            Ok(response) => {
-                let usage_by_model = vec![(
-                    route.model.clone(),
-                    response.usage.clone().unwrap_or_default(),
-                )];
-                self.record_response_route(request.conversation_id, 0, usage_by_model);
-                Ok(response)
-            }
-            Err(error) => {
-                let rejection = error.downcast::<CyberPolicyRejection>()?;
-                let suggestions = higher_tier_suggestions(
-                    route,
-                    &routes,
-                    &lock_unpoisoned(&self.available_models),
-                );
-                let mut message = format!(
-                    "no further configured Codex fallback after {} rejected the request",
-                    route.model
-                );
-                if !suggestions.is_empty() {
-                    message.push_str(&format!(
+        let mut index = 0;
+        let usage = usage::RequestUsage::new();
+        loop {
+            let daemon = Wait::new("daemon_resolve", request.conversation_id)
+                .run(self.connector.resolve())
+                .await?;
+            let turn = daemon.take_turn(&request, index);
+            index = turn.index;
+            let route = &routes[index];
+            let mut attempt = Attempt::new(route, &request);
+            attempt.has_next_route = index + 1 < routes.len();
+            usage.track(&mut attempt);
+            let result = daemon
+                .generate(&self.connector, route, request.clone(), turn, attempt)
+                .await;
+            match result {
+                Ok(mut response) => {
+                    let usage_by_model = usage.finish(&mut response);
+                    self.record_response_route(request.conversation_id, index, usage_by_model);
+                    return Ok(response);
+                }
+                Err(error) => {
+                    let rejection = match error.downcast::<CyberPolicyRejection>() {
+                        Ok(rejection) => rejection,
+                        Err(error) => {
+                            if index > 0
+                                && matches!(
+                                    classify_ai_error(&error),
+                                    AiErrorClass::RateLimit { .. } | AiErrorClass::Transient { .. }
+                                )
+                            {
+                                // Backoff would restart the request from scratch. Keep
+                                // the diagnostic without propagating its retry class.
+                                return Err(anyhow::anyhow!("{error:#}")).context(
+                                    "Codex fallback failed; cannot retry on a new thread",
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
+                    // Cyber tiers are access programs, not a total ordering
+                    // of model refusal behavior. Try each configured route
+                    // once in order, including another model at the same tier.
+                    let next = (index + 1 < routes.len()).then_some(index + 1);
+                    let Some(next) = next else {
+                        let suggestions = higher_tier_suggestions(
+                            route,
+                            &routes,
+                            &lock_unpoisoned(&self.available_models),
+                        );
+                        let mut message = format!(
+                            "no further configured Codex fallback after {} rejected the request",
+                            route.model
+                        );
+                        if !suggestions.is_empty() {
+                            message.push_str(&format!(
                                 "; the refreshed model catalog advertises higher-tier access for: {}. Configure a candidate under [[ai.codex_cli.fallbacks]] (its cyber tier defaults to auto). Catalog access does not guarantee the review will be accepted",
                                 suggestions.join(", ")
                             ));
-                    warn!("{}codex-cli: {message}", get_log_prefix());
+                            warn!("{}codex-cli: {message}", get_log_prefix());
+                        }
+                        return Err(rejection).context(message);
+                    };
+                    if request.conversation_id.is_none() {
+                        return Err(rejection)
+                            .context("Codex cyber fallback requires a stage conversation ID");
+                    }
+                    info!(
+                        "{}codex-cli: cybersecurity rejection on {} ({}); retrying this turn on {} ({})",
+                        get_log_prefix(),
+                        route.model,
+                        if route.pass_cyber_tier {
+                            route.cyber_tier.as_str()
+                        } else {
+                            "account default"
+                        },
+                        routes[next].model,
+                        if routes[next].pass_cyber_tier {
+                            routes[next].cyber_tier.as_str()
+                        } else {
+                            "account default"
+                        }
+                    );
+                    index = next;
                 }
-                Err(rejection).context(message)
             }
         }
     }
@@ -403,7 +454,7 @@ mod tests {
 
     pub(super) fn route(effort: Option<&str>) -> CodexRoute {
         CodexRoute {
-            model: "gpt-5-codex".to_string(),
+            model: "gpt-6.1-sol".to_string(),
             effort: effort.map(str::to_string),
             default_effort: None,
             enable_experimental_api: false,
@@ -553,7 +604,7 @@ mod tests {
                 conversation_id: Some(stage_b),
                 ..AiRequest::default()
             }),
-            "gpt-5-codex"
+            "gpt-6.1-sol"
         );
         assert_eq!(blue_route.effort.as_deref(), Some("max"));
     }

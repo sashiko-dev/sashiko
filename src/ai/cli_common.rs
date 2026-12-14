@@ -13,15 +13,12 @@
 // limitations under the License.
 
 //! Prompt construction and response parsing shared by the CLI-backed providers
-//! (claude-cli, codex-cli, copilot-cli, devin-cli, kiro-cli).
+//! (agy-cli, claude-cli, codex-cli, copilot-cli, devin-cli, kiro-cli).
 //!
-//! What these providers share is the wire format: each one hands the
-//! subprocess the prompt `build_prompt()` renders and feeds the model's reply
-//! back through `parse_inner_response()`. The three that take the prompt on
-//! stdin also share `write_prompt_and_wait()`. What differs is how the reply
-//! comes out — claude-cli reads one JSON document from stdout, codex-cli and
-//! copilot-cli read a JSONL event stream, devin-cli passes the prompt as a
-//! temp-file path with stdin closed, and kiro-cli speaks ACP over a session.
+//! The providers share a text prompt format and `parse_inner_response()`.
+//! Agy, Claude and Copilot use `write_prompt_and_wait()` to send the prompt
+//! on stdin. Codex uses JSON-RPC over the local app-server socket, Devin
+//! takes a temporary file path and Kiro speaks ACP over a session.
 //!
 //! Functions that log take the caller's provider name, since the message
 //! otherwise names whichever provider the code happens to live next to.
@@ -111,7 +108,6 @@ fn append_system(out: &mut String, request: &AiRequest) {
 
 /// Native tools are registered separately. Return the boundary of the
 /// shared system text for usage diagnostics.
-#[cfg(test)]
 pub(super) fn build_thread_prompt(request: &AiRequest) -> (String, usize) {
     let mut out = String::new();
     append_system(&mut out, request);
