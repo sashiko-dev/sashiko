@@ -28,7 +28,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
-use crate::ai::{AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities};
+use crate::ai::{
+    AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities, wait_trace::Wait,
+};
 
 /// How many concurrent model calls a review `concurrency` allows.
 ///
@@ -100,15 +102,16 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
             loop {
                 if let Some(quota) = &self.quota {
-                    quota.wait_for_cooldown().await;
+                    Wait::new("cooldown", request.conversation_id)
+                        .delay(quota.wait_for_cooldown())
+                        .await;
                 }
                 if let Some(budget) = &self.budget {
                     budget.check()?;
                 }
 
-                let permit = self
-                    .semaphore
-                    .acquire()
+                let permit = Wait::new("concurrency", request.conversation_id)
+                    .run(self.semaphore.acquire())
                     .await
                     .map_err(|e| anyhow::anyhow!("concurrency semaphore closed: {e}"))?;
 
@@ -119,7 +122,10 @@ impl AiProvider for ConcurrencyLimitedProvider {
                         }
                         Ok(())
                     };
-                    match quota.wait_for_pacing_checked(check).await? {
+                    match Wait::new("pacing", request.conversation_id)
+                        .run(quota.wait_for_pacing_checked(check))
+                        .await?
+                    {
                         Some(_) => break permit,
                         None => {
                             drop(permit);

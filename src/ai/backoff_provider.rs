@@ -40,6 +40,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use crate::ai::quota::QuotaManager;
+use crate::ai::wait_trace::Wait;
 use crate::ai::{
     AiErrorClass, AiProvider, AiProviderDecorator, AiRequest, AiResponse, CacheStats,
     ProviderCapabilities, classify_ai_error, classify_ai_error_detail, get_log_prefix,
@@ -387,9 +388,13 @@ impl AiProvider for BackoffProvider {
                     QuotaWaitGuard(b.as_ref())
                 });
                 if self.inner.handles_dispatch_gate() {
-                    self.quota.wait_for_cooldown().await
+                    Wait::new("cooldown", request.conversation_id)
+                        .delay(self.quota.wait_for_cooldown())
+                        .await
                 } else {
-                    self.quota.wait_for_access().await
+                    Wait::new("quota", request.conversation_id)
+                        .delay(self.quota.wait_for_access())
+                        .await
                 }
             };
             if let Some(budget) = &self.budget {
@@ -460,7 +465,9 @@ impl AiProvider for BackoffProvider {
                                 retry_target,
                                 e
                             );
-                            sleep(jittered).await;
+                            Wait::new("backoff", request.conversation_id)
+                                .delay(sleep(jittered))
+                                .await;
                         }
                         AiErrorClass::Fatal => return Err(e),
                     }
