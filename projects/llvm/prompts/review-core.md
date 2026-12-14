@@ -64,3 +64,14 @@ checker.
 7. **One defect per finding**: do not fold an assertion failure and the
    release-build miscompilation it masks into one report, and do not split one
    root cause across several findings because it appears in several stages.
+8. **Numeric conversion findings must survive a representability check**:
+   For a finite rounding-error or double-rounding claim in an int->fp /
+   fp->fp narrowing chain, the example input must actually fit in the
+   *result* format: a value that overflows to ±inf proves nothing about
+   finite rounding. For f16 under round-to-nearest-even the largest finite
+   value is 65504 (overflow midpoint 65520), so a finite example must be
+   below 65520; an overflow-boundary wrong bit pattern is still a real bug,
+   so state the expected and actual result — including infinity — for the
+   exact rounding mode. Verify the expected/actual are concrete bit patterns
+   of the result format, and re-derive the correctly-rounded result
+   independently instead of asserting it.
