@@ -2645,6 +2645,10 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
     fn close_conversation(&self, id: uuid::Uuid) {
         self.inner.close_conversation(id);
     }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
+    }
 }
 
 #[cfg(feature = "server")]

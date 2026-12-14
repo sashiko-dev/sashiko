@@ -168,7 +168,7 @@ impl CachingAiProvider {
         serde_json::to_string(&val).unwrap_or_default()
     }
 
-    fn compute_cache_key_for_identity(identity: &str, canonical: &str) -> String {
+    fn compute_cache_key_for_identity(&self, identity: &str, canonical: &str) -> String {
         // The model and the provider's own knobs never appear in the request,
         // so hash them alongside it. Without them a raised reasoning effort
         // replays the answer recorded at the lower one.
@@ -176,6 +176,13 @@ impl CachingAiProvider {
         hasher.update(identity.as_bytes());
         hasher.update(b"\0");
         hasher.update(canonical.as_bytes());
+        // Resume probes identities from other providers, including older
+        // database entries. Scope every probe to the current transport,
+        // never to a tag parsed from a configurable model or knob.
+        if let Some(transport) = self.inner.cache_transport() {
+            hasher.update(b"\0");
+            hasher.update(transport.as_bytes());
+        }
         let hash = hasher.finalize();
         hash.iter().map(|b| format!("{:02x}", b)).collect()
     }
@@ -183,7 +190,7 @@ impl CachingAiProvider {
     #[cfg(test)]
     fn compute_cache_key(&self, request: &AiRequest) -> String {
         let canonical = Self::canonical_request_json(request);
-        Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical)
+        self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical)
     }
 
     fn candidate_canonicals(request: &AiRequest) -> Vec<String> {
@@ -321,7 +328,7 @@ impl CachingAiProvider {
         let mut seen_hashes = std::collections::HashSet::new();
         for cand_id in &candidate_identities {
             for cand_canonical in &canonicals {
-                let cand_hash = Self::compute_cache_key_for_identity(cand_id, cand_canonical);
+                let cand_hash = self.compute_cache_key_for_identity(cand_id, cand_canonical);
                 if cand_hash != primary_hash && seen_hashes.insert(cand_hash.clone()) {
                     candidate_hashes.push(cand_hash);
                 }
@@ -378,7 +385,7 @@ impl AiProvider for CachingAiProvider {
             return self.inner.generate_content(request).await;
         }
         let canonical = Self::canonical_request_json(&request);
-        let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
+        let hash = self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let hash_prefix = &hash[..12];
 
         if self.replay {
@@ -505,6 +512,10 @@ impl AiProvider for CachingAiProvider {
         self.inner.cache_identity()
     }
 
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
+    }
+
     fn response_model(&self, request: &AiRequest) -> String {
         self.last_provenance(request)
             .map(|provenance| provenance.answer_model)
@@ -548,7 +559,7 @@ impl AiProvider for CachingAiProvider {
             return;
         }
         let canonical = Self::canonical_request_json(request);
-        let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
+        let hash = self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let mut hashes_to_delete = vec![hash];
         let prefix = get_log_prefix();
         if self.resume {
@@ -1455,10 +1466,7 @@ mod tests {
         let eligible = key(Some(uuid::Uuid::new_v4()));
         assert_eq!(
             eligible,
-            CachingAiProvider::compute_cache_key_for_identity(
-                &provider.inner.cache_identity(),
-                legacy
-            )
+            provider.compute_cache_key_for_identity(&provider.inner.cache_identity(), legacy)
         );
         assert_eq!(key(Some(uuid::Uuid::new_v4())), eligible);
         assert_ne!(key(None), eligible);
@@ -1521,6 +1529,7 @@ mod tests {
         struct MockModelProvider {
             model: String,
             identity: String,
+            transport: Option<&'static str>,
             calls: Arc<AtomicU64>,
         }
 
@@ -1559,11 +1568,16 @@ mod tests {
             fn cache_identity(&self) -> String {
                 self.identity.clone()
             }
+
+            fn cache_transport(&self) -> Option<&'static str> {
+                self.transport
+            }
         }
 
         let calls1 = Arc::new(AtomicU64::new(0));
         let model1 = Arc::new(MockModelProvider {
             model: "model-a".to_string(),
+            transport: None,
             identity: crate::ai::cache_identity_with("model-a", &[("thinking", Some("high"))]),
             calls: calls1.clone(),
         });
@@ -1612,6 +1626,7 @@ mod tests {
         let calls2 = Arc::new(AtomicU64::new(0));
         let model2 = Arc::new(MockModelProvider {
             model: "model-b".to_string(),
+            transport: None,
             identity: crate::ai::cache_identity_with("model-b", &[("thinking", Some("medium"))]),
             calls: calls2.clone(),
         });
@@ -1633,6 +1648,7 @@ mod tests {
         let calls3 = Arc::new(AtomicU64::new(0));
         let model3 = Arc::new(MockModelProvider {
             model: "model-c".to_string(),
+            transport: None,
             identity: crate::ai::cache_identity_with("model-c", &[("thinking", Some("high"))]),
             calls: calls3.clone(),
         });
@@ -1665,5 +1681,54 @@ mod tests {
             .unwrap();
         assert_eq!(resp4.content.as_deref(), Some("answer from model-c"));
         assert_eq!(calls3.load(Ordering::SeqCst), 1);
+
+        // A configured knob can look exactly like a daemon identity.
+        // Neither exact lookup nor cross-model resume may replay it.
+        let legacy = Arc::new(MockModelProvider {
+            model: "legacy".into(),
+            transport: None,
+            identity: crate::ai::cache_identity_with(
+                "primary",
+                &[("effort", Some("low|transport=daemon-v1"))],
+            ),
+            calls: Arc::new(AtomicU64::new(0)),
+        });
+        let unscoped = CachingAiProvider::new(legacy.clone(), path_str, 30)
+            .await
+            .unwrap();
+        unscoped
+            .generate_content(request_no_effort.clone())
+            .await
+            .unwrap();
+
+        // A fallback can answer for the primary. Subsequent daemon runs
+        // can still resume that response across models.
+        let daemon_calls = Arc::new(AtomicU64::new(0));
+        for name in ["model-c", "model-d"] {
+            let provider = Arc::new(MockModelProvider {
+                model: name.to_owned(),
+                transport: Some("daemon-v1"),
+                identity: crate::ai::cache_identity_with(
+                    if name == "model-c" { "primary" } else { name },
+                    &[("effort", Some("low")), ("transport", Some("daemon-v1"))],
+                ),
+                calls: daemon_calls.clone(),
+            });
+            let cached = CachingAiProvider::new(provider, path_str, 30)
+                .await
+                .unwrap()
+                .with_resume(true);
+            let reply = cached
+                .generate_content(request_no_effort.clone())
+                .await
+                .unwrap();
+            assert_eq!(daemon_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reply.content.as_deref(), Some("answer from model-c"));
+            if name == "model-d" {
+                cached.forget(&request_no_effort).await;
+            }
+        }
+        unscoped.generate_content(request_no_effort).await.unwrap();
+        assert_eq!(legacy.calls.load(Ordering::SeqCst), 1);
     }
 }
