@@ -14,6 +14,7 @@
 
 //! Payload-free progress records for waits that precede a usage report.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -24,10 +25,31 @@ use uuid::Uuid;
 const TARGET: &str = "sashiko::ai::wait";
 const INTERVAL: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    last: Option<(&'static str, Instant)>,
+}
+
+tokio::task_local! {
+    // Accessed synchronously by the operation being polled. A nested wait
+    // has its own event clock and restores its caller's on return.
+    static PROGRESS: Cell<Progress>;
+}
+
+#[cfg(test)]
+pub(super) fn event(label: &'static str) {
+    let _ = PROGRESS.try_with(|p| {
+        p.set(Progress {
+            last: Some((label, Instant::now())),
+        })
+    });
+}
+
 pub(super) struct Wait {
     pub id: u64,
     operation: &'static str,
     conversation: Option<Uuid>,
+    pub request_id: Option<u64>,
 }
 
 impl Wait {
@@ -37,6 +59,7 @@ impl Wait {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             operation,
             conversation,
+            request_id: None,
         }
     }
 
@@ -62,22 +85,26 @@ impl Wait {
         if !tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
             return work.await;
         }
-        let mut active = Active {
-            wait: self,
-            started: Instant::now(),
-            outcome: "dropped",
-        };
-        active.record("start");
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut work => {
-                    active.outcome = if success(&result) { "ok" } else { "error" };
-                    return result;
+        PROGRESS
+            .scope(Cell::default(), async move {
+                let mut active = Active {
+                    wait: self,
+                    started: Instant::now(),
+                    outcome: "dropped",
+                };
+                active.record("start");
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut work => {
+                            active.outcome = if success(&result) { "ok" } else { "error" };
+                            return result;
+                        }
+                        _ = tokio::time::sleep(INTERVAL) => active.record("waiting"),
+                    }
                 }
-                _ = tokio::time::sleep(INTERVAL) => active.record("waiting"),
-            }
-        }
+            })
+            .await
     }
 }
 
@@ -89,10 +116,13 @@ struct Active {
 
 impl Active {
     fn record(&self, state: &'static str) {
+        let progress = PROGRESS.try_with(Cell::get).unwrap_or_default();
         tracing::debug!(target: TARGET, "ai_wait {}", json!({
             "wait_id": self.wait.id, "operation": self.wait.operation, "state": state,
-            "conversation": self.wait.conversation,
+            "conversation": self.wait.conversation, "request_id": self.wait.request_id,
             "elapsed_ms": self.started.elapsed().as_millis(),
+            "last_event": progress.last.map(|(label, _)| label),
+            "event_age_ms": progress.last.map(|(_, at)| at.elapsed().as_millis()),
         }));
     }
 }
