@@ -99,7 +99,7 @@ pub(super) struct Pending {
 
 /// The provider cache and session runner see a normal tool request. Dropping
 /// this handle cancels the waiting turn, including on a cache hit or expiry.
-pub(in crate::ai::codex_client) struct Waiting {
+pub(in crate::ai::codex_cli) struct Waiting {
     call_id: String,
     thread_id: Option<String>,
     turn_id: Option<String>,
@@ -124,7 +124,7 @@ impl Call {
             call_id: self.call.id.clone(),
             thread_id: dispatch.attempt.thread_id.clone(),
             turn_id: dispatch.attempt.turn_id.clone(),
-            effort: dispatch.attempt.effort.clone(),
+            effort: dispatch.attempt.observed_effort.clone(),
             program: dispatch.attempt.program,
             resume,
             failure,
@@ -143,6 +143,7 @@ impl Call {
         let stopping = stop.borrow();
         ensure!(!*stopping, "Codex turn cancelled during shutdown");
         let reply = dispatch.reply.take().context("missing Codex reply")?;
+        dispatch.attempt.account();
         // The receiver may start running the tool before this task even
         // finishes logging the attempt. Transfer the permit with the reply
         // so it is released before tool execution, or retained for interrupt
@@ -166,7 +167,7 @@ impl Call {
 }
 
 impl Waiting {
-    pub(in crate::ai::codex_client) fn result<'a>(
+    pub(in crate::ai::codex_cli) fn result<'a>(
         &self,
         messages: &'a [AiMessage],
     ) -> Option<&'a str> {
@@ -182,7 +183,7 @@ impl Waiting {
         msg.content.as_deref()
     }
 
-    pub(in crate::ai::codex_client) async fn resume(
+    pub(in crate::ai::codex_cli) async fn resume(
         self,
         text: String,
         mut attempt: Attempt,
@@ -190,7 +191,7 @@ impl Waiting {
         // The turn can terminate before its actor accepts this dispatch.
         attempt.thread_id = self.thread_id;
         attempt.turn_id = self.turn_id;
-        attempt.effort = self.effort;
+        attempt.observed_effort = self.effort;
         attempt.program = self.program;
         let (dispatch, rx) = Dispatch::new(attempt);
         if let Err((mut dispatch, _)) = self.resume.send((dispatch, text)) {
@@ -312,7 +313,7 @@ mod tests {
 
     #[test]
     fn cancelled_tool_handoff_keeps_the_dispatch() {
-        let route = crate::ai::codex_client::tests::route(Some("medium"));
+        let route = crate::ai::codex_cli::tests::route(Some("medium"));
         for shutdown in [false, true] {
             let (dispatch, mut reply) = Dispatch::new(Attempt::new(&route, &Default::default()));
             let mut slot = Slot {
