@@ -444,7 +444,7 @@ impl Client {
         method: &'static str,
         id: u64,
         encoded: String,
-        notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
+        notify: impl Notify,
     ) -> Result<Value> {
         let mut trace = daemon_wait(method);
         trace.request_id = Some(id);
@@ -458,7 +458,7 @@ impl Client {
         method: &str,
         id: u64,
         encoded: String,
-        mut notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
+        mut notify: impl Notify,
     ) -> Result<Value> {
         self.send_encoded(encoded).await.map_err(|err| {
             if method == "turn/start" {
@@ -482,7 +482,7 @@ impl Client {
                 }
             })?;
             let Some((mut msg, bytes)) = event else {
-                notify(None)?;
+                notify.handle(None).await?;
                 continue;
             };
             if msg.get("method").is_none() && msg["id"] == id {
@@ -505,7 +505,7 @@ impl Client {
                 ensure!(msg["result"].is_object(), "invalid Codex {method} response");
                 return Ok(msg["result"].take());
             }
-            notify(Some((msg, bytes)))?;
+            notify.handle(Some((msg, bytes))).await?;
         }
     }
 }
@@ -695,6 +695,16 @@ impl Dispatch {
     }
 }
 
+trait Notify {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()>;
+}
+
+impl<F: FnMut(Option<(Value, usize)>) -> Result<()>> Notify for F {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
+        self(event)
+    }
+}
+
 struct Startup<'a> {
     thread: &'a str,
     tools: &'a [String],
@@ -705,8 +715,8 @@ struct Startup<'a> {
     finished: HashSet<String>,
 }
 
-impl Startup<'_> {
-    fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
+impl Notify for &mut Startup<'_> {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
         let Some((event, _)) = event else {
             self.failure.get_or_insert_with(|| {
                 anyhow::anyhow!("Codex daemon requested client interaction")
@@ -723,7 +733,7 @@ impl Startup<'_> {
             return Ok(());
         }
         let id = match turn::addressed(&event, self.thread, self.attempt.program.is_some()) {
-            Ok(Some(id)) if relevant(&event) => id,
+            Ok(Some(id)) if relevant_notification(&event) => id,
             Ok(_) => return Ok(()),
             Err(error) => {
                 self.failure = Some(error);
@@ -735,7 +745,7 @@ impl Startup<'_> {
             .early
             .entry(id.to_owned())
             .or_insert_with(|| Turn::new(id, self.request_id, self.attempt));
-        if let Err(error) = state.observe(event, self.tools) {
+        if let Err(error) = state.observe(event, self.tools).await {
             self.failure = Some(error);
         }
         Ok(())
@@ -1143,7 +1153,7 @@ impl Thread {
         let encoded = tokio::select! {
             biased;
             _ = stop.changed() => bail!("Codex is shutting down"),
-            result = tokio::task::spawn_blocking(move || request.to_string()) => result?,
+            result = attempt.encode_start(request) => result?,
         };
         attempt.thread_id = Some(self.id.clone());
         let (dispatch, rx) = Dispatch::new(attempt);
@@ -1221,9 +1231,7 @@ impl Thread {
         let reply = timeout(
             SETUP,
             self.client
-                .exchange("turn/start", request_id, encoded, |event| {
-                    startup.handle(event)
-                }),
+                .exchange("turn/start", request_id, encoded, &mut startup),
         )
         .await
         .context("Codex turn acknowledgement timed out; acceptance unknown")?;
@@ -1296,16 +1304,25 @@ impl Thread {
             tokio::task::consume_budget().await;
             let dispatch = slot.dispatch.as_mut().context("missing Codex dispatch")?;
             let reply = dispatch.reply.as_mut().context("missing Codex reply")?;
-            let mut trace = daemon_wait("turn");
-            trace.request_id = Some(turn.request_id);
+            let trace = turn.wait();
+            let wait_id = trace.id;
             let mut collecting = false;
             let step = tokio::select! {
                 biased;
                 _ = stop.changed() => Err(anyhow::anyhow!("Codex turn cancelled during shutdown")),
                 _ = reply.closed() => Err(anyhow::anyhow!("Codex turn cancelled")),
                 step = trace.run(async {
+                    dispatch.attempt.wait_id = Some(wait_id);
+                    // The reader may already have traced deltas before the
+                    // acknowledgement or while the session owned the tool.
+                    turn.publish_stream(&mut dispatch.attempt);
                     if let Some((rpc, text)) = result.take() {
+                        let (rpc, text) = turn.trace.tool_result(rpc, text).await?;
                         self.client.send_tool_result(rpc, text).await?;
+                    } else {
+                        // Replay only the accepted turn, under the same
+                        // cancellation and shutdown guards as live output.
+                        turn.trace.acknowledge().await?;
                     }
                     collecting = true;
                     self.collect(turn, &mut dispatch.attempt).await
@@ -1414,7 +1431,7 @@ impl Thread {
                         .await?
                         .context("Codex daemon requested client interaction")?
                         .0;
-                    if turn.receive(event, &self.id, &self.tools)? {
+                    if turn.receive(event, &self.id, &self.tools).await? {
                         return Ok::<_, anyhow::Error>(());
                     }
                 }
@@ -1466,9 +1483,11 @@ fn terminal_for(event: &Value, thread: &str, turn: &str) -> bool {
         )
 }
 
-fn relevant(event: &Value) -> bool {
+pub(super) fn relevant_notification(event: &Value) -> bool {
     match event["method"].as_str() {
-        Some("item/completed") => event["params"]["item"]["type"] == "agentMessage",
+        Some("item/started" | "item/completed") => {
+            event["params"]["item"]["type"] == "agentMessage"
+        }
         Some(
             "item/tool/call"
             | "item/agentMessage/delta"

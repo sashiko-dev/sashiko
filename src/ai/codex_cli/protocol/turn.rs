@@ -17,9 +17,10 @@
 
 use std::collections::VecDeque;
 
+use super::super::usage::Stream;
 use super::{
-    Attempt, CLEANUP, Instant, Result, Tokens, Value, check_program, ensure, refused, tools,
-    wait_trace,
+    Attempt, CLEANUP, Instant, Result, Tokens, Value, Wait, check_program, daemon_wait, ensure,
+    refused, tools, wait_trace,
 };
 
 /// Check routing before retaining or tracing any payload. A tool request
@@ -57,10 +58,22 @@ pub(super) fn addressed<'a>(
 
 // Each call ends a separately billed session step. Keep its counters,
 // not the draft text or the individual progress updates that produced it.
-#[derive(Default)]
 struct Meter {
+    wait: Wait,
     total: Option<Tokens>,
     last: Option<Tokens>,
+    stream: Stream,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            wait: daemon_wait("turn"),
+            total: None,
+            last: None,
+            stream: Default::default(),
+        }
+    }
 }
 
 // A failed tool wait can end before the next attempt exists. Keep only
@@ -69,6 +82,7 @@ pub(super) struct Usage {
     tokens: Option<Tokens>,
     last_call: Option<Tokens>,
     unattributed: bool,
+    stream: Stream,
 }
 
 impl Usage {
@@ -76,6 +90,7 @@ impl Usage {
         attempt.tokens = self.tokens;
         attempt.last_call = self.last_call;
         attempt.unattributed = self.unattributed;
+        attempt.stream = self.stream;
     }
 }
 
@@ -85,6 +100,7 @@ impl Meter {
             tokens: self.total.and_then(|n| n.since(thread.usage)),
             last_call: self.last,
             unattributed: thread.usage_gap,
+            stream: self.stream,
         }
     }
 }
@@ -92,6 +108,7 @@ impl Meter {
 #[derive(Default)]
 struct Progress {
     meter: Meter,
+    messages: usize,
     answer: Option<String>,
     pending_delta: bool,
     error: Option<Value>,
@@ -106,12 +123,13 @@ pub(super) enum Terminal {
 
 pub(super) struct Turn {
     id: String,
-    pub(super) request_id: u64,
+    request_id: u64,
     explicit: bool,
     calls: tools::Calls,
     ready: VecDeque<(tools::Call, Meter)>,
     progress: Progress,
     terminal: Option<Terminal>,
+    pub(super) trace: super::super::usage::TurnTrace,
 }
 
 impl Turn {
@@ -124,6 +142,7 @@ impl Turn {
             ready: VecDeque::new(),
             progress: Progress::default(),
             terminal: None,
+            trace: attempt.turn_trace(id, request_id),
         }
     }
 
@@ -142,10 +161,25 @@ impl Turn {
     }
 
     fn meter(&self) -> &Meter {
+        // A retry can still release the first call under its original wait ID.
+        if self.completed() {
+            return &self.progress.meter;
+        }
         self.ready.front().map_or(&self.progress.meter, |(_, m)| m)
     }
 
-    pub(super) fn receive(&mut self, event: Value, thread: &str, names: &[String]) -> Result<bool> {
+    pub(super) fn wait(&self) -> Wait {
+        let mut wait = self.meter().wait.clone();
+        wait.request_id = Some(self.request_id);
+        wait
+    }
+
+    pub(super) async fn receive(
+        &mut self,
+        event: Value,
+        thread: &str,
+        names: &[String],
+    ) -> Result<bool> {
         if addressed(&event, thread, self.explicit)? != Some(self.id.as_str()) {
             ensure!(
                 event["method"] != "item/tool/call",
@@ -153,13 +187,12 @@ impl Turn {
             );
             return Ok(false);
         }
-        self.observe(event, names)?;
+        self.observe(event, names).await?;
         Ok(true)
     }
 
-    pub(super) fn observe(&mut self, mut event: Value, names: &[String]) -> Result<()> {
+    pub(super) async fn observe(&mut self, event: Value, names: &[String]) -> Result<()> {
         let params = &event["params"];
-        let item = &params["item"];
         let method = event["method"].as_str();
         if self.completed() {
             ensure!(
@@ -183,8 +216,20 @@ impl Turn {
             _ => "other",
         };
         wait_trace::event(label);
-        match method {
-            Some("item/tool/call") => {
+        let delta = if label == "item/agentMessage/delta"
+            && let Some(text) = params["delta"].as_str()
+        {
+            meter.stream.delta(text);
+            progress.pending_delta |= !text.is_empty();
+            Some((meter.wait.id, progress.messages, meter.stream))
+        } else {
+            None
+        };
+        let mut event = self.trace.notification(label, event, delta).await?;
+        let params = &event["params"];
+        let item = &params["item"];
+        match label {
+            "item/tool/call" => {
                 ensure!(
                     progress.error.is_none(),
                     "Codex requested a tool after an error"
@@ -192,15 +237,11 @@ impl Turn {
                 let call = self.calls.parse(event, names)?;
                 self.ready.push_back((call, std::mem::take(progress).meter));
             }
-            Some("item/agentMessage/delta") => {
-                if let Some(delta) = params["delta"].as_str() {
-                    progress.pending_delta |= !delta.is_empty();
-                }
-            }
-            Some("item/completed") if item["type"] == "agentMessage" => {
+            "item/completed" if item["type"] == "agentMessage" => {
                 let final_answer = item["phase"].is_null() || item["phase"] == "final_answer";
                 progress.pending_delta = false;
                 if let Value::String(text) = event["params"]["item"]["text"].take() {
+                    progress.messages += 1;
                     if final_answer {
                         progress.answer = Some(text);
                     }
@@ -208,25 +249,27 @@ impl Turn {
                     progress.answer = None;
                 }
             }
-            Some("thread/tokenUsage/updated") => {
+            "thread/tokenUsage/updated" => {
                 meter.total = Tokens::parse(&params["tokenUsage"]["total"]);
                 meter.last = Tokens::parse(&params["tokenUsage"]["last"]);
             }
-            Some("error") if params["willRetry"] == true => {
+            "retry" => {
+                meter.stream.retry();
                 meter.total = None;
                 meter.last = None;
+                progress.messages = 0;
                 progress.answer = None;
                 progress.pending_delta = false;
                 progress.error = None;
                 progress.deadline = None;
             }
-            Some("error") if !refused(&params["error"]) => {
+            "error" if !refused(&params["error"]) => {
                 progress.error = Some(event["params"]["error"].take());
                 progress
                     .deadline
                     .get_or_insert_with(|| Instant::now() + CLEANUP);
             }
-            Some("turn/completed") => {
+            "turn/completed" => {
                 // The terminal event may duplicate every item in the turn.
                 let turn = &mut event["params"]["turn"];
                 self.terminal = Some(match turn["status"].as_str() {
@@ -241,6 +284,25 @@ impl Turn {
         Ok(())
     }
 
+    // Unlike token totals, stream counters start over at each tool call.
+    // Only calls still in the queue have not yet been billed.
+    fn failed_stream(&self) -> Stream {
+        let mut stream = self.progress.meter.stream;
+        for (_, meter) in &self.ready {
+            stream.accumulate(meter.stream);
+        }
+        stream
+    }
+
+    pub(super) fn publish_stream(&self, attempt: &mut Attempt) {
+        attempt.stream = if self.calls_blocked() {
+            self.failed_stream()
+        } else {
+            self.meter().stream
+        };
+        attempt.stream.publish();
+    }
+
     // A skipped parallel call may hold the latest cumulative update.
     fn latest_meter(&self) -> &Meter {
         let meter = &self.progress.meter;
@@ -253,7 +315,10 @@ impl Turn {
     }
 
     pub(super) fn failed_usage(&self, thread: &super::Thread) -> Usage {
-        self.latest_meter().usage(thread)
+        Usage {
+            stream: self.failed_stream(),
+            ..self.latest_meter().usage(thread)
+        }
     }
 
     pub(super) fn account(&self, attempt: &mut Attempt, thread: &super::Thread) -> Option<Tokens> {
@@ -263,6 +328,7 @@ impl Turn {
             self.meter()
         };
         meter.usage(thread).apply(attempt);
+        self.publish_stream(attempt);
         meter.total
     }
 

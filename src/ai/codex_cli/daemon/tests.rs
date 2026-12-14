@@ -446,31 +446,28 @@ echo '{"status":"running","socketPath":"/tmp/new.sock"}'
     assert_eq!(daemon.path, Path::new("/tmp/new.sock"));
 }
 
-fn capture_log() -> (
+type CapturedLog = (
     tempfile::NamedTempFile,
     tracing::subscriber::DefaultGuard,
     tracing::Dispatch,
-) {
+);
+
+fn capture_log() -> CapturedLog {
+    capture_log_with("debug")
+}
+
+fn capture_log_with(filter: &str) -> CapturedLog {
     let log = tempfile::NamedTempFile::new().unwrap();
     // With only one dispatch, tracing can cache the interest of whichever
     // test thread first emits an event. Keep per-dispatch filtering.
     let other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_ansi(false)
         .with_writer(log.reopen().unwrap())
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
     (log, guard, other)
-}
-
-fn usage_records(log: &tempfile::NamedTempFile) -> Vec<Value> {
-    fs::read_to_string(log.path())
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.split_once("codex_usage "))
-        .map(|(_, record)| serde_json::from_str(record).unwrap())
-        .collect()
 }
 
 fn waits(log: &tempfile::NamedTempFile, operation: &str) -> Vec<Value> {
@@ -480,6 +477,15 @@ fn waits(log: &tempfile::NamedTempFile, operation: &str) -> Vec<Value> {
         .filter_map(|line| line.split_once("ai_wait "))
         .map(|(_, record)| serde_json::from_str::<Value>(record).unwrap())
         .filter(|record| record["operation"] == operation)
+        .collect()
+}
+
+fn usage_records(log: &tempfile::NamedTempFile) -> Vec<Value> {
+    fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("codex_usage "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
         .collect()
 }
 
@@ -556,6 +562,311 @@ async fn trace_separates_delayed_ack_from_silent_turn_without_logging_payloads()
         "wrong ",
     ] {
         assert!(!text.contains(payload), "{text}");
+    }
+}
+
+fn stream_records(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| line.split_once("codex_stream "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn stream_replays_only_the_acknowledged_turn_and_restarts_message_indices() {
+    let (log, _guard, _other) = capture_log_with("off,sashiko::ai::codex_stream=trace");
+    let (server, provider) = setup();
+    let route = provider.routes.lock().unwrap()[0].clone();
+    let mut attempt = Attempt::new(&route, &request());
+    attempt.trace_stream = true;
+    attempt.trace_messages = false;
+    let first = "early".repeat(14000);
+    timeout(Duration::from_secs(5), async {
+        let daemon = provider.connector.resolve().await.unwrap();
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            server.thread("a")
+        );
+        let pending = tokio::spawn(thread.unwrap().run("prompt".into(), attempt));
+        let start = peer.read("turn/start").await;
+        let method = "item/agentMessage/delta";
+        peer.event("a", "stale", method, json!({"delta":"private"}))
+            .await;
+        // Replay one spilled record and one in-memory record in wire order.
+        for text in [first.as_str(), "second"] {
+            peer.event("a", "active", method, json!({"delta":text}))
+                .await;
+            peer.answer("a", "active", text).await;
+        }
+        peer.0
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+        assert!(stream_records(&fs::read_to_string(log.path()).unwrap()).is_empty());
+        peer.ack(&start, "active").await;
+        peer.event("a", "active", method, json!({"delta":"third"}))
+            .await;
+        peer.event("a", "active", "error", json!({"willRetry":true}))
+            .await;
+        peer.event("a", "active", method, json!({"delta":"final"}))
+            .await;
+        peer.answer("a", "active", "final").await;
+        peer.done("a", "active").await;
+        let (_, response) = pending.await.unwrap().unwrap();
+        assert_eq!(response.unwrap().content.as_deref(), Some("final"));
+    })
+    .await
+    .unwrap();
+    let records = stream_records(&fs::read_to_string(log.path()).unwrap());
+    let expected = [
+        (first.as_str(), 0, 0),
+        ("second", 1, 0),
+        ("third", 2, 0),
+        ("final", 0, 1),
+    ];
+    assert_eq!(records.len(), expected.len());
+    for (record, (text, index, retry)) in records.iter().zip(expected) {
+        assert_eq!(record["turn"], "active");
+        assert_eq!(record["delta"], text);
+        assert_eq!(record["message_index"], index);
+        assert_eq!(record["retry"], retry);
+    }
+}
+
+#[tokio::test]
+async fn stream_trace_is_live_scoped_and_requires_both_opt_ins() {
+    for (filter, opt_in, visible) in [
+        ("trace", false, false),
+        ("debug", true, false),
+        ("debug,sashiko::ai::codex_stream=trace", true, true),
+        ("warn,sashiko::ai::codex_stream=trace", true, true),
+    ] {
+        let (log, _guard, _other) = capture_log_with(filter);
+        let (server, provider) = setup();
+        let mut req = request();
+        req.context_tag = Some("[ps:0 p:3] ".into());
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let mut attempt = Attempt::new(&route, &req);
+        attempt.trace_stream = opt_in;
+        attempt.trace_messages = false;
+        let first = "visible\n\"é\u{1b}";
+        let bytes = first.len() + 1;
+        timeout(Duration::from_secs(5), async {
+            let daemon = provider.connector.resolve().await.unwrap();
+            let (thread, mut peer) = tokio::join!(
+                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                server.thread("a")
+            );
+            let pending = tokio::spawn(thread.unwrap().run("private-prompt".into(), attempt));
+            let start = peer.read("turn/start").await;
+            peer.ack(&start, "active").await;
+            let method = "item/agentMessage/delta";
+            for (thread, turn, event) in [
+                ("b", "active", method),
+                ("a", "other", method),
+                ("a", "active", "item/reasoning/textDelta"),
+            ] {
+                peer.event(thread, turn, event, json!({"delta":"private-content"}))
+                    .await;
+            }
+            peer.event("a", "active", method, json!({"delta":first}))
+                .await;
+            peer.event("a", "active", "error", json!({"willRetry":true}))
+                .await;
+            peer.event("a", "active", method, json!({"delta":"x"}))
+                .await;
+            // Synchronize with the socket reader without completing the message or turn.
+            peer.0
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+            assert!(!pending.is_finished());
+            let text = fs::read_to_string(log.path()).unwrap();
+            assert!(!text.contains("private-"));
+            assert_eq!(text.contains("visible"), visible);
+            let records = stream_records(&text);
+            assert_eq!(records.len(), if visible { 2 } else { 0 });
+            if visible {
+                assert_eq!(records[0]["delta"], first);
+                assert_eq!(records[0]["delta_count"], 1);
+                assert_eq!(records[0]["delta_bytes"], first.len());
+                assert_eq!(records[1]["delta"], "x");
+                assert_eq!(records[1]["retry"], 1);
+                assert_eq!(records[1]["delta_count"], 2);
+                assert_eq!(records[1]["delta_bytes"], bytes);
+                assert_eq!(records[1]["context"], "[ps:0 p:3]");
+                assert_eq!(records[1]["conversation"], json!(req.conversation_id));
+                assert!(records[0]["wait_id"].is_number());
+                assert_eq!(records[0]["wait_id"], records[1]["wait_id"]);
+            }
+            peer.answer("a", "active", "x").await;
+            peer.done("a", "active").await;
+            let (_, response) = pending.await.unwrap().unwrap();
+            assert_eq!(response.unwrap().content.as_deref(), Some("x"));
+            if !filter.starts_with("warn") {
+                let usage = &usage_records(&log)[0];
+                let events = waits(&log, "turn");
+                let end = events.last().unwrap();
+                assert_eq!(end["delta_count"], 2);
+                assert_eq!(end["delta_bytes"], bytes);
+                assert_eq!(usage["wait_id"], end["wait_id"]);
+                assert_eq!(usage["delta_bytes"], bytes);
+                if visible {
+                    assert_eq!(records[0]["wait_id"], end["wait_id"]);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn visible_messages_are_live_while_the_session_owns_a_tool() {
+    for (filter, opt_in, visible) in [
+        ("trace", false, false),
+        ("debug", true, false),
+        ("warn,sashiko::ai::codex_messages=trace", true, true),
+    ] {
+        let (log, _guard, _other) = capture_log_with(filter);
+        let records = || {
+            let text = fs::read_to_string(log.path()).unwrap();
+            assert!(!text.contains("private-"));
+            assert_eq!(text.contains("original-system"), visible);
+            text.lines()
+                .filter_map(|line| line.split_once("codex_message "))
+                .map(|(_, record)| serde_json::from_str::<Value>(record).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (server, provider) = setup();
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let req = request();
+        let mut attempt = Attempt::new(&route, &req);
+        attempt.trace_messages = opt_in;
+        attempt.trace_stream = false;
+        let early = "before ack\n".repeat(8000);
+        let prompt = "original-system".repeat(5000);
+        let output = "tool-result\n".repeat(6000);
+        timeout(Duration::from_secs(5), async {
+            let daemon = provider.connector.resolve().await.unwrap();
+            let (thread, mut peer) = tokio::join!(
+                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                server.thread("a")
+            );
+            let (reply, ()) = tokio::join!(thread.unwrap().run(prompt.clone(), attempt), async {
+                peer.answer("a", "old", "private-stale").await;
+                for (kind, text) in [("reasoning", "private-start"), ("agentMessage", "start")] {
+                    peer.event(
+                        "a",
+                        "one",
+                        "item/started",
+                        json!({
+                            "item":{"type":kind,"text":text}
+                        }),
+                    )
+                    .await;
+                }
+                peer.answer("a", "one", &early).await;
+                tool_call(&mut peer).await;
+            });
+            let (Some(Continuation::Tool(waiting)), response) = reply.unwrap() else {
+                panic!("expected a tool request");
+            };
+            assert_eq!(response.unwrap().usage.unwrap().total_tokens, 110);
+            peer.event(
+                "a",
+                "one",
+                "item/reasoning/textDelta",
+                json!({"delta":"private-reasoning"}),
+            )
+            .await;
+            peer.answer("b", "one", "private-thread").await;
+            peer.answer("a", "other", "private-turn").await;
+            peer.event(
+                "a",
+                "one",
+                "item/agentMessage/delta",
+                json!({"delta":"start\n\"é"}),
+            )
+            .await;
+            peer.event(
+                "a",
+                "one",
+                "error",
+                json!({"willRetry":true,"error":{"message":"key=private-key"}}),
+            )
+            .await;
+            peer.answer("a", "one", "final").await;
+            peer.event(
+                "a",
+                "one",
+                "thread/tokenUsage/updated",
+                json!({
+                    "tokenUsage":{"total":{"inputTokens":130,"outputTokens":20}}
+                }),
+            )
+            .await;
+            peer.0
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+            let live = records();
+            if visible {
+                let labels: Vec<_> = live.iter().map(|r| r["event"].as_str().unwrap()).collect();
+                assert_eq!(
+                    labels,
+                    [
+                        "turn/start",
+                        "item/started",
+                        "item/completed",
+                        "thread/tokenUsage/updated",
+                        "item/tool/call",
+                        "turn/ack",
+                        "item/agentMessage/delta",
+                        "retry",
+                        "item/completed",
+                        "thread/tokenUsage/updated"
+                    ]
+                );
+                assert_eq!(live[0]["text"], prompt);
+                assert_eq!(live[1]["text"], "start");
+                assert_eq!(live[2]["text"], early);
+                assert_eq!(live[4]["arguments"]["object"], "HEAD");
+                assert_eq!(live[6]["delta"], "start\n\"é");
+                assert_eq!(live[8]["text"], "final");
+            } else {
+                assert!(live.is_empty());
+            }
+            let (reply, ()) = tokio::join!(
+                waiting.resume(output.clone(), Attempt::new(&route, &req)),
+                async {
+                    assert_eq!(peer.tool_reply().await["id"], 4);
+                    peer.done("a", "one").await;
+                }
+            );
+            let answer = reply.unwrap().1.unwrap();
+            assert_eq!(answer.content.as_deref(), Some("final"));
+            assert_eq!(answer.usage.unwrap().total_tokens, 40);
+            let full = records();
+            if visible {
+                assert_eq!(full.len(), 12);
+                assert_eq!(full[10]["rpc_id"], full[4]["rpc_id"]);
+                assert_eq!(full[10]["text"], output);
+                assert_eq!(full[11]["status"], "completed");
+                for (index, record) in full.iter().enumerate() {
+                    assert_eq!(record["seq"], index);
+                    assert_eq!(record["request_id"], full[0]["request_id"]);
+                    assert_eq!(record["thread"], "a");
+                }
+            } else {
+                assert!(full.is_empty());
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -2640,8 +2951,12 @@ async fn queue_tool_before_error(peer: &mut Peer) {
         json!({"tokenUsage":{"total":{"inputTokens":10,"outputTokens":1}}}),
     )
     .await;
+    peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"a"}))
+        .await;
     peer.send(call(json!(17), "c1")).await;
     tool_usage(peer).await;
+    peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"bc"}))
+        .await;
     peer.event(
         "a",
         "one",
@@ -2689,6 +3004,7 @@ async fn error_before_ack_holds_queued_tools_until_resolved() {
             let answer = result.unwrap();
             assert_eq!(answer.tool_calls.unwrap()[0].id, "c1");
             assert_eq!(records[0]["input"], 10);
+            assert_eq!(records[0]["delta_count"], 1);
         } else {
             let expected = if outcome == "timeout" {
                 "pending error"
@@ -2697,6 +3013,11 @@ async fn error_before_ack_holds_queued_tools_until_resolved() {
             };
             assert!(result.unwrap_err().to_string().contains(expected));
             assert_eq!(records[0]["input"], 140);
+            let end = waits(&log, "turn").pop().unwrap();
+            for record in [&end, &records[0]] {
+                assert_eq!(record["delta_count"], 2);
+                assert_eq!(record["delta_bytes"], 3);
+            }
         }
     }
 }
@@ -2725,14 +3046,20 @@ async fn terminal_error_before_ack_takes_precedence_over_queued_tools() {
             };
             peer.event("a", "one", "thread/tokenUsage/updated", usage(10, 1))
                 .await;
+            peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"é"}))
+                .await;
             peer.send(call(json!(17), "c1")).await;
             peer.event("a", "one", "thread/tokenUsage/updated", usage(20, 3))
                 .await;
             // The last total can be in progress, on the last queued call,
             // or on an earlier call followed by one without a usage update.
             for id in 2..=calls {
+                peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"ab"}))
+                    .await;
                 peer.send(call(json!(id + 16), &format!("c{id}"))).await;
             }
+            peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"!"}))
+                .await;
             peer.send(json!({"method":"turn/completed","params":{
                 "threadId":"a","turn":{"id":"one","status":status,"error":{"code":code}}
             }}))
@@ -2755,6 +3082,12 @@ async fn terminal_error_before_ack_takes_precedence_over_queued_tools() {
             assert_eq!(records.len(), 1);
             assert_eq!(records[0]["input"], 20);
             assert_eq!(records[0]["output"], 3);
+            let end = waits(&log, "turn").pop().unwrap();
+            assert_eq!(end["wait_id"], records[0]["wait_id"]);
+            for record in [&end, &records[0]] {
+                assert_eq!(record["delta_count"], calls + 1);
+                assert_eq!(record["delta_bytes"], 2 * calls + 1);
+            }
         }
     }
 }
@@ -2868,6 +3201,48 @@ async fn tool_wait_reduces_early_notifications_and_keeps_the_last_answer() {
     }
 }
 
+#[tokio::test]
+async fn failed_tool_reply_keeps_deltas_received_during_tool_execution() {
+    use std::os::fd::AsFd;
+
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup();
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(follow_up(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        tool_usage(&mut peer).await;
+        peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"é"}))
+            .await;
+        peer.0
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+        // Fail the write, but keep the daemon's write half open so the
+        // reader cannot observe EOF before the session resumes.
+        let fd = peer.0.get_ref().as_fd().try_clone_to_owned().unwrap();
+        std::os::unix::net::UnixStream::from(fd)
+            .shutdown(std::net::Shutdown::Read)
+            .unwrap();
+        provider.generate_content(req).await.unwrap_err();
+        let usage = usage_records(&log).pop().unwrap();
+        assert_eq!(usage["input"], 40);
+        assert_eq!(usage["last_call_input"], 33);
+        let end = waits(&log, "turn").pop().unwrap();
+        assert_eq!(end["state"], "error");
+        assert_eq!(usage["wait_id"], end["wait_id"]);
+        for record in [end, usage] {
+            assert_eq!(record["delta_count"], 1);
+            assert_eq!(record["delta_bytes"], 2);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn tool_usage(peer: &mut Peer) {
     peer.event(
         "a",
@@ -2892,12 +3267,16 @@ async fn tool_failure_reaches_the_next_dispatch_with_unbilled_usage() {
                 tool_call(&mut peer).await;
                 peer
             });
+            peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"é"}))
+                .await;
             peer.send(call(json!(17), "c2")).await;
             tool_usage(&mut peer).await;
             if status != "interrupted" {
                 // The last update can belong to a skipped parallel call.
                 peer.send(call(json!(18), "c3")).await;
             }
+            peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"ok"}))
+                .await;
             let error = json!({"codexErrorInfo":"serverOverloaded","message":"busy during tool"});
             if status == "timeout" {
                 peer.event(
@@ -2935,6 +3314,8 @@ async fn tool_failure_reaches_the_next_dispatch_with_unbilled_usage() {
             assert_eq!(records[1]["output"], 5);
             assert_eq!(records[1]["cached_input"], 20);
             assert_eq!(records[1]["last_call_input"], 33);
+            assert_eq!(records[1]["delta_count"], 2);
+            assert_eq!(records[1]["delta_bytes"], 4);
             assert!(matches!(
                 classify_ai_error(&error),
                 AiErrorClass::Transient { .. }
@@ -3010,6 +3391,8 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
         };
 
         tool_usage(&mut peer).await;
+        peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"hi"}))
+            .await;
         peer.0
             .send(Message::Ping(Default::default()))
             .await
@@ -3032,6 +3415,8 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
         assert_eq!(records.len(), 2);
         assert_eq!(records[1]["input"], 40);
         assert_eq!(records[1]["last_call_input"], 33);
+        assert_eq!(records[1]["delta_count"], 1);
+        assert_eq!(records[1]["delta_bytes"], 2);
     })
     .await
     .unwrap();
@@ -4279,6 +4664,7 @@ async fn closed_thread_is_retired_before_follow_up() {
 #[tokio::test]
 async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     use super::super::protocol;
+    let (log, _guard, _other) = capture_log_with("debug,sashiko::ai::codex_messages=trace");
     let (server, provider) = setup();
     let stop = tokio::sync::watch::Sender::new(false);
     let client = async {
@@ -4287,7 +4673,8 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
         let thread = Thread::start(&daemon.path, &route, &TEST_TOOLS)
             .await
             .unwrap();
-        let trace = Attempt::new(&route, &request());
+        let mut trace = Attempt::new(&route, &request());
+        trace.trace_messages = true;
         let result = thread
             .run_until("prompt".into(), trace, stop.subscribe())
             .await;
@@ -4304,6 +4691,13 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     let serve = async {
         let mut peer = server.thread("a").await;
         let req = peer.read("turn/start").await;
+        tool_usage(&mut peer).await;
+        peer.answer("a", "one", &"early".repeat(16000)).await;
+        peer.0
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(peer.0.next().await.unwrap().unwrap().is_pong());
         tokio::time::pause();
         let drain = protocol::drain(&stop);
         tokio::pin!(drain);
@@ -4329,4 +4723,13 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     })
     .await
     .unwrap();
+    // Shutdown won the select before the accepted turn started waiting.
+    assert!(waits(&log, "turn").is_empty());
+    let text = fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("codex_message "));
+    assert!(!text.contains("earlyearly") && !text.contains("turn/ack"));
+    let records = usage_records(&log);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["wait_id"], Value::Null);
+    assert_eq!(records[0]["input"], 140);
 }

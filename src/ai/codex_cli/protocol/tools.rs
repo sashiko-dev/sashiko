@@ -278,7 +278,7 @@ impl Thread {
                 msg.get("id").is_none() || msg["method"] == "item/tool/call",
                 "unexpected Codex reply during tool execution"
             );
-            turn.receive(msg, &self.id, &self.tools)?;
+            turn.receive(msg, &self.id, &self.tools).await?;
             match turn.terminal() {
                 Some(super::turn::Terminal::Completed) => {
                     bail!("Codex turn ended while awaiting a tool result");
