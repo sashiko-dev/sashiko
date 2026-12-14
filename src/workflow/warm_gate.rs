@@ -224,6 +224,10 @@ impl AiProvider for WarmTurnGateProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let key = self.gate.compute_prefix_key(&request);
         let is_turn_1 = request.messages.len() == 1;
