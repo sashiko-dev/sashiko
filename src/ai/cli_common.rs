@@ -321,39 +321,59 @@ fn kill_group(pgid: i32) {
     }
 }
 
-/// The groups of every CLI still running, for a shutdown that never unwinds.
-static LIVE_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+struct LiveGroups {
+    pgids: Vec<i32>,
+    shutting_down: bool,
+}
 
-/// Register a process group so `kill_live_groups()` can kill it on shutdown.
-/// Used by the local_exec tool in addition to the AI CLI subprocesses.
+impl LiveGroups {
+    fn kill_all(&mut self) {
+        // A concurrent emergency exit must not see an empty list before
+        // normal shutdown has finished issuing the signals.
+        for pgid in self.pgids.drain(..) {
+            kill_group(pgid);
+        }
+    }
+}
+
+fn live_groups() -> std::sync::MutexGuard<'static, LiveGroups> {
+    static GROUPS: Mutex<LiveGroups> = Mutex::new(LiveGroups {
+        pgids: Vec::new(),
+        shutting_down: false,
+    });
+    GROUPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Track a CLI or local_exec group, or kill it if shutdown already began.
 pub fn register_live_group(pgid: i32) {
     if pgid > 1 {
-        LIVE_GROUPS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(pgid);
+        let mut groups = live_groups();
+        if groups.shutting_down {
+            kill_group(pgid);
+        } else {
+            groups.pgids.push(pgid);
+        }
     }
 }
 
-/// Remove a process group from LIVE_GROUPS once its leader has been reaped.
+/// Remove a process group once its leader has been reaped.
 pub fn unregister_live_group(pgid: i32) {
-    LIVE_GROUPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|g| *g != pgid);
+    live_groups().pgids.retain(|g| *g != pgid);
 }
 
-/// Kill every CLI group still running.
-///
-/// For a signal handler that exits the process without dropping the futures
-/// holding the children.  `spawn_cli` puts the CLI in a group of its own, so
-/// a Ctrl-C aimed at the terminal no longer reaches it, and the drop path of
-/// `write_prompt_and_wait()` never runs on `std::process::exit`.
+/// Kill the currently registered groups without preventing new work.
 pub fn kill_live_groups() {
-    let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()));
-    for pgid in groups {
-        kill_group(pgid);
-    }
+    live_groups().kill_all();
+}
+
+/// Stop all registered groups and immediately kill any later registrations.
+///
+/// Use only on process exit. Other workers can start children during
+/// terminal and session cleanup, and exit skips their guards' destructors.
+pub fn shutdown_live_groups() {
+    let mut groups = live_groups();
+    groups.shutting_down = true;
+    groups.kill_all();
 }
 
 /// Kills the group on drop unless the child was reaped first.
@@ -366,26 +386,26 @@ pub(crate) struct GroupGuard(Option<i32>);
 impl GroupGuard {
     pub(crate) fn new(pgid: Option<i32>) -> Self {
         if let Some(pgid) = pgid {
-            LIVE_GROUPS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(pgid);
+            register_live_group(pgid);
         }
         Self(pgid)
     }
 
     pub(crate) fn disarm(&mut self) -> Option<i32> {
         let pgid = self.0.take()?;
-        LIVE_GROUPS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|g| *g != pgid);
+        unregister_live_group(pgid);
         Some(pgid)
     }
 
     fn kill(&mut self) {
-        if let Some(pgid) = self.disarm() {
-            kill_group(pgid);
+        if let Some(pgid) = self.0.take() {
+            // An emergency exit must either signal this group itself or
+            // wait for our signal. Do not expose a gap between the two.
+            let mut groups = live_groups();
+            if groups.pgids.contains(&pgid) {
+                kill_group(pgid);
+                groups.pgids.retain(|g| *g != pgid);
+            }
         }
     }
 }
@@ -1209,6 +1229,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_kills_existing_and_late_groups() {
+        use rustix::process::Signal;
+        use std::os::unix::process::ExitStatusExt;
+
+        // Shutdown is process-wide. Do not signal other tests' children.
+        const CHILD: &str = "SASHIKO_TEST_GROUP_SHUTDOWN";
+        if std::env::var_os(CHILD).is_none() {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            test.args([
+                "--exact",
+                "ai::cli_common::tests::shutdown_kills_existing_and_late_groups",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), test.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
+        async fn expect_killed(mut child: Child) {
+            let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .expect("shutdown left a process group running")
+                .unwrap();
+            assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        }
+
+        // A one-time sweep must still permit new work.
+        kill_live_groups();
+        let current = spawn_sh("exec sleep 30");
+        let pgid = current.id().unwrap() as i32;
+        let mut guard = GroupGuard::new(Some(pgid));
+        assert!(live_groups().pgids.contains(&pgid));
+        shutdown_live_groups();
+        expect_killed(current).await;
+        guard.disarm();
+
+        // Both registration paths can race the cleanup before exit.
+        let late = spawn_sh("exec sleep 30");
+        let mut late_guard = GroupGuard::new(late.id().map(|id| id as i32));
+        expect_killed(late).await;
+        late_guard.disarm();
+
+        let tool = spawn_sh("exec sleep 30");
+        let pgid = tool.id().unwrap() as i32;
+        register_live_group(pgid);
+        assert!(live_groups().pgids.is_empty());
+        expect_killed(tool).await;
+        unregister_live_group(pgid);
+    }
+
+    #[tokio::test]
     async fn write_prompt_and_wait_keeps_the_diagnostics_of_a_child_that_quits_early() {
         // The child exits non-zero without draining stdin, so a prompt too
         // large for the pipe buffer ends in EPIPE; its output says why it quit.
@@ -1350,7 +1425,7 @@ mod tests {
         write_prompt_and_wait("test-cli", child, String::new(), Duration::from_secs(10))
             .await
             .unwrap();
-        assert!(!LIVE_GROUPS.lock().unwrap().contains(&pgid));
+        assert!(!live_groups().pgids.contains(&pgid));
     }
 
     #[test]
