@@ -729,6 +729,60 @@ event type and `event_age_ms`, or nulls if no matching event has arrived.
 Unknown event types appear as `other`. These records contain no review
 text and send no traffic to the daemon.
 
+For an active Codex turn, compare `delta_count` and `delta_bytes` across
+`ai_wait` records to see whether the response is growing. These count
+visible agent-message updates and UTF-8 bytes, including output discarded
+on a daemon retry. The final `codex_usage` record includes the same
+counters and the turn's `wait_id`. These are not token counts.
+
+To inspect the actual text, set **both** `SASHIKO_CODEX_TRACE_STREAM=1`
+and the `sashiko::ai::codex_stream=trace` log filter for that process:
+
+```sh
+(
+    umask 077
+    SASHIKO_CODEX_TRACE_STREAM=1 \
+    RUST_LOG=warn,sashiko::ai::wait=debug,sashiko::ai::usage=debug,sashiko::ai::codex_stream=trace \
+        sashiko review --agent HEAD >review.json 2>progress.log
+)
+```
+
+Use fresh files in a private directory. The trace can grow quickly and
+may contain source code, tool arguments or other sensitive text. Keep it
+out of shared logs. Use `tail -F progress.log` during the review.
+Sashiko emits one JSON-escaped `codex_stream` line to stderr as soon as
+it processes each matching `item/agentMessage/delta`, without waiting
+for the next status interval or the end of the turn. Updates received
+before the start acknowledgement wait for the turn ID. Group by
+`wait_id`, then `retry` and `message_index` (both zero-based). This is
+not a transcript: it excludes reasoning events, raw RPC data and answers
+delivered only as completed items.
+
+For a full visible conversation, use the independent message trace:
+
+```sh
+(
+    umask 077
+    SASHIKO_CODEX_TRACE_MESSAGES=1 \
+    RUST_LOG=warn,sashiko::ai::codex_messages=trace,sashiko::ai::wait=debug,sashiko::ai::usage=debug \
+        sashiko review --agent HEAD >review.json 2>progress.log
+)
+```
+
+Each `codex_message` record is one JSON line. Group by `thread` and
+`request_id`, then follow `seq` from the submitted prompt through the
+acknowledgement, agent text (both deltas and completed messages), tool
+arguments and results, usage, retries, errors and terminal status.
+Match tool requests to results by `rpc_id`. Outgoing records describe
+what the client attempts to send, not proof of receipt. The reader logs
+messages while tools run. It releases early records only after matching
+the acknowledged turn; large pre-acknowledgement traces use an anonymous
+temporary file. If temporary space runs low, Sashiko warns and disables
+tracing for that turn. Cancellation can interrupt replay. Neither trace
+includes private reasoning or raw daemon configuration. Keep the files
+private: this option records full prompts, source and tool output.
+Combining both options logs deltas twice.
+
 For full prompts, `prefix_bytes` counts the system text before the first
 message. The `prefix_group` identifier covers both the tool declarations
 and that system text. Group by model and `prefix_group` to compare

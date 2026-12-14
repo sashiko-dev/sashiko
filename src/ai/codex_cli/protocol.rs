@@ -51,6 +51,12 @@ const SETUP: Duration = Duration::from_secs(30);
 const CLEANUP: Duration = Duration::from_secs(2);
 const BLOCKING_JSON: usize = 64 * 1024;
 
+fn progress_timeout(deadline: Option<Instant>) -> Duration {
+    deadline
+        .map(|at| at.saturating_duration_since(Instant::now()))
+        .unwrap_or(IDLE_TIMEOUT)
+}
+
 static STOP: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 
 tokio::task_local! {
@@ -485,7 +491,7 @@ impl Client {
         method: &'static str,
         id: u64,
         encoded: String,
-        notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
+        notify: impl Notify,
     ) -> Result<Value> {
         let mut trace = daemon_wait(method);
         trace.request_id = Some(id);
@@ -499,7 +505,7 @@ impl Client {
         method: &str,
         id: u64,
         encoded: String,
-        mut notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
+        mut notify: impl Notify,
     ) -> Result<Value> {
         self.send_encoded(encoded).await.map_err(|err| {
             if method == "turn/start" {
@@ -523,7 +529,7 @@ impl Client {
                 }
             })?;
             let Some((mut msg, bytes)) = event else {
-                notify(None)?;
+                notify.handle(None).await?;
                 continue;
             };
             if msg.get("method").is_none() && msg["id"] == id {
@@ -546,7 +552,7 @@ impl Client {
                 ensure!(msg["result"].is_object(), "invalid Codex {method} response");
                 return Ok(msg["result"].take());
             }
-            notify(Some((msg, bytes)))?;
+            notify.handle(Some((msg, bytes))).await?;
         }
     }
 }
@@ -745,6 +751,16 @@ impl Dispatch {
     }
 }
 
+trait Notify {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()>;
+}
+
+impl<F: FnMut(Option<(Value, usize)>) -> Result<()>> Notify for F {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
+        self(event)
+    }
+}
+
 struct Startup<'a> {
     thread: &'a str,
     tools: &'a [String],
@@ -755,8 +771,8 @@ struct Startup<'a> {
     finished: HashSet<String>,
 }
 
-impl Startup<'_> {
-    fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
+impl Notify for &mut Startup<'_> {
+    async fn handle(&mut self, event: Option<(Value, usize)>) -> Result<()> {
         let Some((event, _)) = event else {
             self.failure.get_or_insert_with(|| {
                 anyhow::anyhow!("Codex daemon requested client interaction")
@@ -778,7 +794,7 @@ impl Startup<'_> {
             self.attempt.program.is_some(),
             self.attempt.requested_effort.as_deref(),
         ) {
-            Ok(Some(id)) if relevant(&event) => id,
+            Ok(Some(id)) if relevant_notification(&event) => id,
             Ok(_) => return Ok(()),
             Err(error) => {
                 self.failure = Some(error);
@@ -790,7 +806,7 @@ impl Startup<'_> {
             .early
             .entry(id.to_owned())
             .or_insert_with(|| Turn::new(id, self.request_id, self.attempt));
-        if let Err(error) = state.observe(event, self.tools) {
+        if let Err(error) = state.observe(event, self.tools, None).await {
             self.failure = Some(error);
         }
         Ok(())
@@ -1203,7 +1219,7 @@ impl Thread {
         let encoded = tokio::select! {
             biased;
             _ = stop.changed() => bail!("Codex is shutting down"),
-            result = tokio::task::spawn_blocking(move || request.to_string()) => result?,
+            result = attempt.encode_start(request) => result?,
         };
         attempt.thread_id = Some(self.id.clone());
         let (dispatch, rx) = Dispatch::new(attempt);
@@ -1285,9 +1301,7 @@ impl Thread {
         let reply = timeout(
             SETUP,
             self.client
-                .exchange("turn/start", request_id, encoded, |event| {
-                    startup.handle(event)
-                }),
+                .exchange("turn/start", request_id, encoded, &mut startup),
         )
         .await
         .context("Codex turn acknowledgement timed out; acceptance unknown")?;
@@ -1360,24 +1374,29 @@ impl Thread {
             tokio::task::consume_budget().await;
             let dispatch = slot.dispatch.as_mut().context("missing Codex dispatch")?;
             let reply = dispatch.reply.as_mut().context("missing Codex reply")?;
-            let mut trace = daemon_wait("turn");
-            trace.request_id = Some(turn.request_id);
+            let trace = turn.wait();
+            let wait_id = trace.id;
             let mut collecting = false;
             let step = tokio::select! {
                 biased;
                 _ = stop.changed() => Err(anyhow::anyhow!("Codex turn cancelled during shutdown")),
                 _ = reply.closed() => Err(anyhow::anyhow!("Codex turn cancelled")),
                 step = trace.run(async {
-                    if let Some((rpc, text)) = result.take() {
+                    dispatch.attempt.wait_id = Some(wait_id);
+                    // Until collect takes over, a failed or cancelled await
+                    // bills every unreported delta, including queued calls.
+                    turn.failed_stream().publish();
+                    if let Some((rpc, text)) = turn.trace_step(result.take()).await? {
                         self.client.send_tool_result(rpc, text).await?;
                     }
                     collecting = true;
                     self.collect(turn, &mut dispatch.attempt).await
                 }) => step,
             };
-            // collect accounts for the step and may advance the baseline.
-            // Only recover pending usage if we exited before reaching it.
-            if !collecting {
+            // Cancellation can strand a usage update in a trace write.
+            // On failure only a terminal step inside collect() could have
+            // advanced the baseline; it already accounted for the turn.
+            if step.is_err() && !(collecting && turn.completed()) {
                 turn.failed_usage(self).apply(&mut dispatch.attempt);
             }
             match step? {
@@ -1387,6 +1406,10 @@ impl Thread {
                     let resumed = tokio::select! {
                         biased;
                         _ = stop.changed() => Err(anyhow::anyhow!("Codex is shutting down")),
+                        // Waiting owns the failure receiver until resume returns.
+                        // It closes on cancellation even if the result is queued
+                        // and the actor is still tracing an earlier frame.
+                        _ = pending.failed.closed() => Err(anyhow::anyhow!("Codex tool request abandoned")),
                         result = self.wait_for_tool(turn, &mut pending.resume) => result,
                     };
                     match resumed {
@@ -1475,11 +1498,8 @@ impl Thread {
                 None => {}
             }
 
-            let wait = turn
-                .deadline()
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(IDLE_TIMEOUT);
-            let next = timeout(wait, async {
+            let deadline = turn.deadline();
+            let next = timeout(progress_timeout(deadline), async {
                 loop {
                     let event = self
                         .client
@@ -1487,7 +1507,10 @@ impl Thread {
                         .await?
                         .context("Codex daemon requested client interaction")?
                         .0;
-                    if turn.receive(event, &self.id, &self.tools)? {
+                    if turn
+                        .receive(event, &self.id, &self.tools, Some(&mut attempt.stream))
+                        .await?
+                    {
                         return Ok::<_, anyhow::Error>(());
                     }
                 }
@@ -1495,7 +1518,7 @@ impl Thread {
             .await;
             match next {
                 Ok(result) => result?,
-                Err(_) => return turn.timed_out().await,
+                Err(_) => turn.on_timeout(deadline).await?,
             }
         };
         let answer = turn
@@ -1539,9 +1562,11 @@ fn terminal_for(event: &Value, thread: &str, turn: &str) -> bool {
         )
 }
 
-fn relevant(event: &Value) -> bool {
+pub(super) fn relevant_notification(event: &Value) -> bool {
     match event["method"].as_str() {
-        Some("item/completed") => event["params"]["item"]["type"] == "agentMessage",
+        Some("item/started" | "item/completed") => {
+            event["params"]["item"]["type"] == "agentMessage"
+        }
         Some(
             "item/tool/call"
             | "item/agentMessage/delta"

@@ -250,6 +250,34 @@ impl Client {
 }
 
 impl Thread {
+    // A result may win before the read, but must not discard a frame
+    // already being decoded or traced. Only cancellation or the error
+    // deadline can interrupt that work.
+    async fn tool_wait_step(
+        &mut self,
+        turn: &mut Turn,
+        resume: &mut oneshot::Receiver<ToolResult>,
+    ) -> Result<Option<ToolResult>> {
+        let payload = tokio::select! {
+            biased;
+            next = resume, if turn.deadline().is_none() => {
+                return next.map(Some).context("Codex tool request abandoned");
+            }
+            payload = self.client.read_payload() => payload?,
+        };
+        let (msg, _) = self
+            .client
+            .handle_payload(payload)
+            .await?
+            .context("Codex daemon requested client interaction")?;
+        ensure!(
+            msg.get("id").is_none() || msg["method"] == "item/tool/call",
+            "unexpected Codex reply during tool execution"
+        );
+        turn.receive(msg, &self.id, &self.tools, None).await?;
+        Ok(None)
+    }
+
     // Keep servicing control frames while the stage executes its tool.
     // Parallel requests can arrive before the first reply. Preserve wire
     // order, but never dispatch another call outside the session loop.
@@ -263,29 +291,20 @@ impl Thread {
             // retry or cleanup. Don't send results or dispatch parallel
             // calls while the daemon is ending the turn.
             let deadline = turn.deadline();
-            let payload = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = async {
                     match deadline {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
                         None => std::future::pending().await,
                     }
-                } => return turn.timed_out().await,
-                next = &mut *resume, if deadline.is_none() => {
-                    return next.context("Codex tool request abandoned");
+                } => turn.on_timeout(deadline).await?,
+                event = self.tool_wait_step(turn, resume) => {
+                    if let Some(result) = event? {
+                        return Ok(result);
+                    }
                 }
-                payload = self.client.read_payload() => payload?,
-            };
-            let (msg, _) = self
-                .client
-                .handle_payload(payload)
-                .await?
-                .context("Codex daemon requested client interaction")?;
-            ensure!(
-                msg.get("id").is_none() || msg["method"] == "item/tool/call",
-                "unexpected Codex reply during tool execution"
-            );
-            turn.receive(msg, &self.id, &self.tools)?;
+            }
             match turn.terminal() {
                 Some(super::turn::Terminal::Completed) => {
                     bail!("Codex turn ended while awaiting a tool result");
