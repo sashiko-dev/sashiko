@@ -62,6 +62,7 @@ pub(super) struct Wait {
     pub id: u64,
     operation: &'static str,
     conversation: Option<Uuid>,
+    pub warm_group: Option<u64>,
     pub request_id: Option<u64>,
 }
 
@@ -72,6 +73,7 @@ impl Wait {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             operation,
             conversation,
+            warm_group: None,
             request_id: None,
         }
     }
@@ -133,6 +135,7 @@ impl Active {
         tracing::debug!(target: TARGET, "ai_wait {}", json!({
             "wait_id": self.wait.id, "operation": self.wait.operation, "state": state,
             "conversation": self.wait.conversation, "request_id": self.wait.request_id,
+            "warm_group": self.wait.warm_group.map(|group| format!("{group:016x}")),
             "elapsed_ms": self.started.elapsed().as_millis(),
             "last_event": progress.last.map(|(label, _)| label),
             "event_age_ms": progress.last.map(|(_, at)| at.elapsed().as_millis()),
