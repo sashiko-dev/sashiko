@@ -282,15 +282,23 @@ fn parse_shard(text: &str) -> Result<(usize, usize), String> {
     Ok((k, n))
 }
 
+fn json_line(value: &impl serde::Serialize) -> Result<String> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    Ok(line)
+}
+
 /// Runs a `sashiko notes` command in the repository `repo`, reading the
 /// profile from `prompts_dir` unless one is given explicitly. `settings` is
-/// required by commands that call an LLM.
+/// required by commands that call an LLM. Publish each complete report
+/// through the CLI's interruptible stdout writer.
 pub async fn run(
     command: &NotesCommand,
     project: ProjectId,
     repo: &Path,
     prompts_dir: &Path,
     settings: Option<&Settings>,
+    publish: impl AsyncFn(String) -> Result<()>,
 ) -> Result<()> {
     match command {
         NotesCommand::Plan {
@@ -307,12 +315,12 @@ pub async fn run(
                 UnitsConfig::Directories { .. } | UnitsConfig::ComponentMap { .. } => None,
             };
             let report = build_plan(repo, &sha, &profile, maintainers.as_ref(), units).await?;
-            if *json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+            let text = if *json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
-                print!("{}", render_text(&report));
-            }
-            Ok(())
+                render_text(&report)
+            };
+            publish(text).await
         }
         NotesCommand::Build {
             units,
@@ -400,7 +408,7 @@ pub async fn run(
                 .buffer_unordered((*jobs).max(1));
             while let Some((unit, result)) = builds.next().await {
                 match result {
-                    Ok(summary) => println!("{}", serde_json::to_string(&summary)?),
+                    Ok(summary) => publish(json_line(&summary)?).await?,
                     Err(err) => {
                         eprintln!("{}: build failed: {err:#}", unit.name);
                         failures.push(unit.name.clone());
@@ -457,8 +465,7 @@ pub async fn run(
                 cfg.out_file.display()
             );
             let summary = corpus::analyze(repo, &env, &fixes, &cfg).await?;
-            println!("{}", serde_json::to_string(&summary)?);
-            Ok(())
+            publish(json_line(&summary)?).await
         }
         NotesCommand::Agenda {
             corpus: corpus_dir,
@@ -490,8 +497,7 @@ pub async fn run(
                 work_dir: corpus_dir.join("agenda-work"),
             };
             let summary = agenda_derive::derive_agenda(&env, &meta, &records, &cfg).await?;
-            println!("{}", serde_json::to_string(&summary)?);
-            Ok(())
+            publish(json_line(&summary)?).await
         }
     }
 }

@@ -26,6 +26,7 @@ use futures_util::stream::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1946,8 +1947,15 @@ async fn run_worker_in_worktree(
 }
 
 pub async fn run_worker_from_stdin(options: WorkerOptions, settings: &Settings) -> Result<Value> {
-    let mut buffer = String::new();
-    if std::io::stdin().read_line(&mut buffer)? == 0 {
+    // Leave subsequent lines in stdin's shared buffer for the IPC reader.
+    // A blocking read on the runtime thread would also delay signal handling.
+    let buffer = tokio::task::spawn_blocking(|| {
+        let mut buffer = String::new();
+        std::io::stdin().read_line(&mut buffer)?;
+        Ok::<_, std::io::Error>(buffer)
+    })
+    .await??;
+    if buffer.is_empty() {
         return Err(anyhow!("No input provided on stdin"));
     }
     let input: ReviewInput = serde_json::from_str(&buffer)?;
@@ -1964,7 +1972,7 @@ pub const PROGRESS_LINE_PREFIX: &str = "progress: ";
 /// slow review is indistinguishable from a hung one.
 pub fn progress_to_stderr(event: ProgressEvent) {
     if let Some(line) = progress_line(event) {
-        eprintln!("{PROGRESS_LINE_PREFIX}{line}");
+        let _ = writeln!(std::io::stderr(), "{PROGRESS_LINE_PREFIX}{line}");
     }
 }
 
