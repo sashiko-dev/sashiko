@@ -345,6 +345,10 @@ impl AiProvider for CachingAiProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     fn map_cached_inner(
         &self,
         decorator: &mut Option<AiProviderDecorator>,
@@ -372,7 +376,6 @@ impl AiProvider for CachingAiProvider {
     }
 
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
-        self.inner.prepare().await?;
         // A cached continuation would not advance the native conversation,
         // even when the remaining tool budget has reached zero.
         if self.needs_live_agent(&request) {
@@ -380,6 +383,24 @@ impl AiProvider for CachingAiProvider {
                 self.response_provenance
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+            return self.inner.generate_content(request).await;
+        }
+        if let Err(error) = self.inner.prepare_cache().await {
+            if self.replay {
+                return Err(error);
+            }
+            // Never record under a provisional identity or an older label.
+            warn!(
+                "{}Cannot prepare response cache identity; generating without recording: {}",
+                get_log_prefix(),
+                crate::utils::redact_secret(&format!("{error:#}"))
+            );
+            if let Some(id) = request.conversation_id {
+                self.response_provenance
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
                     .remove(&id);
             }
             return self.inner.generate_content(request).await;
@@ -551,7 +572,7 @@ impl AiProvider for CachingAiProvider {
         if self.needs_live_agent(request) {
             return self.inner.forget(request).await;
         }
-        if let Err(error) = self.inner.prepare().await {
+        if let Err(error) = self.inner.prepare_cache().await {
             warn!(
                 "{}Cannot prepare response cache before forget: {error:#}",
                 get_log_prefix()
@@ -1154,15 +1175,24 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct PreparedIdentity {
-        prepared: Arc<std::sync::atomic::AtomicBool>,
+        full: AtomicU64,
+        cache: AtomicU64,
         calls: Arc<AtomicU64>,
+        fail_cache: bool,
     }
 
     #[async_trait]
     impl AiProvider for PreparedIdentity {
         async fn prepare(&self) -> Result<()> {
-            self.prepared.store(true, Ordering::SeqCst);
+            self.full.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn prepare_cache(&self) -> Result<()> {
+            self.cache.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.fail_cache, "identity unavailable");
             Ok(())
         }
 
@@ -1186,7 +1216,7 @@ mod tests {
         }
 
         fn cache_identity(&self) -> String {
-            if self.prepared.load(Ordering::SeqCst) {
+            if self.cache.load(Ordering::SeqCst) > 0 {
                 "prepared".to_string()
             } else {
                 "unprepared".to_string()
@@ -1195,17 +1225,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_cache_identity_only_blocks_replay() {
+        let inner = Arc::new(PreparedIdentity {
+            fail_cache: true,
+            ..Default::default()
+        });
+        let cache = CachingAiProvider::new(inner.clone(), ":memory:", 30)
+            .await
+            .unwrap();
+        let req = AiRequest {
+            conversation_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
+        };
+        let err = cache.generate_content(req.clone()).await.unwrap_err();
+        assert_eq!(err.to_string(), "identity unavailable");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+
+        let cache = cache.record_only();
+        cache.record_provenance(
+            &req,
+            AiResponseProvenance {
+                answer_model: "stale".into(),
+                usage_by_model: Vec::new(),
+            },
+        );
+        cache.generate_content(req.clone()).await.unwrap();
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.response_model(&req), "mock");
+        let mut rows = cache
+            .store
+            .conn
+            .query("SELECT 1 FROM response_cache", ())
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn cache_resolves_run_identity_before_first_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("response_cache.db");
-        let calls = Arc::new(AtomicU64::new(0));
-        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let inner = Arc::new(PreparedIdentity {
-            prepared: prepared.clone(),
-            calls: calls.clone(),
-        });
+        let inner = Arc::new(PreparedIdentity::default());
         let provider = CachingAiProvider::new(
-            Arc::new(crate::workflow::WarmTurnGateProvider::new(inner)),
+            Arc::new(crate::workflow::WarmTurnGateProvider::new(inner.clone())),
             path.to_str().unwrap(),
             30,
         )
@@ -1219,8 +1281,9 @@ mod tests {
             .generate_content(AiRequest::default())
             .await
             .unwrap();
-        assert!(prepared.load(Ordering::SeqCst));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.full.load(Ordering::SeqCst), 0);
+        assert_eq!(inner.cache.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1239,14 +1302,14 @@ mod tests {
             .unwrap(),
         );
         for _ in 0..2 {
-            let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let inner = PreparedIdentity {
-                prepared: prepared.clone(),
+            let inner = Arc::new(PreparedIdentity {
                 calls: calls.clone(),
-            };
-            let review = crate::ai::decorate_uncached(cache.clone(), move |_| Arc::new(inner));
+                ..Default::default()
+            });
+            let wrapped = inner.clone();
+            let review = crate::ai::decorate_uncached(cache.clone(), move |_| wrapped);
             review.prepare().await.unwrap();
-            assert!(prepared.load(Ordering::SeqCst));
+            assert_eq!(inner.full.load(Ordering::SeqCst), 1);
             review.generate_content(AiRequest::default()).await.unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1259,29 +1322,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("response_cache.db");
         let calls = Arc::new(AtomicU64::new(0));
-        let new_provider = |prepared: Arc<std::sync::atomic::AtomicBool>| {
-            let calls = calls.clone();
+        let new_provider = |inner: Arc<PreparedIdentity>| {
             let path = path.clone();
             async move {
-                CachingAiProvider::new(
-                    Arc::new(PreparedIdentity { prepared, calls }),
-                    path.to_str().unwrap(),
-                    30,
-                )
-                .await
-                .unwrap()
+                CachingAiProvider::new(inner, path.to_str().unwrap(), 30)
+                    .await
+                    .unwrap()
             }
         };
         let request = AiRequest::default();
-        new_provider(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        let fresh = || {
+            Arc::new(PreparedIdentity {
+                calls: calls.clone(),
+                ..Default::default()
+            })
+        };
+        new_provider(fresh())
             .await
             .generate_content(request.clone())
             .await
             .unwrap();
-        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let provider = new_provider(prepared.clone()).await;
+        let inner = fresh();
+        let provider = new_provider(inner.clone()).await;
         provider.forget(&request).await;
-        assert!(prepared.load(Ordering::SeqCst));
+        assert_eq!(inner.cache.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.full.load(Ordering::SeqCst), 0);
         provider.generate_content(request).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
