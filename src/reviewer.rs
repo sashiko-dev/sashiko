@@ -26,6 +26,7 @@ use crate::prerequisites::{PrerequisitePatch, resolve_prerequisites_from_lore};
 use crate::settings::Settings;
 use crate::utils::redact_secret;
 use crate::worker::prompts::ReviewError;
+use crate::worker::review_jobs;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -245,6 +246,10 @@ impl Reviewer {
     /// This method runs indefinitely, polling the database for pending patchsets
     /// and processing them. It handles concurrency limits and worktree cleanup.
     pub async fn start(&self) {
+        review_jobs::track(self.poll_reviews()).await;
+    }
+
+    async fn poll_reviews(&self) {
         info!(
             "Starting Reviewer service with concurrency limit: {}",
             self.settings.review.concurrency
@@ -434,13 +439,13 @@ impl Reviewer {
         permit: tokio::sync::OwnedSemaphorePermit,
         patchset_id: i64,
         review_fut: F,
-    ) -> tokio::task::JoinHandle<()>
+    ) -> tokio::task::JoinHandle<Option<()>>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        tokio::spawn(async move {
+        review_jobs::spawn(async move {
             let _permit = permit;
-            let inner = tokio::spawn(review_fut);
+            let inner = review_jobs::spawn(review_fut);
             if let Err(join_err) = inner.await {
                 error!(
                     "Review task for patchset {} terminated abnormally ({}); marking as Failed",
@@ -1454,7 +1459,7 @@ impl Reviewer {
                     let embargo_until_clone = patchset.embargo_until;
                     let worktree_path_clone = worktree_path.clone();
 
-                    let handle = tokio::spawn(async move {
+                    let handle = review_jobs::spawn(async move {
                         let failures = Self::drain_review_queue(
                             &ctx_clone,
                             &queue,
@@ -1507,7 +1512,8 @@ impl Reviewer {
 
             for handle in handles {
                 match handle.await {
-                    Ok(failures) => {
+                    Ok(None) => return,
+                    Ok(Some(failures)) => {
                         for (idx_opt, msg) in failures {
                             if let Some(idx) = idx_opt {
                                 failed_patch_indices.push(idx);
@@ -4710,7 +4716,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let model_usage_clone = model_usage.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
-                                        let handle = tokio::spawn(async move {
+                                        let handle = review_jobs::spawn(async move {
                                             let req: AiRequest = match serde_json::from_value(payload) {
                                                 Ok(r) => r,
                                                 Err(e) => {
@@ -9301,8 +9307,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_supervised_patchset_review_marks_failed_on_panic() -> Result<()> {
+    async fn claimed_patchset() -> Result<(Arc<Database>, i64)> {
         let mut settings = Settings::new()?;
         settings.database.url = ":memory:".to_string();
 
@@ -9353,7 +9358,60 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             db.get_patchset_status(ps_id).await?.as_deref(),
             Some(ReviewStatus::InReview.as_str())
         );
+        Ok((db, ps_id))
+    }
 
+    #[tokio::test]
+    async fn test_supervised_patchset_review_recovers_after_shutdown() -> Result<()> {
+        // Shutdown is process-wide and permanent. Don't stop other tests.
+        const CHILD: &str = "SASHIKO_TEST_REVIEW_SHUTDOWN";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = tokio::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "reviewer::tests::test_supervised_patchset_review_recovers_after_shutdown",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true);
+            let output =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.output()).await??;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return Ok(());
+        }
+
+        let (db, ps_id) = claimed_patchset().await?;
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (live, dropped) = tokio::sync::oneshot::channel::<()>();
+        let handle =
+            Reviewer::spawn_supervised_patchset_review(db.clone(), permit, ps_id, async move {
+                let _live = live;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+        ready.await?;
+        review_jobs::shutdown().await;
+        handle.await?;
+        assert!(dropped.await.is_err());
+        assert_eq!(semaphore.available_permits(), 1);
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some(ReviewStatus::InReview.as_str())
+        );
+        db.reset_reviewing_status().await?;
+        assert!(db.claim_patchset_for_review(ps_id).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_supervised_patchset_review_marks_failed_on_panic() -> Result<()> {
+        let (db, ps_id) = claimed_patchset().await?;
         let semaphore = Arc::new(Semaphore::new(1));
         let permit = semaphore.clone().acquire_owned().await?;
         assert_eq!(semaphore.available_permits(), 0);

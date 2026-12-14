@@ -2127,6 +2127,8 @@ async fn run_daemon(
     sync_handle.abort();
     repack_handle.abort();
     reviewer_handle.abort();
+    // Stop detached reviews before waiting for the final metrics snapshot.
+    sashiko::worker::review_jobs::shutdown().await;
     // Serialize with any in-flight MetricsWorker flush before aborting it so
     // an already-committed DB write always updates FLUSH_WATERMARK before the
     // final shutdown flush reads it.
