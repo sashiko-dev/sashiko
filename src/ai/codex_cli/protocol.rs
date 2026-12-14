@@ -552,7 +552,7 @@ fn start_error(error: &Value) -> anyhow::Error {
     remote_error(error).into()
 }
 
-fn turn_error(error: &Value) -> anyhow::Error {
+fn turn_error(error: &Value, tokens: Option<Tokens>) -> anyhow::Error {
     if !refused(error) {
         return remote_error(error).into();
     }
@@ -561,7 +561,11 @@ fn turn_error(error: &Value) -> anyhow::Error {
             .as_str()
             .unwrap_or("Codex cybersecurity-policy refusal"),
     );
-    super::CyberPolicyRejection { message }.into()
+    super::CyberPolicyRejection {
+        message,
+        usage: tokens.map(Tokens::usage),
+    }
+    .into()
 }
 
 fn remote_error(error: &Value) -> RemoteAiError {
@@ -1460,7 +1464,9 @@ impl Thread {
                     if tokens.is_some() {
                         self.usage = usage;
                     }
-                    return Err(tokio::task::spawn_blocking(move || turn_error(&error)).await?);
+                    return Err(
+                        tokio::task::spawn_blocking(move || turn_error(&error, tokens)).await?,
+                    );
                 }
                 Some(turn::Terminal::Interrupted(error)) => {
                     return Err(tokio::task::spawn_blocking(move || remote_error(&error))

@@ -206,6 +206,16 @@ pub struct WarmTurnGateProvider {
 }
 
 impl WarmTurnGateProvider {
+    /// Keep a single gate inside the response cache, including when a
+    /// provider already coordinates first turns across multiple patches.
+    pub(crate) fn wrap_if_needed(provider: Arc<dyn AiProvider>) -> Arc<dyn AiProvider> {
+        if provider.handles_warm_turn_gate() {
+            provider
+        } else {
+            crate::ai::decorate_uncached(provider, |inner| Arc::new(Self::new(inner)))
+        }
+    }
+
     pub fn new(inner: Arc<dyn AiProvider>) -> Self {
         Self {
             inner,
@@ -790,9 +800,13 @@ mod tests {
 
         let inner = Arc::new(BlockingFirstProvider::new(false));
         assert!(!inner.handles_warm_turn_gate());
-        let wrapped: Arc<dyn AiProvider> = Arc::new(WarmTurnGateProvider::new(inner));
+        let wrapped = WarmTurnGateProvider::wrap_if_needed(inner);
         assert!(wrapped.handles_warm_turn_gate());
         let logged_wrapped: Arc<dyn AiProvider> = Arc::new(LoggingProvider::new(wrapped));
         assert!(logged_wrapped.handles_warm_turn_gate());
+        assert!(Arc::ptr_eq(
+            &logged_wrapped,
+            &WarmTurnGateProvider::wrap_if_needed(logged_wrapped.clone())
+        ));
     }
 }

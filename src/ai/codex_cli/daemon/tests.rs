@@ -482,6 +482,156 @@ fn waits(log: &tempfile::NamedTempFile, operation: &str) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn traces_prefix_and_permit_waits_before_any_model_call() {
+    use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
+    use tokio::sync::Semaphore;
+
+    let (_server, provider) = setup();
+    let provider = Arc::new(provider);
+    let limited = ConcurrencyLimitedProvider::new(provider.clone(), Arc::new(Semaphore::new(0)));
+    let gated = provider.wrap_before_dispatch(Arc::new(limited), None);
+    let (log, _guard, _other) = capture_log();
+    let mut first = request();
+    first.system = Some("private system".repeat(1024));
+    let mut second = first.clone();
+    second.conversation_id = Some(Uuid::new_v4());
+    tokio::select! {
+        biased;
+        _ = gated.generate_content(first.clone()) => panic!("leader acquired a permit"),
+        _ = gated.generate_content(second.clone()) => panic!("follower passed the gate"),
+        _ = tokio::time::sleep(Duration::from_secs(16)) => {}
+    }
+
+    for (op, request) in [("concurrency", first), ("cold_prefix", second)] {
+        let events = waits(&log, op);
+        assert_eq!(events.len(), 3, "{events:?}");
+        for (event, state) in events.iter().zip(["start", "waiting", "dropped"]) {
+            assert_eq!(event["state"], state);
+            assert_eq!(event["conversation"], json!(request.conversation_id));
+            assert_eq!(event["wait_id"], events[0]["wait_id"]);
+        }
+        assert!(events[1]["elapsed_ms"].as_u64().unwrap() >= 15_000);
+    }
+    let group = waits(&log, "cold_prefix")[0]["warm_group"].clone();
+    let text = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("codex_warm_leader ")
+                && line.contains(group.as_str().unwrap()))
+    );
+    assert!(!text.contains("private system"));
+    assert!(!text.contains("codex_usage "));
+}
+
+#[tokio::test]
+async fn primary_warmth_survives_cancellation_during_fallback() {
+    timeout(Duration::from_secs(5), async {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider, req) = gated_review();
+        let leader = tokio::spawn(review_turn(provider.clone(), req.clone()));
+        let mut primary = server.thread("primary").await;
+        let start = primary.read("turn/start").await;
+        primary.ack(&start, "one").await;
+
+        // Poll a matching turn into the gate, then leave it parked until
+        // the fallback has its socket so the order of accepts is fixed.
+        let mut waiter = Box::pin(review_turn(provider.clone(), req.clone()));
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("sibling passed the cold gate"),
+            _ = tokio::time::sleep(Duration::from_millis(5)) => (),
+        }
+        let group = waits(&log, "cold_prefix")[0]["warm_group"].clone();
+        assert!(group.is_string());
+        primary
+            .event(
+                "primary",
+                "one",
+                "thread/tokenUsage/updated",
+                json!({
+                    "tokenUsage":{"total":{"inputTokens":10,"outputTokens":1}}
+                }),
+            )
+            .await;
+        primary
+            .send(json!({"method":"turn/completed","params":{
+                "threadId":"primary", "turn":{"id":"one","status":"failed","error":{
+                    "codexErrorInfo":"cyberPolicy","message":"refused"
+                }}
+            }}))
+            .await;
+        primary.switch_route("primary", "alternate", "high").await;
+        let start = primary.read("turn/start").await;
+        primary.ack(&start, "two").await;
+
+        let waiter = tokio::spawn(waiter);
+        let mut sibling = server.thread("sibling").await;
+        let start = sibling.read("turn/start").await;
+        sibling.ack(&start, "three").await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        let interrupt = primary.read("turn/interrupt").await;
+        primary.reply(&interrupt, json!({})).await;
+        // The detached turn logs usage before it releases the socket.
+        assert!(matches!(
+            primary.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+
+        // If the first waiter had been elected as a cold replacement,
+        // this turn could not start before that waiter completes.
+        let later = tokio::spawn(review_turn(provider, req));
+        let mut peer = server.thread("later").await;
+        let start = peer.read("turn/start").await;
+        peer.ack(&start, "four").await;
+        peer.answer("later", "four", "later").await;
+        peer.done("later", "four").await;
+        later.await.unwrap().unwrap();
+        sibling.answer("sibling", "three", "sibling").await;
+        sibling.done("sibling", "three").await;
+        waiter.await.unwrap().unwrap();
+
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0]["warm_group"], group);
+        assert!(records[1]["warm_group"].is_null());
+        assert_eq!(records[2]["warm_group"], group);
+        assert_eq!(records[2]["warm_wait_ms"], 0);
+        assert_eq!(records[3]["warm_group"], group);
+        assert!(records[3]["warm_wait_ms"].as_u64().unwrap() > 0);
+    })
+    .await
+    .unwrap();
+}
+
+fn gated_review() -> (Server, Arc<dyn AiProvider>, AiRequest) {
+    use crate::ai::backoff_provider::BackoffProvider;
+    use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
+    use crate::ai::quota::QuotaManager;
+
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let provider = Arc::new(provider);
+    let quota = Arc::new(QuotaManager::new());
+    let limited =
+        ConcurrencyLimitedProvider::new(provider.clone(), Arc::new(tokio::sync::Semaphore::new(3)))
+            .with_quota(Some(quota.clone()));
+    let admitted = provider.wrap_before_dispatch(Arc::new(limited), None);
+    let backoff: Arc<dyn AiProvider> = Arc::new(BackoffProvider::new(admitted, quota, None));
+    let gated = crate::workflow::WarmTurnGateProvider::wrap_if_needed(backoff.clone());
+    assert!(Arc::ptr_eq(&gated, &backoff));
+    let mut req = request();
+    req.system = Some("shared system".repeat(1024));
+    (server, gated, req)
+}
+
+async fn review_turn(provider: Arc<dyn AiProvider>, mut req: AiRequest) -> Result<AiResponse> {
+    req.conversation_id = Some(Uuid::new_v4());
+    provider.generate_content(req).await
+}
+
 fn usage_records(log: &tempfile::NamedTempFile) -> Vec<Value> {
     fs::read_to_string(log.path())
         .unwrap()
@@ -491,6 +641,36 @@ fn usage_records(log: &tempfile::NamedTempFile) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test]
+async fn lost_fallback_does_not_reenter_backoff_or_restart_the_primary() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider, req) = gated_review();
+    let serve = async {
+        let mut peer = server.thread("primary").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "one").await;
+        peer.switch_route("primary", "alternate", "high").await;
+        let turn = peer.read("turn/start").await;
+        peer.send(json!({"id":turn["id"],"error":{
+            "message":"busy", "data":{"codexErrorInfo":"internalServerError"}
+        }}))
+        .await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(review_turn(provider, req), serve)
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+    assert!(format!("{error:#}").contains("busy"));
+    assert!(waits(&log, "backoff").is_empty());
+    let records = usage_records(&log);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["model"], "alternate");
+    assert!(records[1]["warm_group"].is_null());
+    assert_eq!(records[1]["warm_wait_ms"], 0);
+}
 #[tokio::test]
 async fn trace_separates_delayed_ack_from_silent_turn_without_logging_payloads() {
     let (server, provider) = setup();

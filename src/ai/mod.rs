@@ -816,6 +816,17 @@ pub trait AiProvider: Send + Sync {
         false
     }
 
+    /// Place provider-specific cold-prefix admission outside the dispatch
+    /// limiter, while retaining the outer response cache and retry wrapper.
+    /// The default provider has no such admission step.
+    fn wrap_before_dispatch(
+        &self,
+        inner: Arc<dyn AiProvider>,
+        _budget: Option<Arc<dyn backoff_provider::RetryBudget>>,
+    ) -> Arc<dyn AiProvider> {
+        inner
+    }
+
     /// Returns the capabilities and constraints of this provider.
     fn get_capabilities(&self) -> ProviderCapabilities;
 

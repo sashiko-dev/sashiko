@@ -485,14 +485,15 @@ pub(crate) fn decorate_provider(
     let provider = crate::ai::decorate_uncached(inner, move |p| {
         let limited: std::sync::Arc<dyn crate::ai::AiProvider> = std::sync::Arc::new(
             crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider::new(
-                p,
+                p.clone(),
                 llm_semaphore.clone(),
             )
             .with_budget(retry_budget.clone())
             .with_quota(Some(quota.clone())),
         );
+        let admitted = p.wrap_before_dispatch(limited, retry_budget.clone());
         std::sync::Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
-            limited,
+            admitted,
             quota.clone(),
             retry_budget.clone(),
         ))

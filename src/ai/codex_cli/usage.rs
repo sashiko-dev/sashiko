@@ -479,6 +479,8 @@ pub(super) struct Attempt {
     pub stream: Stream,
     input_kind: &'static str,
     pub prompt_bytes: usize,
+    pub warm_wait_ms: u128,
+    pub warm_group: Option<u64>,
     pub prefix: Option<Prefix>,
     pub continued: bool,
     pub cache_parent: Option<super::protocol::CacheParent>,
@@ -521,6 +523,8 @@ impl Attempt {
                 _ => "initial",
             },
             prompt_bytes: 0,
+            warm_wait_ms: 0,
+            warm_group: None,
             prefix: None,
             continued: false,
             cache_parent: None,
@@ -609,6 +613,8 @@ impl Attempt {
             "replay_reason": self.replay_reason,
             "cache_parent": self.cache_parent,
             "prompt_bytes": self.prompt_bytes,
+            "warm_wait_ms": self.warm_wait_ms,
+            "warm_group": self.warm_group.map(|group| format!("{group:016x}")),
             "prefix_bytes": self.prefix.map(|p| p.bytes),
             "prefix_group": self.prefix.map(|p| format!("{:016x}", p.group)),
             "outcome": self.outcome, "elapsed_ms": self.start.elapsed().as_millis(),
@@ -824,7 +830,11 @@ mod tests {
         assert!(attempt.record()["replay_reason"].is_null());
         assert!(attempt.record()["prefix_group"].is_null());
         assert!(attempt.record()["prefix_bytes"].is_null());
+        assert_eq!(attempt.record()["warm_wait_ms"], 0);
+        assert!(attempt.record()["warm_group"].is_null());
         attempt.prefix = Prefix::new("private", &[]);
+        attempt.warm_wait_ms = 123;
+        attempt.warm_group = Some(0x1234);
         attempt.replay_reason = Some("history_changed");
         attempt.last_call = Tokens::parse(&json!({
             "inputTokens":21,"cachedInputTokens":9,"cacheWriteInputTokens":2,"outputTokens":1
@@ -836,6 +846,8 @@ mod tests {
         assert!(!record.to_string().contains("private"));
         assert_eq!(record["prefix_bytes"], 7);
         assert_eq!(record["prefix_group"].as_str().unwrap().len(), 16);
+        assert_eq!(record["warm_wait_ms"], 123);
+        assert_eq!(record["warm_group"], "0000000000001234");
         attempt.prefix = Prefix::new("private", &[]);
         assert_eq!(record["prefix_group"], attempt.record()["prefix_group"]);
         attempt.prefix = Prefix::new("changed", &[]);

@@ -4628,24 +4628,20 @@ async fn run_review_tool_with_cmd_and_overrides(
     let provider: Arc<dyn AiProvider> = crate::ai::decorate_uncached(provider, move |p| {
         let limited: Arc<dyn AiProvider> = Arc::new(
             crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider::new(
-                p,
+                p.clone(),
                 llm_semaphore.clone(),
             )
             .with_budget(Some(deadline_budget.clone()))
             .with_quota(Some(quota_manager.clone())),
         );
+        let admitted = p.wrap_before_dispatch(limited, Some(deadline_budget.clone()));
         let backoff: Arc<dyn AiProvider> =
             Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
-                limited,
+                admitted,
                 quota_manager.clone(),
                 Some(deadline_budget.clone()),
             ));
-        // Gate Turn-1 KV-cache warming here (inside any parent CachingAiProvider
-        // and outside BackoffProvider) so stdio-* worker subprocesses never place
-        // WarmTurnGateProvider outside the parent SQLite response cache.
-        Arc::new(crate::workflow::warm_gate::WarmTurnGateProvider::new(
-            backoff,
-        ))
+        crate::workflow::WarmTurnGateProvider::wrap_if_needed(backoff)
     });
 
     let mut spawned_tasks = Vec::new();

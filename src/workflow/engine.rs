@@ -147,13 +147,7 @@ impl WorkflowEngine {
         state: &mut S,
         event_cb: Option<&(dyn Fn(WorkflowEvent) + Send + Sync)>,
     ) -> Result<WorkflowOutcome> {
-        let provider = if env.provider.handles_warm_turn_gate() {
-            Arc::clone(&env.provider)
-        } else {
-            crate::ai::decorate_uncached(Arc::clone(&env.provider), |inner| {
-                Arc::new(WarmTurnGateProvider::new(inner))
-            })
-        };
+        let provider = WarmTurnGateProvider::wrap_if_needed(Arc::clone(&env.provider));
         let gated_env = WorkflowEnv {
             provider,
             tools: Arc::clone(&env.tools),
