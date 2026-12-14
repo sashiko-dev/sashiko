@@ -671,7 +671,7 @@ fn start_error(error: &Value) -> anyhow::Error {
     remote_error(error).into()
 }
 
-fn turn_error(error: &Value) -> anyhow::Error {
+fn turn_error(error: &Value, tokens: Option<Tokens>) -> anyhow::Error {
     if !refused(error) {
         return remote_error(error).into();
     }
@@ -680,7 +680,11 @@ fn turn_error(error: &Value) -> anyhow::Error {
             .as_str()
             .unwrap_or("Codex cybersecurity-policy refusal"),
     );
-    super::CyberPolicyRejection { message }.into()
+    super::CyberPolicyRejection {
+        message,
+        usage: tokens.map(Tokens::usage),
+    }
+    .into()
 }
 
 fn remote_error(error: &Value) -> RemoteAiError {
@@ -1660,7 +1664,7 @@ impl Thread {
                     // only the terminal error confirms the reason for failure.
                     return Err(tokio::task::spawn_blocking(move || {
                         if explicit {
-                            turn_error(&error)
+                            turn_error(&error, tokens)
                         } else {
                             remote_error(&error).into()
                         }
