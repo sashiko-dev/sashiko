@@ -15,8 +15,11 @@
 //! Codex app-server v2 over the managed local Unix socket. One connection
 //! belongs to one conversation; the daemon, not Sashiko, owns the login.
 
+mod parent;
 mod tools;
 mod turn;
+
+pub(super) use parent::CacheParent;
 use turn::Turn;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -122,6 +125,7 @@ pub(super) struct Client {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
     experimental: bool,
+    home: Option<PathBuf>,
 }
 
 fn transient(message: impl Into<String>) -> anyhow::Error {
@@ -315,12 +319,13 @@ impl Client {
             socket,
             next_id: 1,
             experimental,
+            home: None,
         };
         let info = json!({"name": "sashiko", "version": env!("CARGO_PKG_VERSION")});
         // Thread starts are broadcast to every client and can include a
         // preview. We use the RPC result, not the broadcast. Keep status
         // and close notifications so we can check parked threads.
-        client
+        let initialized = client
             .call(
                 "initialize",
                 json!({"clientInfo": info, "capabilities": {
@@ -333,6 +338,10 @@ impl Client {
                 ignore_notification,
             )
             .await?;
+        client.home = initialized["codexHome"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
         client.send(json!({"method": "initialized"})).await?;
         Ok(client)
     }
@@ -495,6 +504,14 @@ impl Client {
                             start_error(&error)
                         });
                     }
+                    if method == "thread/read"
+                        && error["code"] == -32600
+                        && error["message"]
+                            .as_str()
+                            .is_some_and(|m| m.starts_with("thread not loaded: "))
+                    {
+                        return Ok(Value::Null);
+                    }
                     let remote = if bytes >= BLOCKING_JSON {
                         tokio::task::spawn_blocking(move || remote_error(&error)).await?
                     } else {
@@ -650,6 +667,7 @@ pub(super) struct Thread {
     id: String,
     model: String,
     primary_effort: Option<String>,
+    cache_parent: CacheParent,
     effort: Option<String>,
     usage: Option<Tokens>,
     // A missing boundary can make the next delta span multiple models.
@@ -983,7 +1001,7 @@ impl Thread {
 
     async fn open(path: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Self> {
         let directory = WorkingDir::create().await?;
-        let (client, reply) = timeout(
+        let (client, reply, cache_parent) = timeout(
             SETUP,
             Self::open_conversation(path, route, &directory.path, tools),
         )
@@ -1001,6 +1019,7 @@ impl Thread {
                 .as_str()
                 .context("missing Codex model")?
                 .to_owned(),
+            cache_parent,
             primary_effort: effort.clone(),
             effort,
             usage: None,
@@ -1075,11 +1094,40 @@ impl Thread {
         route: &CodexRoute,
         cwd: &Path,
         tools: &[AiTool],
-    ) -> Result<(Client, Value)> {
-        let (mut client, params) = Self::configured(path, route, cwd, tools).await?;
+    ) -> Result<(Client, Value, CacheParent)> {
+        let (mut client, mut params) = Self::configured(path, route, cwd, tools).await?;
+        let warn_unshared = |cause: &str| {
+            let reason = redact_secret(cause);
+            warn!(
+                reason = ?utf8_prefix(&reason, 512),
+                "{}codex-cli: cache parent unavailable, starting a standalone ephemeral thread",
+                get_log_prefix()
+            );
+        };
+        if client.home.is_some() {
+            let fork = parent::fork(&mut client, path, route, params);
+            match timeout(SETUP / 2, fork).await {
+                Ok(Ok((reply, usage))) => return Ok((client, reply, usage)),
+                Ok(Err(e)) if e.is::<ProgramRejected>() => return Err(e),
+                Ok(Err(e))
+                    if e.downcast_ref::<RemoteAiError>()
+                        .is_some_and(|e| matches!(e.class, AiErrorClass::RateLimit { .. })) =>
+                {
+                    return Err(e);
+                }
+                Ok(Err(e)) => warn_unshared(&format!("{e:#}")),
+                Err(_) => warn_unshared("timed out setting up the Codex cache parent"),
+            }
+            // A failed fork may leave pending replies or an unusable
+            // connection. No review input has been submitted yet.
+            drop(client);
+            (client, params) = Self::configured(path, route, cwd, tools).await?;
+        } else {
+            warn_unshared("daemon did not provide an absolute codexHome");
+        }
         let reply = client.setup("thread/start", params.clone(), route).await?;
         Self::validate(&reply, &params)?;
-        Ok((client, reply))
+        Ok((client, reply, CacheParent::Standalone))
     }
 
     fn validate<'a>(reply: &'a Value, params: &Value) -> Result<&'a str> {
@@ -1142,6 +1190,9 @@ impl Thread {
         // encoding a large prompt, the encoder has no socket to write to.
         ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
         self.reusable = false;
+        if !attempt.continued {
+            attempt.cache_parent = Some(self.cache_parent);
+        }
         let mut params = json!({"threadId":self.id, "input":[{"type":"text"}]});
         // The saved Daybreak setting applies only to persistent threads.
         // Each turn requests its route's program; the server authorizes it.
