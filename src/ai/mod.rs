@@ -798,6 +798,13 @@ pub trait AiProvider: Send + Sync {
         self.get_capabilities().model_name
     }
 
+    /// A versioned namespace for transports with incompatible prompts or
+    /// tool formats. Unlike model and configuration strings, this is fixed
+    /// by the provider and must match even when resuming across models.
+    fn cache_transport(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Returns the model that answered a completed request. Providers that
     /// route individual conversations to fallback models override this so
     /// response-cache metadata names the actual source model.

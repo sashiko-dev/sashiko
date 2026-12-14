@@ -2562,6 +2562,10 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
     }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
+    }
 }
 
 #[cfg(feature = "server")]
