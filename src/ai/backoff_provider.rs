@@ -40,6 +40,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use crate::ai::quota::QuotaManager;
+use crate::ai::wait_trace::Wait;
 use crate::ai::{
     AiErrorClass, AiProvider, AiProviderDecorator, AiRequest, AiResponse, CacheStats,
     ProviderCapabilities, classify_ai_error, classify_ai_error_detail, get_log_prefix,
@@ -333,16 +334,24 @@ pub struct BackoffProvider {
 }
 
 impl BackoffProvider {
-    async fn wait_for_quota(&self, cooldown_only: bool) -> Result<()> {
+    async fn wait_for_quota(
+        &self,
+        cooldown_only: bool,
+        conversation: Option<uuid::Uuid>,
+    ) -> Result<()> {
         let slept = {
             let _wait_guard = self.budget.as_ref().map(|b| {
                 b.on_wait_start();
                 QuotaWaitGuard(b.as_ref())
             });
             if cooldown_only {
-                self.quota.wait_for_cooldown().await
+                Wait::new("cooldown", conversation)
+                    .delay(self.quota.wait_for_cooldown())
+                    .await
             } else {
-                self.quota.wait_for_access().await
+                Wait::new("quota", conversation)
+                    .delay(self.quota.wait_for_access())
+                    .await
             }
         };
         if let Some(budget) = &self.budget {
@@ -417,7 +426,7 @@ impl AiProvider for BackoffProvider {
         loop {
             // Honour any active global rate-limit window before trying. The
             // wait is reported so a caller can keep it off its own deadline.
-            self.wait_for_quota(self.inner.handles_dispatch_gate())
+            self.wait_for_quota(self.inner.handles_dispatch_gate(), request.conversation_id)
                 .await?;
 
             let call_started = record_telemetry.then(std::time::Instant::now);
@@ -510,13 +519,15 @@ impl AiProvider for BackoffProvider {
                                 retry_target,
                                 e
                             );
-                            sleep(jittered).await;
+                            Wait::new("backoff", request.conversation_id)
+                                .delay(sleep(jittered))
+                                .await;
                         }
                         AiErrorClass::Fatal | AiErrorClass::RetrySession => return Err(e),
                     }
                     if rebuild {
                         // Don't reserve a dispatch slot for the stale request.
-                        self.wait_for_quota(true).await?;
+                        self.wait_for_quota(true, request.conversation_id).await?;
                         return Err(super::RemoteAiError {
                             message: e.to_string(),
                             class: AiErrorClass::RetrySession,
