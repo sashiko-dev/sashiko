@@ -649,12 +649,13 @@ fn cli_overrides(cli: &Cli) -> Overrides {
 
 /// Ends a worker that failed, reporting why on stdout, where the daemon reads
 /// a worker's result whether it succeeded or not.
-fn exit_worker_with_error(error: String) -> ! {
-    let _ = print_worker_json(&serde_json::json!({
+async fn exit_worker_with_error(error: String) -> ! {
+    let _ = publish_worker_json(serde_json::json!({
         "patchset_id": 0,
         "error": error
-    }));
-    exit_dropping_sessions(1);
+    }))
+    .await;
+    exit_dropping_sessions(1).await;
 }
 
 /// Formats a top-level CLI error chain using `Display` instead of `Debug`,
@@ -705,15 +706,144 @@ fn format_daemon_startup_error(settings_path: &Path, reason: &str) -> String {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = try_main().await {
-        eprintln!("Error: {}", format_cli_error(err.as_ref()));
-        exit_dropping_sessions(1);
+#[derive(Clone)]
+struct Interrupt {
+    code: i32,
+    display: Option<Arc<std::sync::Mutex<ProgressState>>>,
+}
+
+impl Interrupt {
+    fn finish_display(&self) {
+        if let Some(state) = &self.display {
+            finish_progress(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+        }
     }
+}
+
+static INTERRUPT: std::sync::LazyLock<tokio::sync::watch::Sender<Option<Interrupt>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(None));
+static STDOUT_PUBLICATION: std::sync::LazyLock<
+    std::sync::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+// Keep report formatting and writing off the foreground task so a blocked
+// consumer cannot prevent the first signal from initiating shutdown.
+async fn publish_stdout(
+    write: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let (finished_tx, finished_rx) = tokio::sync::watch::channel(false);
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut publication = STDOUT_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if INTERRUPT.borrow().is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            publication.as_ref().is_none_or(|current| *current.borrow()),
+            "another stdout publication is still running"
+        );
+        *publication = Some(finished_rx);
+        tokio::task::spawn_blocking(move || {
+            // Color resets may follow the last newline. Process exit does
+            // not run the usual stdout cleanup, and a flush can block too.
+            let result = write().and_then(|()| Ok(std::io::stdout().flush()?));
+            finished_tx.send_replace(true);
+            let _ = result_tx.send(result);
+        });
+    }
+    result_rx.await??;
+    Ok(())
+}
+
+async fn drain_stdout_publication() {
+    let mut publication = STDOUT_PUBLICATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(ref mut finished) = publication
+        && !*finished.borrow_and_update()
+        && tokio::time::timeout(std::time::Duration::from_secs(2), finished.changed())
+            .await
+            .is_err()
+    {
+        warn!("Timed out waiting for stdout publication to finish");
+    }
+}
+
+fn print_json_report(value: &impl serde::Serialize) -> anyhow::Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    writeln!(std::io::stdout().lock(), "{text}")?;
+    Ok(())
+}
+
+async fn publish_worker_json(value: serde_json::Value) -> anyhow::Result<()> {
+    publish_stdout(move || print_worker_json(&value)).await
+}
+
+async fn publish_text(text: String) -> anyhow::Result<()> {
+    publish_stdout(move || Ok(std::io::stdout().lock().write_all(text.as_bytes())?)).await
+}
+
+#[tokio::main]
+async fn main() -> ! {
+    let mut interrupt = INTERRUPT.subscribe();
+    // Drop the foreground command before stopping the providers.
+    // It cannot print a cancelled result or start another batch iteration
+    // while the background jobs drain.
+    let result = tokio::select! {
+        biased;
+        _ = interrupt.changed() => None,
+        result = try_main() => Some(result),
+    };
+    let signal = interrupt.borrow().clone();
+    if let Some(signal) = signal {
+        exit_dropping_sessions(signal.code).await;
+    }
+    if let Some(Err(err)) = result {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Error: {}",
+            format_cli_error(err.as_ref())
+        );
+        exit_dropping_sessions(1).await;
+    }
+    // Returning drops the Tokio runtime, which waits indefinitely for
+    // blocking tasks even after their cleanup deadlines have elapsed.
+    exit_dropping_sessions(0).await
+}
+
+async fn shutdown_cli() {
+    #[cfg(feature = "server")]
+    sashiko::worker::review_jobs::shutdown().await;
+    cleanup_local_providers().await;
+    drain_stdout_publication().await;
+    // A command can skip publication and reach its own exit path in the
+    // same poll in which the signal arrives. Honor it on every exit path.
+    let pending = INTERRUPT.borrow().clone();
+    if let Some(signal) = pending {
+        let code = signal.code;
+        finish_blocking(move || signal.finish_display()).await;
+        std::process::exit(code);
+    }
+}
+
+// A paused terminal or a slow filesystem must not keep the runtime
+// from processing a second signal while shutdown is in progress.
+async fn finish_blocking(task: impl FnOnce() + Send + 'static) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(task),
+    )
+    .await;
+}
+
+async fn cleanup_local_providers() {
+    sashiko::ai::cli_common::kill_live_groups();
     // A provider dropped on the way out leaves its removals queued on the
     // blocking pool, which the runtime may shut down before running them
-    sashiko::ai::claude_cli::remove_session_files();
+    finish_blocking(sashiko::ai::claude_cli::remove_session_files).await;
 }
 
 fn configured_repository(settings: &Settings) -> Option<PathBuf> {
@@ -893,12 +1023,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             Commands::Notes { command, prompts } => {
                 let repo = current_git_toplevel()?;
                 let prompts_dir = resolve_prompts_path(prompts.clone(), project)?;
+                exit_on_interrupt(None);
                 sashiko::notes::cli::run(
                     command,
                     project,
                     &repo,
                     &prompts_dir,
                     settings_result.as_ref().ok(),
+                    publish_text,
                 )
                 .await?;
                 return Ok(());
@@ -1003,13 +1135,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } => {
                 std::panic::set_hook(Box::new(|info| {
-                    eprintln!("CRITICAL ERROR: Panic detected: {}", info);
+                    let _ = writeln!(std::io::stderr(), "CRITICAL ERROR: Panic detected: {info}");
                 }));
 
                 let settings = match settings_result {
                     Ok(settings) => settings,
                     Err(e) => {
-                        exit_worker_with_error(format_settings_load_error(&settings_path, &e))
+                        exit_worker_with_error(format_settings_load_error(&settings_path, &e)).await
                     }
                 };
 
@@ -1045,10 +1177,12 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             obj.insert("format_violations".to_string(), serde_json::json!(fv));
                         }
-                        print_worker_json(&val).map_err(Box::<dyn std::error::Error>::from)?;
+                        publish_worker_json(val)
+                            .await
+                            .map_err(Box::<dyn std::error::Error>::from)?;
                         return Ok(());
                     }
-                    Err(e) => exit_worker_with_error(e.to_string()),
+                    Err(e) => exit_worker_with_error(e.to_string()).await,
                 }
             }
             Commands::Repo {
@@ -1088,6 +1222,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "server")]
                 {
+                    exit_on_interrupt(None);
                     return handle_benchmark_command(
                         project,
                         benchmark_file,
@@ -2090,13 +2225,13 @@ async fn run_daemon(
     // Keep the main thread running
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        // The daemon must finish its own metrics flush and token cleanup
+        // rather than have main drop it on the first signal.
+        let (pending, mut interrupt) = tokio::sync::watch::channel(None);
+        for kind in [SignalKind::interrupt(), SignalKind::terminate()] {
+            listen_for_interrupt(kind, pending.clone(), None)?;
         }
+        interrupt.changed().await?;
     }
 
     #[cfg(not(unix))]
@@ -2160,8 +2295,7 @@ async fn run_daemon(
 
     // Each CLI runs in a process group of its own, so the terminal's signal
     // never reached it, and exit() runs no destructor that would.
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
+    cleanup_local_providers().await;
     info!("Shutdown complete.");
     std::process::exit(0);
 }
@@ -2393,7 +2527,7 @@ fn watch_for_resize(
     state: Arc<std::sync::Mutex<ProgressState>>,
     stream: impl AsFd + Send + 'static,
     mut repaint: impl FnMut(&mut ProgressState) + Send + 'static,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<tokio::task::JoinSet<()>> {
     window_size(&stream)?;
 
     let mut resized = match signal(SignalKind::window_change()) {
@@ -2417,7 +2551,11 @@ fn watch_for_resize(
         }
     }
 
-    Some(tokio::spawn(async move {
+    // Dropping the review on interrupt must abort the watcher, not detach
+    // it to repaint while the providers shut down. JoinSet also lets the
+    // normal exit path wait for any repaint already in progress.
+    let mut watcher = tokio::task::JoinSet::new();
+    watcher.spawn(async move {
         while resized.recv().await.is_some() {
             // The signal is delivered to the process, not to a stream, so it
             // says only that something was resized. Ask what this stream is now
@@ -2428,6 +2566,10 @@ fn watch_for_resize(
             };
 
             let mut state = state.lock().unwrap();
+            // An abort cannot preempt a watcher already waiting for this lock.
+            if INTERRUPT.borrow().is_some() {
+                break;
+            }
             if (state.terminal_rows, state.terminal_width) == (rows, cols) {
                 continue;
             }
@@ -2435,7 +2577,8 @@ fn watch_for_resize(
             state.terminal_width = cols;
             repaint(&mut state);
         }
-    }))
+    });
+    Some(watcher)
 }
 
 struct ProgressState {
@@ -2656,8 +2799,8 @@ fn release_region_on_panic() {
 /// Exits with code once the work is done. std::process::exit drops nothing,
 /// so the claude-cli sessions the providers still hold would leave their
 /// transcripts behind
-fn exit_dropping_sessions(code: i32) -> ! {
-    sashiko::ai::claude_cli::remove_session_files();
+async fn exit_dropping_sessions(code: i32) -> ! {
+    shutdown_cli().await;
     std::process::exit(code);
 }
 
@@ -2669,41 +2812,70 @@ fn exit_dropping_sessions(code: i32) -> ! {
 /// it either, and a review nobody will read runs on and bills for it. With a
 /// reserved region the scroll region outlives the process as well: the shell
 /// that comes back is confined to the top of the screen until something resets
-/// it. So the signals that end a review are taken, the CLIs killed, the reset
-/// written when `release_region` is set, and the process left to exit with the
-/// status that signal would have given it.
-///
-/// Saves and restores the cursor around the reset, as the panic hook does, or a
-/// review interrupted mid-frame reports from the top of the screen.
+/// it. Stop repainting under the same lock as the resize and progress
+/// callbacks, then give back any reserved region before exiting.
 ///
 /// Taking them replaces the default action, so the exit status is put back by
 /// hand: the shell that started the review still sees it die of the signal it
-/// sent. The reset is four bytes and the exit follows it, so the window where a
-/// second interrupt would find nothing listening is not one worth covering.
-fn exit_on_interrupt(release_region: bool) {
+/// sent. Give active review jobs a bounded interval to stop before exiting.
+fn exit_on_interrupt(display: Option<Arc<std::sync::Mutex<ProgressState>>>) {
     for kind in [
         SignalKind::interrupt(),
         SignalKind::terminate(),
         SignalKind::hangup(),
     ] {
-        let Ok(mut signalled) = signal(kind) else {
-            warn!("An interrupted review cannot stop the CLIs it spawned");
-            continue;
-        };
-
-        tokio::spawn(async move {
-            if signalled.recv().await.is_some() {
-                sashiko::ai::cli_common::kill_live_groups();
-                sashiko::ai::claude_cli::remove_session_files();
-                if release_region {
-                    // Scrolling back to the whole screen, leaving the cursor
-                    // where the output had reached, and a line to report from.
-                    let _ = std::io::stderr().write_all(b"\x1b7\x1b[r\x1b8\n");
-                }
-                std::process::exit(128 + kind.as_raw_value());
-            }
-        });
+        if let Err(e) = listen_for_interrupt(kind, INTERRUPT.clone(), display.clone()) {
+            warn!("An interrupted review cannot stop the CLIs it spawned: {e}");
+        }
     }
+}
+
+// Session cleanup can block on disk and progress can block on stderr.
+// Give both a chance to finish within one shared exit deadline.
+async fn emergency_cleanup(
+    remove_files: impl FnOnce() + Send + 'static,
+    restore_display: impl FnOnce() + Send + 'static,
+) {
+    let files = tokio::task::spawn_blocking(remove_files);
+    let display = tokio::task::spawn_blocking(restore_display);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        tokio::join!(files, display)
+    })
+    .await;
+}
+
+fn listen_for_interrupt(
+    kind: SignalKind,
+    pending: tokio::sync::watch::Sender<Option<Interrupt>>,
+    display: Option<Arc<std::sync::Mutex<ProgressState>>>,
+) -> std::io::Result<()> {
+    let mut signalled = signal(kind)?;
+    let code = 128 + kind.as_raw_value();
+    tokio::spawn(async move {
+        while signalled.recv().await.is_some() {
+            if !pending.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(Interrupt {
+                    code,
+                    display: display.clone(),
+                });
+                true
+            }) {
+                sashiko::ai::cli_common::kill_live_groups();
+                let first = pending.borrow().clone();
+                emergency_cleanup(sashiko::ai::claude_cli::remove_session_files, move || {
+                    if let Some(first) = first {
+                        first.finish_display();
+                    }
+                })
+                .await;
+                std::process::exit(code);
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Writes what `paint` produces to stderr, in one write.
@@ -3439,7 +3611,7 @@ async fn handle_review_command(
     if display.reservation_capable {
         release_region_on_panic();
     }
-    exit_on_interrupt(display.reservation_capable);
+    exit_on_interrupt(display.reservation_capable.then(|| progress_state.clone()));
 
     // Only a display that draws again has a size to be wrong about: appended
     // lines are never drawn twice.
@@ -3466,42 +3638,42 @@ async fn handle_review_command(
     )
     .await;
 
-    if let Some(resize) = resize {
+    if let Some(mut resize) = resize {
         // Asked to stop, and waited for. A repaint already past its await and
         // waiting on the display's lock has nowhere to be cancelled, so without
         // the wait it can take the screen again after it has been given back, and
         // leave the terminal scrolling inside a region nothing owns.
-        resize.abort();
-        let _ = resize.await;
+        resize.shutdown().await;
     }
 
     // Before anything else prints, and before a failed review carries its error
     // out of here: the report is ordinary output, and the screen has to be whole
     // again for it either way.
-    finish_progress(&mut progress_state.lock().unwrap());
-    let result = result?;
-
-    if agent {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&format_agent_review_output(&result))?
-        );
-    } else {
-        match format {
-            OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            }
-            OutputFormat::Text => {
-                print_review_result(&result, &input, report.color, report_preexisting)?;
+    tokio::task::spawn_blocking(move || finish_progress(&mut progress_state.lock().unwrap()))
+        .await?;
+    let result = Arc::new(result?);
+    let printable = Arc::clone(&result);
+    let color = report.color;
+    publish_stdout(move || {
+        if agent {
+            print_json_report(&format_agent_review_output(&printable))?;
+        } else {
+            match format {
+                OutputFormat::Json => print_json_report(printable.as_ref())?,
+                OutputFormat::Text => {
+                    print_review_result(&printable, &input, color, report_preexisting)?;
+                }
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     if result_is_incomplete(&result) {
-        exit_dropping_sessions(3);
+        exit_dropping_sessions(3).await;
     }
     if result_has_high_or_critical_findings(&result) {
-        exit_dropping_sessions(1);
+        exit_dropping_sessions(1).await;
     }
 
     Ok(())
@@ -3544,14 +3716,14 @@ async fn handle_benchmark_command(
     )
     .await?;
 
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+    publish_stdout(move || {
+        match format {
+            OutputFormat::Json => print_json_report(&report)?,
+            OutputFormat::Text => print_benchmark_report(&report, out_stream.color)?,
         }
-        OutputFormat::Text => {
-            print_benchmark_report(&report, out_stream.color)?;
-        }
-    }
+        Ok(())
+    })
+    .await?;
 
     Ok(())
 }
@@ -3927,7 +4099,7 @@ async fn handle_scan_command(
         }
     };
 
-    exit_on_interrupt(false);
+    exit_on_interrupt(None);
 
     let summary = sashiko::scan::run_scan(
         sashiko::scan::ScanOptions {
@@ -3951,19 +4123,21 @@ async fn handle_scan_command(
     )
     .await?;
 
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
-        OutputFormat::Text => {
-            let mut stdout = StandardStream::stdout(report.color);
-            write_scan_result(&mut stdout, &summary)?;
-        }
-    }
-
     let code = scan_exit_code(&summary);
+    publish_stdout(move || {
+        match format {
+            OutputFormat::Json => print_json_report(&summary)?,
+            OutputFormat::Text => {
+                let mut stdout = StandardStream::stdout(report.color);
+                write_scan_result(&mut stdout, &summary)?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
     if code != 0 {
-        exit_dropping_sessions(code);
+        exit_dropping_sessions(code).await;
     }
 
     Ok(())
@@ -4007,44 +4181,44 @@ async fn handle_bugs_evaluate_security_command(
     .with_effort(settings.effective_effort())
     .with_max_interactions(settings.ai.max_interactions);
 
-    exit_on_interrupt(false);
+    exit_on_interrupt(None);
 
     if let Some(bug_ref) = bug {
         let res = worker.evaluate_single_bug_security(&bug_ref).await;
-        sashiko::ai::cli_common::kill_live_groups();
-        sashiko::ai::claude_cli::remove_session_files();
+        cleanup_local_providers().await;
         let (updated_bug, evaluation) = res?;
-        match format {
-            OutputFormat::Json => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "bugid": updated_bug.bugid,
-                        "title": updated_bug.problem(),
-                        "lifecycle_status": updated_bug.lifecycle_status,
-                        "security_evaluation": evaluation,
-                    }))?
-                );
-            }
-            OutputFormat::Text => {
-                println!(
-                    "{}: {} {:.1} ({})",
-                    updated_bug.bugid,
-                    evaluation.qualitative_rating,
-                    evaluation.score,
-                    evaluation.security_class
-                );
-                if let Some(ref vec) = evaluation.cvss_vector {
-                    println!("  CVSS v4.0: {vec}");
+        publish_stdout(move || {
+            match format {
+                OutputFormat::Json => print_json_report(&serde_json::json!({
+                    "bugid": updated_bug.bugid,
+                    "title": updated_bug.problem(),
+                    "lifecycle_status": updated_bug.lifecycle_status,
+                    "security_evaluation": evaluation,
+                }))?,
+                OutputFormat::Text => {
+                    let mut out = std::io::stdout().lock();
+                    writeln!(
+                        out,
+                        "{}: {} {:.1} ({})",
+                        updated_bug.bugid,
+                        evaluation.qualitative_rating,
+                        evaluation.score,
+                        evaluation.security_class
+                    )?;
+                    if let Some(ref vec) = evaluation.cvss_vector {
+                        writeln!(out, "  CVSS v4.0: {vec}")?;
+                    }
+                    if let (Some(v31_vec), Some(v31_score)) =
+                        (&evaluation.cvss_v31_vector, evaluation.cvss_v31_score)
+                    {
+                        writeln!(out, "  CVSS v3.1: {v31_vec} ({v31_score:.1})")?;
+                    }
+                    writeln!(out, "  Summary:   {}", evaluation.summary)?;
                 }
-                if let (Some(v31_vec), Some(v31_score)) =
-                    (&evaluation.cvss_v31_vector, evaluation.cvss_v31_score)
-                {
-                    println!("  CVSS v3.1: {v31_vec} ({v31_score:.1})");
-                }
-                println!("  Summary:   {}", evaluation.summary);
             }
-        }
+            Ok(())
+        })
+        .await?;
         return Ok(());
     }
 
@@ -4062,26 +4236,31 @@ async fn handle_bugs_evaluate_security_command(
     let (succeeded, failed) = worker
         .evaluate_bugs_security_batch(limit, concurrency)
         .await;
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
-    match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "queued_for_reevaluation": queued_for_reeval,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                }))?
-            );
-        }
-        OutputFormat::Text => {
-            if re_evaluate {
-                println!("Queued {queued_for_reeval} bug(s) for security re-evaluation.");
+    cleanup_local_providers().await;
+    publish_stdout(move || {
+        match format {
+            OutputFormat::Json => print_json_report(&serde_json::json!({
+                "queued_for_reevaluation": queued_for_reeval,
+                "succeeded": succeeded,
+                "failed": failed,
+            }))?,
+            OutputFormat::Text => {
+                let mut out = std::io::stdout().lock();
+                if re_evaluate {
+                    writeln!(
+                        out,
+                        "Queued {queued_for_reeval} bug(s) for security re-evaluation."
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "Security evaluation complete: {succeeded} succeeded, {failed} failed."
+                )?;
             }
-            println!("Security evaluation complete: {succeeded} succeeded, {failed} failed.");
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     if failed > 0 && succeeded == 0 {
         return Err(format!("all {failed} security evaluation(s) failed").into());
@@ -5931,6 +6110,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn emergency_display_cleanup_does_not_wait_for_session_files() {
+        use std::time::Duration;
+
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, removing) = tokio::sync::oneshot::channel();
+        let (reset, restored) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(emergency_cleanup(
+            move || {
+                let _ = started.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            },
+            move || {
+                let _ = reset.send(());
+            },
+        ));
+        // The blocking workers run on wall time. Cleanup must finish
+        // while file removal is still blocked on the release channel.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            removing.await.unwrap();
+            restored.await.unwrap();
+            cleanup.await.unwrap();
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_publication_preserves_signal_exit_status() {
+        const CHILD: &str = "SASHIKO_TEST_INTERRUPT_EXIT";
+        if std::env::var_os(CHILD).is_some() {
+            INTERRUPT.send_replace(Some(Interrupt {
+                code: 130,
+                display: None,
+            }));
+            publish_stdout(|| panic!("late stdout publication"))
+                .await
+                .unwrap();
+            exit_dropping_sessions(3).await;
+        }
+
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tests::interrupted_publication_preserves_signal_exit_status",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(130), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn second_interrupt_exits_during_cleanup() {
+        use rustix::process::{Signal, getpid, kill_process};
+        const CHILD: &str = "SASHIKO_TEST_SECOND_INTERRUPT";
+        if let Ok(second) = std::env::var(CHILD) {
+            let mut pending = INTERRUPT.subscribe();
+            let mut state = progress_state(reserving((24, 80)));
+            state.reserved = 1;
+            let display = Arc::new(std::sync::Mutex::new(state));
+            exit_on_interrupt(Some(display.clone()));
+            kill_process(getpid(), Signal::INT).unwrap();
+            pending.changed().await.unwrap();
+            assert_eq!(pending.borrow().as_ref().unwrap().code, 130);
+            // Race main's first-signal cleanup in both orders.
+            if second == "TERM" {
+                pending.borrow().as_ref().unwrap().finish_display();
+            } else if second == "LOCKED" {
+                let (locked, wait) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _guard = display.lock().unwrap();
+                    locked.send(()).unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                wait.await.unwrap();
+                // On this single-thread runtime, a synchronous display
+                // lock in the first exit path would block the second signal.
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    kill_process(getpid(), Signal::TERM).unwrap();
+                });
+                exit_dropping_sessions(130).await;
+            }
+            let signal = if second == "INT" {
+                Signal::INT
+            } else {
+                Signal::TERM
+            };
+            kill_process(getpid(), signal).unwrap();
+            std::future::pending::<()>().await;
+        }
+
+        // Exercise process exit only in a separate copy of this test.
+        for (second, expected) in [("INT", 130), ("TERM", 143), ("LOCKED", 143)] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "tests::second_interrupt_exits_during_cleanup"])
+                .env(CHILD, second)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let resets = stderr.matches("\x1b[r").count();
+            match second {
+                "LOCKED" => assert_eq!(resets, 0, "{stderr:?}"),
+                "TERM" => assert_eq!(resets, 1, "{stderr:?}"),
+                // Only emergency cleanup runs here. It may time out.
+                "INT" => assert!(resets <= 1, "{stderr:?}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_stdout_publication_finishes_before_cleanup() {
+        const CHILD: &str = "SASHIKO_TEST_STDOUT_PUBLICATION";
+        if std::env::var_os(CHILD).is_some() {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let writer = tokio::spawn(publish_stdout(move || {
+                let _ = started_tx.send(());
+                release_rx.recv().unwrap();
+                Ok(())
+            }));
+            started_rx.await.unwrap();
+            INTERRUPT.send_replace(Some(Interrupt {
+                code: 130,
+                display: None,
+            }));
+            let mut draining = std::pin::pin!(drain_stdout_publication());
+            std::future::poll_fn(|cx| {
+                assert!(draining.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            release_tx.send(()).unwrap();
+            draining.await;
+            writer.await.unwrap().unwrap();
+            // A signal cannot schedule another worker result after cleanup.
+            publish_stdout(|| panic!("late stdout publication"))
+                .await
+                .unwrap();
+            return;
+        }
+
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tests::interrupted_stdout_publication_finishes_before_cleanup",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_resize_watcher_stops_repaints() {
+        let pty = std::fs::File::open("/dev/ptmx").expect("open /dev/ptmx");
+        resize(&pty, 24, 80);
+        let state = Arc::new(std::sync::Mutex::new(progress_state(reserving((24, 80)))));
+        let (paint, mut repaints) = tokio::sync::mpsc::unbounded_channel();
+        let watching = watch_for_resize(state, pty, move |_| {
+            paint.send(()).unwrap();
+        })
+        .expect("follow a terminal that has a size");
+
+        // Interrupting a pending review drops the watcher without joining it.
+        // Its callback must be released even if no further SIGWINCH arrives.
+        drop(watching);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), repaints.recv())
+                .await
+                .expect("resize task outlived the review"),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn test_a_resize_is_followed_while_the_review_runs() {
         let pty = std::fs::File::open("/dev/ptmx").expect("open /dev/ptmx");
         resize(&pty, 24, 80);
@@ -5942,7 +6318,7 @@ mod tests {
         // the run.
         let painted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = painted.clone();
-        let watching = watch_for_resize(
+        let mut watching = watch_for_resize(
             state.clone(),
             pty.try_clone().expect("dup the pty"),
             move |_| {
@@ -5983,7 +6359,7 @@ mod tests {
         }
         assert_eq!(painted.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        watching.abort();
+        watching.shutdown().await;
     }
 
     #[tokio::test]
@@ -6011,7 +6387,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().terminal_width, 132);
         assert_eq!(painted.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        watching.abort();
+        drop(watching);
     }
 
     #[tokio::test]

@@ -1922,8 +1922,15 @@ async fn run_worker_in_worktree(
 }
 
 pub async fn run_worker_from_stdin(options: WorkerOptions, settings: &Settings) -> Result<Value> {
-    let mut buffer = String::new();
-    if std::io::stdin().read_line(&mut buffer)? == 0 {
+    // Leave subsequent lines in stdin's shared buffer for the IPC reader.
+    // A blocking read on the runtime thread would also delay signal handling.
+    let buffer = tokio::task::spawn_blocking(|| {
+        let mut buffer = String::new();
+        std::io::stdin().read_line(&mut buffer)?;
+        Ok::<_, std::io::Error>(buffer)
+    })
+    .await??;
+    if buffer.is_empty() {
         return Err(anyhow!("No input provided on stdin"));
     }
     let input: ReviewInput = serde_json::from_str(&buffer)?;
@@ -1940,7 +1947,7 @@ pub const PROGRESS_LINE_PREFIX: &str = "progress: ";
 /// slow review is indistinguishable from a hung one.
 pub fn progress_to_stderr(event: ProgressEvent) {
     if let Some(line) = progress_line(event) {
-        eprintln!("{PROGRESS_LINE_PREFIX}{line}");
+        let _ = writeln!(std::io::stderr(), "{PROGRESS_LINE_PREFIX}{line}");
     }
 }
 
@@ -2293,8 +2300,9 @@ fn short_sha(sha: &str) -> String {
 }
 
 pub fn print_worker_json(result: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string(result)?);
-    std::io::stdout().flush()?;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", serde_json::to_string(result)?)?;
+    out.flush()?;
     Ok(())
 }
 

@@ -350,8 +350,10 @@ pub fn unregister_live_group(pgid: i32) {
 /// a Ctrl-C aimed at the terminal no longer reaches it, and the drop path of
 /// `write_prompt_and_wait()` never runs on `std::process::exit`.
 pub fn kill_live_groups() {
-    let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()));
-    for pgid in groups {
+    // A concurrent emergency exit must not see an empty list before the
+    // normal shutdown has finished issuing the signals.
+    let mut groups = LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    for pgid in groups.drain(..) {
         kill_group(pgid);
     }
 }
@@ -384,8 +386,14 @@ impl GroupGuard {
     }
 
     fn kill(&mut self) {
-        if let Some(pgid) = self.disarm() {
-            kill_group(pgid);
+        if let Some(pgid) = self.0.take() {
+            // An emergency exit must either signal this group itself or
+            // wait for our signal. Do not expose a gap between the two.
+            let mut groups = LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+            if groups.contains(&pgid) {
+                kill_group(pgid);
+                groups.retain(|g| *g != pgid);
+            }
         }
     }
 }
