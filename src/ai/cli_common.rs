@@ -96,16 +96,36 @@ pub fn build_prompt(request: &AiRequest) -> String {
 /// of TEXT_TOOL_REPLY, for a CLI that takes the reply some other way
 pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
     let mut out = String::new();
+    append_system(&mut out, request);
+    out.push_str(&build_turns_with(request, tool_reply));
+    out
+}
 
-    // System prompt
+fn append_system(out: &mut String, request: &AiRequest) {
     if let Some(sys) = &request.system {
         out.push_str("<system>\n");
         out.push_str(&render_system(sys));
         out.push_str("\n</system>\n\n");
     }
+}
 
-    out.push_str(&build_turns_with(request, tool_reply));
-    out
+/// Native tools are registered separately. Return the boundary of the
+/// shared system text for usage diagnostics.
+#[cfg(test)]
+pub(super) fn build_thread_prompt(request: &AiRequest) -> (String, usize) {
+    let mut out = String::new();
+    append_system(&mut out, request);
+    let prefix_len = out.len();
+    out.push_str(&render_turns(&request.messages));
+    if let Some(instruction) = request
+        .response_format
+        .as_ref()
+        .and_then(|format| format.format_json_schema_instruction())
+    {
+        out.push_str(&instruction);
+        out.push('\n');
+    }
+    (out, prefix_len)
 }
 
 /// Like build_prompt_with, without the system prompt, for a CLI that takes

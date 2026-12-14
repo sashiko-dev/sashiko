@@ -1396,7 +1396,11 @@ pub mod claude;
 pub mod claude_cli;
 pub mod claude_stream;
 pub mod cli_common;
+#[path = "codex_cli.rs"]
 pub mod codex_cli;
+#[cfg(test)]
+#[path = "codex_cli/mod.rs"]
+mod codex_client;
 pub mod concurrency_limited_provider;
 pub mod copilot_cli;
 pub mod devin_cli;

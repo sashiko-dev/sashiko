@@ -749,6 +749,10 @@ pub struct ClaudeCliSettings {
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
 pub struct CodexCliSettings {
+    /// Allow Codex to start its daemon if it reports that it is stopped.
+    #[cfg(test)]
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
     /// Reasoning effort passed as `codex exec -c model_reasoning_effort=<v>`.
     /// Valid values: "none", "minimal", "low", "medium", "high", "xhigh",
     /// "max". Leave unset for the account default. A `-c` override outranks
