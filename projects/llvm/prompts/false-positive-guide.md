@@ -47,13 +47,26 @@ not rationalized away and non-bugs are not reported.
    target tree consumes the null result without a guard and the resulting
    failure (crash, verifier error, or wrong code) can be demonstrated on that
    path.
+10. **Integer-source double rounding that cannot manifest in f16**: a
+    narrowing chain `int -> f32 -> f16/bf16` double-rounds only if the
+    `int -> f32` step is inexact for values that still produce a *finite*
+    result. If the result format's max finite value is below f32's
+    exact-representation range (2^24), then `int -> f32` is exact for every
+    finite result (e.g. f16 max 65504 < 2^24), and the chain is a single
+    rounding — not a bug. Report the chain only when the *result* format is
+    wide enough that an inexact intermediate can affect a finite result. This
+    exemption covers integer sources only; an `fp -> fp` narrowing chain can
+    double-round at any width, so review those per review-core.md item 8.
 
 ## 2. Real bugs you must NOT dismiss
 
 1. **The symmetric path is left unfixed**: clang usually has more than one
    implementation of the same conversion (Sema vs CodeGen, classic CodeGen vs
    CIR, constant evaluator vs runtime, C vs C++ frontend). If a patch fixes
-   one and misses its twin in the same change, that is a finding.
+   one and misses its twin in the same change, that is a finding. A symmetric
+   path is a finding only when the defect actually manifests on that path; if
+   the twin path has a representability or range constraint that makes the
+   defect unobservable (as with f16's 65504 < 2^24), it is not a bug.
 2. **Assertions versus release builds**: an assertion that fires from valid
    code means release builds silently misbehave. Never dismiss it as "just a
    debug assertion".
