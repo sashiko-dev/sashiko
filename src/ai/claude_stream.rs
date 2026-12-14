@@ -493,6 +493,16 @@ impl MessageStream {
     }
 
     pub fn on_event(&mut self, event: SseEvent) -> Result<Flow, StreamError> {
+        self.on_event_with_error_log(event, |build_msg| {
+            tracing::debug!("{}", build_msg());
+        })
+    }
+
+    fn on_event_with_error_log(
+        &mut self,
+        event: SseEvent,
+        log_error: impl FnOnce(&dyn Fn() -> String),
+    ) -> Result<Flow, StreamError> {
         let event = Event::parse(&event.data)?;
         let event_name = event.name().into_owned();
         let state = self
@@ -501,10 +511,13 @@ impl MessageStream {
             .ok_or_else(|| malformed("event after the stream failed"))?;
         let from = state.name();
         let next = step(state, event).inspect_err(|e| {
-            tracing::debug!(
-                "Claude stream: {}",
-                loggable_body(&format!("{from} --{event_name}--> error: {e}"))
-            );
+            let build_msg = || {
+                format!(
+                    "Claude stream: {}",
+                    loggable_body(&format!("{from} --{event_name}--> error: {e}"))
+                )
+            };
+            log_error(&build_msg);
         })?;
         tracing::trace!("Claude stream: {from} --{event_name}--> {}", next.name());
         let flow = match next {
@@ -705,12 +718,6 @@ mod tests {
 
     #[test]
     fn stream_error_debug_log_redacts_and_truncates() {
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(log.reopen().unwrap())
-            .finish();
         let error_type = "gateway_error token=synthetic_event_token";
         let message = format!(
             "key=synthetic_message_key {} unlogged_tail",
@@ -721,8 +728,10 @@ mod tests {
             data: json!({"type": "error", "error": {"type": error_type, "message": message}})
                 .to_string(),
         };
-        let result =
-            tracing::subscriber::with_default(subscriber, || MessageStream::new().on_event(event));
+        let mut logged = None;
+        let result = MessageStream::new().on_event_with_error_log(event, |build_msg| {
+            logged = Some(build_msg());
+        });
         assert_eq!(
             result,
             Err(StreamError::Upstream {
@@ -731,7 +740,7 @@ mod tests {
             })
         );
 
-        let log = std::fs::read_to_string(log.path()).unwrap();
+        let log = logged.expect("stream error should emit a debug log");
         assert!(log.contains("token=[REDACTED]"));
         assert!(log.contains("key=[REDACTED]"));
         assert!(!log.contains("synthetic_event_token"));
