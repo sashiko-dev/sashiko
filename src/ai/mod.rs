@@ -359,8 +359,33 @@ pub struct AiRequest {
     pub conversation_id: Option<uuid::Uuid>,
 }
 
+pub(crate) type FailedUsageReporter = Arc<dyn Fn(String, AiUsage) + Send + Sync>;
+
 tokio::task_local! {
     pub static LOG_CONTEXT: String;
+    /// Report failures from inside the retry loop, including calls that are
+    /// followed by a successful retry. Successes use the response path.
+    pub(crate) static FAILED_USAGE: FailedUsageReporter;
+}
+
+/// Observe usage that will not appear in an AiResponse without hiding an
+/// enclosing review budget or scan counter. Capture the outer scope now:
+/// a transport may finish accounting on another task after cancellation.
+pub(crate) fn observe_failed_usage(
+    record: impl Fn(&AiUsage) + Send + Sync + 'static,
+) -> FailedUsageReporter {
+    let outer = FAILED_USAGE.try_with(Arc::clone).ok();
+    Arc::new(move |model, usage| {
+        record(&usage);
+        if let Some(report) = &outer {
+            report(model, usage);
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn report_failed_usage(model: String, usage: AiUsage) {
+    let _ = FAILED_USAGE.try_with(|report| report(model, usage));
 }
 
 pub fn get_log_prefix() -> String {
@@ -733,6 +758,10 @@ impl AiUsage {
         from_parts.max(from_total)
     }
 }
+
+/// Accounting bucket for a measured delta spanning multiple models. It is
+/// not a provider model name or the identity of the answering model.
+pub(crate) const UNATTRIBUTED_USAGE: &str = "(unattributed)";
 
 /// Models and reported usage involved in one completed provider response.
 /// A refused attempt can consume tokens even when another model answers.
@@ -1452,11 +1481,7 @@ pub mod claude;
 pub mod claude_cli;
 pub mod claude_stream;
 pub mod cli_common;
-#[path = "codex_cli.rs"]
 pub mod codex_cli;
-#[cfg(test)]
-#[path = "codex_cli/mod.rs"]
-mod codex_client;
 pub mod concurrency_limited_provider;
 pub mod conversation;
 pub mod copilot_cli;

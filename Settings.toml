@@ -78,6 +78,13 @@ temperature = 1.0
 # max_rps = 1.0
 # max_tpm = 1000000
 
+# [ai.codex_cli]
+# Set to false to require an already running local Codex daemon.
+# With checkout-local settings or an unresolved required repository root,
+# local commands need an environment opt-in to start the daemon:
+# SASHIKO__AI__CODEX_CLI__AUTO_START=true.
+# auto_start = true
+
 [server]
 host = "::"
 port = 8080
