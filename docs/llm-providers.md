@@ -634,10 +634,26 @@ This includes the tool-free final turn at the budget limit. A retry
 after malformed JSON can reuse an idle thread with known token totals.
 Even with `--resume`, earlier text-protocol responses are not reused.
 
+Independent stages fork separate ephemeral threads from an empty,
+named Codex session. Reusing the same parent across runs gives matching
+prompts the same cache routing key. Codex controls cache hits and
+eviction. Sashiko never sends a model turn to the parent.
+
+The parent persists in Codex with fixed instructions, tool definitions
+and no review history. Sashiko stores its ID and publication status
+in the user's private
+`$XDG_CACHE_HOME/sashiko/codex` directory (default
+`~/.cache/sashiko/codex`), keyed by daemon, Codex home, model and
+thread settings. Sashiko replaces a missing or modified parent and
+leaves existing Codex sessions alone. If sharing is unavailable,
+Sashiko warns and starts an independent ephemeral thread. If a new
+parent is not yet available, later requests recheck it for five
+minutes before attempting to create a replacement.
+
 Sashiko asks Codex to omit its built-in tools from review threads. An empty
 MCP server table would inherit the operator's tool catalogs, so Sashiko
 uses `config/read` in the thread's empty working directory before
-`thread/start`. Only the server names are used for thread-local
+`thread/start` or `thread/fork`. Only the server names are used for thread-local
 overrides. This leaves the daemon's settings and other clients alone.
 Sashiko stops before creating a thread if Codex cannot return a valid
 MCP server table or if an enabled server cannot be disabled by name.
@@ -713,6 +729,8 @@ It sends no periodic heartbeat. Before reusing an idle thread, it checks
 the socket with a local WebSocket ping. This does not start a model turn. Socket
 checks distinguish a close, an error, a timeout, a backlog and an
 unexpected event.
+For a new conversation, `cache_parent` reports `created`, `reused` or
+`standalone`. A reused parent does not guarantee cached tokens.
 
 To diagnose a stall, set
 `RUST_LOG=warn,sashiko::ai::usage=debug,sashiko::ai::wait=debug`.

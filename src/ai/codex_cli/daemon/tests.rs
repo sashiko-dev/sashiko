@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod parents;
+
 use super::*;
 use crate::ai::codex_cli::CyberTier;
 use crate::ai::{AiErrorClass, AiProvider, classify_ai_error};
