@@ -2086,8 +2086,10 @@ impl Reviewer {
             let baseline_display = format!("{} ({})", baseline_ref, baseline_sha);
             current_log = format!("Trying baseline: {}\n", baseline_display);
 
-            // Worktree
-            let worktree = match GitWorktree::new(
+            // Worktree (no initial file checkout: SHA fast paths and ToolBox
+            // tools only read the git object store, and apply_patch/reset_hard
+            // populate the tree lazily when git am is actually required).
+            let worktree = match GitWorktree::new_no_checkout(
                 &repo_path,
                 &baseline_sha,
                 ctx.settings.review.worktree_dir.as_deref().map(Path::new),
@@ -2107,9 +2109,33 @@ impl Reviewer {
                 }
             };
 
+            // Populate the working tree up front when prerequisites exist so
+            // local checkout errors (e.g. ENOSPC) are treated as worktree setup
+            // failures rather than blaming the author's prerequisites.
+            if !prerequisites.is_empty()
+                && let Err(e) = worktree.ensure_checked_out().await
+            {
+                let msg = format!("Failed to check out worktree: {}\n", e);
+                current_log.push_str(&msg);
+                attempts.push(BaselineAttempt {
+                    baseline: baseline_ref.clone(),
+                    status: current_status,
+                    log: current_log,
+                });
+                let wt_path = worktree.path.clone();
+                if let Err(rm_err) = worktree.remove().await {
+                    warn!(
+                        "Failed to remove worktree {:?} after checkout failure: {}",
+                        wt_path, rm_err
+                    );
+                }
+                continue;
+            }
+
             // Apply patches
             let mut patch_commits = HashMap::new();
             let mut application_failed = false;
+            let mut checkout_failed = false;
             let mut apply_logs = String::new();
             let mut review_baseline_sha = baseline_sha.clone();
             let mut attempt_outcome: Option<crate::email_text::ApplyAttemptOutcome> = None;
@@ -2191,6 +2217,16 @@ impl Reviewer {
                             break;
                         }
                     };
+
+                    // Populate the working tree before git am so local checkout
+                    // errors (e.g. ENOSPC) are not misclassified as PatchFailed.
+                    if let Err(e) = worktree.ensure_checked_out().await {
+                        let msg = format!("Failed to check out worktree: {}\n", e);
+                        current_log.push_str(&msg);
+                        checkout_failed = true;
+                        application_failed = true;
+                        break;
+                    }
 
                     // Try git am
                     match worktree.apply_patch(&mbox).await {
@@ -2286,17 +2322,21 @@ impl Reviewer {
                 }
             } else {
                 current_log.push_str(&apply_logs);
-                current_log.push_str("Application failed.\n");
+                if !checkout_failed {
+                    current_log.push_str("Application failed.\n");
+                }
                 attempts.push(BaselineAttempt {
                     baseline: baseline_display.clone(),
                     status: current_status,
                     log: current_log,
                 });
-                failure_summaries.push(crate::email_text::ApplyFailureSummary {
-                    baseline: baseline_ref,
-                    outcome: attempt_outcome
-                        .unwrap_or(crate::email_text::ApplyAttemptOutcome::BaselineUnavailable),
-                });
+                if !checkout_failed {
+                    failure_summaries.push(crate::email_text::ApplyFailureSummary {
+                        baseline: baseline_ref,
+                        outcome: attempt_outcome
+                            .unwrap_or(crate::email_text::ApplyAttemptOutcome::BaselineUnavailable),
+                    });
+                }
             }
 
             // Clean up failed worktree
@@ -6304,6 +6344,132 @@ mod tests {
             assert!(logs.contains("Applied prerequisite"));
             worktree.remove().await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prepare_baseline_sha_fast_path_skips_worktree_checkout() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let repo = temp_dir.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-q"])?;
+        run_git(&repo, &["config", "user.name", "Test Author"])?;
+        run_git(&repo, &["config", "user.email", "author@example.com"])?;
+
+        std::fs::create_dir_all(repo.join("sub"))?;
+        let file = repo.join("sub/value.c");
+        std::fs::write(&file, "int target_sym(void) { return 1; }\n")?;
+        run_git(&repo, &["add", "sub/value.c"])?;
+        run_git(&repo, &["commit", "-q", "-m", "base"])?;
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(&file, "int target_sym(void) { return 2; }\n")?;
+        run_git(&repo, &["commit", "-q", "-am", "patch1"])?;
+        let patch_sha = run_git(&repo, &["rev-parse", "HEAD"])?;
+        let patch_diff = run_git(&repo, &["show", "--format=", "--patch", "HEAD"])?;
+
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".to_string();
+        settings.git.repository_path = repo.to_string_lossy().into_owned();
+        settings.review.worktree_dir = Some(
+            temp_dir
+                .path()
+                .join("worktrees")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db,
+            settings,
+            baseline_registry: Arc::new(BaselineRegistry::new(&repo, None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+
+        let candidate = BaselineResolution::Commit(CommitId::parse(&base_sha).unwrap());
+        let diffs = vec![(
+            1,
+            1,
+            patch_diff,
+            "patch1".to_string(),
+            "Test Author <author@example.com>".to_string(),
+            1_700_000_000,
+            patch_sha.clone(),
+        )];
+
+        let (found, patch_commits, _logs) =
+            Reviewer::prepare_baseline_worktree(&ctx, 1, &[candidate], &diffs, None, None).await;
+        let (_, worktree, _) = found.expect("SHA fast-path baseline should succeed");
+        assert_eq!(patch_commits.get(&1), Some(&patch_sha));
+        assert!(
+            !worktree.path.join("sub/value.c").exists(),
+            "SHA fast-path worktree should not check out repository files"
+        );
+
+        let mut toolbox = crate::toolbox::ToolBox::new(worktree.path.clone());
+        toolbox.set_virtual_head(patch_sha.clone());
+        for (name, args, expected) in [
+            (
+                "git_read_files",
+                json!({"revision": "HEAD", "files": [{"path": "sub/value.c"}]}),
+                "return 2",
+            ),
+            (
+                "git_grep",
+                json!({"revision": "HEAD", "pattern": "target_sym", "path": "sub/"}),
+                "target_sym",
+            ),
+            (
+                "git_blame",
+                json!({"revision": "HEAD", "path": "sub/value.c"}),
+                "Test Author",
+            ),
+            (
+                "git_diff",
+                json!({"base_revision": base_sha, "target_revision": "HEAD", "paths": ["sub/value.c"]}),
+                "+int target_sym(void) { return 2; }",
+            ),
+            ("git_show", json!({"object": "HEAD"}), "patch1"),
+            (
+                "git_ls",
+                json!({"revision": "HEAD", "path": "sub"}),
+                "value.c",
+            ),
+            (
+                "git_find_files",
+                json!({"revision": "HEAD", "pattern": "*.c"}),
+                "sub/value.c",
+            ),
+            (
+                "git_log",
+                json!({"range": format!("{base_sha}..HEAD"), "paths": ["sub/value.c"]}),
+                "patch1",
+            ),
+        ] {
+            let res = toolbox
+                .call(name, args)
+                .await
+                .unwrap_or_else(|e| panic!("{name} failed without checkout: {e:#}"));
+            let text = res
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} expected string output, got: {res}"));
+            assert!(
+                !text.contains("ERROR:") && !text.starts_with("Error:"),
+                "{name} returned error output without checkout: {text}"
+            );
+            assert!(
+                text.contains(expected),
+                "{name} output missing {expected:?} without checkout: {text}"
+            );
+        }
+
+        worktree.remove().await?;
         Ok(())
     }
 
