@@ -68,12 +68,14 @@ struct Meter {
 pub(super) struct Usage {
     tokens: Option<Tokens>,
     last_call: Option<Tokens>,
+    unattributed: bool,
 }
 
 impl Usage {
     pub(super) fn apply(self, attempt: &mut Attempt) {
         attempt.tokens = self.tokens;
         attempt.last_call = self.last_call;
+        attempt.unattributed = self.unattributed;
     }
 }
 
@@ -82,6 +84,7 @@ impl Meter {
         Usage {
             tokens: self.total.and_then(|n| n.since(thread.usage)),
             last_call: self.last,
+            unattributed: thread.usage_gap,
         }
     }
 }

@@ -789,9 +789,9 @@ async fn publish_text(text: String) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> ! {
     let mut interrupt = INTERRUPT.subscribe();
-    // Drop the foreground command before stopping the providers.
+    // Drop the foreground command before STOP wakes its providers.
     // It cannot print a cancelled result or start another batch iteration
-    // while the background jobs drain.
+    // while the independent turn tasks drain.
     let result = tokio::select! {
         biased;
         _ = interrupt.changed() => None,
@@ -817,7 +817,7 @@ async fn main() -> ! {
 async fn shutdown_cli() {
     #[cfg(feature = "server")]
     sashiko::worker::review_jobs::shutdown().await;
-    cleanup_local_providers().await;
+    shutdown_providers().await;
     drain_stdout_publication().await;
     // A command can skip publication and reach its own exit path in the
     // same poll in which the signal arrives. Honor it on every exit path.
@@ -839,11 +839,37 @@ async fn finish_blocking(task: impl FnOnce() + Send + 'static) {
     .await;
 }
 
-async fn cleanup_local_providers() {
+async fn shutdown_providers() {
+    // Stop daemon discovery before sweeping the process groups. Other
+    // patches can still be starting while a turn waits for its interrupt.
+    sashiko::ai::codex_cli::shutdown().await;
     sashiko::ai::cli_common::kill_live_groups();
     // A provider dropped on the way out leaves its removals queued on the
     // blocking pool, which the runtime may shut down before running them
     finish_blocking(sashiko::ai::claude_cli::remove_session_files).await;
+}
+
+// A checkout cannot opt into starting a daemon that outlives the command,
+// even when the file omits the Codex table or a flag selects the provider.
+fn restrict_codex_start(settings: &mut Settings, env_start: bool) {
+    if env_start {
+        return;
+    }
+    let config = settings
+        .ai
+        .codex_cli
+        .get_or_insert_with(|| sashiko::settings::CodexCliSettings {
+            auto_start: true,
+            effort: None,
+            cyber_access_program: Default::default(),
+            fallbacks: Vec::new(),
+        });
+    if config.auto_start {
+        config.auto_start = false;
+        warn!(
+            "disabling Codex daemon auto-start for checkout settings or an unresolved repository; use external settings or set SASHIKO__AI__CODEX_CLI__AUTO_START=true"
+        );
+    }
 }
 
 fn configured_repository(settings: &Settings) -> Option<PathBuf> {
@@ -996,6 +1022,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(command) = &cli.command
                 && uses_checkout_codex_settings(command, &settings_path, settings, Path::new("."))
             {
+                restrict_codex_start(
+                    settings,
+                    std::env::var("SASHIKO__AI__CODEX_CLI__AUTO_START").is_ok(),
+                );
                 let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
                 if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
                     warn!(
@@ -1152,6 +1182,9 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
+                if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+                    exit_on_interrupt(None);
+                }
                 let result = run_worker_from_stdin(
                     WorkerOptions {
                         project,
@@ -2302,7 +2335,7 @@ async fn run_daemon(
 
     // Each CLI runs in a process group of its own, so the terminal's signal
     // never reached it, and exit() runs no destructor that would.
-    cleanup_local_providers().await;
+    shutdown_providers().await;
     info!("Shutdown complete.");
     std::process::exit(0);
 }
@@ -2824,7 +2857,7 @@ async fn exit_dropping_sessions(code: i32) -> ! {
 ///
 /// Taking them replaces the default action, so the exit status is put back by
 /// hand: the shell that started the review still sees it die of the signal it
-/// sent. Give active review jobs a bounded interval to stop before exiting.
+/// sent. Give active Codex turns a bounded interval to stop before exiting.
 fn exit_on_interrupt(display: Option<Arc<std::sync::Mutex<ProgressState>>>) {
     for kind in [
         SignalKind::interrupt(),
@@ -4192,7 +4225,7 @@ async fn handle_bugs_evaluate_security_command(
 
     if let Some(bug_ref) = bug {
         let res = worker.evaluate_single_bug_security(&bug_ref).await;
-        cleanup_local_providers().await;
+        shutdown_providers().await;
         let (updated_bug, evaluation) = res?;
         publish_stdout(move || {
             match format {
@@ -4243,7 +4276,7 @@ async fn handle_bugs_evaluate_security_command(
     let (succeeded, failed) = worker
         .evaluate_bugs_security_batch(limit, concurrency)
         .await;
-    cleanup_local_providers().await;
+    shutdown_providers().await;
     publish_stdout(move || {
         match format {
             OutputFormat::Json => print_json_report(&serde_json::json!({
@@ -5963,6 +5996,75 @@ mod tests {
     mod api_injection;
 
     use super::*;
+
+    #[test]
+    fn checkout_cannot_start_codex_without_an_operator_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("caller");
+        let target = dir.path().join("target");
+        for root in [&cwd, &target] {
+            std::fs::create_dir(root).unwrap();
+            assert!(
+                sashiko::git_cmd::in_dir(root)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let outside = dir.path().join("user.toml");
+        let review = Cli::parse_from(["sashiko", "review"]);
+        let notes = Cli::parse_from([
+            "sashiko", "notes", "build", "--unit", "a", "--out", "out", "--set", "test",
+        ]);
+        let scan = Cli::parse_from(["sashiko", "scan", "src", "--repo", target.to_str().unwrap()]);
+        for (cli, path, local) in [
+            (&review, cwd.join("Settings.toml"), true),
+            (&notes, cwd.join("Settings.toml"), true),
+            (&scan, target.join("Settings.toml"), true),
+            (&scan, outside.clone(), false),
+            (&review, outside, false),
+        ] {
+            for file_start in [None, Some(true), Some(false)] {
+                let mut file = String::from(
+                    "[ai]\nprovider = \"codex-cli\"\nmodel = \"test\"\n[review]\nconcurrency = 2\n",
+                );
+                if let Some(start) = file_start {
+                    file.push_str(&format!(
+                        "[ai.codex_cli]\nauto_start = {start}\neffort = \"high\"\n"
+                    ));
+                }
+                for env_start in [None, Some(true), Some(false)] {
+                    let mut input = config::Config::builder()
+                        .add_source(config::File::from_str(&file, config::FileFormat::Toml));
+                    if let Some(start) = env_start {
+                        input = input
+                            .set_override("ai.codex_cli.auto_start", start)
+                            .unwrap();
+                    }
+                    let mut settings: Settings = input.build().unwrap().try_deserialize().unwrap();
+                    if uses_checkout_codex_settings(
+                        cli.command.as_ref().unwrap(),
+                        &path,
+                        &settings,
+                        &cwd,
+                    ) {
+                        restrict_codex_start(&mut settings, env_start.is_some());
+                    }
+                    let config = settings.ai.codex_cli.as_ref();
+                    assert_eq!(
+                        config.is_none_or(|c| c.auto_start),
+                        env_start.unwrap_or(!local && file_start.unwrap_or(true)),
+                        "{path:?}"
+                    );
+                    assert_eq!(
+                        config.and_then(|c| c.effort.as_deref()),
+                        file_start.map(|_| "high")
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn preexisting_concerns_change_the_message_only_when_reported() {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::ai::codex_client::CyberTier;
+use crate::ai::codex_cli::CyberTier;
 use crate::ai::{AiErrorClass, AiProvider, classify_ai_error};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -257,6 +257,17 @@ impl Peer {
         role.to_owned()
     }
 
+    async fn switch_route(&mut self, thread: &str, model: &str, effort: &str) {
+        let req = self.read("thread/settings/update").await;
+        assert_eq!(
+            req["params"],
+            json!({
+                "threadId":thread, "model":model, "effort":effort
+            })
+        );
+        self.reply(&req, json!({})).await;
+    }
+
     async fn ack(&mut self, req: &Value, turn: &str) {
         self.reply(req, json!({"turn":{"id":turn}})).await;
     }
@@ -287,6 +298,15 @@ impl Peer {
                 "item":{"type":"agentMessage","text":text,"phase":"final_answer"}
             }),
         )
+        .await;
+    }
+
+    async fn recorded_failure(&mut self, req: &Value, turn: &str) {
+        self.ack(req, turn).await;
+        self.send(json!({"method":"turn/completed","params":{
+            "threadId":req["params"]["threadId"],"turn":{"id":turn,"status":"failed",
+                "error":{"codexErrorInfo":"cyberPolicy","message":"refused"}}
+        }}))
         .await;
     }
 
@@ -1127,6 +1147,789 @@ async fn nonterminal_policy_error_waits_for_the_actual_outcome() {
     assert_eq!(result.unwrap().content.as_deref(), Some("completed"));
 }
 
+#[tokio::test]
+async fn missing_stage_id_prevents_a_fallback_request() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium","fallbacks":[{"model":"alternate"}]
+    }));
+    let mut req = request();
+    req.conversation_id = None;
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "one").await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(req), serve)
+    })
+    .await
+    .unwrap();
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("requires a stage conversation ID"), "{err}");
+}
+
+#[tokio::test]
+async fn exhausted_routes_recommend_only_untried_catalog_options() {
+    let (server, mut provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    provider.prepared.take();
+    let serve = async {
+        server
+            .catalog(json!({"data":[
+                {"model":"test","availableAccessPrograms":{"cyber":["standard"]}},
+                {"model":"alternate","availableAccessPrograms":{"cyber":["standard"]}},
+                {"model":"candidate","availableAccessPrograms":{"cyber":["daybreakBlue"]}},
+                {"model":"other","availableAccessPrograms":{"cyber":["standard"]}}
+            ]}))
+            .await;
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "one").await;
+        peer.switch_route("a", "alternate", "high").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "two").await;
+    };
+    let req = request();
+    let stage = req.conversation_id.unwrap();
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(req), serve)
+    })
+    .await
+    .unwrap();
+    assert!(
+        provider
+            .connector
+            .resolve()
+            .await
+            .unwrap()
+            .take(stage)
+            .is_none()
+    );
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("no further configured Codex fallback after alternate"),
+        "{err}"
+    );
+    assert!(err.contains("candidate (daybreak_blue)"), "{err}");
+    assert!(err.contains("[[ai.codex_cli.fallbacks]]"), "{err}");
+    assert!(!err.contains("other (standard)"), "{err}");
+}
+
+#[tokio::test]
+async fn missing_usage_boundary_charges_the_gap_without_guessing_a_model() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let client = async {
+        let mut req = request();
+        let reply = provider.generate_content(req.clone()).await.unwrap();
+        let usage = reply.usage.as_ref().unwrap();
+        assert_eq!(usage.total_tokens, 34);
+        assert_eq!(usage.uncached_tokens(), 24);
+        let provenance = provider.response_provenance(&req).unwrap();
+        assert_eq!(provenance.answer_model, "alternate");
+        assert_eq!(provenance.usage_by_model[1].0, "alternate");
+        assert_eq!(provenance.usage_by_model[1].1.total_tokens, 0);
+        assert_eq!(provenance.usage_by_model[2].0, "(unattributed)");
+        assert_eq!(provenance.usage_by_model[2].1.total_tokens, 34);
+        req.messages.push(reply.to_assistant_message());
+        req.messages
+            .push(serde_json::from_value(json!({"role":"user","content":"next"})).unwrap());
+        let reply = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(reply.usage.unwrap().total_tokens, 11);
+        let provenance = provider.response_provenance(&req).unwrap();
+        assert_eq!(provenance.usage_by_model[0].0, "test");
+    };
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let first = peer.read("turn/start").await;
+        peer.recorded_failure(&first, "one").await;
+        for (model, effort, id, input, output) in [
+            ("alternate", "high", "two", 30, 4),
+            ("test", "medium", "three", 40, 5),
+        ] {
+            peer.switch_route("a", model, effort).await;
+            let turn = peer.read("turn/start").await;
+            peer.ack(&turn, id).await;
+            peer.event("a", id, "thread/tokenUsage/updated", json!({
+                "tokenUsage":{"total":{"inputTokens":input,"outputTokens":output,"cachedInputTokens":10}}
+            })).await;
+            peer.answer("a", id, "ok").await;
+            peer.done("a", id).await;
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+    let records = usage_records(&log);
+    assert_eq!(records[1]["unattributed"], true);
+    assert_eq!(records[2]["unattributed"], false);
+}
+
+#[tokio::test]
+async fn routes_use_their_own_program_effort_and_token_counts() {
+    let (server, mut provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    provider.prepared.take();
+    provider.connector.binary = server._dir.path().join("codex");
+    let client = async {
+        let mut req = request();
+        req.tools = None;
+        let answer = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("result"));
+        assert_eq!(answer.usage.as_ref().unwrap().total_tokens, 34);
+        let provenance = provider.response_provenance(&req).unwrap();
+        assert_eq!(provenance.answer_model, "alternate");
+        assert_eq!(provenance.usage_by_model[0].1.total_tokens, 12);
+        assert_eq!(provenance.usage_by_model[1].1.total_tokens, 22);
+        req.messages.push(answer.to_assistant_message());
+        req.messages
+            .push(serde_json::from_value(json!({"role":"user","content":"continue"})).unwrap());
+        let reply = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("finished"));
+        assert_eq!(provider.response_model(&req), "test");
+    };
+    let serve = async {
+        server.catalog(json!({"data":[
+            {"model":"test","availableAccessPrograms":{"cyber":["standard"]}},
+            {"model":"alternate","availableAccessPrograms":{"cyber":["daybreakBlue","standard"]}}
+        ]})).await;
+        let mut peer = server.connect().await;
+        peer.start("a", |_| {}).await;
+        let turn = peer.read("turn/start").await;
+        assert_eq!(turn["params"]["cyberAccessProgram"], "standard");
+        peer.ack(&turn, "one").await;
+        peer.event(
+            "a",
+            "one",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":10,"outputTokens":2}}
+            }),
+        )
+        .await;
+        peer.answer("a", "one", "visible text token=testhidden")
+            .await;
+        peer.answer("other", "one", "unrelated").await;
+        peer.event(
+            "a",
+            "one",
+            "item/completed",
+            json!({
+                "item":{"type":"reasoning","text":"private"}
+            }),
+        )
+        .await;
+        peer.event(
+            "a",
+            "one",
+            "item/agentMessage/delta",
+            json!({"delta":"unfinished"}),
+        )
+        .await;
+        peer.send(json!({"method":"turn/completed","params":{"threadId":"a","turn":{
+            "id":"one","status":"failed","error":{"codexErrorInfo":"cyberPolicy","message":"refused"}
+        }}})).await;
+        peer.switch_route("a", "alternate", "high").await;
+        let next = peer.read("turn/start").await;
+        assert_eq!(next["params"]["cyberAccessProgram"], "daybreakBlue");
+        let prompt = next["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("previous turn was refused"));
+        for excluded in [
+            "initial-question",
+            "visible text",
+            "unfinished",
+            "testhidden",
+            "unrelated",
+            "private",
+        ] {
+            assert!(!prompt.contains(excluded), "{excluded}");
+        }
+        peer.ack(&next, "two").await;
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":30,"outputTokens":4}}
+            }),
+        )
+        .await;
+        peer.answer("a", "two", "result").await;
+        peer.done("a", "two").await;
+        peer.switch_route("a", "test", "medium").await;
+        let last = peer.read("turn/start").await;
+        assert_eq!(last["params"]["cyberAccessProgram"], "standard");
+        let prompt = last["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(
+            prompt.contains("continue")
+                && !prompt.contains("result")
+                && !prompt.contains("unfinished")
+        );
+        peer.ack(&last, "three").await;
+        peer.answer("a", "three", "finished").await;
+        peer.done("a", "three").await;
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn route_changes_use_catalog_defaults_and_restore_the_observed_primary_effort() {
+    let (server, mut provider) = setup_with(json!({
+        "fallbacks":[{"model":"alternate"}]
+    }));
+    provider.prepared.take();
+    let client = async {
+        let mut req = request();
+        let answer = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("ok"));
+        req.messages.push(answer.to_assistant_message());
+        req.messages
+            .push(serde_json::from_value(json!({"role":"user","content":"next"})).unwrap());
+        assert_eq!(
+            provider
+                .generate_content(req)
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("primary")
+        );
+    };
+    let serve = async {
+        server
+            .catalog(json!({"data":[
+                {"model":"test"},
+                {"model":"alternate","defaultReasoningEffort":"high"}
+            ]}))
+            .await;
+        let mut peer = server.connect().await;
+        peer.start_route("a", "test", None, |reply| {
+            reply["reasoningEffort"] = json!("medium");
+        })
+        .await;
+        let first = peer.read("turn/start").await;
+        peer.recorded_failure(&first, "one").await;
+        peer.switch_route("a", "alternate", "high").await;
+        let second = peer.read("turn/start").await;
+        assert_eq!(second["params"]["threadId"], "a");
+        peer.ack(&second, "two").await;
+        peer.answer("a", "two", "ok").await;
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":30,"outputTokens":5}}}),
+        )
+        .await;
+        peer.done("a", "two").await;
+        peer.switch_route("a", "test", "medium").await;
+        let third = peer.read("turn/start").await;
+        peer.ack(&third, "three").await;
+        peer.answer("a", "three", "primary").await;
+        peer.done("a", "three").await;
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn missing_fallback_effort_reports_a_configuration_error() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"test",
+            "cyber_access_program":"daybreak_blue"}]
+    }));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let client = async {
+        let result = provider.generate_content(request()).await;
+        let _ = done_tx.send(());
+        result
+    };
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let first = peer.read("turn/start").await;
+        peer.recorded_failure(&first, "one").await;
+        let ping = peer.0.next().await.unwrap().unwrap();
+        assert!(ping.is_ping());
+        peer.0.flush().await.unwrap();
+        let _ = done_rx.await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("configure effort"));
+}
+
+#[tokio::test]
+async fn same_model_routes_compare_effective_efforts_and_restore_the_primary() {
+    for observed in [Some("medium"), None] {
+        let (server, provider) = setup_with(json!({}));
+        let daemon = provider.connector.resolve().await.unwrap();
+        let primary = provider.routes.lock().unwrap()[0].clone();
+        let mut other = primary.clone();
+        other.default_effort = Some("high".into());
+        timeout(Duration::from_secs(5), async {
+            let (thread, mut peer) =
+                tokio::join!(Thread::start(&daemon.path, &primary, &TEST_TOOLS), async {
+                    let mut peer = server.connect().await;
+                    peer.start_route("a", "test", None, |reply| {
+                        reply["reasoningEffort"] = json!(observed);
+                    })
+                    .await;
+                    peer
+                });
+            let mut thread = thread.unwrap();
+            let stop = tokio::sync::watch::Sender::new(false);
+            let (result, ()) = tokio::join!(
+                thread.select_route(&other, None, false, stop.subscribe()),
+                peer.switch_route("a", "test", "high")
+            );
+            result.unwrap();
+            if let Some(effort) = observed {
+                let (result, ()) = tokio::join!(
+                    thread.select_route(&primary, None, true, stop.subscribe()),
+                    peer.switch_route("a", "test", effort)
+                );
+                result.unwrap();
+            } else {
+                let result = thread.park().resume(&primary, true).await;
+                assert_eq!(result.err(), Some("unknown_primary_effort"));
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn settings_update_handles_shutdown_timeout_and_program_warnings() {
+    for case in ["shutdown", "timeout", "warning"] {
+        let (server, provider) = setup();
+        let daemon = provider.connector.resolve().await.unwrap();
+        let mut route = provider.routes.lock().unwrap()[0].clone();
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            server.thread("a")
+        );
+        let mut thread = thread.unwrap();
+        let stop = tokio::sync::watch::Sender::new(false);
+        route.effort = Some("high".into());
+        route.pass_cyber_tier = true;
+        let switch = thread.select_route(&route, None, true, stop.subscribe());
+        let serve = async {
+            peer.read("thread/settings/update").await;
+            match case {
+                "shutdown" => stop.send(true).unwrap(),
+                "timeout" => {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(31)).await;
+                    tokio::time::resume();
+                }
+                _ => {
+                    peer.send(json!({"method":"configWarning","params":{
+                        "summary":"ignored `access_programs.cyber`"
+                    }}))
+                    .await;
+                }
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(35), async {
+            tokio::join!(switch, serve)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        match case {
+            "shutdown" => assert!(format!("{error:#}").contains("shutting down")),
+            "timeout" => assert!(matches!(
+                classify_ai_error(&error),
+                AiErrorClass::Transient { .. }
+            )),
+            _ => assert!(format!("{error:#}").contains("did not accept the configured cyber tier")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_route_update_does_not_submit_a_fallback_turn() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high",
+            "cyber_access_program":"standard"}]
+    }));
+    let mut req = request();
+    req.tools = None;
+    let stage = req.conversation_id.unwrap();
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let first = peer.read("turn/start").await;
+        peer.recorded_failure(&first, "one").await;
+        let update = peer.read("thread/settings/update").await;
+        peer.send(json!({"id":update["id"],"error":{
+            "code":-32600,"message":"model unavailable"
+        }}))
+        .await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(req), serve)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("route update failed")
+    );
+    assert_eq!(usage_records(&log)[1]["outcome"], "setup_error");
+    assert_eq!(
+        waits(&log, "thread/settings/update")[0]["conversation"],
+        json!(stage)
+    );
+}
+
+#[tokio::test]
+async fn route_update_warning_includes_the_decode_error() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "one").await;
+        peer.read("thread/settings/update").await;
+        peer.0.send(Message::text("{")).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(request()), serve)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    let logs = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("Codex thread route update failed")
+                && line.contains("invalid JSON from Codex daemon: EOF"))
+    );
+}
+
+#[tokio::test]
+async fn stale_response_provenance_cannot_route_a_cached_tool_result() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let mut req = request();
+    provider.record_response_route(req.conversation_id, 1, Vec::new());
+    assert_eq!(provider.response_model(&req), "alternate");
+    req.messages.push(
+        serde_json::from_value(json!({
+            "role":"assistant","tool_calls":[
+                {"id":"c1","function_name":"git_show","arguments":{"object":"HEAD"}}
+            ]
+        }))
+        .unwrap(),
+    );
+    req.messages.push(
+        serde_json::from_value(json!({
+            "role":"tool","tool_call_id":"c1","content":"cached tool result"
+        }))
+        .unwrap(),
+    );
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        let prompt = turn["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("cached tool result"));
+        peer.ack(&turn, "one").await;
+        peer.answer("a", "one", "primary").await;
+        peer.done("a", "one").await;
+    };
+    let (answer, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(req.clone()), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap().content.as_deref(), Some("primary"));
+    assert_eq!(provider.response_model(&req), "test");
+}
+
+#[tokio::test]
+async fn fallback_tool_call_finishes_before_restoring_the_primary_route() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let client = async {
+        let mut req = request();
+        let tool = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(provider.response_model(&req), "alternate");
+        // Provenance is bounded and can be evicted while the tool runs.
+        provider.response_routes.lock().unwrap().clear();
+        req.messages.push(tool.to_assistant_message());
+        req.messages.push(
+            serde_json::from_value(json!({
+                "role":"tool","tool_call_id":"c1","content":"tool result"
+            }))
+            .unwrap(),
+        );
+        let answer = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("done"));
+        assert_eq!(provider.response_model(&req), "alternate");
+        req.messages.push(answer.to_assistant_message());
+        req.messages.push(
+            serde_json::from_value(json!({
+                "role":"user","content":"next"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            provider
+                .generate_content(req)
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("primary")
+        );
+    };
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let first = peer.read("turn/start").await;
+        peer.recorded_failure(&first, "one").await;
+        peer.switch_route("a", "alternate", "high").await;
+        let second = peer.read("turn/start").await;
+        peer.ack(&second, "two").await;
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":20,"outputTokens":2}}
+            }),
+        )
+        .await;
+        peer.send(json!({"id":99,"method":"item/tool/call","params":{
+            "threadId":"a","turnId":"two","callId":"c1","namespace":null,
+            "tool":"git_show","arguments":{"object":"HEAD"}
+        }}))
+        .await;
+        let result = peer.tool_reply().await;
+        assert_eq!(result["id"], 99, "{result}");
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":25,"outputTokens":3}}
+            }),
+        )
+        .await;
+        peer.answer("a", "two", "done").await;
+        peer.done("a", "two").await;
+        peer.switch_route("a", "test", "medium").await;
+        let third = peer.read("turn/start").await;
+        assert_eq!(third["params"]["threadId"], "a");
+        peer.ack(&third, "three").await;
+        peer.answer("a", "three", "primary").await;
+        peer.done("a", "three").await;
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_start_does_not_resume_even_on_a_live_thread() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        peer.send(json!({"id":turn["id"],"error":{
+            "data":{"codexErrorInfo":"cyberPolicy"}
+        }}))
+        .await;
+        assert!(matches!(
+            peer.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(request()), serve)
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+    assert!(error.to_string().contains("before recording a turn"));
+}
+
+#[tokio::test]
+async fn lost_failed_thread_does_not_open_a_new_connection() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let turn = peer.read("turn/start").await;
+        peer.recorded_failure(&turn, "one").await;
+        drop(peer);
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.generate_content(request()), serve)
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+    assert!(error.to_string().contains("lost its original thread"));
+    let records = usage_records(&log);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["outcome"], "setup_error");
+    assert_eq!(records[1]["prompt_bytes"], 0);
+}
+
+#[tokio::test]
+async fn expired_or_mismatched_failed_turn_is_terminal() {
+    let (server, provider) = setup();
+    let daemon = provider.connector.resolve().await.unwrap();
+    let route = provider.routes.lock().unwrap()[0].clone();
+    for expired in [false, true] {
+        let (thread, _peer) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                server.thread("a")
+            )
+        })
+        .await
+        .unwrap();
+        let mut req = request();
+        let old = Pending {
+            stage: req.conversation_id.unwrap(),
+            known: req.messages.len(),
+            key: retry_hash(&req).unwrap(),
+            kind: PendingKind::FailedTurn,
+            expires: if expired {
+                Instant::now()
+            } else {
+                Instant::now() + RETAIN
+            },
+            thread: Continuation::Idle(thread.unwrap().park()),
+        };
+        if !expired {
+            req.system = Some("different instructions".into());
+        }
+        let err = prepare(&req, Some(old), ThreadUse::FailedTurn)
+            .err()
+            .unwrap();
+        assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
+        assert!(err.to_string().contains("no matching live failed turn"));
+    }
+}
+
+#[test]
+fn missing_fallback_continuation_is_terminal() {
+    let req = request();
+    for mode in [ThreadUse::FailedTurn, ThreadUse::FallbackTool] {
+        let err = prepare(&req, None, mode).err().unwrap();
+        assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
+        assert!(err.to_string().contains("requires the original"));
+    }
+    assert!(prepare(&req, None, ThreadUse::Primary).is_ok());
+}
+
+#[tokio::test]
+async fn failed_fallback_logs_usage_without_queuing_a_retry() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let serve = async {
+        let mut primary = server.thread("a").await;
+        let first = primary.read("turn/start").await;
+        primary.ack(&first, "one").await;
+        primary
+            .event(
+                "a",
+                "one",
+                "thread/tokenUsage/updated",
+                json!({
+                    "tokenUsage":{"total":{"inputTokens":10,"outputTokens":1}}
+                }),
+            )
+            .await;
+        primary
+            .send(json!({"method":"turn/completed","params":{
+                "threadId":"a", "turn":{"id":"one","status":"failed","error":{
+                    "codexErrorInfo":"cyberPolicy","message":"refused"
+                }}
+            }}))
+            .await;
+
+        primary.switch_route("a", "alternate", "high").await;
+        let second = primary.read("turn/start").await;
+        primary.ack(&second, "two").await;
+        primary
+            .event(
+                "a",
+                "two",
+                "thread/tokenUsage/updated",
+                json!({
+                    "tokenUsage":{"total":{"inputTokens":30,"outputTokens":4}}
+                }),
+            )
+            .await;
+        primary
+            .send(json!({"method":"turn/completed","params":{
+                "threadId":"a", "turn":{"id":"two","status":"failed","error":{
+                    "codexErrorInfo":"rateLimitExceeded","message":"quota"
+                }}
+            }}))
+            .await;
+    };
+    let charges = Arc::new(Mutex::new(Vec::new()));
+    let recorded = charges.clone();
+    let call = crate::ai::FAILED_USAGE.scope(
+        Arc::new(move |model, usage| recorded.lock().unwrap().push((model, usage.total_tokens))),
+        provider.generate_content(request()),
+    );
+    let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(call, serve) })
+        .await
+        .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+    assert!(format!("{error:#}").contains("quota"));
+    assert_eq!(
+        *charges.lock().unwrap(),
+        [("test".to_owned(), 11), ("alternate".to_owned(), 23)]
+    );
+    let records = usage_records(&log);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["input"], 10);
+    assert_eq!(records[0]["output"], 1);
+    assert_eq!(records[1]["input"], 20);
+    assert_eq!(records[1]["output"], 3);
+    assert_eq!(records[1]["outcome"], "error");
+}
 #[tokio::test]
 async fn later_unfinished_assistant_text_invalidates_an_earlier_answer() {
     let (server, provider) = setup();
@@ -2418,6 +3221,7 @@ async fn shutdown_drains_parked_threads_before_expiry() {
             stage,
             1,
             [0; 32],
+            PendingKind::Answer(0),
             Continuation::Idle(thread.unwrap().park()),
             stop.subscribe(),
         );
@@ -2836,6 +3640,45 @@ async fn cancel_during_start_interrupts_only_the_acknowledged_turn() {
         let records = usage_records(&log);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["input"], 11);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_turn_reports_partial_usage_after_its_caller_exits() {
+    let (server, provider) = setup();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    timeout(Duration::from_secs(5), async {
+        let pending = tokio::spawn(crate::ai::FAILED_USAGE.scope(
+            Arc::new(move |model, usage| tx.send((model, usage)).unwrap()),
+            async move { provider.generate_content(request()).await },
+        ));
+        let mut peer = server.thread("a").await;
+        let start = peer.read("turn/start").await;
+        peer.ack(&start, "one").await;
+        peer.event(
+            "a",
+            "one",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{
+                "inputTokens":12, "cachedInputTokens":9, "outputTokens":2
+            }}}),
+        )
+        .await;
+        // The pong confirms that the usage update reached the turn task.
+        peer.0.send(Message::Ping(vec![1].into())).await.unwrap();
+        assert!(matches!(peer.0.next().await, Some(Ok(Message::Pong(_)))));
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let stop = peer.read("turn/interrupt").await;
+        peer.reply(&stop, json!({})).await;
+
+        let (model, usage) = rx.recv().await.expect("missing cancelled turn usage");
+        assert_eq!(model, "test");
+        assert_eq!(usage.total_tokens, 14);
+        assert_eq!(usage.uncached_tokens(), 5);
+        assert!(rx.recv().await.is_none());
     })
     .await
     .unwrap();
@@ -3306,7 +4149,7 @@ async fn parked_socket_handoff_bounds_partial_frames() {
 
         // Answer the probe. Its pong cannot complete the 125-byte frame
         // left in the decoder, so the handoff must still time out.
-        let (result, ()) = tokio::join!(parked.resume(&route), async {
+        let (result, ()) = tokio::join!(parked.resume(&route, true), async {
             assert!(peer.0.next().await.unwrap().unwrap().is_ping());
             peer.0.flush().await.unwrap();
         });

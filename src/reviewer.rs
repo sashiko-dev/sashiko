@@ -113,7 +113,11 @@ fn review_model_label(output: &Value, configured_model: &str) -> String {
     let Some(models) = output["model_usage"].as_object() else {
         return configured_model.to_string();
     };
-    let mut names = models.keys().cloned().collect::<Vec<_>>();
+    let mut names = models
+        .keys()
+        .filter(|name| *name != crate::ai::UNATTRIBUTED_USAGE)
+        .cloned()
+        .collect::<Vec<_>>();
     names.sort();
     match names.len() {
         0 => configured_model.to_string(),
@@ -4663,6 +4667,19 @@ async fn run_review_tool_with_cmd_and_overrides(
             let review_usage = Arc::new(Mutex::new(ReviewUsage::default()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
+            let report_failure = {
+                let totals = review_usage.clone();
+                let limits = settings.review.clone();
+                let abort = abort_tx.clone();
+                Arc::new(move |model, count: AiUsage| {
+                    let result = totals.lock().unwrap_or_else(|p| p.into_inner())
+                        .charge([(model, count.clone())], Some(&count), &limits);
+                    if let Err(err) = result {
+                        // A full channel already has an abort queued.
+                        let _ = abort.try_send(err.into());
+                    }
+                })
+            };
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
             cancel_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -4749,6 +4766,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let settings_clone = settings.clone();
                                         let stdin_clone = stdin_writer.clone();
                                         let usage = review_usage.clone();
+                                        let report_failure = report_failure.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = review_jobs::spawn(async move {
@@ -4790,9 +4808,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
-                                            let resp_payload = crate::ai::LOG_CONTEXT
-                                                .scope(ctx_tag, provider_clone.generate_content(req.clone()))
-                                                .await;
+                                            let call = crate::ai::LOG_CONTEXT
+                                                .scope(ctx_tag, provider_clone.generate_content(req.clone()));
+                                            let resp_payload = crate::ai::FAILED_USAGE.scope(report_failure, call).await;
 
                                             let reply = match resp_payload {
                                                 Ok(p) => {
@@ -6059,7 +6077,7 @@ mod tests {
         );
         assert_eq!(
             review_model_label(
-                &json!({"model_usage": {"primary": {}, "fallback": {}}}),
+                &json!({"model_usage": {"primary": {}, "fallback": {}, "(unattributed)": {}}}),
                 "primary"
             ),
             "mixed:fallback+primary"
@@ -8157,6 +8175,8 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         impl AiProvider for RoutedProvider {
             async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
                 if request.context_tag.as_deref() == Some("error") {
+                    crate::ai::report_failed_usage("primary".into(), usage(4));
+                    crate::ai::report_failed_usage("fallback".into(), usage(2));
                     return Err(anyhow::anyhow!("inner").context("middle").context("outer"));
                 }
                 Ok(AiResponse {
@@ -8217,7 +8237,7 @@ printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
         );
         assert_eq!(
             output["model_usage"],
-            json!({"primary": usage(11), "fallback": usage(5)})
+            json!({"primary": usage(15), "fallback": usage(7)})
         );
         let mut rows = db
             .conn
@@ -8279,6 +8299,57 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
 
         let ids = provider.ids.lock().unwrap().clone();
         assert_eq!(ids, vec![Some(id), None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_calls_can_exhaust_either_budget_before_backoff() -> Result<()> {
+        struct FailedProvider;
+        #[async_trait]
+        impl AiProvider for FailedProvider {
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                crate::ai::report_failed_usage(
+                    "primary".into(),
+                    AiUsage {
+                        prompt_tokens: 20,
+                        cached_tokens: Some(15),
+                        completion_tokens: 4,
+                        total_tokens: 24,
+                    },
+                );
+                // The parent must not wait for another response to enforce the limit.
+                std::future::pending().await
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "primary".into(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        for (total, output, expected) in [
+            (8, 0, "9 uncached input + output tokens used"),
+            (9, 3, "4 output tokens used"),
+        ] {
+            let mut settings = Settings::new()?;
+            settings.database.url = ":memory:".into();
+            settings.review.max_total_tokens = total;
+            settings.review.max_total_output_tokens = output;
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_two_request_mock(settings, Arc::new(FailedProvider)),
+            )
+            .await?
+            .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<ReviewError>(),
+                    Some(ReviewError::BudgetExceeded(message)) if message.contains(expected)
+                ),
+                "{err:#}"
+            );
+        }
         Ok(())
     }
 

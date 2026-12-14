@@ -35,7 +35,7 @@ use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error as WsError, Message, error::ProtocolError, protocol::WebSocketConfig},
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{Attempt, CodexRoute, CyberTier, ModelSnapshot, Tokens};
 use crate::ai::{
@@ -65,6 +65,12 @@ pub(super) fn daemon_wait(operation: &'static str) -> Wait {
 
 pub(super) fn shutdown_signal() -> watch::Receiver<bool> {
     STOP.subscribe()
+}
+
+/// Stop accepting subprocesses and turns. Give active requests time to
+/// interrupt their own turns. Do not stop the shared daemon.
+pub async fn shutdown() {
+    drain(&STOP).await;
 }
 
 pub(super) async fn subprocess<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
@@ -642,8 +648,12 @@ pub(super) struct Thread {
     client: Client,
     _directory: WorkingDir,
     id: String,
+    model: String,
+    primary_effort: Option<String>,
     effort: Option<String>,
     usage: Option<Tokens>,
+    // A missing boundary can make the next delta span multiple models.
+    usage_gap: bool,
     tools: Vec<String>,
     reusable: bool,
 }
@@ -770,7 +780,11 @@ pub(super) struct ParkedThread {
 }
 
 impl ParkedThread {
-    pub(super) async fn resume(self, route: &CodexRoute) -> Result<Thread, &'static str> {
+    pub(super) async fn resume(
+        self,
+        route: &CodexRoute,
+        primary: bool,
+    ) -> Result<Thread, &'static str> {
         timeout(Duration::from_secs(1), async {
             // A reader that has already stopped carries the reason for replay.
             let _ = self.reclaim.send(());
@@ -778,6 +792,11 @@ impl ParkedThread {
             // Catalog discovery can recover after this socket was initialized.
             if route.pass_cyber_tier && !thread.client.experimental {
                 return Err("capabilities_changed");
+            }
+            // Settings updates require a concrete effort. Only a new user
+            // turn can start fresh to recover an unreported account default.
+            if primary && thread.effort.is_some() && thread.target_effort(route, true).is_none() {
+                return Err("unknown_primary_effort");
             }
             thread.check_idle().await?;
             Ok(thread)
@@ -968,11 +987,77 @@ impl Thread {
                 .as_str()
                 .context("missing Codex thread ID")?
                 .to_owned(),
+            model: reply["model"]
+                .as_str()
+                .context("missing Codex model")?
+                .to_owned(),
+            primary_effort: effort.clone(),
             effort,
             usage: None,
+            usage_gap: false,
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
             reusable: false,
         })
+    }
+
+    fn target_effort<'a>(&'a self, route: &'a CodexRoute, primary: bool) -> Option<&'a str> {
+        // Only the primary opened this thread. Prefer its actual account
+        // setting over the catalog default when restoring that route.
+        let observed = if primary {
+            self.primary_effort.as_deref()
+        } else {
+            None
+        };
+        route
+            .effort
+            .as_deref()
+            .or(observed)
+            .or(route.default_effort.as_deref())
+    }
+
+    pub(super) async fn select_route(
+        &mut self,
+        route: &CodexRoute,
+        stage: Option<uuid::Uuid>,
+        primary: bool,
+        stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let effort = self.target_effort(route, primary);
+        // A null effort can only be the original thread/start default:
+        // every successful settings update installs an explicit effort.
+        if self.model == route.model
+            && ((primary && self.effort.is_none() && route.effort.is_none())
+                || (effort.is_some() && self.effort.as_deref() == effort))
+        {
+            return Ok(());
+        }
+        let effort = effort.with_context(|| {
+            format!(
+                "Codex model {} has no advertised default reasoning effort; configure effort for this route",
+                route.model
+            )
+        })?.to_owned();
+        let params = json!({"threadId":self.id, "model":route.model, "effort":effort});
+        let update = run_subprocess(stop, async {
+            timeout(
+                SETUP,
+                self.client.setup("thread/settings/update", params, route),
+            )
+            .await
+            .map_err(|_| transient("Codex thread settings update timed out"))?
+        });
+        let update = CONVERSATION.scope(stage, update).await;
+        if let Err(error) = &update {
+            warn!(stage = ?stage, thread = %self.id, model = %route.model,
+                effort, error = %redact_secret(&format!("{error:#}")),
+                "{}Codex thread route update failed", get_log_prefix());
+        }
+        update.context("Codex thread route update failed")?;
+        self.model.clone_from(&route.model);
+        info!(stage = ?stage, thread = %self.id, model = %self.model,
+            effort, "{}Codex thread route updated", get_log_prefix());
+        self.effort = Some(effort);
+        Ok(())
     }
 
     async fn open_conversation(
@@ -1185,6 +1270,18 @@ impl Thread {
             // feedback handlers can retry even fatal errors by matching text.
             bail!("Codex turn termination unknown; cannot safely retry");
         }
+        if turn.completed()
+            && slot
+                .dispatch
+                .as_ref()
+                .is_some_and(|d| d.attempt.has_next_route)
+            && response
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is::<super::CyberPolicyRejection>())
+        {
+            self.reusable = true;
+        }
         response
     }
 
@@ -1283,6 +1380,7 @@ impl Thread {
                 // Never advance the baseline past a still-pending call.
                 if attempt.tokens.is_some() {
                     self.usage = usage;
+                    self.usage_gap = false;
                 }
                 return Ok(Step::Tool(call));
             }
@@ -1290,6 +1388,7 @@ impl Thread {
                 Some(turn::Terminal::Completed) => break usage,
                 Some(turn::Terminal::Failed(error)) => {
                     let tokens = attempt.tokens;
+                    self.usage_gap = tokens.is_none();
                     if tokens.is_some() {
                         self.usage = usage;
                     }
@@ -1334,6 +1433,7 @@ impl Thread {
         self.reusable = attempt.tokens.is_some();
         if self.reusable {
             self.usage = usage;
+            self.usage_gap = false;
         }
         let usage = attempt.tokens.map(Tokens::usage);
         let large = answer.len() >= BLOCKING_JSON;

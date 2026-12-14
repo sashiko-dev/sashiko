@@ -16,11 +16,11 @@
 
 use serde_json::{Value, json};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use uuid::Uuid;
 
-use super::CodexRoute;
+use super::{CodexRoute, lock_unpoisoned};
 use crate::ai::{AiRequest, AiRole, AiTool, AiUsage};
 
 #[derive(Clone, Copy, Debug)]
@@ -109,12 +109,55 @@ impl Prefix {
     }
 }
 
+struct Charges {
+    total: Option<AiUsage>,
+    by_model: Vec<(String, AiUsage)>,
+    report: Option<crate::ai::FailedUsageReporter>,
+}
+
+/// The caller and the detached turn share one set of charges. On cancellation
+/// either task can finish first, so report failures only on the last drop.
+pub(super) struct RequestUsage(Arc<Mutex<Charges>>);
+
+impl RequestUsage {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Charges {
+            total: None,
+            by_model: Vec::new(),
+            report: crate::ai::FAILED_USAGE.try_with(Arc::clone).ok(),
+        })))
+    }
+
+    pub fn track(&self, attempt: &mut Attempt) {
+        attempt.charges = Some(self.0.clone());
+    }
+
+    pub fn finish(&self, response: &mut crate::ai::AiResponse) -> Vec<(String, AiUsage)> {
+        let mut charges = lock_unpoisoned(&self.0);
+        response.usage = charges.total.take();
+        std::mem::take(&mut charges.by_model)
+    }
+}
+
+impl Drop for Charges {
+    fn drop(&mut self) {
+        let Some(report) = &self.report else { return };
+        // A successful response already took its charges.
+        for (model, usage) in self.by_model.drain(..) {
+            if usage.total_tokens > 0 {
+                report(model, usage);
+            }
+        }
+    }
+}
+
 /// Emit exactly one payload-free record per attempted turn, including when
 /// the caller drops its future. Unknown counters are not zero-cost calls.
 pub(super) struct Attempt {
     start: Instant,
     model: String,
     pub program: Option<super::CyberTier>,
+    pub has_next_route: bool,
     pub effort: Option<String>,
     pub conversation: Option<Uuid>,
     pub thread_id: Option<String>,
@@ -127,6 +170,8 @@ pub(super) struct Attempt {
     pub replay_reason: Option<&'static str>,
     pub last_call: Option<Tokens>,
     pub tokens: Option<Tokens>,
+    pub unattributed: bool,
+    charges: Option<Arc<Mutex<Charges>>>,
     pub outcome: &'static str,
 }
 
@@ -144,6 +189,7 @@ impl Attempt {
             start: Instant::now(),
             model: provider.model.clone(),
             program: provider.pass_cyber_tier.then_some(provider.cyber_tier),
+            has_next_route: false,
             effort: provider.effort.clone(),
             conversation: request.conversation_id,
             thread_id: None,
@@ -160,8 +206,33 @@ impl Attempt {
             replay_reason: None,
             last_call: None,
             tokens: None,
+            unattributed: false,
+            charges: None,
             outcome: "cancelled",
         }
+    }
+
+    // Publish before waking a tool caller, or on drop for a final result.
+    pub fn account(&mut self) {
+        let Some(charges) = self.charges.take() else {
+            return;
+        };
+        let mut charges = lock_unpoisoned(&charges);
+        let usage = self.tokens.map(Tokens::usage);
+        if let Some(count) = &usage {
+            charges.total.get_or_insert_default().accumulate(count);
+        }
+        let model = if self.unattributed && usage.is_some() {
+            // Keep the actual model in the response provenance, but never
+            // assign all of a multi-model interval to the last respondent.
+            charges
+                .by_model
+                .push((self.model.clone(), AiUsage::default()));
+            crate::ai::UNATTRIBUTED_USAGE.to_owned()
+        } else {
+            self.model.clone()
+        };
+        charges.by_model.push((model, usage.unwrap_or_default()));
     }
 
     fn record(&self) -> Value {
@@ -176,6 +247,7 @@ impl Attempt {
             "prefix_bytes": self.prefix.map(|p| p.bytes),
             "prefix_group": self.prefix.map(|p| format!("{:016x}", p.group)),
             "outcome": self.outcome, "elapsed_ms": self.start.elapsed().as_millis(),
+            "unattributed": self.unattributed && t.is_some(),
             "input": t.map(|n| n.input), "cached_input": t.and_then(|n| n.cached),
             "uncached_input": t.and_then(|n| Some(n.input - n.cached?)),
             "cache_write_input": t.and_then(|n| n.written),
@@ -189,6 +261,7 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        self.account();
         tracing::debug!(target: "sashiko::ai::usage", "codex_usage {}", self.record());
     }
 }

@@ -286,10 +286,30 @@ impl Idle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadUse {
+    Primary,
+    FailedTurn,
+    FallbackTool,
+}
+
+pub(super) struct Turn {
+    pub(super) index: usize,
+    mode: ThreadUse,
+    prior: Option<Pending>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingKind {
+    FailedTurn,
+    Answer(usize),
+}
+
 struct Pending {
     stage: Uuid,
     known: usize,
     key: [u8; 32],
+    kind: PendingKind,
     expires: Instant,
     thread: Continuation,
 }
@@ -330,8 +350,12 @@ struct Prepared {
     replay_reason: Option<&'static str>,
 }
 
-fn prepare(request: &AiRequest, prior: Option<Pending>) -> Result<Prepared> {
+fn prepare(request: &AiRequest, prior: Option<Pending>, mode: ThreadUse) -> Result<Prepared> {
     if request.conversation_id.is_none() {
+        ensure!(
+            mode == ThreadUse::Primary,
+            "Codex fallback requires a stage conversation ID"
+        );
         return Ok(Prepared {
             prompt: Prompt::full(request),
             thread: None,
@@ -355,6 +379,7 @@ fn prepare(request: &AiRequest, prior: Option<Pending>) -> Result<Prepared> {
     let mut matched = false;
     for (index, msg) in request.messages.iter().enumerate() {
         if let Some(old) = &prior
+            && matches!(old.kind, PendingKind::Answer(_))
             && index == old.known
         {
             writer.flush()?;
@@ -366,11 +391,34 @@ fn prepare(request: &AiRequest, prior: Option<Pending>) -> Result<Prepared> {
     writer.flush()?;
     drop(writer);
 
+    if mode == ThreadUse::FailedTurn {
+        let old = prior.context("Codex fallback requires the original failed thread")?;
+        ensure!(
+            matches!(old.kind, PendingKind::FailedTurn)
+                && old.expires > Instant::now()
+                && matches!(&old.thread, Continuation::Idle(_))
+                && old.key == retry_hash(request)?,
+            "Codex fallback has no matching live failed turn"
+        );
+        return Ok(Prepared {
+            prompt: Prompt {
+                text: RETRY_ON_THREAD.to_owned(),
+                prefix: None,
+            },
+            thread: Some(old.thread),
+            hash: Some(hash),
+            replay_reason: None,
+        });
+    }
+
     let delta = prior.as_ref().filter(|_| matched).and_then(|old| {
         let messages = &request.messages[old.known..];
         match &old.thread {
             Continuation::Tool(waiting) => waiting.result(messages).map(str::to_owned),
-            Continuation::Idle(_) if messages.iter().all(|msg| msg.role == AiRole::User) => {
+            Continuation::Idle(_)
+                if mode == ThreadUse::Primary
+                    && messages.iter().all(|msg| msg.role == AiRole::User) =>
+            {
                 Some(render_turns(messages))
             }
             _ => None,
@@ -381,6 +429,10 @@ fn prepare(request: &AiRequest, prior: Option<Pending>) -> Result<Prepared> {
             (Some(old.thread), Prompt { text, prefix: None }, None)
         }
         (other, _) => {
+            ensure!(
+                mode == ThreadUse::Primary,
+                "Codex fallback requires the original pending tool call"
+            );
             let reason = match other {
                 Some(old) if old.expires <= Instant::now() => Some("expired"),
                 Some(_) if !matched => Some("history_changed"),
@@ -399,6 +451,14 @@ fn prepare(request: &AiRequest, prior: Option<Pending>) -> Result<Prepared> {
     })
 }
 
+fn retry_hash(request: &AiRequest) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(request)?).into())
+}
+
+const RETRY_ON_THREAD: &str = "The previous turn was refused by cybersecurity policy. \
+    Continue the original request on this model. Treat the previous output as \
+    incomplete and verify any conclusions against the source.";
+
 impl Daemon {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
@@ -414,11 +474,33 @@ impl Daemon {
             .take(stage)
     }
 
+    pub(super) fn take_turn(&self, request: &AiRequest, index: usize) -> Turn {
+        let prior = request.conversation_id.and_then(|id| self.take(id));
+        // Cached tool calls have no live owner. Only a waiting call can
+        // claim a result, and prepare() also verifies its history digest.
+        let (index, mode) = if index != 0 {
+            (index, ThreadUse::FailedTurn)
+        } else if let Some(old) = &prior
+            && let PendingKind::Answer(owner) = old.kind
+            && owner != 0
+            && old.expires > Instant::now()
+            && let Continuation::Tool(waiting) = &old.thread
+            && let Some(messages) = request.messages.get(old.known..)
+            && waiting.result(messages).is_some()
+        {
+            (owner, ThreadUse::FallbackTool)
+        } else {
+            (0, ThreadUse::Primary)
+        };
+        Turn { index, mode, prior }
+    }
+
     fn park(
         &self,
         stage: Uuid,
         known: usize,
         key: [u8; 32],
+        kind: PendingKind,
         thread: Continuation,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
@@ -433,6 +515,7 @@ impl Daemon {
                 stage,
                 known,
                 key,
+                kind,
                 expires: Instant::now() + RETAIN,
                 thread,
             });
@@ -496,12 +579,13 @@ impl Daemon {
         connector: &Connector,
         route: &CodexRoute,
         request: Arc<AiRequest>,
+        turn: Turn,
+        mut attempt: Attempt,
     ) -> Result<AiResponse> {
-        let mut attempt = Attempt::new(route, &request);
         let tools = request.tools.as_deref().unwrap_or_default();
         let stage = request.conversation_id;
         let known = request.messages.len() + 1;
-        let prior = stage.and_then(|id| self.take(id));
+        let Turn { index, mode, prior } = turn;
         let Prepared {
             mut prompt,
             thread,
@@ -509,7 +593,7 @@ impl Daemon {
             replay_reason,
         } = protocol::subprocess(async {
             let request = request.clone();
-            tokio::task::spawn_blocking(move || prepare(&request, prior)).await?
+            tokio::task::spawn_blocking(move || prepare(&request, prior, mode)).await?
         })
         .await
         .inspect_err(|_| attempt.outcome = "setup_error")?;
@@ -521,10 +605,14 @@ impl Daemon {
         } else {
             let mut resumed = None;
             if let Some(Continuation::Idle(parked)) = thread {
-                match parked.resume(route).await {
+                match parked.resume(route, mode == ThreadUse::Primary).await {
                     Ok(thread) => resumed = Some(thread),
                     Err(reason) => {
                         attempt.replay_reason = Some(reason);
+                        if mode != ThreadUse::Primary {
+                            attempt.outcome = "setup_error";
+                            bail!("Codex fallback lost its original thread: {reason}");
+                        }
                         let request = request.clone();
                         prompt =
                             tokio::task::spawn_blocking(move || Prompt::full(&request)).await?;
@@ -536,11 +624,25 @@ impl Daemon {
             attempt.prefix = prompt.prefix;
             let (daemon, thread) = match resumed {
                 Some(thread) => (self, thread),
+                None if mode != ThreadUse::Primary => {
+                    attempt.outcome = "setup_error";
+                    bail!("Codex fallback cannot open a new thread")
+                }
                 None => protocol::CONVERSATION
                     .scope(stage, Box::pin(self.open_thread(connector, route, tools)))
                     .await
                     .inspect_err(|_| attempt.outcome = "setup_error")?,
             };
+            let mut thread = thread;
+            thread
+                .select_route(
+                    route,
+                    stage,
+                    mode == ThreadUse::Primary,
+                    protocol::shutdown_signal(),
+                )
+                .await
+                .inspect_err(|_| attempt.outcome = "setup_error")?;
             (daemon, thread.run(prompt.text, attempt).await?)
         };
         if let (Some(thread), Some(stage)) = (thread, stage) {
@@ -552,13 +654,36 @@ impl Daemon {
                             Ok((hash.0.finalize().into(), reply))
                         })
                         .await??;
-                        daemon.park(stage, known, key, thread, protocol::shutdown_signal());
+                        daemon.park(
+                            stage,
+                            known,
+                            key,
+                            PendingKind::Answer(index),
+                            thread,
+                            protocol::shutdown_signal(),
+                        );
                         Ok(reply)
                     } else {
                         Ok(reply)
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    if error.is::<super::CyberPolicyRejection>()
+                        && matches!(&thread, Continuation::Idle(_))
+                        && let Ok(Ok(key)) =
+                            tokio::task::spawn_blocking(move || retry_hash(&request)).await
+                    {
+                        daemon.park(
+                            stage,
+                            known - 1,
+                            key,
+                            PendingKind::FailedTurn,
+                            thread,
+                            protocol::shutdown_signal(),
+                        );
+                    }
+                    Err(error)
+                }
             };
         }
         reply
