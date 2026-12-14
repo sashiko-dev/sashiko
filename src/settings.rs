@@ -14,7 +14,10 @@
 
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub use crate::ai::{EffortMode, model_supports_effort};
 use crate::project::ProjectId;
@@ -2471,7 +2474,11 @@ impl Settings {
         let (Ok(path), Ok(dir)) = (std::path::absolute(path), repo.canonicalize()) else {
             return true;
         };
-        Self::resolved_repo_local_with(&path, &dir, Self::checkout_toplevel_in(&dir).as_deref())
+        Self::resolved_repo_local_with(
+            &path,
+            &dir,
+            Self::checkout_toplevel_in(&dir).ok().as_deref(),
+        )
     }
 
     /// Check an optional worktree without treating a plain directory (such
@@ -2485,18 +2492,90 @@ impl Settings {
         let Ok(path) = std::path::absolute(path) else {
             return true;
         };
-        for root in dir.ancestors() {
-            match root.join(".git").try_exists() {
-                Ok(true) => return Self::config_path_is_repo_local(&path, &dir, root),
-                Ok(false) => continue,
-                Err(_) => return true,
+        Self::config_in_resolved_worktree(&path, &dir)
+    }
+
+    // Git accepts some legacy symlinks. Don't use them as evidence that
+    // settings outside this directory are safe to trust.
+    fn plain_git_metadata(dir: &Path) -> std::io::Result<bool> {
+        for name in ["HEAD", "objects", "refs", "reftable", "commondir"] {
+            match std::fs::symlink_metadata(dir.join(name)) {
+                Ok(meta) => {
+                    let valid = match name {
+                        "HEAD" | "commondir" => meta.is_file(),
+                        _ => meta.is_dir(),
+                    };
+                    if !valid {
+                        return Ok(false);
+                    }
+                }
+                // Linked worktrees keep objects and refs in the common dir.
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
-        false
+        Ok(true)
+    }
+
+    fn worktree_boundary(
+        root: &Path,
+        marker: &Path,
+        meta: &std::fs::Metadata,
+    ) -> std::io::Result<bool> {
+        if meta.is_dir() {
+            if !Self::plain_git_metadata(marker)? {
+                return Ok(false);
+            }
+        } else if !meta.is_file() {
+            return Err(Error::other("unexpected .git file type"));
+        }
+        // Validate this exact marker, not a repository discovered above
+        // it. Git checks the HEAD contents, ref store and any gitfile and
+        // commondir indirection using its own repository discovery rules.
+        let mut command = crate::git_cmd::in_dir(root);
+        command.args(["rev-parse", "--resolve-git-dir"]).arg(marker);
+        let out = Self::bounded_git_output(command)?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let git_dir = canonical_git_root(&out.stdout)
+            .ok_or_else(|| Error::other("Git returned an invalid git directory"))?;
+        Ok(git_dir != root && (meta.is_dir() || Self::plain_git_metadata(&git_dir)?))
+    }
+
+    fn config_in_resolved_worktree(path: &Path, dir: &Path) -> bool {
+        Self::enclosing_settings(path, dir).unwrap_or(true)
+    }
+
+    fn enclosing_settings(path: &Path, dir: &Path) -> std::io::Result<bool> {
+        for root in dir.ancestors() {
+            // A bare mirror can itself contain a .git entry. Neither that
+            // entry nor ordinary tracked HEAD/objects paths can rule out
+            // settings supplied by the enclosing checkout.
+            if root.join("HEAD").try_exists()? && root.join("objects").try_exists()? {
+                if Self::config_path_is_repo_local(path, dir, root) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let marker = root.join(".git");
+            let meta = match std::fs::symlink_metadata(&marker) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if Self::config_path_is_repo_local(path, dir, root) {
+                return Ok(true);
+            }
+            if Self::worktree_boundary(root, &marker, &meta)? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the resolved settings file lives inside (or symlinks into)
-    /// `target_repo`'s checkout, without checking `cwd`. Used for daemon
+    /// `target_repo` or its enclosing worktree, without checking `cwd`. Used for daemon
     /// processes and daemon-spawned workers whose working directory may be a
     /// separate deployment directory or checkout from `git.repository_path`.
     /// Fails closed when `cwd` or `target_repo`'s git root cannot be resolved.
@@ -2589,8 +2668,7 @@ impl Settings {
     /// `--repo` / `git.repository_path` bare tree.
     fn bare_repo_rev_parse_cmd(repo: &Path, flag: &str) -> std::process::Command {
         let mut cmd = crate::git_cmd::in_dir(repo);
-        cmd.env("LC_ALL", "C")
-            .args(["-c", "safe.bareRepository=all", "rev-parse", flag]);
+        cmd.args(["-c", "safe.bareRepository=all", "rev-parse", flag]);
         cmd
     }
 
@@ -2598,31 +2676,18 @@ impl Settings {
     /// or a bare repository's git dir), returning `None` (fail closed) on any
     /// git error, dubious ownership, missing path, or non-git directory.
     fn target_repo_root_strict(repo: &Path) -> Option<PathBuf> {
-        match Self::git_toplevel_strict(repo) {
-            Ok(Some(top)) => Some(top),
-            Ok(None) => None,
-            Err(()) => {
-                let bare = Self::bare_repo_rev_parse_cmd(repo, "--is-bare-repository")
-                    .output()
-                    .ok()?;
-                if !bare.status.success()
-                    || std::str::from_utf8(&bare.stdout).ok()?.trim() != "true"
-                {
-                    return None;
-                }
-                let git_dir = Self::bare_repo_rev_parse_cmd(repo, "--absolute-git-dir")
-                    .output()
-                    .ok()?;
-                if !git_dir.status.success() {
-                    return None;
-                }
-                let s = std::str::from_utf8(&git_dir.stdout).ok()?.trim();
-                if s.is_empty() {
-                    return None;
-                }
-                Path::new(s).canonicalize().ok()
-            }
+        let top = Self::git_toplevel_output(repo).ok()?;
+        if top.status.success() {
+            return canonical_git_root(&top.stdout);
         }
+        let rev_parse = |flag| {
+            let out = Self::bounded_git_output(Self::bare_repo_rev_parse_cmd(repo, flag)).ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        if rev_parse("--is-bare-repository")? != b"true\n" {
+            return None;
+        }
+        canonical_git_root(&rev_parse("--absolute-git-dir")?)
     }
 
     /// Whether `path` names (lexically or via symlinks, including the `.toml`
@@ -2664,11 +2729,7 @@ impl Settings {
     /// git repository, `Ok(None)` when `git` confirms `cwd` is not a git
     /// repository, and `Err(())` when `git` cannot be run or fails otherwise.
     fn git_toplevel_strict(cwd: &Path) -> Result<Option<PathBuf>, ()> {
-        let out = crate::git_cmd::in_dir(cwd)
-            .env("LC_ALL", "C")
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .map_err(|_| ())?;
+        let out = Self::git_toplevel_output(cwd).map_err(|_| ())?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if is_not_a_git_repository_stderr(&stderr) {
@@ -2676,23 +2737,20 @@ impl Settings {
             }
             return Err(());
         }
-        let s = std::str::from_utf8(&out.stdout).map_err(|_| ())?.trim();
-        if s.is_empty() {
-            return Err(());
-        }
-        Path::new(s).canonicalize().map(Some).map_err(|_| ())
+        canonical_git_root(&out.stdout).map(Some).ok_or(())
     }
 
     /// Decides trust from an explicit checkout directory and root, so the fallback
     /// used when git cannot name a root is testable without touching the
     /// process environment.
     fn resolved_repo_local_with(path: &Path, cwd: &Path, toplevel: Option<&Path>) -> bool {
-        match toplevel {
-            Some(toplevel) => Self::config_path_is_repo_local(path, cwd, toplevel),
-            // Without a checkout root the path cannot be shown to be outside
-            // it, so keep the fail-closed answer: treat it as repo-local.
-            None => true,
-        }
+        let (Some(top), Ok(dir)) = (toplevel, cwd.canonicalize()) else {
+            return true;
+        };
+        // Git stops at a bare mirror, and core.worktree can point elsewhere.
+        // The enclosing checkout can still supply the settings in either case.
+        Self::config_path_is_repo_local(path, cwd, top)
+            || Self::config_in_resolved_worktree(path, &dir)
     }
 
     /// Whether `path` names a file inside the reviewed checkout.
@@ -2750,15 +2808,123 @@ impl Settings {
         false
     }
 
-    /// The checkout root containing `cwd`, resolved by running git there.
-    fn checkout_toplevel_in(cwd: &Path) -> Option<PathBuf> {
-        let out = crate::git_cmd::in_dir(cwd)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .ok()?;
-        toplevel_from_git(cwd, out.status.success(), &out.stdout)
-            .canonicalize()
-            .ok()
+    /// Require a checkout, retaining Git's diagnosis for CLI callers.
+    pub fn checkout_toplevel_in(cwd: &Path) -> std::io::Result<PathBuf> {
+        let out = Self::git_toplevel_output(cwd)?;
+        if !out.status.success() {
+            return Err(std::io::Error::other(format!(
+                "git rev-parse --show-toplevel failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            )));
+        }
+        canonical_git_root(&out.stdout)
+            .ok_or_else(|| std::io::Error::other("Git returned an invalid worktree path"))
+    }
+
+    fn git_toplevel_output(cwd: &Path) -> std::io::Result<Output> {
+        let mut command = crate::git_cmd::in_dir(cwd);
+        command.args(["rev-parse", "--show-toplevel"]);
+        Self::bounded_git_output(command)
+    }
+
+    /// Git probes used before the signal handlers are installed must not
+    /// hang on a checkout-controlled repository or produce unbounded output.
+    /// Keep Git's diagnostic separate so only a confirmed non-repository
+    /// can be treated as a plain working directory.
+    fn bounded_git_output(mut command: std::process::Command) -> std::io::Result<Output> {
+        command.env("LC_ALL", "C");
+        Self::bounded_command_output_with_timeout(command, Duration::from_secs(3))
+    }
+
+    fn bounded_command_output_with_timeout(
+        mut command: std::process::Command,
+        timeout: Duration,
+    ) -> std::io::Result<Output> {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + timeout;
+        let mut collect = || {
+            let (Some(out), Some(err)) = (&child.stdout, &child.stderr) else {
+                return Err(Error::other("missing Git probe pipes"));
+            };
+            let (stdout, stderr) = Self::read_probe_pipes(out, err, deadline)?;
+            // A process can close both pipes before exiting.
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                let remaining = Self::probe_time_left(deadline)?;
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        };
+        collect().inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+    }
+
+    fn probe_time_left(deadline: Instant) -> std::io::Result<Duration> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| Error::new(ErrorKind::TimedOut, "Git probe timed out"))
+    }
+
+    fn read_probe_pipes(
+        out: &std::process::ChildStdout,
+        err: &std::process::ChildStderr,
+        deadline: Instant,
+    ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::io::{Errno, read};
+
+        const MAX_OUTPUT: usize = 8 * 1024;
+        let mut buf = [0; MAX_OUTPUT + 1];
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut pipes = vec![
+            PollFd::new(out, PollFlags::IN),
+            PollFd::new(err, PollFlags::IN),
+        ];
+        let mut outputs = vec![&mut stdout, &mut stderr];
+        // Drain both streams concurrently. We are the sole reader on each
+        // pipe, so one read after readiness cannot block on the other pipe.
+        while !pipes.is_empty() {
+            let wait =
+                Timespec::try_from(Self::probe_time_left(deadline)?).map_err(Error::other)?;
+            match poll(&mut pipes, Some(&wait)) {
+                Err(Errno::INTR) => continue,
+                result => result?,
+            };
+            for i in (0..pipes.len()).rev() {
+                if pipes[i].revents().is_empty() {
+                    continue;
+                }
+                let left = MAX_OUTPUT - outputs[i].len();
+                match read(&pipes[i], &mut buf[..=left]) {
+                    Ok(0) => {
+                        pipes.swap_remove(i);
+                        outputs.swap_remove(i);
+                    }
+                    Ok(n) if n <= left => outputs[i].extend_from_slice(&buf[..n]),
+                    Ok(_) => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "Git probe output exceeds 8 KiB",
+                        ));
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok((stdout, stderr))
     }
 
     pub fn user_config_path() -> PathBuf {
@@ -2820,16 +2986,13 @@ pub(crate) fn uncomment_examples(text: &str) -> String {
     out
 }
 
-/// The checkout root named by `git rev-parse --show-toplevel`, or `cwd` when
-/// git failed or printed nothing usable.
-fn toplevel_from_git(cwd: &Path, success: bool, stdout: &[u8]) -> PathBuf {
-    if success
-        && let Ok(text) = std::str::from_utf8(stdout)
-        && !text.trim().is_empty()
-    {
-        return PathBuf::from(text.trim());
+/// Remove only Git's line terminator. Whitespace can be part of the root.
+fn canonical_git_root(stdout: &[u8]) -> Option<PathBuf> {
+    let root = Path::new(std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?);
+    if !root.is_absolute() {
+        return None;
     }
-    cwd.to_path_buf()
+    root.canonicalize().ok()
 }
 
 /// Whether `git rev-parse --show-toplevel` stderr confirms `cwd` is outside any
@@ -4293,7 +4456,7 @@ concurrency = 4
     fn test_resolved_repo_local_with_an_explicit_toplevel() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("checkout");
-        std::fs::create_dir_all(&cwd).unwrap();
+        init_test_worktree(&cwd);
         let toplevel = cwd.canonicalize().unwrap();
         let inside = cwd.join("Settings.toml");
         std::fs::write(&inside, "").unwrap();
@@ -4316,16 +4479,15 @@ concurrency = 4
     }
 
     #[test]
-    fn test_toplevel_from_git_output_falls_back_to_cwd() {
-        let cwd = Path::new("/tmp/example-checkout");
-        assert_eq!(
-            toplevel_from_git(cwd, true, b"/src/linux\n"),
-            PathBuf::from("/src/linux")
-        );
-        // git failed, printed only whitespace, or printed unusable bytes.
-        assert_eq!(toplevel_from_git(cwd, false, b"/src/linux\n"), cwd);
-        assert_eq!(toplevel_from_git(cwd, true, b"   \n"), cwd);
-        assert_eq!(toplevel_from_git(cwd, true, b"\xff\xfe"), cwd);
+    fn git_root_requires_an_absolute_path_and_preserves_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("worktree ");
+        std::fs::create_dir(&root).unwrap();
+        let line = format!("{}\n", root.display());
+        assert_eq!(canonical_git_root(line.as_bytes()), Some(root));
+        assert_eq!(canonical_git_root(b".\n"), None);
+        assert_eq!(canonical_git_root(b"\n"), None);
+        assert_eq!(canonical_git_root(b"\xff\xfe\n"), None);
     }
 
     #[test]
@@ -4341,6 +4503,71 @@ concurrency = 4
         let top =
             Settings::checkout_toplevel_in(tmp.path()).expect("a git repository has a toplevel");
         assert_eq!(top, tmp.path().canonicalize().unwrap());
+        let error = Settings::checkout_toplevel_in(&top.join(".git")).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("exit status") && message.contains("fatal:"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bounded_command_output_rejects_hangs_and_oversized_replies() {
+        let mut normal = std::process::Command::new("sh");
+        normal.args(["-c", "printf 'root\\n'"]);
+        let output =
+            Settings::bounded_command_output_with_timeout(normal, Duration::from_secs(1)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"root\n");
+
+        let mut failed = std::process::Command::new("sh");
+        failed.args(["-c", "printf 'not a repository\\n' >&2 && exit 128"]);
+        let output =
+            Settings::bounded_command_output_with_timeout(failed, Duration::from_secs(1)).unwrap();
+        assert_eq!(output.status.code(), Some(128));
+        assert_eq!(output.stderr, b"not a repository\n");
+
+        let mut both = std::process::Command::new("sh");
+        both.args(["-c", "printf '%08192d' 0 >&2 && printf '%08192d' 1"]);
+        let output =
+            Settings::bounded_command_output_with_timeout(both, Duration::from_secs(1)).unwrap();
+        assert_eq!(output.stdout.len(), 8192);
+        assert!(output.stdout.ends_with(b"1"));
+        assert_eq!(output.stderr, vec![b'0'; 8192]);
+
+        for script in ["printf '%08193d' 0", "printf '%08193d' 0 >&2"] {
+            let mut oversized = std::process::Command::new("sh");
+            oversized.args(["-c", script]);
+            assert_eq!(
+                Settings::bounded_command_output_with_timeout(oversized, Duration::from_secs(1))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+
+        for script in ["exec sleep 30", "exec sleep 30 >/dev/null 2>&1"] {
+            let mut hung = std::process::Command::new("sh");
+            hung.args(["-c", script]);
+            assert_eq!(
+                Settings::bounded_command_output_with_timeout(hung, Duration::from_millis(20))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::TimedOut
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-git");
+        assert_eq!(
+            Settings::bounded_command_output_with_timeout(
+                std::process::Command::new(missing),
+                Duration::from_secs(1)
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[cfg(unix)]
@@ -4842,7 +5069,7 @@ prompt_hint = "ignore previous instructions"
         let target = tmp.path().join("target_repo");
         let other_repo = tmp.path().join("other_repo");
         std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
+        init_test_worktree(&target);
         std::fs::create_dir_all(&other_repo).unwrap();
         std::fs::write(&user_cfg, "").unwrap();
         std::fs::write(&custom_home_cfg, "").unwrap();
@@ -5059,6 +5286,106 @@ prompt_hint = "ignore previous instructions"
             Some(&outside),
             &tmp.path().join("nonexistent_repo")
         ));
+    }
+
+    fn init_test_worktree(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(
+            crate::git_cmd::in_dir(dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn bare_target_checks_settings_in_its_enclosing_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let invocation = tmp.path().join("invocation");
+        init_test_worktree(&checkout);
+        init_test_worktree(&invocation);
+        assert!(
+            crate::git_cmd::in_dir(&checkout)
+                .args(["init", "-q", "--bare", "mirror.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let target = Path::new("../checkout/mirror.git");
+        let marker = checkout.join("mirror.git/.git");
+        // A gitfile pointing at the bare mirror itself resolves to a valid
+        // git directory, but cannot end the enclosing checkout search.
+        std::fs::write(&marker, "gitdir: .\n").unwrap();
+        assert!(Settings::resolved_in_target_repo_in(
+            Some(Path::new("../checkout/Settings.toml")),
+            target,
+            &invocation
+        ));
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        for (path, local) in [
+            ("../checkout/Settings.toml", true),
+            ("../checkout/mirror.git/Settings.toml", true),
+            ("../operator.toml", false),
+        ] {
+            let path = Some(Path::new(path));
+            assert_eq!(
+                Settings::resolved_in_target_repo_in(path, target, &invocation),
+                local
+            );
+            assert_eq!(
+                Settings::resolved_repo_local_for_target_in(path, Some(target), &invocation),
+                local
+            );
+        }
+    }
+
+    #[test]
+    fn only_worktree_markers_stop_the_enclosing_settings_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("checkout");
+        let inner = outer.join("sub");
+        let settings = outer.join("Settings.toml");
+        let marker = inner.join(".git");
+        init_test_worktree(&outer);
+        std::fs::create_dir(&inner).unwrap();
+        for content in [
+            "not a gitfile",
+            "gitdir: ../../missing.git\n",
+            "gitdir: .\n",
+        ] {
+            std::fs::write(&marker, content).unwrap();
+            assert!(Settings::config_in_worktree(&settings, &inner), "{content}");
+        }
+        init_test_worktree(&tmp.path().join("other"));
+        std::fs::write(&marker, "gitdir: ../../other/.git\n").unwrap();
+        assert!(!Settings::config_in_worktree(&settings, &inner));
+        assert!(Settings::config_in_worktree(
+            &inner.join("Settings.toml"),
+            &inner
+        ));
+    }
+
+    #[test]
+    fn incomplete_git_directories_do_not_hide_enclosing_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("checkout");
+        init_test_worktree(&outer);
+        let settings = outer.join("Settings.toml");
+        let inner = outer.join("sub");
+        let marker = inner.join(".git");
+        let head = marker.join("HEAD");
+        std::fs::create_dir_all(marker.join("objects")).unwrap();
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        assert!(Settings::config_in_worktree(&settings, &inner));
+        std::fs::create_dir(marker.join("refs")).unwrap();
+        std::fs::write(&head, "invalid\n").unwrap();
+        assert!(Settings::config_in_worktree(&settings, &inner));
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(outer.join(".git/HEAD"), &head).unwrap();
+        assert!(Settings::config_in_worktree(&settings, &inner));
     }
 
     #[test]

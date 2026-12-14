@@ -1025,10 +1025,11 @@ fn uses_checkout_codex_settings(
     {
         return false;
     }
-    let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
+    let in_repository = |repo: &Path| Settings::resolved_in_target_repo(Some(path), repo);
     let in_worktree = |dir: &Path| Settings::config_in_worktree(path, dir);
     let in_target = match command {
         Commands::Init { .. } | Commands::Docs { .. } | Commands::Repo { .. } => return false,
+        // The required target check includes its enclosing worktree.
         Commands::Review { .. } | Commands::Notes { .. } => return in_repository(cwd),
         Commands::Scan { repo, .. } => scan_repository(repo.as_deref(), settings)
             .as_deref()
@@ -1044,10 +1045,16 @@ fn uses_checkout_codex_settings(
         // Match configure_benchmark_settings: analysis ignores --repo, and
         // a remote URL does not override the local repository path.
         Commands::Benchmark {
-            repo: Some(repo),
+            repo,
             analyze_only: false,
             ..
-        } if Path::new(repo).exists() => in_worktree(Path::new(repo)),
+        } => repo
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .or_else(|| configured_repository(settings))
+            .as_deref()
+            .is_none_or(in_repository),
         // Database-only commands do not require a local repository.
         Commands::Benchmark { .. } | Commands::Bugs { .. } => configured_repository(settings)
             .as_deref()
@@ -4664,19 +4671,13 @@ fn write_scan_result(
 
 fn current_git_toplevel() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
-    let output = sashiko::git_cmd::in_dir(&cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "current directory is not inside a git repository: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+    Settings::checkout_toplevel_in(&cwd).map_err(|e| {
+        format!(
+            "could not resolve the Git worktree for {}: {e}",
+            cwd.display()
         )
-        .into());
-    }
-
-    Ok(Path::new(String::from_utf8_lossy(&output.stdout).trim()).to_path_buf())
+        .into()
+    })
 }
 
 fn print_review_result(
@@ -7920,17 +7921,227 @@ mod tests {
     }
 
     #[test]
-    fn codex_routes_allow_operator_settings_outside_a_checkout() {
+    fn codex_routes_check_the_checkout_containing_a_bare_repository() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("checkout");
+        codex_test_checkout(&checkout);
+        let bare = checkout.join("mirror.git");
+        assert!(
+            sashiko::git_cmd::in_dir(&checkout)
+                .args(["init", "-q", "--bare", "mirror.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let local = checkout.join("Settings.toml");
+        let operator = tmp.path().join("operator.toml");
+        for args in [
+            &["sashiko", "review"][..],
+            &[
+                "sashiko", "notes", "build", "--unit", "a", "--out", "out", "--set", "test",
+            ],
+        ] {
+            assert!(codex_routes_restricted(args, &bare, &local, ""));
+            assert!(!codex_routes_restricted(args, &bare, &operator, ""));
+        }
+        let cwd = tmp.path().join("invocation");
+        codex_test_checkout(&cwd);
+        let args = ["sashiko", "worker", "--repo", bare.to_str().unwrap()];
+        assert!(codex_routes_restricted(&args, &cwd, &local, ""));
+        assert!(!codex_routes_restricted(&args, &cwd, &operator, ""));
+
+        let worker =
+            Cli::try_parse_from(args.into_iter().chain(["--trust-daemon-file-docs"])).unwrap();
+        for (path, strip) in [(&local, true), (&operator, false)] {
+            assert_eq!(
+                should_strip_repo_local_docs_in(
+                    worker.command.as_ref().unwrap(),
+                    path,
+                    None,
+                    &cwd,
+                    None,
+                ),
+                strip
+            );
+        }
+    }
+
+    #[test]
+    fn codex_routes_recognize_a_standalone_bare_repo() {
+        // Prefer TMPDIR, but an enclosing checkout would make both local
+        // paths look repo-local. Some sandboxes do not provide /tmp at all.
+        let outside_repo = |tmp: &tempfile::TempDir| {
+            tmp.path().canonicalize().is_ok_and(|path| {
+                !path.ancestors().any(|dir| {
+                    dir.join(".git").try_exists().unwrap_or(true)
+                        || dir.join("HEAD").try_exists().unwrap_or(true)
+                            && dir.join("objects").try_exists().unwrap_or(true)
+                })
+            })
+        };
+        let Some(tmp) = tempfile::tempdir()
+            .ok()
+            .filter(outside_repo)
+            .or_else(|| tempfile::tempdir_in("/tmp").ok().filter(outside_repo))
+        else {
+            eprintln!("skipping standalone paths: no writable temporary directory outside Git");
+            return;
+        };
+        let root = tmp.path().canonicalize().unwrap();
+        let bare = root.join("bare.git");
+        assert!(
+            sashiko::git_cmd::in_dir(&root)
+                .args(["init", "-q", "--bare", "bare.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(Settings::config_in_worktree(
+            &bare.join("Settings.toml"),
+            &bare
+        ));
+        assert!(!Settings::config_in_worktree(
+            &root.join("operator.toml"),
+            &bare
+        ));
+
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert!(Settings::resolved_in_target_repo(
+            Some(&root.join("operator.toml")),
+            &plain
+        ));
+        std::fs::write(plain.join("HEAD"), "").unwrap();
+        assert!(!Settings::config_in_worktree(
+            &plain.join("Settings.toml"),
+            &plain
+        ));
+    }
+
+    #[test]
+    fn codex_routes_check_past_nested_bare_markers() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("checkout");
+        codex_test_checkout(&checkout);
+        let sub = checkout.join("sub");
+        std::fs::create_dir_all(sub.join("objects")).unwrap();
+        std::fs::write(sub.join("HEAD"), "").unwrap();
+        assert!(Settings::config_in_worktree(
+            &checkout.join("Settings.toml"),
+            &sub
+        ));
+        assert!(Settings::config_in_worktree(
+            &sub.join("Settings.toml"),
+            &sub
+        ));
+        let operator = tmp.path().join("operator.toml");
+        assert!(!Settings::config_in_worktree(&operator, &sub));
+        let unreadable = checkout.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::os::unix::fs::symlink("HEAD", unreadable.join("HEAD")).unwrap();
+        assert!(Settings::config_in_worktree(&operator, &unreadable));
+    }
+
+    #[test]
+    fn codex_routes_resolve_local_roots_and_ignore_remote_urls() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // TMPDIR can be in another checkout. Give the invocation its own
+        // boundary, separate from both the operator and target paths.
+        let cwd = root.join("invocation");
+        codex_test_checkout(&cwd);
+        let operator = codex_operator_home(&root).join("operator.toml");
+        let bare = root.join("bare.git");
+        std::fs::create_dir(&bare).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(&bare)
+                .args(["init", "-q", "--bare"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let local = bare.join("Settings.toml");
+        let repo = bare.to_str().unwrap();
+        for args in [
+            &["sashiko", "scan", "drivers", "--repo", repo][..],
+            &["sashiko", "worker", "--repo", repo],
+            &[
+                "sashiko",
+                "benchmark",
+                "suite.json",
+                "--repo",
+                "https://example.com/repo.git",
+            ],
+        ] {
+            assert!(!codex_routes_restricted(args, &cwd, &operator, repo));
+            assert!(codex_routes_restricted(args, &cwd, &local, repo));
+        }
+        assert!(Settings::resolved_in_target_repo(
+            Some(&operator),
+            &cwd.join("absent")
+        ));
+        assert!(Settings::resolved_in_target_repo(
+            Some(&operator),
+            &cwd.join(".git")
+        ));
+        let target = root.join("target");
+        let elsewhere = root.join("elsewhere");
+        codex_test_checkout(&target);
+        std::fs::create_dir(&elsewhere).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(&target)
+                .args(["config", "core.worktree"])
+                .arg(&elsewhere)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for dir in [&target, &elsewhere] {
+            assert!(Settings::resolved_in_target_repo(
+                Some(&dir.join("Settings.toml")),
+                &target
+            ));
+        }
+        assert!(!Settings::resolved_in_target_repo(Some(&operator), &target));
+        let benchmark = ["sashiko", "benchmark", "suite.json"];
+        let target = target.to_str().unwrap();
+        let local = elsewhere.join("Settings.toml");
+        for extra in [
+            &[][..],
+            &["--repo", "https://example.com/repo.git"],
+            &["--repo", target],
+        ] {
+            let args = [&benchmark[..], extra].concat();
+            let configured = if extra.last() == Some(&target) {
+                repo
+            } else {
+                target
+            };
+            assert!(codex_routes_restricted(&args, &cwd, &local, configured));
+            assert!(!codex_routes_restricted(&args, &cwd, &operator, configured));
+        }
+        for missing in ["", root.join("missing").to_str().unwrap()] {
+            assert!(codex_routes_restricted(
+                &benchmark, &cwd, &operator, missing
+            ));
+        }
+    }
+
+    fn codex_operator_home(dir: &Path) -> &Path {
         // TMPDIR can itself be in a checkout. Only test the paths, never
         // read or write the operator file outside the temporary directory.
-        let home = dir
-            .ancestors()
+        dir.ancestors()
             .filter(|dir| dir.join(".git").exists())
             .last()
             .and_then(Path::parent)
-            .unwrap_or(&dir);
+            .unwrap_or(dir)
+    }
+
+    #[test]
+    fn codex_routes_allow_operator_settings_outside_a_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let home = codex_operator_home(&dir);
         let operator = home.join(".config/sashiko.toml");
         let checkout = tmp.path().join("invocation");
         codex_test_checkout(&checkout);
