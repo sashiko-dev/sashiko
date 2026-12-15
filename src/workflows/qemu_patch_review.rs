@@ -821,7 +821,13 @@ fn carry_historical_commits(state: &mut QemuPatchReviewState) {
     }
     // Pre-existing findings are also recorded in `concerns` for the bug
     // tracker; they rest on the same commits.
-    for finding in state.findings.iter_mut().chain(state.concerns.iter_mut()) {
+    for finding in state
+        .findings
+        .iter_mut()
+        .chain(&mut state.concerns)
+        .chain(&mut state.verification_findings)
+        .chain(&mut state.post_verification_findings)
+    {
         let commits = historical_commits_from_sources(finding, &by_id);
         set_historical_commits(finding, commits);
     }
@@ -1745,7 +1751,18 @@ mod tests {
             json!({"id": "PVF1", "source_ids": ["I1"], "historical_commits": []}),
             json!({"id": "VF2", "source_ids": ["C3"], "historical_commits": [commit("ffffffffffff")]}),
         ];
+        state.verification_findings = vec![state.findings[0].clone(), state.findings[2].clone()];
+        state.post_verification_findings = vec![state.findings[1].clone()];
         carry_historical_commits(&mut state);
+        let map = crate::workflows::review_map::build_review_map(
+            crate::project::ProjectId::Qemu,
+            &state,
+            &[],
+            0,
+        );
+        assert_eq!(map["verification"]["findings"][0], state.findings[0]);
+        assert_eq!(map["verification"]["findings"][1], state.findings[2]);
+        assert_eq!(map["post_verification"]["findings"][0], state.findings[1]);
         assert_eq!(
             state.inconclusive_concerns[0]["historical_commits"][0]["sha"], "ba9876543210",
             "post-verification candidates carry the commits to read"
