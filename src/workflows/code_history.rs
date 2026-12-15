@@ -196,6 +196,10 @@ struct HistoryCommit {
 }
 
 impl HistoryCommit {
+    fn displayed_subject(&self) -> String {
+        truncated(&self.subject, MAX_MESSAGE_BYTES).replace('\n', " ")
+    }
+
     fn rank(&self) -> u8 {
         self.relations
             .iter()
@@ -295,7 +299,8 @@ fn code_files(
 /// Collects the history of the code `diff_only` changes, as of the parent of
 /// `target_commit_sha`, using the profile of `project`. Returns `None` when
 /// the project has no profile, the patch modifies no code files or no
-/// existing code lines, or the parent cannot be resolved.
+/// existing code lines, the parent cannot be resolved, or no historical
+/// commit could be rendered within the collection limits.
 pub async fn collect_code_history(
     project: ProjectId,
     worktree: &Path,
@@ -349,10 +354,7 @@ pub async fn collect_code_history(
         .await
         .is_err()
     {
-        warn!(
-            "code history: discovery exceeded {:?}; using the commits found so far",
-            DISCOVERY_BUDGET
-        );
+        warn!("code history: discovery deadline reached; using the commits found so far");
     }
     if set.commits.is_empty() {
         return None;
@@ -372,7 +374,7 @@ pub async fn collect_code_history(
             .iter()
             .map(|c| RenderedCommit {
                 sha: c.abbrev_sha.clone(),
-                subject: c.subject.clone(),
+                subject: c.displayed_subject(),
             })
             .collect(),
         ..Default::default()
@@ -385,7 +387,7 @@ pub async fn collect_code_history(
         .await
         .is_err()
     {
-        warn!("code history: discussion deadline reached; using git history alone");
+        warn!("code history: discussion deadline reached; keeping completed threads");
     }
     Some(context)
 }
@@ -398,13 +400,11 @@ async fn attach_discussions(
     ranked: &[HistoryCommit],
     context: &mut CodeHistoryContext,
 ) {
-    let (text, msgids) = match source {
+    match source {
         DiscussionSource::Lore { lists } => {
-            discussions::collect(project, lists, worktree, ranked).await
+            discussions::collect(project, lists, worktree, ranked, context).await
         }
-    };
-    context.discussions = text;
-    context.discussion_msgids = msgids;
+    }
 }
 
 /// Fetching review threads needs the lore client, which only the `server`
@@ -480,7 +480,7 @@ fn parse_commit_lines(stdout: &str, series_shas: &[String]) -> Vec<CommitInfo> {
             let full_sha = parts.next()?.trim().to_ascii_lowercase();
             let abbrev_sha = parts.next()?.trim().to_ascii_lowercase();
             let date = parts.next()?.trim().to_string();
-            let subject = truncated(parts.next()?.trim(), MAX_MESSAGE_BYTES);
+            let subject = parts.next()?.trim().to_string();
             // SHA-1 object names have 40 hex digits, SHA-256 names 64.
             let well_formed = matches!(full_sha.len(), 40 | 64)
                 && full_sha.bytes().all(|b| b.is_ascii_hexdigit());
@@ -786,18 +786,20 @@ async fn render_commit(worktree: &Path, files: &[String], commit: &HistoryCommit
         "--",
     ];
     show_args.extend(files.iter().map(String::as_str));
-    let excerpt = run_git(worktree, &show_args).await.unwrap_or_default();
+    let excerpt = run_git(worktree, &show_args).await;
     let relations: Vec<String> = commit.relations.iter().map(Relation::label).collect();
-    let excerpt = if excerpt.trim().is_empty() {
-        "(does not touch the files this patch modifies)".to_string()
-    } else {
-        truncated(&excerpt, MAX_EXCERPT_BYTES)
+    let excerpt = match excerpt {
+        None => "(diff unavailable: git show failed)".to_string(),
+        Some(text) if text.trim().is_empty() => {
+            "(does not touch the files this patch modifies)".to_string()
+        }
+        Some(text) => truncated(&text, MAX_EXCERPT_BYTES),
     };
     // Commit messages and diffs are author-controlled text.
     sanitize_untrusted_discussion_text(&format!(
         "=== commit {} (\"{}\") {} ===\nRelation: {}\n\n{}\n\nDiff in the files this patch modifies:\n{}\n",
         commit.abbrev_sha,
-        commit.subject,
+        commit.displayed_subject(),
         commit.date,
         truncated(&relations.join("; "), MAX_MESSAGE_BYTES),
         truncated(&message, MAX_MESSAGE_BYTES),
@@ -815,10 +817,19 @@ async fn render_history(
 ) -> (String, usize) {
     let mut out = String::new();
     for (idx, commit) in ranked.iter().enumerate() {
-        let Ok(section) =
-            tokio::time::timeout_at(deadline, render_commit(worktree, files, commit)).await
-        else {
+        let section = if tokio::time::Instant::now() < deadline {
+            tokio::time::timeout_at(deadline, render_commit(worktree, files, commit))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let Some(section) = section else {
             warn!("code history: rendering deadline reached after {idx} commits");
+            out.push_str(&format!(
+                "[... {} more commits omitted at the collection deadline]\n",
+                ranked.len() - idx
+            ));
             return (out, idx);
         };
         if out.len() + section.len() > MAX_HISTORY_BYTES {
@@ -871,16 +882,15 @@ mod discussions {
     }
 
     /// Fetches, filters, and renders the review threads of the commits most
-    /// likely to explain the patched code. Returns the rendered block body
-    /// and the Message-IDs of the mails in it.
+    /// likely to explain the patched code. Append each thread and its IDs
+    /// together so cancellation preserves the completed threads.
     pub(super) async fn collect(
         project: ProjectId,
         lists: &[&str],
         worktree: &Path,
         ranked: &[HistoryCommit],
-    ) -> (String, Vec<String>) {
-        let mut out = String::new();
-        let mut msgids = Vec::new();
+        context: &mut super::CodeHistoryContext,
+    ) {
         let selected = ranked.iter().filter(|c| c.rank() <= 1);
         for commit in selected.take(MAX_DISCUSSED_COMMITS) {
             let Some(thread) = thread_for_commit(project, lists, worktree, commit).await else {
@@ -889,14 +899,13 @@ mod discussions {
             if thread.text.is_empty() {
                 continue;
             }
-            if out.len() + thread.text.len() > MAX_DISCUSSION_BYTES {
+            if context.discussions.len() + thread.text.len() + 1 > MAX_DISCUSSION_BYTES {
                 break;
             }
-            out.push_str(&thread.text);
-            out.push('\n');
-            msgids.extend(thread.msgids);
+            context.discussions.push_str(&thread.text);
+            context.discussions.push('\n');
+            context.discussion_msgids.extend(thread.msgids);
         }
-        (out, msgids)
     }
 
     fn cache_path(project: ProjectId, full_sha: &str) -> Option<PathBuf> {
@@ -1327,13 +1336,14 @@ mod discussions {
         }
         let mut text = format!(
             "=== review of commit {} (\"{}\") ===\n",
-            commit.abbrev_sha, commit.subject
+            commit.abbrev_sha,
+            commit.displayed_subject()
         );
         for mail in &mails {
             let section = format!(
                 "--- From: {} | Subject: {} | Message-ID: {}\n{}\n",
                 mail.author,
-                mail.subject,
+                truncated(&mail.subject, super::MAX_MESSAGE_BYTES).replace('\n', " "),
                 mail.msgid,
                 mail_text(mail)
             );
@@ -1617,8 +1627,19 @@ mod tests {
             .unwrap();
         assert_eq!(context.commits.len(), 1);
         assert!(parent.starts_with(&context.commits[0].sha));
+        assert!(!context.commits[0].subject.contains('\n'));
         assert!(context.rendered.contains("bytes truncated"));
         assert!(context.rendered.contains("+int x;"));
+        let commit = HistoryCommit {
+            full_sha: parent.trim().to_string(),
+            abbrev_sha: context.commits[0].sha.clone(),
+            date: String::new(),
+            subject,
+            relations: BTreeSet::new(),
+        };
+        let (text, shown) = render_history(repo, &[], &[commit], tokio::time::Instant::now()).await;
+        assert_eq!(shown, 0);
+        assert!(text.contains("omitted at the collection deadline"));
     }
 
     #[test]
