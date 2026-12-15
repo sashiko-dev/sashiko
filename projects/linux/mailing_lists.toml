@@ -548,3 +548,11 @@ positive_review = "all"
 
 ["linux-tegra@vger.kernel.org"]
 reply_to = ["author", "list"]
+
+["liveupdate@lists.linux.dev"]
+reply_to = ["author", "list", "recipients"]
+positive_review = "all"
+
+[["liveupdate@lists.linux.dev".baselines]]
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/liveupdate/linux.git"
+branches = ["next", "fixes"]
