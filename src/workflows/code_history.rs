@@ -1445,6 +1445,58 @@ mod discussions {
             assert!(thread.text.contains("This drops LCOFI; try instead:"));
             assert!(!thread.text.contains("pull@x"));
             assert!(!thread.text.contains("other@x"));
+
+            let mut replies = raw;
+            let reply_subject = format!("Re: [PATCH v2 1/2] {subject}");
+            replies.push(mail(
+                "long@x",
+                &reply_subject,
+                Some("patch-v2@x"),
+                &"x".repeat(MAX_THREAD_BYTES),
+            ));
+            replies.push(mail(
+                "late@x",
+                &reply_subject,
+                Some("patch-v2@x"),
+                "Another concern",
+            ));
+            let limited = render_thread(&commit, &replies);
+            assert!(limited.text.contains("bytes truncated"));
+            assert!(limited.msgids.iter().any(|id| id == "long@x"));
+            assert!(!limited.msgids.iter().any(|id| id == "late@x"));
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history/thread.json");
+            write_atomically(&path, &serde_json::to_vec(&thread).unwrap()).unwrap();
+            write_atomically(&path, &serde_json::to_vec(&limited).unwrap()).unwrap();
+            let cached: CachedThread =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(cached.msgids, limited.msgids);
+            assert_eq!(cached.text, limited.text);
+        }
+
+        #[tokio::test]
+        async fn message_id_takes_precedence_over_lore_link() {
+            let dir = super::super::tests::history_repo().await;
+            let repo = dir.path();
+            let link = "Link: https://lore.kernel.org/qemu-devel/thread@x/";
+            for (trailers, expected) in [
+                (link.to_string(), "thread@x"),
+                (format!("{link}\nMessage-ID: <direct@x>"), "direct@x"),
+            ] {
+                run_git(
+                    repo,
+                    &["commit", "--allow-empty", "-qm", "mail", "-m", &trailers],
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    commit_message_id(&["qemu-devel"], repo, "HEAD")
+                        .await
+                        .as_deref(),
+                    Some(expected)
+                );
+            }
         }
 
         #[test]
@@ -1602,8 +1654,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn insertion_keeps_region_history_with_an_oversized_subject() {
+    pub(super) async fn history_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         run_git(repo, &["init", "-q"]).await.unwrap();
@@ -1614,6 +1665,88 @@ mod tests {
         ] {
             run_git(repo, &["config", key, value]).await.unwrap();
         }
+        dir
+    }
+
+    #[tokio::test]
+    async fn deleted_code_links_its_origin_to_fixes_and_reverts() {
+        let dir = history_repo().await;
+        let repo = dir.path();
+        std::fs::write(repo.join("main.c"), "int device_mask;\n").unwrap();
+        run_git(repo, &["add", "main.c"]).await.unwrap();
+        run_git(repo, &["commit", "-qm", "add mask"]).await.unwrap();
+        let origin = run_git(repo, &["rev-parse", "HEAD"]).await.unwrap();
+        let origin = origin.trim();
+        std::fs::write(repo.join("use.c"), "extern int device_mask;\n").unwrap();
+        run_git(repo, &["add", "use.c"]).await.unwrap();
+        let message = format!("fix mask\n\nFixes: {}", &origin[..12]);
+        run_git(repo, &["commit", "-qm", &message]).await.unwrap();
+        run_git(repo, &["revert", "--no-edit", origin])
+            .await
+            .unwrap();
+        let parent = run_git(repo, &["rev-parse", "HEAD"]).await.unwrap();
+        run_git(
+            repo,
+            &[
+                "restore",
+                "--source=HEAD^",
+                "--staged",
+                "--worktree",
+                "main.c",
+            ],
+        )
+        .await
+        .unwrap();
+        run_git(repo, &["commit", "-qm", "restore mask"])
+            .await
+            .unwrap();
+        std::fs::write(repo.join("main.c"), "int flags;\n").unwrap();
+        run_git(repo, &["commit", "-qam", "remove mask"])
+            .await
+            .unwrap();
+        let diff = run_git(repo, &["diff", "HEAD^", "HEAD"]).await.unwrap();
+        let (files, targets) = extract_diff_blame_targets(&diff);
+        let mut set = CommitSet::default();
+        collect_region_history(repo, "HEAD^", &targets, &[], &mut set).await;
+        collect_removed_identifiers(repo, "HEAD^", "HEAD", &files, &diff, &[], &mut set).await;
+        collect_follow_ups(repo, "HEAD^", &[], &mut set).await;
+        let ranked = set.ranked();
+        assert_eq!(ranked.len(), 4);
+        assert!(ranked[..2].iter().all(|c| c.rank() == 0));
+        assert!(ranked[2..].iter().all(|c| c.rank() == 2));
+        let original = set.commits.get(origin).unwrap();
+        let relations = &original.relations;
+        assert!(
+            ranked
+                .iter()
+                .any(|c| c.relations.contains(&Relation::IntroducedRemovedLines {
+                    file: "main.c".into()
+                }))
+        );
+        assert!(relations.contains(&Relation::IntroducedRemovedIdentifier {
+            ident: "device_mask".into()
+        }));
+        for follow_up in &ranked[2..] {
+            let sha = follow_up.abbrev_sha.clone();
+            let original = original.abbrev_sha.clone();
+            let (forward, backward) = if follow_up.full_sha == parent.trim() {
+                (
+                    Relation::RevertedBy { sha },
+                    Relation::Reverts { sha: original },
+                )
+            } else {
+                assert_eq!(follow_up.subject, "fix mask");
+                (Relation::FixedBy { sha }, Relation::Fixes { sha: original })
+            };
+            assert!(relations.contains(&forward));
+            assert!(follow_up.relations.contains(&backward));
+        }
+    }
+
+    #[tokio::test]
+    async fn insertion_keeps_region_history_with_an_oversized_subject() {
+        let dir = history_repo().await;
+        let repo = dir.path();
         std::fs::write(repo.join("main.c"), "int x;\nint y;\n").unwrap();
         run_git(repo, &["add", "main.c"]).await.unwrap();
         let subject = "a".repeat(MAX_HISTORY_BYTES + 1);
@@ -1638,9 +1771,15 @@ mod tests {
             subject,
             relations: BTreeSet::new(),
         };
-        let (text, shown) = render_history(repo, &[], &[commit], tokio::time::Instant::now()).await;
+        let commits = vec![commit; MAX_HISTORY_COMMITS];
+        let (text, shown) = render_history(repo, &[], &commits, tokio::time::Instant::now()).await;
         assert_eq!(shown, 0);
         assert!(text.contains("omitted at the collection deadline"));
+        let deadline = tokio::time::Instant::now() + COLLECTION_BUDGET;
+        let (text, shown) = render_history(repo, &[], &commits, deadline).await;
+        assert!((1..commits.len()).contains(&shown));
+        assert_eq!(text.matches("=== commit ").count(), shown);
+        assert!(text.contains("omitted to stay within the size limit"));
     }
 
     #[test]
