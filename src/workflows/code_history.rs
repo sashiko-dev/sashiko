@@ -32,9 +32,8 @@ use tracing::{debug, warn};
 
 use crate::prior_context::sanitize_untrusted_discussion_text;
 use crate::project::ProjectId;
-use crate::worker::fixes_check::{
-    HunkBlameTarget, extract_diff_blame_targets, parse_diff_git_pre_path,
-};
+use crate::worker::fixes_check::{HunkBlameTarget, extract_diff_blame_targets};
+use crate::worker::location_resolver::diff_section_source;
 
 /// Where a project's patches were reviewed before they were merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,9 +263,11 @@ struct CommitInfo {
 fn filter_code_paths(diff_only: &str, profile: &HistoryProfile) -> String {
     let mut kept = String::with_capacity(diff_only.len());
     let mut keep = true;
-    for line in diff_only.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            keep = parse_diff_git_pre_path(rest).is_some_and(|path| profile.is_code_path(&path));
+    let mut lines = diff_only.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            keep = diff_section_source(line, lines.clone())
+                .is_some_and(|path| profile.is_code_path(&path));
         }
         if keep {
             kept.push_str(line);
@@ -1725,6 +1726,24 @@ mod tests {
         let mixed = filter_code_paths(&format!("{leading}{code}"), &profile);
         assert!(mixed.contains("LEADING_DOC"));
         assert!(mixed.contains("target/riscv/csr.c"));
+    }
+
+    #[test]
+    fn history_and_blame_use_the_same_pre_image_for_quoted_renames() {
+        let diff = concat!(
+            "diff --git \"a/docs/old\\\"name\" b/readme\n",
+            "diff --git a/dir b/meson.build b/dir b/meson.build\n",
+            "diff --git a/meson.build b/sub b/new.c\nrename from meson.build\nrename to sub b/new.c\n",
+            "diff --git a/device.c \"b/new\\\"name.c\"\n",
+            "--- a/device.c\n+++ \"b/new\\\"name.c\"\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            "diff --git a/old.c b/sub b/new.c\n--- a/old.c\n+++ b/sub b/new.c\n",
+        );
+        let filtered = filter_code_paths(diff, &QEMU_PROFILE);
+        assert!(filtered.starts_with("diff --git a/device.c "));
+        let (files, targets) = extract_diff_blame_targets(&filtered);
+        assert_eq!(files, ["device.c", "old.c"]);
+        assert_eq!(targets[0].pre_file, "device.c");
     }
 
     #[test]

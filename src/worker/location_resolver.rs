@@ -115,7 +115,39 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 }
 
 fn extract_diff_git_source(line: &str) -> Option<String> {
-    parse_diff_git_paths(line).map(|(src, _)| src)
+    parse_diff_git_paths(line)
+        .map(|(src, _)| src)
+        .filter(|src| !src.is_empty())
+}
+
+/// A rename can put " b/" inside either path. Prefer an explicit source
+/// header when it agrees with one of the possible splits.
+pub(crate) fn diff_section_source<'a>(
+    line: &str,
+    headers: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("diff --git a/")
+        && rest.match_indices(" b/").nth(1).is_some()
+    {
+        for header in headers {
+            if header.starts_with("diff --git ") || header.starts_with("@@ ") {
+                break;
+            }
+            if let Some(path) = header
+                .strip_prefix("rename from ")
+                .or_else(|| header.strip_prefix("copy from "))
+                .or_else(|| header.strip_prefix("--- a/"))
+                .map(|path| path.trim_end_matches('\t'))
+                && !path.is_empty()
+                && rest
+                    .strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with(" b/"))
+            {
+                return Some(path.to_string());
+            }
+        }
+    }
+    extract_diff_git_source(line)
 }
 
 fn extract_diff_git_target(line: &str) -> Option<String> {
