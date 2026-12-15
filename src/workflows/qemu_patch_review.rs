@@ -623,13 +623,12 @@ fn collect_historical_commit_errors(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let series = &state.fixes_analysis.series_commit_shas;
     if sha.len() < 12 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         errors.push(format!(
             "{at}.sha must be the 12-character hexadecimal SHA of a historical commit"
         ));
-    }
-    let series = &state.fixes_analysis.series_commit_shas;
-    if !sha.is_empty() && series.iter().any(|s| s.starts_with(&sha)) {
+    } else if series.iter().any(|s| s.starts_with(&sha)) {
         errors.push(format!(
             "{at}.sha {sha} is a commit of the series under review, not history; cite a commit before Baseline SHA"
         ));
@@ -1690,12 +1689,13 @@ mod tests {
             "relation": "design_rationale", "discussion_msgid": "<m1@x>"}]);
         assert!(validate_history_concerns_output(&history_output(valid.clone()), &state).is_ok());
 
-        let out_of_scope = history_output_with("commit_message", " ", json!([{"sha":"bad"}]));
+        let out_of_scope = history_output_with("commit_message", " ", json!([{"sha":"aaa"}]));
         let err =
             validate_history_concerns_output(&out_of_scope, &state).expect_err("unknown category");
         assert!(err.contains("history_category must be one of"), "{err}");
         assert!(err.contains("history_dependence"), "{err}");
         assert!(err.contains(".sha must be"), "{err}");
+        assert!(!err.contains("series under review"), "{err}");
         assert!(err.contains(".relation must be"), "{err}");
         let no_dependence = history_output_with("removed_safeguard", "  ", valid);
         let err =
