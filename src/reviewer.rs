@@ -4395,6 +4395,42 @@ async fn run_review_tool_with_cmd(
     .await
 }
 
+// Proxy URLs can contain credentials. Pass only the parsed origin of a
+// credential-free HTTP proxy, never the original environment string.
+fn worker_proxy_origin(value: &str) -> Option<String> {
+    let proxy = reqwest::Url::parse(value).ok()?;
+    (matches!(proxy.scheme(), "http" | "https")
+        && proxy.username().is_empty()
+        && proxy.password().is_none()
+        && proxy.path() == "/"
+        && proxy.query().is_none()
+        && proxy.fragment().is_none())
+    .then(|| proxy.origin().ascii_serialization())
+}
+
+fn configure_history_environment(cmd: &mut Command) {
+    for key in [
+        "XDG_DATA_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(value) = std::env::var(key) {
+            if let Some(origin) = worker_proxy_origin(&value) {
+                cmd.env(key, origin);
+            } else {
+                warn!("Ignoring unsupported or credential-bearing {key} for the review worker");
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_review_tool_with_cmd_and_overrides(
     mut cmd: Command,
@@ -4451,6 +4487,9 @@ async fn run_review_tool_with_cmd_and_overrides(
     ]);
 
     cmd.env_clear();
+    if settings.project.kind == Some(crate::project::ProjectId::Qemu) {
+        configure_history_environment(&mut cmd);
+    }
 
     // Only restore critical, non-sensitive system variables
     for var in &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"] {
@@ -6021,6 +6060,23 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn worker_proxy_accepts_only_credential_free_origins() {
+        assert_eq!(
+            worker_proxy_origin("http://localhost:3128/").as_deref(),
+            Some("http://localhost:3128")
+        );
+        for value in [
+            "https://user:pass@proxy",
+            "http://user@proxy",
+            "https://proxy/?token=x",
+            "http://proxy/private",
+            "file:///etc/hosts",
+        ] {
+            assert!(worker_proxy_origin(value).is_none());
+        }
+    }
 
     #[test]
     fn review_label_reflects_the_models_that_answered_or_were_refused() {
