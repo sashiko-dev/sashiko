@@ -189,7 +189,8 @@ Post-verification batches run after verification and see neither each other
 nor the findings verification validated directly, so a batch could confirm
 under a new ID a defect already reported. The post-verification prompt lists
 the validated findings with their pre-existing status in
-`<validated_findings>`; a candidate with the same root cause and the same
-status is dismissed, citing the validated finding, and each batch reports
+`<validated_findings>`. A duplicate must match the validated finding's
+root cause, function, lifecycle phase and pre-existing status. The batch
+cites the validated finding when dismissing a duplicate and reports
 only the mechanism it was asked to verify. Verification classifies each
 root cause once, never into both findings and inconclusive items.
