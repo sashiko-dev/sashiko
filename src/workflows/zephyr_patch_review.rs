@@ -401,18 +401,21 @@ pub static VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "verification",
     short: "Severity Estimation",
     wants_series_context: true,
+    wants_cover_letter: false,
 };
 
 pub static POST_VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "post-verification",
     short: "Post-Verification",
     wants_series_context: true,
+    wants_cover_letter: false,
 };
 
 pub static REPORT: ConsolidationStage = ConsolidationStage {
     name: "report",
     short: "Report Generation",
     wants_series_context: false,
+    wants_cover_letter: false,
 };
 
 pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] =

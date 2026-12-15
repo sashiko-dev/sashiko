@@ -289,6 +289,7 @@ pub async fn build_review_input_from_git(
             patches,
             known_disclosures: Vec::new(),
             candidate_bugs: Vec::new(),
+            cover_letter: None,
         },
         shas,
     ))
@@ -344,6 +345,7 @@ pub async fn run_worker(
     let patches = input.patches;
     let known_disclosures = input.known_disclosures;
     let candidate_bugs = input.candidate_bugs;
+    let cover_letter = input.cover_letter;
     let baseline_arg = if options.current_tree {
         options.baseline.clone().unwrap_or_default()
     } else {
@@ -435,6 +437,7 @@ pub async fn run_worker(
         &baseline_arg,
         &baseline_sha,
         &options,
+        cover_letter.as_deref(),
         progress,
     )
     .await;
@@ -584,6 +587,7 @@ async fn review_single_patch(
     candidate_bugs: &[Value],
     patch_shas: &HashMap<i64, String>,
     options: &WorkerOptions,
+    cover_letter: Option<&str>,
     baseline_sha: &str,
     llm_semaphore: &Arc<Semaphore>,
     quota: &Arc<crate::ai::quota::QuotaManager>,
@@ -699,6 +703,7 @@ async fn review_single_patch(
                 max_interactions: ai.max_interactions,
                 temperature: ai.temperature,
                 custom_prompt: options.custom_prompt.clone(),
+                cover_letter: cover_letter.map(str::to_string),
                 series_range,
                 baseline_sha: Some(baseline_sha.to_string()),
                 stages: stages.clone(),
@@ -1371,6 +1376,7 @@ async fn run_worker_in_worktree(
     baseline_arg: &str,
     baseline_sha: &str,
     options: &WorkerOptions,
+    cover_letter: Option<&str>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
     debug!("Worktree at {:?}", worktree.path);
@@ -1634,6 +1640,7 @@ async fn run_worker_in_worktree(
                     candidate_bugs,
                     patch_shas,
                     options,
+                    cover_letter,
                     baseline_sha,
                     llm_semaphore,
                     quota,
