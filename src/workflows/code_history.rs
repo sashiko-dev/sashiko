@@ -107,6 +107,7 @@ const MAX_FOLLOW_UP_SOURCES: usize = 12;
 /// Wall-clock bound on commit discovery. Each git command has its own
 /// timeout, but a patch with many hunks would otherwise chain them.
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(120);
+const COLLECTION_BUDGET: Duration = Duration::from_secs(180);
 const MAX_HISTORY_COMMITS: usize = 12;
 const MAX_MESSAGE_BYTES: usize = 2048;
 const MAX_EXCERPT_BYTES: usize = 1536;
@@ -303,6 +304,7 @@ pub async fn collect_code_history(
     diff_only: &str,
 ) -> Option<CodeHistoryContext> {
     let profile = HistoryProfile::for_project(project)?;
+    let deadline = tokio::time::Instant::now() + COLLECTION_BUDGET;
     // The target reaches git as a revision argument; accepting only an
     // object name keeps a value such as "--output=x" from being read as an
     // option. Every other revision passed to git comes from git output.
@@ -342,7 +344,11 @@ pub async fn collect_code_history(
         .await;
         collect_follow_ups(worktree, &parent, series_shas, &mut set).await;
     };
-    if timeout(DISCOVERY_BUDGET, discovery).await.is_err() {
+    let discovery_deadline = deadline.min(tokio::time::Instant::now() + DISCOVERY_BUDGET);
+    if tokio::time::timeout_at(discovery_deadline, discovery)
+        .await
+        .is_err()
+    {
         warn!(
             "code history: discovery exceeded {:?}; using the commits found so far",
             DISCOVERY_BUDGET
@@ -354,7 +360,10 @@ pub async fn collect_code_history(
 
     let mut ranked = set.ranked();
     ranked.truncate(MAX_HISTORY_COMMITS);
-    let (rendered, shown) = render_history(worktree, &files, &ranked).await;
+    let (rendered, shown) = render_history(worktree, &files, &ranked, deadline).await;
+    if shown == 0 {
+        return None;
+    }
     // Discussions and the commit list cover only commits the block shows.
     ranked.truncate(shown);
     let mut context = CodeHistoryContext {
@@ -368,8 +377,15 @@ pub async fn collect_code_history(
             .collect(),
         ..Default::default()
     };
-    if let Some(source) = profile.discussions {
-        attach_discussions(project, source, worktree, &ranked, &mut context).await;
+    if let Some(source) = profile.discussions
+        && tokio::time::timeout_at(
+            deadline,
+            attach_discussions(project, source, worktree, &ranked, &mut context),
+        )
+        .await
+        .is_err()
+    {
+        warn!("code history: discussion deadline reached; using git history alone");
     }
     Some(context)
 }
@@ -464,7 +480,7 @@ fn parse_commit_lines(stdout: &str, series_shas: &[String]) -> Vec<CommitInfo> {
             let full_sha = parts.next()?.trim().to_ascii_lowercase();
             let abbrev_sha = parts.next()?.trim().to_ascii_lowercase();
             let date = parts.next()?.trim().to_string();
-            let subject = parts.next()?.trim().to_string();
+            let subject = truncated(parts.next()?.trim(), MAX_MESSAGE_BYTES);
             // SHA-1 object names have 40 hex digits, SHA-256 names 64.
             let well_formed = matches!(full_sha.len(), 40 | 64)
                 && full_sha.bytes().all(|b| b.is_ascii_hexdigit());
@@ -783,7 +799,7 @@ async fn render_commit(worktree: &Path, files: &[String], commit: &HistoryCommit
         commit.abbrev_sha,
         commit.subject,
         commit.date,
-        relations.join("; "),
+        truncated(&relations.join("; "), MAX_MESSAGE_BYTES),
         truncated(&message, MAX_MESSAGE_BYTES),
         excerpt
     ))
@@ -795,10 +811,16 @@ async fn render_history(
     worktree: &Path,
     files: &[String],
     ranked: &[HistoryCommit],
+    deadline: tokio::time::Instant,
 ) -> (String, usize) {
     let mut out = String::new();
     for (idx, commit) in ranked.iter().enumerate() {
-        let section = render_commit(worktree, files, commit).await;
+        let Ok(section) =
+            tokio::time::timeout_at(deadline, render_commit(worktree, files, commit)).await
+        else {
+            warn!("code history: rendering deadline reached after {idx} commits");
+            return (out, idx);
+        };
         if out.len() + section.len() > MAX_HISTORY_BYTES {
             out.push_str(&format!(
                 "[... {} more commits omitted to stay within the size limit]\n",
@@ -1489,7 +1511,8 @@ mod discussions {
             // The capture is cut at a line boundary below MAX_GIT_STDOUT, so
             // a length check alone cannot tell it from a complete diff.
             let line = format!("{}\n", "x".repeat(79));
-            std::fs::write(repo.join("big.c"), line.repeat(8 * 1024)).unwrap();
+            let lines = super::super::MAX_GIT_STDOUT / line.len() + 1;
+            std::fs::write(repo.join("big.c"), line.repeat(lines)).unwrap();
             git(repo, &["add", "big.c"]).await;
             git(repo, &["commit", "--quiet", "-m", "huge"]).await;
             let huge = git(repo, &["rev-parse", "HEAD"]).await;
@@ -1566,6 +1589,36 @@ mod tests {
                 "{project:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn insertion_keeps_region_history_with_an_oversized_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "-q"]).await.unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run_git(repo, &["config", key, value]).await.unwrap();
+        }
+        std::fs::write(repo.join("main.c"), "int x;\nint y;\n").unwrap();
+        run_git(repo, &["add", "main.c"]).await.unwrap();
+        let subject = "a".repeat(MAX_HISTORY_BYTES + 1);
+        run_git(repo, &["commit", "-qm", &subject]).await.unwrap();
+        let parent = run_git(repo, &["rev-parse", "HEAD"]).await.unwrap();
+        std::fs::write(repo.join("main.c"), "int x;\nint z;\nint y;\n").unwrap();
+        run_git(repo, &["commit", "-qam", "insert"]).await.unwrap();
+        let head = run_git(repo, &["rev-parse", "HEAD"]).await.unwrap();
+        let diff = run_git(repo, &["diff", "HEAD^", "HEAD"]).await.unwrap();
+        let context = collect_code_history(ProjectId::Qemu, repo, head.trim(), &[], &diff)
+            .await
+            .unwrap();
+        assert_eq!(context.commits.len(), 1);
+        assert!(parent.starts_with(&context.commits[0].sha));
+        assert!(context.rendered.contains("bytes truncated"));
+        assert!(context.rendered.contains("+int x;"));
     }
 
     #[test]

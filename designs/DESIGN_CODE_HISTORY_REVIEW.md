@@ -75,11 +75,14 @@ commits, and other region history), then by date. At most 12 are kept, each
 with its full message (2 KiB) and its diff restricted to the modified files
 (1.5 KiB); the block is capped at 24 KiB. Truncation happens on UTF-8
 boundaries and is stated in the output. Steps 1 to 4 stop after two
-minutes and keep the commits found so far. Object names of 40 (SHA-1) or
-64 (SHA-256) hexadecimal digits are accepted.
+minutes and keep the commits found so far. A three-minute deadline covers
+parent lookup, discovery, rendering and discussion retrieval. The review
+uses completed entries if time runs out and skips the stage if none fit.
+Subjects and relation labels each have a 2 KiB limit per entry.
+Object names of 40 (SHA-1) or 64 (SHA-256) hexadecimal digits are accepted.
 
-`CodeHistoryContext` lists only the commits the block shows, with their
-subjects as git reports them, and discussions are fetched only for those.
+`CodeHistoryContext` lists only the commits the block shows, with
+their displayed subjects, and discussions are fetched only for those.
 
 Insertions into an existing code file are traced through the lines around
 them. When the patch touches no existing code file outside the profile's
