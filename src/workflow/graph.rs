@@ -27,6 +27,9 @@ pub enum WorkflowStep<S: Send + Sync> {
     /// Execute a single stage to completion.
     Stage(Box<dyn ExecutableStage<S>>),
 
+    /// Execute a single stage whose failure is logged and ignored.
+    OptionalStage(Box<dyn ExecutableStage<S>>),
+
     /// Execute multiple stages concurrently.
     Parallel {
         stages: Vec<Box<dyn ExecutableStage<S>>>,
@@ -93,6 +96,20 @@ impl<S: Send + Sync + 'static> WorkflowBuilder<S> {
         S: Send + Sync,
     {
         self.steps.push(WorkflowStep::Stage(Box::new(stage)));
+        self
+    }
+
+    /// Appends an optional stage whose failure is recorded as non-fatal and
+    /// does not abort the workflow.
+    pub fn optional_stage<T: DeserializeOwned + Send + 'static>(
+        mut self,
+        stage: Stage<S, T>,
+    ) -> Self
+    where
+        S: Send + Sync,
+    {
+        self.steps
+            .push(WorkflowStep::OptionalStage(Box::new(stage)));
         self
     }
 

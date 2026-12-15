@@ -328,7 +328,7 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
-        "report" => match project {
+        "report" | "finding-inline-reviews" => match project {
             ProjectId::Linux
             | ProjectId::Gcc
             | ProjectId::E2fsprogs
@@ -809,6 +809,7 @@ fn is_fresh_stage_name(name: &str) -> bool {
         && !s.starts_with("prior-attribution")
         && s != "deduplication"
         && s != "report"
+        && s != "finding-inline-reviews"
 }
 
 fn thread_matches_prior_id(thread: &Value, pid: &str) -> bool {
@@ -1275,6 +1276,7 @@ mod tests {
                 history_start: 0,
                 history_end: 2,
                 error: None,
+                non_fatal: false,
             },
             StageRunRecord {
                 name: "verification".to_string(),
@@ -1286,6 +1288,7 @@ mod tests {
                 history_start: 2,
                 history_end: 6,
                 error: Some("LLM output was truncated by provider".to_string()),
+                non_fatal: false,
             },
         ];
 
