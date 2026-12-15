@@ -300,6 +300,10 @@ paths = [
 reply_to = ["author", "list", "recipients"]
 positive_review = "all"
 
+[["kexec@lists.infradead.org".baselines]]
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/liveupdate/linux.git"
+branches = ["kexec-next", "kexec-fixes"]
+
 ["virtualization@lists.linux.dev"]
 reply_to = ["author", "list"]
 positive_review = "all"
