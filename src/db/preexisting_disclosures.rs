@@ -128,6 +128,13 @@ fn bug_to_related_candidate(
     if severity == Severity::Unknown {
         return None;
     }
+    // Never feed already-classified security vulnerabilities into public
+    // related-preexisting selection prompts or state.
+    if bug.security_class() == Some(crate::security_eval::SecurityClass::Vulnerability)
+        || bug.security_score_tenths().is_some_and(|score| score > 0)
+    {
+        return None;
+    }
     let mut locations = bug
         .locations()
         .and_then(|v| v.as_array().cloned())
@@ -153,9 +160,12 @@ fn bug_to_related_candidate(
     if !seen_files.iter().any(|f| target_files.contains(f.as_str())) {
         return None;
     }
+    // Omit the capability `bugid` slug from pre-disclosure candidates so it
+    // never enters LLM prompts, logs, or dismissed state; canonical `bugid`
+    // is resolved from `bug_id` only after passing disclosure checks and
+    // winning reservation.
     let mut item = serde_json::json!({
         "bug_id": bug.id,
-        "bugid": bug.bugid,
         "description": bug.title,
         "severity": severity.as_str(),
         "preexisting": true,
@@ -1028,7 +1038,8 @@ mod tests {
              VALUES (11, 'linux-open-11', 'Null deref in foo_init', 'open', 'succeeded', 'r', 0, 0, 0, NULL),
                     (12, 'linux-dup-12', 'Duplicate bug', 'duplicate', 'succeeded', 'r', 0, 0, 0, 11),
                     (13, 'linux-inv-13', 'Dismissed bug', 'dismissed', 'succeeded', 'r', 0, 0, 0, NULL),
-                    (14, 'linux-other-14', 'Unrelated file bug', 'open', 'succeeded', 'r', 0, 0, 0, NULL)",
+                    (14, 'linux-other-14', 'Unrelated file bug', 'open', 'succeeded', 'r', 0, 0, 0, NULL),
+                    (15, 'linux-sec-15', 'Security vuln in foo_init', 'open', 'succeeded', 'r', 0, 0, 0, NULL)",
             (),
         )
         .await
@@ -1038,7 +1049,9 @@ mod tests {
                VALUES (11, 'verification', 'verify', 0, '{"description":"Detailed foo_init null deref","severity":"High","severity_explanation":"Kernel oops on boot","locations":[{"file":"mm/foo.c","function":"foo_init","line_range":{"start":10,"end":18}}]}'),
                       (12, 'verification', 'verify', 0, '{"description":"dup","severity":"High","locations":[{"file":"mm/foo.c","function":"foo_init"}]}'),
                       (13, 'verification', 'verify', 0, '{"description":"inv","severity":"High","locations":[{"file":"mm/foo.c","function":"foo_init"}]}'),
-                      (14, 'verification', 'verify', 0, '{"description":"other","severity":"High","locations":[{"file":"net/bar.c","function":"bar_init"}]}')"#,
+                      (14, 'verification', 'verify', 0, '{"description":"other","severity":"High","locations":[{"file":"net/bar.c","function":"bar_init"}]}'),
+                      (15, 'verification', 'verify', 0, '{"description":"sec vuln","severity":"High","locations":[{"file":"mm/foo.c","function":"foo_init"}]}'),
+                      (15, 'security_evaluation', 'sec', 1, '{"security_class":"vulnerability","score_tenths":78}')"#,
             (),
         )
         .await
@@ -1050,7 +1063,7 @@ mod tests {
             .unwrap();
         assert_eq!(bugs.len(), 1);
         assert_eq!(bugs[0]["bug_id"], serde_json::json!(11));
-        assert_eq!(bugs[0]["bugid"], serde_json::json!("linux-open-11"));
+        assert!(bugs[0].get("bugid").is_none());
         assert_eq!(
             bugs[0]["description"],
             serde_json::json!("Null deref in foo_init")

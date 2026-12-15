@@ -17,3 +17,9 @@ Invariants specific to an AI-driven code review daemon, CLI, and workflow engine
 
 - STORE-1: What schema migration invariants, transaction boundaries, parameter chunking limits, and read/write access filters govern persistent records and capability-scoped queries?
 - STORE-2: Which interfaces, wire types, and modules are compiled conditionally across cargo feature profiles, and how is behavioral parity maintained between full-server and local-only builds?
+
+## SEC: HTTP Auth, Redaction Parity, Rate Limiting, and Remote Fetch Safety
+
+- SEC-1: How are restricted bugs, embargoed patchsets, capability `bugid` slugs, `review_map` subfields, and review transcripts (`logs`/`input_context`) redacted consistently across every HTTP endpoint and workflow output boundary?
+- SEC-2: How are sign-in tokens, session/API JWTs, local operator tokens, trusted-proxy client IPs, rate-limiter quotas/map bounds, HTTP redirects, and response security headers enforced?
+- SEC-3: How are untrusted repository URLs (IPv4/IPv6/numeric notations and schemes), git transport protocols (`file://`, `ssh://`, HTTP redirects), and git command arguments validated before remote fetches or subprocess execution?

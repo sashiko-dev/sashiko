@@ -98,7 +98,7 @@ spec:
                   key: SASHIKO__SERVER__ACL__SECURITY
                   optional: true
             - name: SASHIKO__AI__MODEL
-              value: "gemini-4-argon"
+              value: "gemini-4-neon"
             - name: SASHIKO__REVIEW__EFFORT
               value: "high"
             - name: SASHIKO__AI__MAX_INTERACTIONS

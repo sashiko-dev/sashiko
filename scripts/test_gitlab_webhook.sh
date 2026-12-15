@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Test GitLab webhook integration locally
 
 SERVER="http://localhost:9080"

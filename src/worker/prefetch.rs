@@ -10,35 +10,84 @@ use tree_sitter::{Node, Parser, Point};
 /// Parses a unified diff and returns a map of filename -> list of modified line ranges.
 /// Line numbers are 0-based to align with Tree-sitter's Point API.
 pub fn parse_diff_ranges(diff: &str) -> HashMap<String, Vec<(usize, usize)>> {
-    let mut files = HashMap::new();
-    let mut current_file = None;
+    let mut files: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut current_file: Option<String> = None;
+    let mut hunk_old_rem: usize = 0;
+    let mut hunk_new_rem: usize = 0;
 
-    let chunk_header_re = Regex::new(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").unwrap();
+    let chunk_header_re = Regex::new(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap();
     for line in diff.lines() {
-        if let Some(fname) = line.strip_prefix("+++ b/") {
-            let fname = fname.to_string();
-            current_file = Some(fname.clone());
-            files.entry(fname).or_insert_with(Vec::new);
-        } else if line.starts_with("+++ ") || line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            hunk_old_rem = 0;
+            hunk_new_rem = 0;
+            continue;
+        }
+        if hunk_old_rem > 0 || hunk_new_rem > 0 {
+            if let Some(first) = line.as_bytes().first() {
+                match first {
+                    b'+' => {
+                        hunk_new_rem = hunk_new_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b'-' => {
+                        hunk_old_rem = hunk_old_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b' ' => {
+                        hunk_old_rem = hunk_old_rem.saturating_sub(1);
+                        hunk_new_rem = hunk_new_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b'\\' => continue,
+                    _ => {
+                        hunk_old_rem = 0;
+                        hunk_new_rem = 0;
+                    }
+                }
+            } else {
+                hunk_old_rem = hunk_old_rem.saturating_sub(1);
+                hunk_new_rem = hunk_new_rem.saturating_sub(1);
+                continue;
+            }
+        }
+        if let Some(raw_fname) = line.strip_prefix("+++ b/") {
+            // Strip git trailing tab (paths containing spaces) or unified-diff timestamps.
+            let fname = raw_fname
+                .split('\t')
+                .next()
+                .unwrap_or(raw_fname)
+                .to_string();
+            current_file = Some(fname);
+        } else if line.starts_with("+++ ") {
             // Deleted files have no post-image and must not inherit another file's hunks.
             current_file = None;
         } else if line.starts_with("@@")
             && let Some(fname) = &current_file
             && let Some(caps) = chunk_header_re.captures(line)
         {
-            let start: usize = caps
+            let old_count: usize = caps
                 .get(1)
                 .map(|m| m.as_str().parse().unwrap_or(1))
                 .unwrap_or(1);
-            let count: usize = caps
+            let start: usize = caps
                 .get(2)
                 .map(|m| m.as_str().parse().unwrap_or(1))
                 .unwrap_or(1);
+            let count: usize = caps
+                .get(3)
+                .map(|m| m.as_str().parse().unwrap_or(1))
+                .unwrap_or(1);
+            hunk_old_rem = old_count;
+            hunk_new_rem = count;
             if count > 0 {
                 // Convert to 0-based indices for tree-sitter
                 let start_0 = start.saturating_sub(1);
-                let end_0 = start_0 + count.saturating_sub(1);
-                files.get_mut(fname).unwrap().push((start_0, end_0));
+                let end_0 = start_0.saturating_add(count.saturating_sub(1));
+                files
+                    .entry(fname.clone())
+                    .or_default()
+                    .push((start_0, end_0));
             }
         }
     }
@@ -49,7 +98,7 @@ pub fn parse_diff_ranges(diff: &str) -> HashMap<String, Vec<(usize, usize)>> {
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for r in ranges.iter() {
             if let Some(last) = merged.last_mut() {
-                if r.0 <= last.1 + 10 {
+                if r.0 <= last.1.saturating_add(10) {
                     last.1 = std::cmp::max(last.1, r.1);
                 } else {
                     merged.push(*r);
@@ -64,7 +113,8 @@ pub fn parse_diff_ranges(diff: &str) -> HashMap<String, Vec<(usize, usize)>> {
     files
 }
 
-const MAX_PREFETCH_CHARS: usize = 200000;
+const MAX_PREFETCH_CHARS: usize = 200_000;
+const BINARY_SNIFF_BYTES: usize = 8192;
 
 type LineRangeMap = BTreeMap<PathBuf, BTreeSet<(usize, usize)>>;
 
@@ -72,15 +122,22 @@ fn add_range(map: &mut LineRangeMap, path: PathBuf, start: usize, end: usize) {
     map.entry(path).or_default().insert((start, end));
 }
 
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
+}
+
 /// Immutable Git revision with blob and parsed C AST caches scoped to this repository and commit.
 struct SourceSnapshot<'a> {
     repository: &'a Path,
     sha: String,
     blobs: HashMap<PathBuf, Arc<str>>,
+    binary_paths: HashSet<PathBuf>,
     trees: HashMap<PathBuf, Option<Arc<tree_sitter::Tree>>>,
 }
 
 const SPAWN_BLOCKING_PARSE_BYTES: usize = 64 * 1024;
+const MAX_PREFETCH_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LS_TREE_STDOUT_BYTES: usize = 64 * 1024;
 
 fn parse_c_tree(source_code: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
@@ -114,37 +171,127 @@ impl<'a> SourceSnapshot<'a> {
         );
         Ok(Self {
             repository,
-            sha: String::from_utf8(output.stdout)?.trim().to_string(),
+            sha: String::from_utf8_lossy(&output.stdout).trim().to_string(),
             blobs: HashMap::new(),
+            binary_paths: HashSet::new(),
             trees: HashMap::new(),
         })
+    }
+
+    fn is_binary(&self, path: &Path) -> bool {
+        self.binary_paths.contains(path)
     }
 
     async fn read(&mut self, path: &Path) -> Result<Arc<str>> {
         if let Some(content) = self.blobs.get(path) {
             return Ok(content.clone());
         }
-        let object = format!("{}:{}", self.sha, path.display());
-        let output = crate::git_cmd::in_dir_async(self.repository)
-            .args([
-                "-c",
-                "safe.bareRepository=all",
-                "show",
-                "--end-of-options",
-                &object,
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .with_context(|| format!("Failed to read prefetch blob {object}"))?;
+        let path_str = path.to_string_lossy();
+        if !is_valid_prefetch_path(path_str.as_ref()) {
+            self.binary_paths.insert(path.to_path_buf());
+            let empty: Arc<str> = Arc::from("");
+            self.blobs.insert(path.to_path_buf(), empty.clone());
+            return Ok(empty);
+        }
+        let mut meta_cmd = crate::git_cmd::in_dir_async(self.repository);
+        meta_cmd.args([
+            "-c",
+            "safe.bareRepository=all",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "-l",
+            &self.sha,
+            "--",
+            path_str.as_ref(),
+        ]);
+        let meta = crate::toolbox::command::capped_output_with_limit(
+            &mut meta_cmd,
+            MAX_LS_TREE_STDOUT_BYTES,
+        )
+        .await
+        .with_context(|| format!("Failed to inspect prefetch entry {}:{}", self.sha, path_str))?;
         ensure!(
-            output.status.success(),
-            "Cannot read prefetch blob {object}: {}",
+            meta.is_usable(),
+            "Cannot inspect prefetch entry {}:{}: {}",
+            self.sha,
+            path_str,
+            String::from_utf8_lossy(&meta.stderr).trim()
+        );
+        if meta.stdout_capped {
+            self.binary_paths.insert(path.to_path_buf());
+            let empty: Arc<str> = Arc::from("");
+            self.blobs.insert(path.to_path_buf(), empty.clone());
+            return Ok(empty);
+        }
+        let expected_path = path_str.as_bytes();
+        let header = meta
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .find_map(|entry| {
+                let tab = entry.iter().position(|&b| b == b'\t')?;
+                let (hdr, entry_path) = entry.split_at(tab);
+                if &entry_path[1..] == expected_path {
+                    Some(String::from_utf8_lossy(hdr))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| anyhow!("Cannot read prefetch blob {}:{}", self.sha, path_str))?;
+        let mut fields = header.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let obj_type = fields.next().unwrap_or("");
+        let oid = fields.next().unwrap_or("");
+        let size_str = fields.next().unwrap_or("");
+
+        // Skip non-blob entries (e.g. gitlink submodules mode 160000), symlinks,
+        // and oversized blobs cleanly before reading their bytes into memory.
+        let is_oversized = size_str
+            .parse::<u64>()
+            .map(|sz| sz > MAX_PREFETCH_BLOB_BYTES)
+            .unwrap_or(true);
+        if obj_type != "blob" || mode == "120000" || oid.is_empty() || is_oversized {
+            self.binary_paths.insert(path.to_path_buf());
+            let empty: Arc<str> = Arc::from("");
+            self.blobs.insert(path.to_path_buf(), empty.clone());
+            return Ok(empty);
+        }
+
+        let mut blob_cmd = crate::git_cmd::in_dir_async(self.repository);
+        blob_cmd.args([
+            "-c",
+            "safe.bareRepository=all",
+            "cat-file",
+            "blob",
+            "--end-of-options",
+            oid,
+        ]);
+        let output = crate::toolbox::command::capped_output_with_limit(
+            &mut blob_cmd,
+            (MAX_PREFETCH_BLOB_BYTES as usize) + 1,
+        )
+        .await
+        .with_context(|| format!("Failed to read prefetch blob {}:{}", self.sha, path_str))?;
+        ensure!(
+            output.is_usable(),
+            "Cannot read prefetch blob {}:{}: {}",
+            self.sha,
+            path_str,
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        let content: Arc<str> = String::from_utf8(output.stdout)
-            .with_context(|| format!("Prefetch blob {object} is not UTF-8"))?
-            .into();
+        let content: Arc<str> = if output.stdout_capped
+            || (output.stdout.len() as u64) > MAX_PREFETCH_BLOB_BYTES
+            || is_binary_bytes(&output.stdout)
+        {
+            self.binary_paths.insert(path.to_path_buf());
+            Arc::from("")
+        } else {
+            match String::from_utf8(output.stdout) {
+                Ok(s) => s.into(),
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned().into(),
+            }
+        };
         self.blobs.insert(path.to_path_buf(), content.clone());
         Ok(content)
     }
@@ -158,7 +305,7 @@ impl<'a> SourceSnapshot<'a> {
             return Ok((content, cached.clone()));
         }
         let path_str = path.to_string_lossy();
-        let parsed = if path_str.ends_with(".rs") || is_non_c_dsl_or_table_file(&path_str) {
+        let parsed = if self.is_binary(path) || !is_c_parseable_file(&path_str) {
             None
         } else if content.len() >= SPAWN_BLOCKING_PARSE_BYTES {
             let src = content.clone();
@@ -183,13 +330,24 @@ pub async fn prefetch_context(repository: &Path, target_sha: &str, diff: &str) -
     let mut called_functions = HashSet::new();
 
     // Phase 1: modified code — find enclosing blocks, types, and called functions.
-    for (file, ranges) in &file_ranges {
-        if !is_prefetchable_source_file(file) {
+    let mut caller_dirs: HashSet<&str> = HashSet::new();
+    let mut modified_files: Vec<(&String, &Vec<(usize, usize)>)> = file_ranges.iter().collect();
+    modified_files.sort_by_key(|(f, _)| *f);
+    for (file, ranges) in modified_files {
+        if ranges.is_empty() || !is_prefetchable_modified_file(file) {
             continue;
         }
         let file_path = PathBuf::from(file);
         let (content, tree) = snapshot.read_with_c_tree(&file_path).await?;
+        if snapshot.is_binary(&file_path) {
+            continue;
+        }
         let tree_ref = tree.as_deref();
+        if tree_ref.is_some()
+            && let Some((dir, _)) = file.rsplit_once('/')
+        {
+            caller_dirs.insert(dir);
+        }
         for &(start, end) in ranges {
             let defs = tree_ref
                 .map(|t| overlapping_definitions_in_tree(t, start, end))
@@ -208,7 +366,13 @@ pub async fn prefetch_context(repository: &Path, target_sha: &str, diff: &str) -
                 }
             }
             if let Some(t) = tree_ref {
-                already_extracted.extend(extract_defined_names_in_tree(t, &content, start, end));
+                // Only record non-noisy definitions as already extracted so userspace test
+                // stubs/mocks (e.g. tools/testing/vma/) cannot suppress canonical kernel or
+                // compiler definitions needed by co-modified core files.
+                if !is_noisy_tree(file) {
+                    already_extracted
+                        .extend(extract_defined_names_in_tree(t, &content, start, end));
+                }
                 symbols_to_lookup.extend(extract_type_names_in_tree(t, &content, start, end));
             }
         }
@@ -242,10 +406,6 @@ pub async fn prefetch_context(repository: &Path, target_sha: &str, diff: &str) -
     symbols.truncate(50);
 
     // Phase 2: look up referenced symbol definitions via git grep + tree-sitter.
-    let caller_dirs: HashSet<&str> = file_ranges
-        .keys()
-        .filter_map(|f| f.rsplit_once('/').map(|(dir, _)| dir))
-        .collect();
     let resolved =
         resolve_symbol_definitions(repository, &mut snapshot, &symbols, &caller_dirs, None).await?;
     for (_, (path, start, end)) in resolved {
@@ -781,7 +941,7 @@ async fn resolve_symbol_definitions(
     symbols: &[String],
     caller_dirs: &HashSet<&str>,
     exclude_file: Option<&Path>,
-) -> Result<HashMap<String, (PathBuf, usize, usize)>> {
+) -> Result<BTreeMap<String, (PathBuf, usize, usize)>> {
     resolve_symbol_definitions_with_pathspecs(
         repository,
         snapshot,
@@ -802,15 +962,15 @@ async fn resolve_symbol_definitions_with_pathspecs(
     exclude_file: Option<&Path>,
     pathspecs: &[&str],
     batch_size: usize,
-) -> Result<HashMap<String, (PathBuf, usize, usize)>> {
-    let mut resolved = HashMap::new();
+) -> Result<BTreeMap<String, (PathBuf, usize, usize)>> {
+    let mut resolved = BTreeMap::new();
     if symbols.is_empty() {
         return Ok(resolved);
     }
 
     let effective_batch_size = batch_size.max(1);
-    let mut candidates: HashMap<String, (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>)> =
-        HashMap::new();
+    let mut candidates: BTreeMap<String, (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>)> =
+        BTreeMap::new();
     let revision_prefix = format!("{}:", snapshot.sha);
 
     for batch in symbols.chunks(effective_batch_size) {
@@ -855,16 +1015,28 @@ async fn resolve_symbol_definitions_with_pathspecs(
             {
                 let path = PathBuf::from(path_str);
                 if exclude_file.is_some_and(|ex| ex == path.as_path())
-                    || !is_prefetchable_source_file(path_str)
+                    || !is_external_hit_allowed(path_str, caller_dirs)
                 {
                     continue;
                 }
 
                 let rel = path_str;
+                let hit_noisy = is_noisy_tree(rel);
+                let has_non_noisy_caller = caller_dirs
+                    .iter()
+                    .any(|d| !d.is_empty() && !is_noisy_tree(&format!("{d}/")));
                 let is_priority = rel.starts_with("include/")
-                    || caller_dirs
-                        .iter()
-                        .any(|d| rel.starts_with(d) && rel.as_bytes().get(d.len()) == Some(&b'/'));
+                    || (!hit_noisy
+                        && caller_dirs.iter().any(|d| {
+                            rel.starts_with(d) && rel.as_bytes().get(d.len()) == Some(&b'/')
+                        }))
+                    || (hit_noisy
+                        && !has_non_noisy_caller
+                        && caller_dirs.iter().any(|d| {
+                            rel.starts_with(d)
+                                && rel.as_bytes().get(d.len()) == Some(&b'/')
+                                && is_noisy_tree(&format!("{d}/"))
+                        }));
 
                 for sym in batch {
                     if line_matches_symbol(line_content, sym) {
@@ -915,6 +1087,20 @@ fn merge_ranges(ranges: &BTreeSet<(usize, usize)>, gap: usize) -> Vec<(usize, us
     merged
 }
 
+fn format_numbered_block(lines: &[&str], start: usize, end: usize) -> String {
+    if end >= start && start < lines.len() {
+        let clamped_end = std::cmp::min(end, lines.len().saturating_sub(1));
+        lines[start..=clamped_end]
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| format!("{}: {}", start + idx + 1, line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    }
+}
+
 /// Render the collected line ranges into the final prefetch context string.
 /// Modified files are rendered first (higher priority when nearing budget).
 async fn render_range_map_with_budget(
@@ -937,13 +1123,22 @@ async fn render_range_map_with_budget(
             continue;
         };
         let (content, tree) = snapshot.read_with_c_tree(file_path).await?;
+        if snapshot.is_binary(file_path) {
+            continue;
+        }
         let lines: Vec<&str> = content.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
         let relative = file_path.to_string_lossy();
 
         let merged = merge_ranges(ranges, 3);
 
         for &(start, end) in &merged {
             let clamped_end = std::cmp::min(end, lines.len().saturating_sub(1));
+            if start > clamped_end {
+                continue;
+            }
 
             let names = tree
                 .as_deref()
@@ -953,18 +1148,15 @@ async fn render_range_map_with_budget(
                 output.push_str(&format!("Source revision: {}\n\n", snapshot.sha));
                 current_chars = output.len();
             }
-            let header = if names.len() == 1 {
-                let name = names.into_iter().next().unwrap();
+            let header = if names.len() == 1
+                && let Some(name) = names.into_iter().next()
+            {
                 format!("--- {}:{} ({}) ---\n", relative, start + 1, name)
             } else {
                 format!("--- {}:{} ---\n", relative, start + 1)
             };
 
-            let block: String = if clamped_end >= start && start < lines.len() {
-                lines[start..=clamped_end].join("\n")
-            } else {
-                String::new()
-            };
+            let block = format_numbered_block(&lines, start, clamped_end);
 
             if current_chars + header.len() + block.len() + 1 > max_chars {
                 output.push_str("\n... (Context prefetch limits reached)\n");
@@ -1031,10 +1223,12 @@ fn overlapping_definitions_in_tree(
         let blk_end = child.end_position().row;
         let line_count = blk_end.saturating_sub(blk_start);
         if line_count > 200 {
-            let center = (start_line + end_line) / 2;
+            let clamped_start = start_line.max(blk_start);
+            let clamped_end = end_line.min(blk_end);
+            let center = clamped_start.midpoint(clamped_end);
             ranges.push((
                 center.saturating_sub(100),
-                std::cmp::min(center + 100, blk_end),
+                std::cmp::min(center.saturating_add(100), blk_end),
             ));
         } else {
             ranges.push((blk_start, blk_end));
@@ -1077,13 +1271,7 @@ const PREFETCH_GREP_PATHSPECS: &[&str] = &[
     "*.def", "*.pd", "*.f90", "*.F90", "*.md",
 ];
 
-// These directories contain userspace reimplementations of kernel primitives
-// (e.g. tools/virtio/ringtest/ has a toy spin_lock) that shadow the real
-// definitions and provide no signal for patch review.
-fn is_prefetchable_source_file(file: &str) -> bool {
-    if is_noisy_tree(file) {
-        return false;
-    }
+fn has_prefetchable_source_extension(file: &str) -> bool {
     const SOURCE_EXTS: &[&str] = &[
         ".c", ".h", ".rs", ".cc", ".cpp", ".cxx", ".C", ".hh", ".hpp", ".tcc", ".inc", ".def",
         ".pd", ".f90", ".F90",
@@ -1093,6 +1281,105 @@ fn is_prefetchable_source_file(file: &str) -> bool {
     }
     // GCC RTL machine description files live under gcc/config/ or gcc/*.md.
     file.starts_with("gcc/") && file.ends_with(".md")
+}
+
+fn is_c_parseable_file(file: &str) -> bool {
+    const C_EXTS: &[&str] = &[
+        ".c", ".h", ".cc", ".cpp", ".cxx", ".C", ".hh", ".hpp", ".tcc",
+    ];
+    C_EXTS.iter().any(|ext| file.ends_with(ext))
+}
+
+fn is_binary_extension(file: &str) -> bool {
+    const BIN_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".pdf", ".bin", ".o", ".so",
+        ".a", ".gz", ".bz2", ".xz", ".zst", ".zip", ".tar", ".woff", ".woff2", ".ttf", ".otf",
+        ".elf", ".wasm", ".pyc", ".class", ".jar", ".dtb",
+    ];
+    let lower = file.to_ascii_lowercase();
+    BIN_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Rejects empty, absolute, trailing-slash, NUL, or relative-traversal paths
+/// so `git ls-tree` only ever inspects a single normalized repo-relative entry.
+fn is_valid_prefetch_path(file: &str) -> bool {
+    !file.is_empty()
+        && !file.starts_with('/')
+        && !file.ends_with('/')
+        && !file.contains('\0')
+        && file
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Files modified directly by the patch are never skipped via `is_noisy_tree` so changes
+/// under `tools/`, `scripts/`, `Kconfig`, `Makefile`, etc. always receive context.
+fn is_prefetchable_modified_file(file: &str) -> bool {
+    is_valid_prefetch_path(file) && !is_binary_extension(file)
+}
+
+// These directories contain userspace reimplementations of kernel primitives
+// (e.g. tools/virtio/ringtest/ has a toy spin_lock) that shadow the real
+// definitions and provide no signal for patch review.
+fn is_prefetchable_source_file(file: &str) -> bool {
+    if is_noisy_tree(file) {
+        return false;
+    }
+    has_prefetchable_source_extension(file)
+}
+
+/// Returns the depth (in path segments) of the noisy container root for `dir`,
+/// or `None` when `dir` is not inside a noisy tree.
+///
+/// Examples:
+/// - `tools/...` -> `Some(1)`
+/// - `tools/testing/...` -> `Some(2)`
+/// - `tools/testing/selftests/...` -> `Some(3)`
+/// - `gcc/testsuite/...` -> `Some(2)` (`testsuite` is the 2nd segment)
+fn noisy_tree_root_depth(dir: &str) -> Option<usize> {
+    if !is_noisy_tree(&format!("{dir}/")) {
+        return None;
+    }
+    if let Some(idx) = dir.split('/').position(|seg| seg == "testsuite") {
+        return Some(idx + 1);
+    }
+    if dir == "tools/testing/selftests" || dir.starts_with("tools/testing/selftests/") {
+        return Some(3);
+    }
+    if dir == "tools/testing" || dir.starts_with("tools/testing/") {
+        return Some(2);
+    }
+    Some(1)
+}
+
+/// Allows external grep hits inside a noisy tree (e.g. `tools/objtool/` or `scripts/mod/`)
+/// only when the patch itself modifies files inside that same noisy subtree.
+fn is_external_hit_allowed(path_str: &str, caller_dirs: &HashSet<&str>) -> bool {
+    if !has_prefetchable_source_extension(path_str) {
+        return false;
+    }
+    if !is_noisy_tree(path_str) {
+        return true;
+    }
+    let hit_dir = path_str.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    caller_dirs.iter().any(|&caller_dir| {
+        if caller_dir.is_empty() {
+            return false;
+        }
+        // A non-noisy parent directory (such as `gcc/` or `a/b/`) must never unlock
+        // nested noisy subtrees like `gcc/testsuite/...`.
+        let Some(root_depth) = noisy_tree_root_depth(caller_dir) else {
+            return false;
+        };
+        let caller_depth = caller_dir.split('/').count();
+        if caller_depth <= root_depth {
+            // Files sitting directly in a noisy container root (`tools/`, `gcc/testsuite/`,
+            // `tools/testing/`, `tools/testing/selftests/`) only allow peers in that exact dir.
+            return hit_dir == caller_dir;
+        }
+        let common = common_prefix_len(hit_dir, caller_dir);
+        common > root_depth
+    })
 }
 
 fn is_cpp_source_or_header(file: &str) -> bool {
@@ -1409,6 +1696,19 @@ fn find_matching_close_brace(
 }
 
 fn proximity_score(def_path: &str, is_static: bool, caller_dirs: &HashSet<&str>) -> i32 {
+    // On mixed commits touching both core code and a noisy harness/test directory,
+    // never let noisy-tree mocks/stubs outrank canonical core or `include/` definitions.
+    let has_non_noisy_caller = caller_dirs
+        .iter()
+        .any(|d| !d.is_empty() && !is_noisy_tree(&format!("{d}/")));
+    if is_noisy_tree(def_path) && has_non_noisy_caller {
+        return if is_static && is_c_or_cpp_impl_file(def_path) {
+            -200
+        } else {
+            -50
+        };
+    }
+
     // Static C/C++ implementation definitions outside caller directories are
     // almost certainly wrong-file matches (e.g. mkregtable.c reimplements list_add_tail).
     if is_static && is_c_or_cpp_impl_file(def_path) {
@@ -1874,6 +2174,7 @@ void f(const struct OpaqueHandle *handle, struct PrivOnlyBox *box_ptr) {
             repository: Path::new("."),
             sha: "0".repeat(40),
             blobs,
+            binary_paths: HashSet::new(),
             trees: HashMap::new(),
         };
 
@@ -1993,6 +2294,338 @@ void f(const struct OpaqueHandle *handle, struct PrivOnlyBox *box_ptr) {
             rs_tree.is_none(),
             "Rust files must not be parsed with tree-sitter-c"
         );
+        Ok(())
+    }
+
+    fn init_test_repo(repo: &Path) {
+        let run = |args: &[&str]| {
+            let out = crate::git_cmd::in_dir(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+    }
+
+    fn commit_test_repo(repo: &Path, msg: &str) -> String {
+        let run = |args: &[&str]| {
+            let out = crate::git_cmd::in_dir(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["add", "--all"]);
+        run(&["-c", "commit.gpgsign=false", "commit", "-qm", msg]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_renders_1based_line_numbers_with_lean_scope() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        std::fs::write(
+            repo.join("sample.c"),
+            "static int untouched(void) { return 0; }\n\nint alpha(void)\n{\n    return 1;\n}\n",
+        )?;
+        let _base = commit_test_repo(repo, "base");
+
+        std::fs::write(
+            repo.join("sample.c"),
+            "static int untouched(void) { return 0; }\n\nint alpha(void)\n{\n    return 2;\n}\n",
+        )?;
+        let target = commit_test_repo(repo, "update");
+        let diff_out = crate::git_cmd::in_dir(repo)
+            .args(["show", "--format=", &target])
+            .output()?;
+        let diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+
+        let ctx = prefetch_context(repo, &target, &diff).await?;
+        assert!(ctx.contains("3: int alpha(void)"), "got:\n{ctx}");
+        assert!(ctx.contains("5:     return 2;"), "got:\n{ctx}");
+        assert!(ctx.contains("6: }"), "got:\n{ctx}");
+        assert!(
+            !ctx.contains("untouched"),
+            "lean prefetch must not dump untouched functions:\n{ctx}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_never_skips_modified_noisy_tree_or_kconfig_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        std::fs::create_dir_all(repo.join("tools/objtool"))?;
+        std::fs::create_dir_all(repo.join("tools/virtio/ringtest"))?;
+        std::fs::create_dir_all(repo.join("scripts"))?;
+        std::fs::create_dir_all(repo.join("drivers/foo"))?;
+
+        std::fs::write(
+            repo.join("tools/objtool/check.h"),
+            "struct objtool_state {\n    int checked;\n};\n",
+        )?;
+        std::fs::write(
+            repo.join("tools/objtool/check.c"),
+            "#include \"check.h\"\nint check_fn(struct objtool_state *st) { return st->checked; }\n",
+        )?;
+        std::fs::write(
+            repo.join("tools/virtio/ringtest/toy.c"),
+            "int decoy_helper(void) { return 999; }\n",
+        )?;
+        std::fs::write(repo.join("scripts/build.sh"), "#!/bin/sh\necho old\n")?;
+        std::fs::write(
+            repo.join("drivers/foo/Kconfig"),
+            "config FOO_DRV\n\tbool \"Foo\"\n",
+        )?;
+        let _base = commit_test_repo(repo, "base");
+
+        std::fs::write(
+            repo.join("tools/objtool/check.c"),
+            "#include \"check.h\"\nextern int decoy_helper(void);\nint check_fn(struct objtool_state *st) { return st->checked + decoy_helper() + 1; }\n",
+        )?;
+        std::fs::write(repo.join("scripts/build.sh"), "#!/bin/sh\necho new\n")?;
+        std::fs::write(
+            repo.join("drivers/foo/Kconfig"),
+            "config FOO_DRV\n\ttristate \"Foo\"\n",
+        )?;
+        let target = commit_test_repo(repo, "modify noisy trees and Kconfig");
+        let diff_out = crate::git_cmd::in_dir(repo)
+            .args(["show", "--format=", &target])
+            .output()?;
+        let diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+
+        let ctx = prefetch_context(repo, &target, &diff).await?;
+        assert!(
+            ctx.contains("tools/objtool/check.c")
+                && ctx.contains("st->checked + decoy_helper() + 1"),
+            "modified file under tools/ must be prefetched:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("tools/objtool/check.h") && ctx.contains("struct objtool_state"),
+            "sibling header inside modified tools/objtool subtree must resolve:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("scripts/build.sh") && ctx.contains("echo new"),
+            "modified file under scripts/ must be prefetched:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("drivers/foo/Kconfig") && ctx.contains("tristate"),
+            "modified Kconfig file must be prefetched:\n{ctx}"
+        );
+        assert!(
+            !ctx.contains("tools/virtio/ringtest/toy.c"),
+            "unrelated tools/ subtree must remain excluded even when referenced:\n{ctx}"
+        );
+
+        let mut caller_dirs = HashSet::new();
+        caller_dirs.insert("mm");
+        assert!(!is_external_hit_allowed(
+            "tools/virtio/ringtest/toy.c",
+            &caller_dirs
+        ));
+        // Non-noisy parent directories (`gcc/`, `a/b/`) must not admit nested `testsuite/` hits.
+        let gcc_dirs: HashSet<&str> = ["gcc"].into_iter().collect();
+        assert!(!is_external_hit_allowed(
+            "gcc/testsuite/gcc.dg/pr12345.c",
+            &gcc_dirs
+        ));
+        let depth2_dirs: HashSet<&str> = ["a/b"].into_iter().collect();
+        assert!(!is_external_hit_allowed("a/b/testsuite/t.c", &depth2_dirs));
+        // Top-level `tools/` caller must not unlock unrelated `tools/virtio/ringtest/`.
+        let top_tools: HashSet<&str> = ["tools"].into_iter().collect();
+        assert!(!is_external_hit_allowed(
+            "tools/virtio/ringtest/toy.c",
+            &top_tools
+        ));
+        assert!(is_external_hit_allowed("tools/helper.h", &top_tools));
+        // Nested noisy caller inside `gcc/testsuite/gcc.dg` may see sibling test helpers
+        // in `gcc.dg/`, but NOT unrelated suites like `gcc/testsuite/c-c++-common/`.
+        let noisy_gcc_dirs: HashSet<&str> =
+            ["gcc", "gcc/testsuite/gcc.dg/vect"].into_iter().collect();
+        assert!(is_external_hit_allowed(
+            "gcc/testsuite/gcc.dg/helper.h",
+            &noisy_gcc_dirs
+        ));
+        assert!(!is_external_hit_allowed(
+            "gcc/testsuite/c-c++-common/other.c",
+            &noisy_gcc_dirs
+        ));
+        // Kselftest caller under `tools/testing/selftests/net` must not unlock
+        // unrelated `tools/testing/vma/` or `tools/testing/selftests/bpf/`.
+        let kselftest_dirs: HashSet<&str> = ["tools/testing/selftests/net"].into_iter().collect();
+        assert!(is_external_hit_allowed(
+            "tools/testing/selftests/net/helper.h",
+            &kselftest_dirs
+        ));
+        assert!(!is_external_hit_allowed(
+            "tools/testing/vma/vma.c",
+            &kselftest_dirs
+        ));
+        assert!(!is_external_hit_allowed(
+            "tools/testing/selftests/bpf/prog.c",
+            &kselftest_dirs
+        ));
+        // On mixed commits (core + noisy harness), canonical `include/` must outrank
+        // noisy-tree stubs in `proximity_score`.
+        let mixed_dirs: HashSet<&str> = ["mm", "tools/testing/vma"].into_iter().collect();
+        assert!(
+            proximity_score("include/linux/mm.h", false, &mixed_dirs)
+                > proximity_score("tools/testing/vma/vma_internal.h", false, &mixed_dirs)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_handles_non_utf8_latin1_and_binary_blobs_gracefully() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        let mut latin1_base =
+            b"int latin_fn(void)\n{\n    /* Author: Ren\xe9 */\n    return 1;\n}\n".to_vec();
+        std::fs::write(repo.join("latin.c"), &latin1_base)?;
+        std::fs::write(repo.join("blob.dat"), [0u8, 1, 2, 0xff, 0, 42])?;
+        let _base = commit_test_repo(repo, "base");
+
+        latin1_base =
+            b"int latin_fn(void)\n{\n    /* Author: Ren\xe9 */\n    return 2;\n}\n".to_vec();
+        std::fs::write(repo.join("latin.c"), &latin1_base)?;
+        std::fs::write(repo.join("blob.dat"), [0u8, 1, 2, 0xfe, 0, 99])?;
+        let target = commit_test_repo(repo, "latin1 and binary");
+        // Use `--text` so `blob.dat` emits `+++ b/blob.dat` and actually enters Phase 1
+        // and exercises `SourceSnapshot::read` + `is_binary_bytes`.
+        let diff_out = crate::git_cmd::in_dir(repo)
+            .args(["show", "--text", "--format=", &target])
+            .output()?;
+        let diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+        assert!(
+            parse_diff_ranges(&diff).contains_key("blob.dat"),
+            "test must exercise blob.dat through parse_diff_ranges"
+        );
+
+        let ctx = prefetch_context(repo, &target, &diff).await?;
+        assert!(
+            ctx.contains("latin.c") && ctx.contains("4:     return 2;"),
+            "non-UTF-8 Latin-1 file must be prefetched lossily without failing:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("3:     /* Author: Ren\u{fffd} */"),
+            "Latin-1 byte must be replaced lossily:\n{ctx}"
+        );
+        assert!(
+            !ctx.contains("blob.dat"),
+            "binary file containing NUL bytes must be skipped cleanly:\n{ctx}"
+        );
+
+        // Verify gitlink submodule entry (mode 160000) is skipped cleanly without aborting.
+        let sub_sha = "1111111111111111111111111111111111111111";
+        let add_gitlink = crate::git_cmd::in_dir(repo)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_sha},submod"),
+            ])
+            .output()?;
+        assert!(add_gitlink.status.success());
+        let sub_commit = crate::git_cmd::in_dir(repo)
+            .args(["-c", "commit.gpgsign=false", "commit", "-qm", "add gitlink"])
+            .output()?;
+        assert!(sub_commit.status.success());
+        let sub_target = String::from_utf8(
+            crate::git_cmd::in_dir(repo)
+                .args(["rev-parse", "HEAD"])
+                .output()?
+                .stdout,
+        )?
+        .trim()
+        .to_string();
+        let sub_diff = format!(
+            "diff --git a/latin.c b/latin.c\n--- a/latin.c\n+++ b/latin.c\n@@ -1,5 +1,5 @@\n int latin_fn(void)\ndiff --git a/submod b/submod\n--- /dev/null\n+++ b/submod\n@@ -0,0 +1 @@\n+Subproject commit {sub_sha}\n"
+        );
+        let sub_ctx = prefetch_context(repo, &sub_target, &sub_diff).await?;
+        assert!(
+            sub_ctx.contains("latin.c") && !sub_ctx.contains("submod"),
+            "gitlink submodule update must be skipped without aborting other files:\n{sub_ctx}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_rejects_dot_and_directory_paths_in_ls_tree() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        std::fs::create_dir_all(repo.join("drivers"))?;
+        std::fs::write(
+            repo.join("drivers/real.c"),
+            "int drv_fn(void)\n{\n    return 1;\n}\n",
+        )?;
+        std::fs::write(
+            repo.join("alpha.c"),
+            "int alpha_fn(void)\n{\n    return 7;\n}\n",
+        )?;
+        let target = commit_test_repo(repo, "dir test");
+
+        assert!(!is_prefetchable_modified_file("."));
+        assert!(!is_prefetchable_modified_file("drivers/"));
+        assert!(!is_prefetchable_modified_file("./alpha.c"));
+        assert!(!is_prefetchable_modified_file("../alpha.c"));
+        assert!(is_prefetchable_modified_file("drivers/real.c"));
+
+        // Malformed diff lines (`+++ b/.`, `+++ b/drivers/`, `+++ b/drivers`) must never
+        // fetch or render an unrelated child blob under the directory header.
+        let diff = "diff --git a/alpha.c b/alpha.c\n--- a/alpha.c\n+++ b/alpha.c\n@@ -1,4 +1,4 @@\n int alpha_fn(void)\n\
+diff --git a/. b/.\n--- a/.\n+++ b/.\n@@ -1,1 +1,1 @@\n+x\n\
+diff --git a/drivers/ b/drivers/\n--- a/drivers/\n+++ b/drivers/\n@@ -1,1 +1,1 @@\n+x\n\
+diff --git a/drivers b/drivers\n--- a/drivers\n+++ b/drivers\n@@ -1,1 +1,1 @@\n+x\n";
+        let ctx = prefetch_context(repo, &target, diff).await?;
+        assert!(
+            ctx.contains("alpha.c"),
+            "valid file must still be prefetched:\n{ctx}"
+        );
+        assert!(
+            !ctx.contains("drivers/real.c") && !ctx.contains("drv_fn"),
+            "directory diff paths must not prefetch unrelated child blobs:\n{ctx}"
+        );
+
+        let mut snapshot = SourceSnapshot::new(repo, &target).await?;
+        assert!(snapshot.read(Path::new(".")).await?.is_empty());
+        assert!(snapshot.is_binary(Path::new(".")));
+        assert!(snapshot.read(Path::new("drivers/")).await?.is_empty());
+        assert!(snapshot.is_binary(Path::new("drivers/")));
+        assert!(snapshot.read(Path::new("drivers")).await?.is_empty());
+        assert!(snapshot.is_binary(Path::new("drivers")));
+
+        // Trailing tabs (filenames with spaces / unified-diff timestamps) and `++ b/...`
+        // lines inside hunk bodies must not abort prefetch for valid modified files.
+        let tab_and_hunk_diff = "diff --git a/alpha.c b/alpha.c\n\
+--- a/alpha.c\t2026-01-01 00:00:00\n\
++++ b/alpha.c\t2026-01-01 00:00:01\n\
+@@ -1,4 +1,5 @@\n\
+ int alpha_fn(void)\n\
+ {\n\
++++ b/nonexistent_in_hunk\n\
+     return 7;\n\
+ }\n";
+        let tab_ranges = parse_diff_ranges(tab_and_hunk_diff);
+        assert!(tab_ranges.contains_key("alpha.c"));
+        assert!(!tab_ranges.contains_key("nonexistent_in_hunk"));
+        let tab_ctx = prefetch_context(repo, &target, tab_and_hunk_diff).await?;
+        assert!(tab_ctx.contains("alpha.c"));
         Ok(())
     }
 }

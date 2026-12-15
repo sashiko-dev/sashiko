@@ -98,6 +98,25 @@ By default (`log_level = "info"`), the daemon logs concise lifecycle milestones,
 
 Once the daemon is running, it prints the local URL (default `http://localhost:8080`) where you can access the Web UI to browse patchsets, review statuses, inline findings, and bug tracking.
 
+## Monitoring, Statistics UI & Prometheus API
+
+Sashiko exposes an O(1) Prometheus-compatible telemetry surface backed by live SQLite state gauges, multi-resolution rollups (`5m`, `1h`, `1d`), bounded per-review pipeline summaries, and lock-free runtime atomics.
+
+### 4-Tab Statistics Dashboard (`#/stats`)
+
+The built-in Web UI consumes Sashiko's Prometheus HTTP API directly across four persona-focused views:
+
+1. **Project (`#/stats/project`)**: Project and maintainer metrics across `4w` / `12w` / `26w` / `52w` / `All` windows with upstream release date markers — weekly patchsets (`v1` vs `v2+`) and patches, issues per patch (`v1` vs `v2+` and overall) trend, clean patchset and clean patch rates + weekly clean percentage trend, issues by severity, prior review issues fixed vs left unfixed in `v2+` revisions across Sashiko reviews, human reviewers, and other bots (LKP/CI), `Failed To Apply` rate, and optional mailing list filtering.
+2. **Bugs (`#/stats/bugs`)**: Open bugs, CVSS v4.0 high/critical open security backlog, upstream fixes, duplicate/dismissed filtering, cumulative open vs fixed line trend across `12w` / `26w` / `52w` / `All` windows with upstream release date markers, engineering vs CVSS severity comparison, and `BugAccess`-scoped per-subsystem open vs 60-day fixed facets.
+3. **Health (`#/stats/health`)**: Ongoing service monitoring across `1h` and `24h` windows with `7d` / `30d` baselines — active queue backlog, message ingestion vs 7d ago, review outcomes and failure rates, outgoing email delivery (pending and sent), errors/warnings/AI errors/worker restarts, git remote freshness with a list of stale git trees, and LLM token burn + prompt cache hit rate.
+4. **Pipeline (`#/stats/pipeline`)**: Last `100` / `500` / `1000` non-inherited review summaries for Sashiko developers — active-concern verification funnel and dismissal rate (excluding Stage-1 self-dismissals), findings per review, exclusive stage catches, 2D stage × stage co-discovery overlap heatmap, stage precision and token-per-bug ROI table, and agent tool usage.
+
+### Prometheus Scrape & HTTP Query Endpoints
+
+- **`GET /metrics`**: Prometheus text `0.0.4` exposition endpoint for external Prometheus or VictoriaMetrics scrapers. Public by default; set `metrics_token` under `[server]` in `Settings.toml` (or `SASHIKO__SERVER__METRICS_TOKEN`) to require `Authorization: Bearer <metrics_token>` exclusively on `GET /metrics` without affecting Web UI or API routes.
+- **`GET|POST /api/v1/query`, `/api/v1/query_range`, & `POST /api/v1/query_batch`**: Bounded PromQL instant, range, and batched evaluation (`increase`, `rate`, `sum_over_time`, `avg_over_time`, `max_over_time`, `sum`/`avg`/`min`/`max`/`count` with `by`/`without`, `topk`, `clamp_min`, `histogram_quantile`, `offset`, regex label matchers, and binary arithmetic). Long-term trend views also query `sashiko_project_release_timestamp_seconds` to mark upstream project releases. All stats and Prometheus endpoints enforce per-IP and global token-bucket rate limits (`429`), an in-flight concurrency cap (`503`), per-request timeouts (`504`), bucket-aligned caching, and AST/row/sample budgets so polling loops or floods cannot starve the daemon.
+- **`GET|POST /api/v1/labels`, `GET /api/v1/label/{name}/values`, `GET /api/v1/metadata`**: Label and metric discovery endpoints. `sashiko_bugs_by_subsystem` and `subsystem` bug facets enforce `MAINTAINERS` and `[server.acl]` visibility (`OptionalPrincipal`), returning only sections authorized for the caller.
+
 ## Interacting with the Daemon (`sashiko-cli`)
 
 Use `sashiko-cli` to submit patches or query review status on a running daemon:

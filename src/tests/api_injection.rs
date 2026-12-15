@@ -601,6 +601,7 @@ async fn submit_over_http(db: &Database, raw: String) -> String {
         skip_subjects,
         only_subjects,
         submitted_at,
+        submitter_email,
     }) = event_rx.recv().await
     else {
         panic!("handler must queue a raw mbox event");
@@ -615,6 +616,7 @@ async fn submit_over_http(db: &Database, raw: String) -> String {
         skip_subjects,
         only_subjects,
         submitted_at,
+        submitter_email,
     }
     .into_articles()
     .unwrap();
@@ -679,6 +681,7 @@ async fn ingest_list_messages(db: &Database, messages: &[&[u8]]) {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
         assert_eq!(

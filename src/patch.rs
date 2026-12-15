@@ -107,6 +107,84 @@ pub fn has_unquoted_diff(text: &str) -> bool {
     false
 }
 
+fn is_diffstat_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some((count, rest)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && (rest.starts_with("file changed") || rest.starts_with("files changed"))
+}
+
+fn normalize_diffstat_path(raw: &str) -> Option<String> {
+    let unquoted = raw.trim().trim_matches('"');
+    let expanded = if let Some(open) = unquoted.find('{')
+        && let Some(close_rel) = unquoted[open + 1..].find('}')
+        && let inner = &unquoted[open + 1..open + 1 + close_rel]
+        && let Some((_, new_part)) = inner.split_once(" => ")
+    {
+        let suffix = &unquoted[open + 1 + close_rel + 1..];
+        let joined = format!("{}{}{}", &unquoted[..open], new_part.trim(), suffix);
+        joined.replace("//", "/")
+    } else if let Some((_, new_part)) = unquoted.split_once(" => ") {
+        new_part.trim().to_string()
+    } else {
+        unquoted.to_string()
+    };
+    let normalized = expanded
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+fn parse_diffstat_entry_path(line: &str) -> Option<String> {
+    if !line.starts_with(' ') {
+        return None;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('|') {
+        return None;
+    }
+    let idx = line.rfind(" | ")?;
+    let (before, after) = (&line[..idx], &line[idx + 3..]);
+    let rhs = after.trim();
+    let looks_like_stat = rhs.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        || rhs.starts_with("Bin ")
+        || rhs.starts_with("Unmerged");
+    if !looks_like_stat {
+        return None;
+    }
+    normalize_diffstat_path(before)
+}
+
+/// Extracts touched file paths from a `git diff --stat` block in an email body
+/// (such as a `git format-patch --cover-letter` message that carries no unified
+/// diff). Anchors on the trailing `<N> file(s) changed` summary line so prose
+/// pipes or Markdown tables are ignored.
+pub fn extract_files_from_diffstat(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut paths = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !is_diffstat_summary_line(line) {
+            continue;
+        }
+        let mut cursor = idx;
+        while cursor > 0 {
+            if let Some(path) = parse_diffstat_entry_path(lines[cursor - 1]) {
+                paths.push(path);
+                cursor -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Returns true if `line` is a `git format-patch` mbox separator line of the
 /// form `From <hex-sha> <ctime-timestamp>` (e.g.
 /// `From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001`).
@@ -984,6 +1062,78 @@ pub fn extract_email(author: &str) -> String {
     author.trim().to_string()
 }
 
+/// Extracts a single mailbox address from either a bare `local@domain` or a
+/// `"Display Name" <local@domain>` string, ignoring angle brackets inside
+/// RFC 5322 quoted display names so crafted display names cannot spoof the
+/// trailing mailbox address.
+fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = if let Some(without_close) = trimmed.strip_suffix('>') {
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut unquoted_open = None;
+        for (idx, ch) in without_close.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => escaped = true,
+                '"' => in_quotes = !in_quotes,
+                '<' if !in_quotes => {
+                    if unquoted_open.is_some() {
+                        return None;
+                    }
+                    unquoted_open = Some(idx);
+                }
+                '>' | ',' | ';' if !in_quotes => return None,
+                _ => {}
+            }
+        }
+        if in_quotes {
+            return None;
+        }
+        let open = unquoted_open?;
+        without_close[open + 1..].trim()
+    } else {
+        trimmed
+    };
+    if addr.is_empty()
+        || addr.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | ',' | ';')
+        })
+    {
+        return None;
+    }
+    Some(addr)
+}
+
+/// Canonicalizes an email or `"Name <email>"` string for caller and author
+/// identity matching: extracts the trailing unquoted mailbox address,
+/// lowercases it, and strips `+tag` local-part subaddressing when a non-empty
+/// local prefix precedes `+` (preserving
+/// `devnull+<encoded>@kernel.org|linux.dev` b4 relay aliases).
+pub fn canonicalize_email(raw: &str) -> Option<String> {
+    let extracted = extract_canonical_mailbox(raw)?;
+    let lower = extracted.to_ascii_lowercase();
+    let (local, domain) = lower.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let normalized_local = match local.split_once('+') {
+        Some((base, _)) if !base.is_empty() && !is_b4_relay_domain(base, domain) => base,
+        _ => local,
+    };
+    Some(format!("{normalized_local}@{domain}"))
+}
+
+fn is_b4_relay_domain(base: &str, domain: &str) -> bool {
+    base == "devnull" && matches!(domain, "kernel.org" | "linux.dev")
+}
+
 pub fn authors_match(a: &str, b: &str) -> bool {
     let email_a = extract_email(a);
     let email_b = extract_email(b);
@@ -1010,7 +1160,7 @@ fn is_b4_alias(alias: &str, real: &str) -> bool {
     let encoded_part = &alias_lower[8..at_idx];
     let alias_domain = &alias_lower[at_idx + 1..];
 
-    if alias_domain != "kernel.org" && alias_domain != "linux.dev" {
+    if !is_b4_relay_domain("devnull", alias_domain) {
         return false;
     }
 
@@ -1051,7 +1201,13 @@ pub fn extract_changelog_from_body(body: &str) -> Option<String> {
 }
 
 pub fn inject_changelog_into_git_show(git_show: &str, changelog: &str) -> String {
-    if let Some(pos) = git_show.find("diff --git ") {
+    let mut offset = 0usize;
+    let diff_pos = git_show.split_inclusive('\n').find_map(|line| {
+        let start = offset;
+        offset += line.len();
+        line.starts_with("diff --git ").then_some(start)
+    });
+    if let Some(pos) = diff_pos {
         let (header, diff) = git_show.split_at(pos);
         let mut result = header.to_string();
         if !result.ends_with('\n') {
@@ -1907,6 +2063,33 @@ Body";
     }
 
     #[test]
+    fn test_extract_files_from_diffstat() {
+        let cover = "\
+Hi all,
+
+This series cleans up extent handling in e2fsprogs:
+  foo | bar in prose should not match
+| col1 | 42 |
+
+ e2fsck/pass1.c                | 24 ++++++++++++++++--------
+ lib/ext2fs/{old_ext.c => ext.c} |  6 +++---
+ tests/f_bad_ext/image.gz      | Bin 0 -> 2048 bytes
+ 3 files changed, 19 insertions(+), 11 deletions(-)
+";
+        assert_eq!(
+            extract_files_from_diffstat(cover),
+            vec![
+                "e2fsck/pass1.c",
+                "lib/ext2fs/ext.c",
+                "tests/f_bad_ext/image.gz",
+            ]
+        );
+
+        let no_stat = "Cover letter without diffstat\n| table | 10 |\n";
+        assert!(extract_files_from_diffstat(no_stat).is_empty());
+    }
+
+    #[test]
     fn test_parse_email_author_quoting() {
         let raw = b"From: Thomas Richard (TI) <thomas.richard@bootlin.com>\r\nMessage-ID: <123>\r\nSubject: Test\r\n\r\nDiff:\n--- a\n+++ b\n@@ -1 +1 @@";
         let (meta, _) = parse_email(raw).unwrap();
@@ -2456,5 +2639,60 @@ diff --git a/f.c b/f.c\r\n";
                 "{subject:?} must still be classified as a patch"
             );
         }
+    }
+
+    #[test]
+    fn test_canonicalize_email_normalizes_case_and_subaddressing() {
+        assert_eq!(
+            canonicalize_email("Alice Example <Alice.Dev+tag@Example.COM>").as_deref(),
+            Some("alice.dev@example.com")
+        );
+        assert_eq!(
+            canonicalize_email("  BOB+sashiko@kernel.org  ").as_deref(),
+            Some("bob@kernel.org")
+        );
+        // Leading '+' with no base local part is preserved as-is.
+        assert_eq!(
+            canonicalize_email("+bot@example.com").as_deref(),
+            Some("+bot@example.com")
+        );
+        // b4 / DMARC relay aliases must keep their +tag identity suffix.
+        assert_eq!(
+            canonicalize_email("devnull+alice.example.com@kernel.org").as_deref(),
+            Some("devnull+alice.example.com@kernel.org")
+        );
+        assert_eq!(
+            canonicalize_email("devnull+bob.example.org@linux.dev").as_deref(),
+            Some("devnull+bob.example.org@linux.dev")
+        );
+        // Quoted display names containing '<'/'>' must not spoof or break extraction.
+        assert_eq!(
+            canonicalize_email("\"<victim@kernel.org>\" <attacker@evil.com>").as_deref(),
+            Some("attacker@evil.com")
+        );
+        assert_eq!(
+            canonicalize_email("\"a -> b\" <Alice+tag@Example.COM>").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(canonicalize_email("not-an-email"), None);
+        assert_eq!(canonicalize_email("@example.com"), None);
+        assert_eq!(canonicalize_email("user@"), None);
+        assert_eq!(canonicalize_email("a@b@c.com"), None);
+        assert_eq!(canonicalize_email("alice dev@example.com"), None);
+        assert_eq!(canonicalize_email("alice@example .com"), None);
+        assert_eq!(canonicalize_email("\"<unclosed@example.com>"), None);
+        assert_eq!(
+            canonicalize_email("\"Doe, Jane\" <jane@example.com>").as_deref(),
+            Some("jane@example.com")
+        );
+        // Multi-address lists and multi-bracket inputs must be rejected.
+        assert_eq!(canonicalize_email("Alice <a@b.com>, Bob <b@c.com>"), None);
+        assert_eq!(canonicalize_email("a@b.com, Bob <b@c.com>"), None);
+        assert_eq!(canonicalize_email("a@b.com; Bob <b@c.com>"), None);
+        assert_eq!(
+            canonicalize_email("<attacker@evil.com> <victim@kernel.org>"),
+            None
+        );
+        assert_eq!(canonicalize_email("foo > bar <alice@example.com>"), None);
     }
 }

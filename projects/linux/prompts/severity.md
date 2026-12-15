@@ -11,8 +11,9 @@ production defects:
 - `Medium` is a real, non-negligible bug with contained impact or uncommon/cold
   trigger conditions.
 - `Low` covers minor non-production issues (including minor `kselftests` and
-  tooling bugs), improbable edge cases, debug-only paths, and code/commit
-  hygiene.
+  tooling bugs), improbable edge cases, debug-only paths, concrete minor
+  technical or maintainability defects, and mandatory trailer or subsystem
+  maintainer-note requirements.
 
 ## Calibrating the level (reason before you label)
 
@@ -118,8 +119,11 @@ Evaluate all three dimensions below and state them at the start of
     - Confirmed lock-ordering inversion or sleep-in-atomic bug on a reachable
       runtime path.
     - Missing or clearly broken `Signed-off-by` trailer in the commit message
-      (such as a missing DCO sign-off, missing or placeholder email address, bot
-      identity, or handle/username instead of a real human name).
+      (such as a missing DCO sign-off, missing or placeholder email address,
+      bot identity, anonymous placeholder like `Your Name`/`unknown`/`root`, or
+      an `@` address in the name field; single-word human mononyms and
+      established single-token contributor identities are valid known identities
+      in Linux and must not be flagged).
 - **Never `High`**:
     - Speculative findings resting on unverified assumptions (cap at `Medium`).
     - Bugs requiring both privileged/debug access (`root`, `CAP_SYS_ADMIN`,
@@ -151,18 +155,22 @@ Evaluate all three dimensions below and state them at the start of
       to unprivileged userspace (`copy_to_user` padding leak).
     - `kselftests`, `perf`, or in-tree userspace tool bugs that cause silent
       false passes or break building/running the suite on supported targets.
-    - Meaningful mismatch between code behavior and commit message, or
-      speculative kernel bugs whose consequence would otherwise be `High` or
-      `Critical`.
+    - Meaningful mismatch between code behavior and commit message, defeated or
+      incomplete optimization in a commit claiming a performance improvement,
+      contained performance/scalability degradation on a warm runtime or
+      multi-instance teardown path, or speculative kernel bugs whose consequence
+      would otherwise be `High` or `Critical`.
 
 ## Low
 
 - **Definition**: Minor non-production defects, improbable or debug-only edge
-  cases, hardening weaknesses without an exploit path, and code/commit hygiene
-  issues with negligible production impact.
-- **Question to ask**: Is the impact confined to minor test/tool behavior,
-  debug/developer-only configurations, unrealistic inputs, or code/commit
-  hygiene? If yes, use `Low`.
+  cases, hardening weaknesses without an exploit path, concrete minor
+  technical or maintainability defects, and mandatory commit-trailer or
+  subsystem maintainer-note requirements with negligible production impact.
+- **Question to ask**: Is this a real, concrete defect confined to minor
+  test/tool behavior, debug/developer-only configurations, unrealistic inputs,
+  minor technical/maintainability defects, or mandatory commit-trailer /
+  subsystem maintainer-note rules? If yes, use `Low`.
 - **Examples**:
     - Minor bugs in `tools/testing/selftests/` (`kselftests`), `samples/`,
       `scripts/`, or `tools/` (for example, missing `free()`/`close()` before
@@ -174,6 +182,13 @@ Evaluate all three dimensions below and state them at the start of
     - Hardening weaknesses with no demonstrable exploit path or kernel pointer
       leaks limited to privileged logs/interfaces.
     - Obscure build issues (standard builds are checked deterministically),
-      negligible performance nitpicks, dead code, redundant checks, confusing
-      naming, or comment/documentation typos.
-    - Missing, malformed, or inaccurate `Fixes:` trailer in the commit message.
+      dead code, or comments/documentation that factually contradict the code.
+    - Missing, malformed, or inaccurate `Fixes:` trailer in the commit message,
+      or a violation of an explicit subsystem maintainer note.
+- **Never report (not even `Low`)**:
+    - Subjective editorial, stylistic, phrasing, naming or subject-prefix
+      taste, conciseness, or "could explain more / add more context"
+      preferences in commit messages, comments, or code—unless the text
+      factually contradicts the diff, hides an undisclosed functional,
+      behavioral, or ABI change, or violates an explicit subsystem maintainer
+      note.

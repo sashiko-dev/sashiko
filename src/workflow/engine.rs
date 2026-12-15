@@ -14,6 +14,8 @@
 
 //! Runtime execution engine for declarative workflows.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use tracing::{debug, warn};
 
@@ -23,6 +25,7 @@ use super::events::WorkflowEvent;
 use super::graph::{Workflow, WorkflowStep};
 use super::policy::ParallelPolicy;
 use super::stage::{ExecutableStage, StageOutcome, WorkflowEnv};
+use super::warm_gate::WarmTurnGateProvider;
 
 /// Execution telemetry and transcript slice bounds for a single stage.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -35,6 +38,9 @@ pub struct StageRunRecord {
     pub tokens_cached: u32,
     pub history_start: usize,
     pub history_end: usize,
+    /// Why the stage failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Execution outcome and aggregated metrics from running a workflow.
@@ -67,6 +73,7 @@ impl std::fmt::Display for WorkflowFailure {
 impl std::error::Error for WorkflowFailure {}
 
 fn stage_outcome_from_error(err: &anyhow::Error) -> StageOutcome {
+    let error = Some(err.to_string());
     if let Some(failure) = err.downcast_ref::<crate::ai::SessionFailure>() {
         StageOutcome {
             tokens_in: u32::try_from(failure.usage.prompt_tokens).unwrap_or(u32::MAX),
@@ -75,10 +82,12 @@ fn stage_outcome_from_error(err: &anyhow::Error) -> StageOutcome {
                 .unwrap_or(u32::MAX),
             history: failure.history.clone(),
             skipped: false,
+            error,
         }
     } else {
         StageOutcome {
             skipped: false,
+            error,
             ..Default::default()
         }
     }
@@ -108,6 +117,7 @@ fn record_stage_outcome(
         tokens_cached: stage_outcome.tokens_cached,
         history_start,
         history_end,
+        error: stage_outcome.error,
     });
 }
 
@@ -132,6 +142,28 @@ pub struct WorkflowEngine;
 impl WorkflowEngine {
     /// Executes a workflow against the given environment and mutable state.
     pub async fn execute<S: Send + Sync + 'static>(
+        workflow: &Workflow<S>,
+        env: &WorkflowEnv<'_>,
+        state: &mut S,
+        event_cb: Option<&(dyn Fn(WorkflowEvent) + Send + Sync)>,
+    ) -> Result<WorkflowOutcome> {
+        let provider = if env.provider.handles_warm_turn_gate() {
+            Arc::clone(&env.provider)
+        } else {
+            crate::ai::decorate_uncached(Arc::clone(&env.provider), |inner| {
+                Arc::new(WarmTurnGateProvider::new(inner))
+            })
+        };
+        let gated_env = WorkflowEnv {
+            provider,
+            tools: Arc::clone(&env.tools),
+            base_dir: env.base_dir,
+            context_tag: env.context_tag.clone(),
+        };
+        Self::execute_inner(workflow, &gated_env, state, event_cb).await
+    }
+
+    async fn execute_inner<S: Send + Sync + 'static>(
         workflow: &Workflow<S>,
         env: &WorkflowEnv<'_>,
         state: &mut S,
@@ -243,9 +275,9 @@ impl WorkflowEngine {
                     else_flow,
                 } => {
                     let branch_res = if condition(state) {
-                        Some(Box::pin(Self::execute(then_flow, env, state, event_cb)).await)
+                        Some(Box::pin(Self::execute_inner(then_flow, env, state, event_cb)).await)
                     } else if let Some(else_flow) = else_flow {
-                        Some(Box::pin(Self::execute(else_flow, env, state, event_cb)).await)
+                        Some(Box::pin(Self::execute_inner(else_flow, env, state, event_cb)).await)
                     } else {
                         None
                     };
@@ -468,6 +500,7 @@ mod tests {
             if content == "__ERROR__" {
                 anyhow::bail!("simulated fatal provider error");
             }
+            let truncated = content == "__TRUNCATED__";
             Ok(AiResponse {
                 content: Some(content),
                 thought: None,
@@ -479,7 +512,7 @@ mod tests {
                     total_tokens: 15,
                     cached_tokens: None,
                 }),
-                truncated: false,
+                truncated,
             })
         }
 
@@ -662,6 +695,58 @@ mod tests {
         assert!(!outcome.stage_runs[1].skipped);
         assert_eq!(outcome.stage_runs[1].history_start, 1);
         assert_eq!(outcome.stage_runs[1].history_end, 3);
+        assert!(outcome.stage_runs[0].error.is_some());
+        assert_eq!(outcome.stage_runs[1].error, None);
+    }
+
+    #[tokio::test]
+    async fn test_workflow_best_effort_records_a_truncated_stage() {
+        let provider = Arc::new(MockProvider::queued(vec![
+            "__TRUNCATED__".to_string(),
+            r#"{"items": ["concern_ok"]}"#.to_string(),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = Arc::new(ToolBox::new(tmp.path().to_path_buf()));
+        let env = WorkflowEnv {
+            provider,
+            tools,
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+
+        let mut state = DummyState::default();
+        let stage = |name| -> Box<dyn ExecutableStage<DummyState>> {
+            Box::new(
+                Stage::builder(name)
+                    .user_prompt(PromptTemplate::new("Analyze"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|s: &mut DummyState, out: DummyConcernsOutput| {
+                        s.concerns.extend(out.items);
+                    })
+                    .build(),
+            )
+        };
+        let workflow = Workflow::builder("best_effort_truncated")
+            .parallel(
+                vec![stage("stage_cut"), stage("stage_ok")],
+                ParallelPolicy::BestEffort,
+            )
+            .build();
+
+        let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, None)
+            .await
+            .expect("one stage finishing keeps the batch alive");
+        assert_eq!(state.concerns, vec!["concern_ok".to_string()]);
+        let cut = &outcome.stage_runs[0];
+        assert_eq!(cut.name, "stage_cut");
+        assert!(
+            cut.error
+                .as_deref()
+                .is_some_and(|e| e.contains("truncated")),
+            "the record must say why the stage is missing, got {:?}",
+            cut.error
+        );
+        assert_eq!(outcome.stage_runs[1].error, None);
     }
 
     #[tokio::test]

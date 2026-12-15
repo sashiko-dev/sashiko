@@ -28,26 +28,32 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::ai::{AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities};
+use crate::ai::{
+    AiProvider, AiRequest, AiResponse, AiResponseProvenance, CacheStats, ProviderCapabilities,
+};
 
 /// Wraps any [`AiProvider`], logging each request/response turn. All other
 /// behaviour is delegated unchanged to the inner provider.
 pub struct LoggingProvider {
     inner: Arc<dyn AiProvider>,
-    turn: AtomicU64,
+    turn: Arc<AtomicU64>,
 }
 
 impl LoggingProvider {
     pub fn new(inner: Arc<dyn AiProvider>) -> Self {
         Self {
             inner,
-            turn: AtomicU64::new(0),
+            turn: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 #[async_trait]
 impl AiProvider for LoggingProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let turn = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
         // The worker tags requests with their patch context (e.g. "[ps:0 p:1] ").
@@ -118,8 +124,47 @@ impl AiProvider for LoggingProvider {
         self.inner.get_capabilities()
     }
 
+    fn cache_identity(&self) -> String {
+        self.inner.cache_identity()
+    }
+
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+        self.inner.response_provenance(request)
+    }
+
     fn cache_stats(&self) -> Option<CacheStats> {
         self.inner.cache_stats()
+    }
+
+    fn handles_active_budget(&self) -> bool {
+        self.inner.handles_active_budget()
+    }
+
+    fn handles_dispatch_gate(&self) -> bool {
+        self.inner.handles_dispatch_gate()
+    }
+
+    fn handles_request_telemetry(&self) -> bool {
+        self.inner.handles_request_telemetry()
+    }
+
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
+    fn map_cached_inner(
+        &self,
+        decorator: &mut Option<crate::ai::AiProviderDecorator>,
+    ) -> Option<Arc<dyn AiProvider>> {
+        let rewrapped = self.inner.map_cached_inner(decorator)?;
+        Some(Arc::new(Self {
+            inner: rewrapped,
+            turn: Arc::clone(&self.turn),
+        }))
     }
 
     async fn forget(&self, request: &AiRequest) {

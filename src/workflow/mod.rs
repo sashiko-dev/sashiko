@@ -21,6 +21,7 @@ pub mod output;
 pub mod policy;
 pub mod prompt;
 pub mod stage;
+pub mod warm_gate;
 
 pub use engine::{StageRunRecord, WorkflowEngine, WorkflowFailure, WorkflowOutcome};
 pub use events::WorkflowEvent;
@@ -29,3 +30,4 @@ pub use output::OutputFormat;
 pub use policy::{ParallelPolicy, ReasoningEffort, RecitationPolicy, StagePolicy, ToolScope};
 pub use prompt::{InclusionDirective, PromptTemplate};
 pub use stage::{ExecutableStage, Stage, StageBuilder, StageOutcome, StateMutation, WorkflowEnv};
+pub use warm_gate::{WarmTurnGate, WarmTurnGateProvider};

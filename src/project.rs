@@ -42,6 +42,10 @@ pub enum ProjectId {
     Gcc,
     Qemu,
     Zephyr,
+    E2fsprogs,
+    Llvm,
+    #[serde(rename = "binutils-gdb")]
+    BinutilsGdb,
 }
 
 impl ProjectId {
@@ -54,6 +58,9 @@ impl ProjectId {
             ProjectId::Gcc => "gcc",
             ProjectId::Qemu => "qemu",
             ProjectId::Zephyr => "zephyr",
+            ProjectId::E2fsprogs => "e2fsprogs",
+            ProjectId::Llvm => "llvm",
+            ProjectId::BinutilsGdb => "binutils-gdb",
         }
     }
 
@@ -65,14 +72,21 @@ impl ProjectId {
             ProjectId::Gcc => "GCC",
             ProjectId::Qemu => "QEMU",
             ProjectId::Zephyr => "Zephyr",
+            ProjectId::E2fsprogs => "e2fsprogs",
+            ProjectId::Llvm => "LLVM",
+            ProjectId::BinutilsGdb => "binutils-gdb",
         }
     }
 
     /// The upstream development branch, independent of a fork's URL.
     pub fn mainline_branch(self) -> &'static str {
         match self {
-            ProjectId::Linux | ProjectId::Gcc | ProjectId::Qemu => "master",
-            ProjectId::Sashiko | ProjectId::Zephyr => "main",
+            ProjectId::Linux
+            | ProjectId::Gcc
+            | ProjectId::Qemu
+            | ProjectId::E2fsprogs
+            | ProjectId::BinutilsGdb => "master",
+            ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm => "main",
         }
     }
 
@@ -93,6 +107,17 @@ impl ProjectId {
                     || url.contains("qemu/qemu")
             }
             ProjectId::Zephyr => url.contains("zephyrproject-rtos/zephyr"),
+            ProjectId::E2fsprogs => {
+                url.contains("fs/ext2/e2fsprogs")
+                    || url.contains("tytso/e2fsprogs")
+                    || url.contains("e2fsprogs.git.sourceforge.net")
+            }
+            ProjectId::Llvm => {
+                url.contains("llvm/llvm-project")
+                    || url.contains("llvm-project.git")
+                    || url.contains("llvm.org/git/llvm")
+            }
+            ProjectId::BinutilsGdb => url.contains("binutils-gdb"),
         }
     }
 
@@ -112,6 +137,9 @@ impl ProjectId {
             ProjectId::Gcc => "gcc",
             ProjectId::Qemu => "qemu",
             ProjectId::Zephyr => "zephyr",
+            ProjectId::E2fsprogs => "e2fsprogs",
+            ProjectId::Llvm => "llvm",
+            ProjectId::BinutilsGdb => "binutils-gdb",
         }
     }
 
@@ -122,7 +150,13 @@ impl ProjectId {
     pub fn uses_maintainers(self) -> bool {
         match self {
             ProjectId::Linux => true,
-            ProjectId::Sashiko | ProjectId::Gcc | ProjectId::Qemu | ProjectId::Zephyr => false,
+            ProjectId::Sashiko
+            | ProjectId::Gcc
+            | ProjectId::Qemu
+            | ProjectId::Zephyr
+            | ProjectId::E2fsprogs
+            | ProjectId::Llvm
+            | ProjectId::BinutilsGdb => false,
         }
     }
 
@@ -137,9 +171,13 @@ impl ProjectId {
             ProjectId::Linux => {
                 crate::authority::TrustedBots(&["lkp@intel.com", "*@syzkaller.appspotmail.com"])
             }
-            ProjectId::Sashiko | ProjectId::Gcc | ProjectId::Qemu | ProjectId::Zephyr => {
-                crate::authority::TrustedBots(&[])
-            }
+            ProjectId::Sashiko
+            | ProjectId::Gcc
+            | ProjectId::Qemu
+            | ProjectId::Zephyr
+            | ProjectId::E2fsprogs
+            | ProjectId::Llvm
+            | ProjectId::BinutilsGdb => crate::authority::TrustedBots(&[]),
         }
     }
 
@@ -152,6 +190,9 @@ impl ProjectId {
             ProjectId::Gcc => "projects/gcc/mailing_lists.toml",
             ProjectId::Qemu => "projects/qemu/mailing_lists.toml",
             ProjectId::Zephyr => "projects/zephyr/mailing_lists.toml",
+            ProjectId::E2fsprogs => "projects/e2fsprogs/mailing_lists.toml",
+            ProjectId::Llvm => "projects/llvm/mailing_lists.toml",
+            ProjectId::BinutilsGdb => "projects/binutils-gdb/mailing_lists.toml",
         }
     }
 
@@ -164,6 +205,9 @@ impl ProjectId {
             ProjectId::Gcc => "projects/gcc/bugs_access.toml",
             ProjectId::Qemu => "projects/qemu/bugs_access.toml",
             ProjectId::Zephyr => "projects/zephyr/bugs_access.toml",
+            ProjectId::E2fsprogs => "projects/e2fsprogs/bugs_access.toml",
+            ProjectId::Llvm => "projects/llvm/bugs_access.toml",
+            ProjectId::BinutilsGdb => "projects/binutils-gdb/bugs_access.toml",
         }
     }
 
@@ -194,6 +238,18 @@ impl ProjectId {
             ProjectId::Zephyr => Upstream {
                 url: "https://github.com/zephyrproject-rtos/zephyr.git",
                 seed: Seed::None,
+            },
+            ProjectId::E2fsprogs => Upstream {
+                url: "https://git.kernel.org/pub/scm/fs/ext2/e2fsprogs.git",
+                seed: Seed::Mirror("https://github.com/tytso/e2fsprogs.git"),
+            },
+            ProjectId::Llvm => Upstream {
+                url: "https://github.com/llvm/llvm-project.git",
+                seed: Seed::None,
+            },
+            ProjectId::BinutilsGdb => Upstream {
+                url: "https://sourceware.org/git/binutils-gdb.git",
+                seed: Seed::Mirror("https://github.com/gnutools/binutils-gdb.git"),
             },
         }
     }
@@ -241,6 +297,9 @@ impl FromStr for ProjectId {
             "gcc" => Ok(ProjectId::Gcc),
             "qemu" => Ok(ProjectId::Qemu),
             "zephyr" => Ok(ProjectId::Zephyr),
+            "e2fsprogs" => Ok(ProjectId::E2fsprogs),
+            "llvm" => Ok(ProjectId::Llvm),
+            "binutils-gdb" => Ok(ProjectId::BinutilsGdb),
             _ => Err(UnknownProject(s.to_string())),
         }
     }
@@ -280,6 +339,9 @@ impl ProjectId {
         ProjectId::Gcc,
         ProjectId::Qemu,
         ProjectId::Zephyr,
+        ProjectId::E2fsprogs,
+        ProjectId::Llvm,
+        ProjectId::BinutilsGdb,
     ];
 }
 
@@ -315,10 +377,13 @@ mod tests {
                 | ProjectId::Sashiko
                 | ProjectId::Gcc
                 | ProjectId::Qemu
-                | ProjectId::Zephyr => {}
+                | ProjectId::Zephyr
+                | ProjectId::E2fsprogs
+                | ProjectId::Llvm
+                | ProjectId::BinutilsGdb => {}
             }
         }
-        assert_eq!(ProjectId::ALL.len(), 5);
+        assert_eq!(ProjectId::ALL.len(), 8);
     }
 
     #[test]
@@ -336,6 +401,9 @@ mod tests {
         assert_eq!(ProjectId::Gcc.display_name(), "GCC");
         assert_eq!(ProjectId::Qemu.display_name(), "QEMU");
         assert_eq!(ProjectId::Zephyr.display_name(), "Zephyr");
+        assert_eq!(ProjectId::E2fsprogs.display_name(), "e2fsprogs");
+        assert_eq!(ProjectId::Llvm.display_name(), "LLVM");
+        assert_eq!(ProjectId::BinutilsGdb.display_name(), "binutils-gdb");
     }
 
     #[test]
@@ -405,6 +473,8 @@ mod tests {
         }
         let holder: Holder = toml::from_str("kind = \"sashiko\"").unwrap();
         assert_eq!(holder.kind, ProjectId::Sashiko);
+        let holder: Holder = toml::from_str("kind = \"binutils-gdb\"").unwrap();
+        assert_eq!(holder.kind, ProjectId::BinutilsGdb);
         assert!(toml::from_str::<Holder>("kind = \"freebsd\"").is_err());
     }
 }

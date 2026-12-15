@@ -10,11 +10,11 @@ filters them out. This feature mentions a pre-existing bug **only when it is cle
 |---|---|---|
 | R1 | Relevant: same code, or a very similar bug to the one being fixed | Deterministic pre-filter plus an LLM selection stage that has to cite concrete code |
 | R2 | First non-RFC posting only; never an RFC, never a later round | Gate computed before the review starts |
-| R3 | On by default; can be disabled per mailing list | `related_preexisting.enabled` policy knob |
+| R3 | On by default; can be disabled per mailing list | `report_preexisting_bugs` policy knob |
 | R4 | Proportionate | Budget based on patch size, hard cap of 2 |
 | R5 | Not security-sensitive, and still present once the patch is applied | Per-candidate **disclosure check** stage, with tools, on the patched tree |
 | R6 | Report once; record when and with which patch | New `preexisting_disclosures` table |
-| R7 | Configurable severity floor, Medium+ by default | `related_preexisting.min_severity` policy knob |
+| R7 | Configurable severity floor, High+ by default | `report_preexisting_bugs` policy knob (`true` = `"high"`, or `"low"`/`"medium"`/`"high"`/`"critical"`) |
 
 ## 2. Relevant current-state facts
 
@@ -86,23 +86,22 @@ Per mailing list, at least for now:
   without breaking the config format.
 
 ```toml
-[defaults.related_preexisting]
-enabled = true
-min_severity = "medium"    # low | medium | high | critical
+[defaults]
+report_preexisting_bugs = true   # true ("high") | false | "none" | "low" | "medium" | "high" | "critical"
 
-["netdev@vger.kernel.org".related_preexisting]
-enabled = false
+["linux-mm@kvack.org"]
+report_preexisting_bugs = false
 ```
 - Typed: `RelatedPreexistingPolicy { enabled: bool, min_severity: SeverityFloor }` in defaults, and an
-  `Option` of each field per list. `SeverityFloor` has no `Unknown` level.
+  `Option` of each field per list (`RelatedPreexistingOverride`). `SeverityFloor` has no `Unknown` level.
+  The legacy `[defaults.related_preexisting]` / `["<list>".related_preexisting]` table form remains accepted as a `serde` alias.
 - Resolution across matched lists: any `enabled = false` ⇒ off. The effective `min_severity` is the
   **strictest** (highest) of the explicit values, otherwise the default. If no list matched, the defaults apply.
 
-### 3.3 Step 1: deterministic pre-filter (no LLM, file and symbol level)
+### 3.3 Step 1: deterministic pre-filter (no LLM, file level)
 During the workflow, concern locations are raw LLM output: lines and sides are unverified, because grounding
 runs after the workflow. So the pre-filter only checks facts it can trust:
-- `severity >= min_severity` (or `Medium` when `min_severity == High` and one of the candidate's locations in a
-  surviving touched file names a function or symbol present in that file's diff hunks).
+- `severity >= min_severity`.
 - At least one location is in a file the patch touches, and that file still exists after the patch
   (a deleted file is never reported).
 - The candidate is not a duplicate (same rule as §3.6) of a disclosure the reviewer passed in.
@@ -119,8 +118,7 @@ and tools. The pre-filter is a pure function of the state, recomputed wherever i
   - `Other`: affects the same data structure, lock, resource lifecycle, or paired operation (`init`/`destroy`,
     `register`/`unregister`, `attach`/`detach`, `get`/`set`, `open`/`close`) in the same file.
 - Anti-charity: select a candidate only when one of these concrete connections holds and can be cited.
-- Validator: `len(selected) <= budget`, each item refers to a candidate id from the pre-filter, and any selected
-  candidate whose severity is below `min_severity` (such as `Medium` under a `High` floor) must use `relation == SameCode`.
+- Validator: `len(selected) <= budget`, and each item refers to a candidate id from the pre-filter.
 - Budget is **per patch**: patches changing ≤ 30 lines get 1, larger patches get 2. There is no series-wide cap.
   "Never twice" is guaranteed by §3.6, not by the budget.
 

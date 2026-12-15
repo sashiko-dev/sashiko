@@ -133,7 +133,7 @@ spec:
             - name: SASHIKO__SERVER__ACL__ADMINS
               value: "roman.gushchin@linux.dev"
             - name: SASHIKO__AI__MODEL
-              value: "gemini-4-argon"
+              value: "gemini-4-neon"
             - name: SASHIKO__AI__MAX_INTERACTIONS
               value: "100"
             # Pull requests arrive over the forge webhook rather than NNTP,

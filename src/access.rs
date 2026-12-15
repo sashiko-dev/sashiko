@@ -255,6 +255,19 @@ impl Principal {
         &self.email
     }
 
+    /// Whether this principal is an authenticated caller directly assigned to
+    /// a bug with the given `assignee` address.
+    ///
+    /// Blocklisted callers resolve to [`Principal::anonymous`]
+    /// (`authenticated == false`) and therefore never match.
+    pub fn is_assigned(&self, assignee: Option<&str>) -> bool {
+        self.authenticated
+            && !self.email.is_empty()
+            && assignee
+                .map(str::trim)
+                .is_some_and(|a| !a.is_empty() && a.eq_ignore_ascii_case(&self.email))
+    }
+
     /// Resolves the access level for a bug from the subsystems attributed to
     /// it.
     ///
@@ -264,7 +277,7 @@ impl Principal {
     /// invisible to them, which is the intended outcome for a bug nobody could
     /// classify.
     pub fn access_to(&self, attributed: &[SectionTitle]) -> BugAccess {
-        self.access_to_with_bugid(attributed, false)
+        self.access_to_bug(attributed, None, false)
     }
 
     /// Resolves the access level for a bug from the subsystems attributed to
@@ -273,7 +286,22 @@ impl Principal {
     /// Knowing the `bugid` grants `BugAccess::Read` on that single bug, subject
     /// to any explicit `max_access` ceiling imposed on a scoped API token.
     pub fn access_to_with_bugid(&self, attributed: &[SectionTitle], has_bugid: bool) -> BugAccess {
-        let mut base = if self.operator || self.global_maintainer {
+        self.access_to_bug(attributed, None, has_bugid)
+    }
+
+    /// Resolves the access level for one bug from its attributed sections, its
+    /// optional `assignee`, and whether the caller addressed it by `bugid`.
+    ///
+    /// An authenticated caller assigned to the bug holds `BugAccess::Manage`
+    /// on that bug (still subject to any scoped API token `max_access`
+    /// ceiling), reflecting explicit delegation from a maintainer.
+    pub fn access_to_bug(
+        &self,
+        attributed: &[SectionTitle],
+        assignee: Option<&str>,
+        has_bugid: bool,
+    ) -> BugAccess {
+        let mut base = if self.operator || self.global_maintainer || self.is_assigned(assignee) {
             BugAccess::Manage
         } else if self.security {
             BugAccess::Comment
@@ -373,13 +401,21 @@ impl Principal {
 
     /// How much of the bug database this principal may list, as a database
     /// filter.
-    pub fn visibility<'a>(&self, scope: &'a [String]) -> crate::db::BugVisibility<'a> {
+    pub fn visibility<'a>(&'a self, scope: &'a [String]) -> crate::db::BugVisibility<'a> {
         if self.max_access.is_some_and(|m| !m.can_read()) {
-            crate::db::BugVisibility::Sections(&[])
+            crate::db::BugVisibility::Scoped {
+                sections: &[],
+                assignee: None,
+            }
         } else if self.has_global_bug_visibility() {
             crate::db::BugVisibility::Unrestricted
         } else {
-            crate::db::BugVisibility::Sections(scope)
+            let assignee =
+                (self.authenticated && !self.email.is_empty()).then_some(self.email.as_str());
+            crate::db::BugVisibility::Scoped {
+                sections: scope,
+                assignee,
+            }
         }
     }
 
@@ -914,7 +950,10 @@ F:	*/
         assert!(!op_none.has_global_bug_visibility());
         assert_eq!(
             op_none.visibility(&["BTRFS FILE SYSTEM".to_string()]),
-            crate::db::BugVisibility::Sections(&[])
+            crate::db::BugVisibility::Scoped {
+                sections: &[],
+                assignee: None,
+            }
         );
         let tp_none = TranscriptPrincipal::new(op_none, false);
         assert_eq!(
@@ -1103,5 +1142,65 @@ F:	*/
         assert_eq!(davem.access_to(&net), BugAccess::Read);
         assert!(!davem.may_release_embargo(&net));
         assert!(davem.may_view_embargoed(&net));
+    }
+
+    #[test]
+    fn test_assignee_grants_manage_respects_ceiling_and_blocklist() {
+        let idx = index();
+        let acl_cfg = acl();
+
+        // A non-maintainer assigned to a bug gets Manage on that bug (ASCII
+        // case-insensitive) and stays None on unassigned or others' bugs.
+        let assignee = Principal::resolve("dev@example.org", &acl_cfg, Some(&idx));
+        assert_eq!(
+            assignee.access_to_bug(&btrfs(), Some("  DEV@example.org "), false),
+            BugAccess::Manage
+        );
+        assert_eq!(
+            assignee.access_to_bug(&btrfs(), None, false),
+            BugAccess::None
+        );
+        assert_eq!(
+            assignee.access_to_bug(&btrfs(), Some("other@example.org"), true),
+            BugAccess::Read
+        );
+        assert_eq!(
+            assignee.visibility(&[]),
+            crate::db::BugVisibility::Scoped {
+                sections: &[],
+                assignee: Some("dev@example.org"),
+            }
+        );
+
+        // Scoped API token ceiling caps assignee authority and clears assignee
+        // visibility when max_access prevents reading.
+        let assignee_read = assignee.clone().with_max_access(Some(BugAccess::Read));
+        assert_eq!(
+            assignee_read.access_to_bug(&btrfs(), Some("dev@example.org"), false),
+            BugAccess::Read
+        );
+        let assignee_none = assignee.with_max_access(Some(BugAccess::None));
+        assert_eq!(
+            assignee_none.access_to_bug(&btrfs(), Some("dev@example.org"), true),
+            BugAccess::None
+        );
+        assert_eq!(
+            assignee_none.visibility(&[]),
+            crate::db::BugVisibility::Scoped {
+                sections: &[],
+                assignee: None,
+            }
+        );
+
+        // Anonymous and blocklisted callers never gain assignee authority.
+        assert_eq!(
+            Principal::anonymous().access_to_bug(&btrfs(), Some("dev@example.org"), false),
+            BugAccess::None
+        );
+        let blocked = Principal::resolve("clm@fb.com", &acl_cfg, Some(&idx));
+        assert_eq!(
+            blocked.access_to_bug(&btrfs(), Some("clm@fb.com"), false),
+            BugAccess::None
+        );
     }
 }

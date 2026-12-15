@@ -41,3 +41,22 @@ paths = ["arch/*/boot/dts/", "drivers/soc/", "drivers/firmware/"]
 [[grant]]
 section = "BTRFS FILE SYSTEM"
 read_write = [ "fdmanana@suse.com", "wqu@suse.com", "neelx@suse.com", "johannes.thumshirn@wdc.com", "boris@bur.io" ]
+
+# Grant David Hildenbrand triage access across all MEMORY MANAGEMENT bugs
+# (mm/ and tools/mm/), beyond the individual MM sub-sections he maintains.
+[[grant]]
+section = "MEMORY MANAGEMENT"
+read_write = ["david@kernel.org"]
+
+# Grant Stefan Metzmacher (R: on SMBDIRECT and core fs/smb/ contributor)
+# triage access to SMB client and server bugs without listing him on those
+# MAINTAINERS sections.
+# Message-ID: <d85bfa62-ae92-427d-9f4d-b93e445612d9@samba.org>
+[[grant]]
+section = "COMMON INTERNET FILE SYSTEM CLIENT (CIFS and SMB3)"
+read_write = ["metze@samba.org"]
+
+[[grant]]
+section = "KERNEL SMB3 SERVER (KSMBD)"
+read_write = ["metze@samba.org"]
+

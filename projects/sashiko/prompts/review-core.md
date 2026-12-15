@@ -50,6 +50,14 @@ design. Any path where untrusted input can influence *which files are read*
 prompts are loaded* (`sanitize_guide_name`), or bypass API/webhook
 authentication is a security boundary.
 
+For every new setting, flag, or environment variable that gates behavior, trace
+where its value comes from and whether an untrusted input can control it.
+`Settings::resolve_path()` auto-loads `./Settings.toml` from the reviewed
+checkout, so a repo-local `Settings.toml` (or `--settings` / `SASHIKO_CONFIG`
+pointing into the tree) is attacker-controlled and must never enable code
+execution or security-relevant behavior (for example `local_exec`). Prefer
+failing closed when provenance cannot be determined.
+
 **5. Benchmark Backing for Linux Review-Quality Changes (HIGH Severity).**
 Do not demand benchmark data, measurements, or manual test procedures for ordinary
 code, CLI, UI, or bug-fix commits where correctness is clear, nor for changes to

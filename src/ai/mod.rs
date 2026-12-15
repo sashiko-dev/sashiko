@@ -296,7 +296,9 @@ pub fn model_supports_effort(model: &str) -> bool {
 pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => !model.trim().is_empty(),
-        "vertex" | "stdio-gemini" => is_gemini_model_name(model),
+        "vertex" | "stdio-gemini" | "agy-cli" => {
+            is_gemini_model_name(model) && !agy_cli::model_has_effort_suffix(model)
+        }
         _ => false,
     }
 }
@@ -306,7 +308,9 @@ pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
 pub fn provider_defaults_to_effort(provider: &str, model: &str) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => !model.trim().is_empty() && !is_legacy_gemini_model(model),
-        "vertex" | "stdio-gemini" => model_supports_effort(model),
+        "vertex" | "stdio-gemini" | "agy-cli" => {
+            model_supports_effort(model) && !agy_cli::model_has_effort_suffix(model)
+        }
         _ => false,
     }
 }
@@ -369,6 +373,21 @@ pub struct AiResponse {
     /// Whether the response was truncated by the provider (e.g., hit max tokens).
     #[serde(default)]
     pub truncated: bool,
+}
+
+impl AiResponse {
+    /// The message the session runner records for this reply in the history
+    /// it sends next
+    pub fn to_assistant_message(&self) -> AiMessage {
+        AiMessage {
+            role: AiRole::Assistant,
+            content: self.content.clone(),
+            thought: self.thought.clone(),
+            thought_signature: self.thought_signature.clone(),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: None,
+        }
+    }
 }
 
 /// Classifies a remote AI error using the typed stdio protocol payload.
@@ -437,6 +456,13 @@ pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 pub trait ClassifyAiError {
     fn ai_error_class(&self) -> AiErrorClass;
+
+    /// What the provider itself said about the failure, when the status code
+    /// alone cannot tell one cause from another. Already redacted and
+    /// shortened, so it is safe to put in a log line.
+    fn ai_error_detail(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl ClassifyAiError for RemoteAiError {
@@ -467,33 +493,51 @@ pub(crate) fn is_permanent_transport_error(e: &reqwest::Error) -> bool {
     e.is_builder() || e.is_redirect()
 }
 
-/// Classifies AI errors through typed provider and stdio error downcasts.
-pub fn classify_ai_error(error: &anyhow::Error) -> AiErrorClass {
+/// Resolves the typed provider or stdio error inside an [`anyhow::Error`].
+///
+/// Both the class and the detail are read through this, so the list of types
+/// that can be classified exists once.
+fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
     if let Some(e) = error.downcast_ref::<RemoteAiError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<openai_common::OpenAiCompatError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<claude::ClaudeError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<claude_cli::ClaudeCliError>() {
-        return e.ai_error_class();
+        return Some(e);
+    }
+    if let Some(e) = error.downcast_ref::<agy_cli::AgyCliError>() {
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<gemini::GeminiError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<crate::worker::prompts::ReviewError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<ollama::OllamaError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
     if let Some(e) = error.downcast_ref::<vllm::VllmError>() {
-        return e.ai_error_class();
+        return Some(e);
     }
-    AiErrorClass::Fatal
+    None
+}
+
+/// Classifies AI errors through typed provider and stdio error downcasts.
+pub fn classify_ai_error(error: &anyhow::Error) -> AiErrorClass {
+    typed_ai_error(error)
+        .map(ClassifyAiError::ai_error_class)
+        .unwrap_or(AiErrorClass::Fatal)
+}
+
+/// The provider's own explanation of an AI error, when it gave one.
+pub fn classify_ai_error_detail(error: &anyhow::Error) -> Option<&str> {
+    typed_ai_error(error).and_then(ClassifyAiError::ai_error_detail)
 }
 
 /// Returns true when a failed patch review attempt cannot recover by re-running
@@ -658,6 +702,14 @@ impl AiUsage {
     }
 }
 
+/// Models and reported usage involved in one completed provider response.
+/// A refused attempt can consume tokens even when another model answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiResponseProvenance {
+    pub answer_model: String,
+    pub usage_by_model: Vec<(String, AiUsage)>,
+}
+
 /// Information about the capabilities and constraints of an AI provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
@@ -685,6 +737,13 @@ pub trait AiProvider: Send + Sync {
     /// Generates content based on the provided request.
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse>;
 
+    /// Resolve run-scoped capabilities before cache lookup or request pacing.
+    /// Wrappers may call this repeatedly or concurrently, so share any setup
+    /// across calls. Providers without a preflight step can use the default no-op.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// If this provider is a `CachingAiProvider`, wraps its inner provider with
     /// `decorator` while keeping `CachingAiProvider` on the outside.
     fn map_cached_inner(
@@ -706,6 +765,22 @@ pub trait AiProvider: Send + Sync {
         false
     }
 
+    /// Returns true if this provider or any inner provider records active AI
+    /// request latency and provider error telemetry at the dispatch boundary
+    /// (after semaphore and quota waits), so outer retry wrappers do not
+    /// double-count or include queueing wait time.
+    fn handles_request_telemetry(&self) -> bool {
+        false
+    }
+
+    /// Returns true if this provider (or a parent process across a stdio IPC
+    /// boundary) already manages Turn-1 KV-cache warm-up gating inside any
+    /// outer response cache, so `WorkflowEngine::execute` must not wrap an
+    /// extra `WarmTurnGateProvider` outside it.
+    fn handles_warm_turn_gate(&self) -> bool {
+        false
+    }
+
     /// Returns the capabilities and constraints of this provider.
     fn get_capabilities(&self) -> ProviderCapabilities;
 
@@ -721,6 +796,19 @@ pub trait AiProvider: Send + Sync {
     /// instead of replaying them.
     fn cache_identity(&self) -> String {
         self.get_capabilities().model_name
+    }
+
+    /// Returns the model that answered a completed request. Providers that
+    /// route individual conversations to fallback models override this so
+    /// response-cache metadata names the actual source model.
+    fn response_model(&self, _request: &AiRequest) -> String {
+        self.get_capabilities().model_name
+    }
+
+    /// Returns route information for the most recent response to a stage.
+    /// Callers must read this immediately after `generate_content` completes.
+    fn response_provenance(&self, _request: &AiRequest) -> Option<AiResponseProvenance> {
+        None
     }
 
     /// Drops anything remembered for this request. The session runner calls
@@ -806,7 +894,20 @@ pub async fn create_provider_cached(
     ai: &AiSettings,
     database: Option<&str>,
 ) -> Result<Arc<dyn AiProvider>> {
-    let provider = create_provider_from_ai(ai)?;
+    create_provider_cached_with_inner(ai, database, None).await
+}
+
+/// Local patch attempts retain separate cache wrappers while sharing one
+/// run-scoped Codex provider and its refreshed model-capability snapshot.
+pub(crate) async fn create_provider_cached_with_inner(
+    ai: &AiSettings,
+    database: Option<&str>,
+    inner: Option<Arc<dyn AiProvider>>,
+) -> Result<Arc<dyn AiProvider>> {
+    let provider = match inner {
+        Some(provider) => provider,
+        None => create_provider_from_ai(ai)?,
+    };
     let replay = ai.response_cache || ai.resume;
     // A daemon-spawned worker reaches the model through a stdio provider, and
     // the daemon holds a cache on the far side of it. Caching here as well
@@ -903,14 +1004,19 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 .unwrap_or_else(claude::ClaudeClient::default_base_url);
             let thinking = claude.and_then(|c| c.thinking.clone());
             let effort = claude.and_then(|c| c.effort.clone());
-            Ok(Arc::new(claude::ClaudeClient::new(
-                model,
-                enable_caching,
-                max_tokens,
-                base_url,
-                thinking,
-                effort,
-            )))
+            let client_cert = claude.and_then(|c| c.client_cert.as_deref());
+            Ok(Arc::new(
+                claude::ClaudeClient::new(
+                    model,
+                    enable_caching,
+                    max_tokens,
+                    base_url,
+                    thinking,
+                    effort,
+                    client_cert,
+                )?
+                .with_stream(claude.is_some_and(|c| c.stream)),
+            ))
         }
         "stdio-claude" => Ok(Arc::new(claude::StdioClaudeClient::new())),
         #[cfg(feature = "bedrock")]
@@ -1028,7 +1134,8 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                     .with_reasoning_content(compat.is_some_and(|c| c.send_reasoning_content))
                     .with_empty_tool_call_content(
                         compat.is_some_and(|c| c.send_empty_tool_call_content),
-                    );
+                    )
+                    .with_stream(compat.is_some_and(|c| c.stream))?;
                     let provider = match compat {
                         Some(c) => provider
                             .with_extra_headers(&openai::extra_headers_from_env(
@@ -1072,15 +1179,18 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                         .and_then(|c| c.base_url.clone())
                         .unwrap_or_else(openai_responses::OpenAiResponsesClient::default_base_url);
 
-                    Ok(Arc::new(openai_responses::OpenAiResponsesClient::new(
-                        base_url,
-                        ai.model.clone(),
-                        context_window,
-                        max_tokens,
-                        ai.api_timeout_secs,
-                        effort,
-                        service_tier,
-                    )?))
+                    Ok(Arc::new(
+                        openai_responses::OpenAiResponsesClient::new(
+                            base_url,
+                            ai.model.clone(),
+                            context_window,
+                            max_tokens,
+                            ai.api_timeout_secs,
+                            effort,
+                            service_tier,
+                        )?
+                        .with_stream(compat.is_some_and(|c| c.stream)),
+                    ))
                 }
                 other => bail!("Unsupported openai api: {}", other),
             }
@@ -1138,9 +1248,27 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
         }
         "claude-cli" => {
             let cfg = ai.claude_cli.as_ref();
-            Ok(Arc::new(claude_cli::ClaudeCliProvider {
+            // Unit tests build providers from the example settings, and the
+            // sweep would run on the developer's own temp directory and
+            // Claude Code config
+            if !cfg!(test) {
+                claude_cli::remove_orphaned_session_files();
+            }
+            Ok(Arc::new(claude_cli::ClaudeCliProvider::new(
+                ai.model.clone(),
+                cfg.and_then(|c| c.effort.clone()),
+            )))
+        }
+        "agy-cli" => {
+            let cfg = ai.agy_cli.as_ref();
+            Ok(Arc::new(agy_cli::AgyCliProvider {
                 model: ai.model.clone(),
+                binary: cfg
+                    .map(|c| c.binary.clone())
+                    .unwrap_or_else(|| "agy".to_string()),
                 effort: cfg.and_then(|c| c.effort.clone()),
+                context_window_size: cfg.map(|c| c.context_window_size).unwrap_or(150_000),
+                cleanup_conversations: cfg.map(|c| c.cleanup_conversations).unwrap_or(true),
             }))
         }
         "devin-cli" => {
@@ -1157,10 +1285,10 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 config: cfg.and_then(|c| c.config.clone()),
             }))
         }
-        "codex-cli" => Ok(Arc::new(codex_cli::CodexCliProvider {
-            model: ai.model.clone(),
-            effort: ai.codex_cli.as_ref().and_then(|c| c.effort.clone()),
-        })),
+        "codex-cli" => Ok(Arc::new(codex_cli::CodexCliProvider::new(
+            ai.model.clone(),
+            ai.codex_cli.as_ref(),
+        ))),
         "copilot-cli" => Ok(Arc::new(copilot_cli::CopilotCliProvider {
             model: ai.model.clone(),
         })),
@@ -1241,6 +1369,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     }
 }
 pub mod acp;
+pub mod agy_cli;
 pub mod backoff_provider;
 #[cfg(feature = "bedrock")]
 pub mod bedrock;
@@ -1252,6 +1381,7 @@ pub(crate) mod bedrock_token;
 pub mod cache;
 pub mod claude;
 pub mod claude_cli;
+pub mod claude_stream;
 pub mod cli_common;
 pub mod codex_cli;
 pub mod concurrency_limited_provider;
@@ -1269,6 +1399,7 @@ pub mod openai_responses;
 pub mod proxy;
 pub mod quota;
 pub mod session;
+pub mod sse;
 #[cfg(test)]
 pub(crate) mod test_http;
 pub mod token_budget;
@@ -1887,7 +2018,10 @@ mod tests {
             },
         );
         assert_ai_error_class(
-            claude::ClaudeError::OverloadedError(Duration::from_secs(9)),
+            claude::ClaudeError::OverloadedError {
+                retry_after: Duration::from_secs(9),
+                detail: "busy".to_string(),
+            },
             AiErrorClass::Transient {
                 retry_after: Duration::from_secs(9),
             },
@@ -1906,6 +2040,33 @@ mod tests {
         assert_ai_error_class(
             anyhow!("Remote AI Error: rate limit exceeded"),
             AiErrorClass::Fatal,
+        );
+    }
+
+    /// Only a provider that answered with something more than a status code
+    /// contributes a detail, and an empty body contributes nothing.
+    #[test]
+    fn test_classify_ai_error_detail() {
+        let rate_limited: anyhow::Error = claude::ClaudeError::RateLimitExceeded {
+            retry_after: Duration::from_secs(1),
+            detail: "per-minute tokens".to_string(),
+        }
+        .into();
+        assert_eq!(
+            classify_ai_error_detail(&rate_limited),
+            Some("per-minute tokens")
+        );
+
+        let silent: anyhow::Error = claude::ClaudeError::OverloadedError {
+            retry_after: Duration::ZERO,
+            detail: String::new(),
+        }
+        .into();
+        assert_eq!(classify_ai_error_detail(&silent), None);
+
+        assert_eq!(
+            classify_ai_error_detail(&anyhow!("totally unrelated error")),
+            None
         );
     }
 
@@ -1953,6 +2114,7 @@ mod tests {
             send_empty_tool_call_content: false,
             api: api.map(str::to_string),
             service_tier: None,
+            stream: false,
             session_affinity_header: None,
         };
 
@@ -1966,6 +2128,59 @@ mod tests {
 
         settings.ai.openai_compat = Some(compat(Some("assistants")));
         assert!(create_provider(&settings).is_err());
+
+        Ok(())
+    }
+
+    /// The Claude stream setting parses, is off when unset, and builds.
+    #[test]
+    fn test_claude_stream_setting_is_opt_in() -> Result<()> {
+        let parsed: crate::settings::ClaudeSettings = toml::from_str("stream = true")?;
+        assert!(parsed.stream);
+        let unset: crate::settings::ClaudeSettings = toml::from_str("")?;
+        assert!(!unset.stream, "streaming is opt-in");
+
+        let mut settings = Settings::new().expect("Failed to load settings");
+        settings.ai.provider = "claude".to_string();
+        settings.ai.model = "claude-test".to_string();
+        settings.ai.claude = Some(parsed);
+        assert!(create_provider(&settings).is_ok());
+        Ok(())
+    }
+
+    /// The stream setting reaches both transports, and a chat stream
+    /// refuses extra_body fields that would override its own.
+    #[test]
+    fn test_openai_stream_setting_builds_both_transports() -> Result<()> {
+        let mut settings = Settings::new().expect("Failed to load settings");
+        settings.ai.provider = "openai".to_string();
+        settings.ai.model = "gpt-5.4".to_string();
+
+        let parsed: crate::settings::OpenAiCompatSettings = toml::from_str("stream = true")?;
+        assert!(parsed.stream);
+        let unset: crate::settings::OpenAiCompatSettings = toml::from_str("")?;
+        assert!(!unset.stream, "streaming is opt-in");
+
+        for api in ["chat", "responses"] {
+            let mut compat = parsed.clone();
+            compat.api = Some(api.to_string());
+            settings.ai.openai_compat = Some(compat);
+            assert!(create_provider(&settings).is_ok(), "api = {api}");
+        }
+
+        let mut compat = parsed.clone();
+        compat
+            .extra_body
+            .insert("stream".to_string(), serde_json::Value::Bool(false));
+        settings.ai.openai_compat = Some(compat.clone());
+        let err = create_provider(&settings)
+            .err()
+            .expect("extra_body may not set stream when streaming");
+        assert!(err.to_string().contains("stream"), "{err:#}");
+
+        compat.stream = false;
+        settings.ai.openai_compat = Some(compat);
+        assert!(create_provider(&settings).is_ok());
 
         Ok(())
     }
@@ -1988,6 +2203,7 @@ mod tests {
                 send_empty_tool_call_content: false,
                 api: Some(api.to_string()),
                 service_tier: Some(crate::settings::ServiceTier::Flex),
+                stream: false,
                 session_affinity_header: None,
             });
 
@@ -2027,6 +2243,7 @@ mod tests {
             send_empty_tool_call_content: false,
             api: Some("responses".to_string()),
             service_tier: None,
+            stream: false,
             session_affinity_header: None,
         };
 

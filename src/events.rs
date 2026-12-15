@@ -175,6 +175,8 @@ pub enum Event {
         /// Used instead of the email's Date: header for patchset ordering
         /// to prevent stale mbox timestamps from skewing the queue.
         submitted_at: Option<i64>,
+        /// Canonical verified caller email for HTTP submissions, when present.
+        submitter_email: Option<String>,
     },
     IngestionFailed {
         article_id: String,
@@ -197,6 +199,7 @@ pub struct ParsedArticle {
     pub mr_url: Option<String>,
     pub mr_title: Option<String>,
     pub mr_number: Option<i64>,
+    pub submitter_email: Option<String>,
     /// Travels with the article so that the fetch loop learns whether it was
     /// stored. See IngestTracker.
     pub receipt: Option<IngestReceipt>,

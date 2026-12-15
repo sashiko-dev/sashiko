@@ -131,7 +131,7 @@ spec:
             - name: SASHIKO__PROJECT__DOMAIN
               value: "sashiko.dev"
             - name: SASHIKO__AI__MODEL
-              value: "gemini-4-argon"
+              value: "gemini-4-neon"
             - name: SASHIKO__AI__MAX_INTERACTIONS
               value: "100"
             - name: SASHIKO__REVIEW__CONCURRENCY

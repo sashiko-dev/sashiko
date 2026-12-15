@@ -83,7 +83,15 @@ impl ConcurrencyLimitedProvider {
 
 #[async_trait]
 impl AiProvider for ConcurrencyLimitedProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+        // Preparation may wait for a shared catalog refresh. It does not
+        // dispatch a request and must not reserve capacity or consume quota.
+        self.inner.prepare().await?;
+
         let _permit = {
             let _wait_guard = self.budget.as_ref().map(|b| {
                 b.on_wait_start();
@@ -131,7 +139,21 @@ impl AiProvider for ConcurrencyLimitedProvider {
             b.on_request_start();
             crate::ai::backoff_provider::RequestActiveGuard(b.as_ref())
         });
-        self.inner.generate_content(request).await
+        struct AiInflightGuard;
+        impl Drop for AiInflightGuard {
+            fn drop(&mut self) {
+                crate::metrics::dec_ai_inflight_requests();
+            }
+        }
+        crate::metrics::inc_ai_inflight_requests();
+        let _inflight_guard = AiInflightGuard;
+        let call_started = std::time::Instant::now();
+        let res = self.inner.generate_content(request).await;
+        crate::metrics::observe_ai_request_duration(call_started.elapsed());
+        if let Err(ref err) = res {
+            crate::ai::backoff_provider::record_ai_error_metric(err);
+        }
+        res
     }
 
     fn handles_active_budget(&self) -> bool {
@@ -140,6 +162,14 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
     fn handles_dispatch_gate(&self) -> bool {
         self.quota.is_some() || self.inner.handles_dispatch_gate()
+    }
+
+    fn handles_request_telemetry(&self) -> bool {
+        true
+    }
+
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
     }
 
     fn map_cached_inner(
@@ -161,6 +191,14 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<super::AiResponseProvenance> {
+        self.inner.response_provenance(request)
     }
 
     fn cache_stats(&self) -> Option<CacheStats> {
@@ -186,6 +224,32 @@ mod tests {
         // Above that, calls are allowed to run wider than the worktrees are.
         assert_eq!(llm_permits(2), 6);
         assert_eq!(llm_permits(16), 48);
+    }
+
+    #[tokio::test]
+    async fn preparation_error_precedes_permit_acquisition() {
+        struct Unprepared;
+        #[async_trait]
+        impl AiProvider for Unprepared {
+            async fn prepare(&self) -> Result<()> {
+                anyhow::bail!("preparation failed")
+            }
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                panic!("unexpected dispatch");
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                unreachable!()
+            }
+        }
+
+        let gate = Arc::new(Semaphore::new(0));
+        gate.close();
+        let provider = ConcurrencyLimitedProvider::new(Arc::new(Unprepared), gate);
+        let err = provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "preparation failed");
     }
 
     #[tokio::test]

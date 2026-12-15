@@ -25,14 +25,14 @@ export LLM_API_KEY="your-gemini-api-key"
 ```
 
 The example file sets `provider = "gemini"` and
-`model = "gemini-4-argon"`. Adjust the model name as needed.
+`model = "gemini-4-neon"`. Adjust the model name as needed.
 
 You can also set any config value via environment variables using the
 `SASHIKO` prefix with `__` (double underscore) as the separator:
 
 ```bash
 export SASHIKO__AI__PROVIDER=gemini
-export SASHIKO__AI__MODEL=gemini-4-argon
+export SASHIKO__AI__MODEL=gemini-4-neon
 ```
 
 ## Claude (API)
@@ -65,14 +65,39 @@ cp docs/examples/Settings.claude.toml Settings.toml
 - Adaptive thinking and effort via the `thinking` and `effort` settings
   in `[ai.claude]`
 
+**Gateways:** to reach Claude through an Anthropic-compatible gateway,
+point `base_url` at its Messages endpoint. Set `client_cert` when the
+gateway authenticates callers with mutual TLS rather than an API key,
+and pass any headers it requires in `ANTHROPIC_CUSTOM_HEADERS`, one
+`Name: value` per line:
+
+```toml
+[ai.claude]
+base_url = "https://gateway.example.com/v1/messages"
+client_cert = "/path/to/cert-and-key.pem"
+```
+
+Set `stream = true` to let the endpoint send events during generation.
+This can help when a proxy or gateway closes idle requests, sometimes
+with an HTTP 524. Sashiko assembles the full message before handing it
+to a review stage. If the stream ends before `message_stop`, a retry
+starts the request again.
+
+```toml
+[ai.claude]
+stream = true
+```
+
 ## Claude Code CLI
 
 Uses a local [Claude Code](https://claude.com/claude-code) installation as
 the completion backend. This uses your Claude Code subscription -- no
 per-token charge, no API key.
 
-**Prerequisites:** Install Claude Code and sign in. Verify with
-`claude --version`.
+**Prerequisites:** Install Claude Code 2.1.325 or later and sign in.
+Verify with `claude --version`. Sashiko asks for the version before its
+first call and stops with an error naming both versions when the installed
+one is older. Update with `claude update`.
 
 **Apply the example config:**
 
@@ -98,15 +123,43 @@ Context window sizes:
 **What you get:**
 
 - No API key needed -- uses Claude Code's subscription auth.
-- Stateless: spawns `claude --print --output-format json` per request.
-  Built-in tools and user/project customizations (MCP servers, skills, hooks,
-  instruction files and automatic memory) are disabled explicitly. Each call
-  runs in a fresh temporary working directory with no session reuse.
-  This invocation was validated with Claude Code 2.1.170.
+- Spawns `claude --print --output-format json` per request. Built-in tools
+  and user/project customizations (MCP servers, skills, hooks, instruction
+  files and automatic memory) are disabled explicitly. This invocation was
+  validated with Claude Code 2.1.170.
+- A conversation runs in a temporary working directory of its own. Its later
+  turns resume the Claude Code session with `--resume --fork-session` and send
+  only the new messages, so the prompt cache holds the earlier turns.
+- Sashiko sets `FORCE_PROMPT_CACHING_5M=1` for these calls. With a
+  subscription login Claude Code writes the prompt cache for an hour, which
+  costs twice the input rate, and the five-minute cache costs 1.25 times.
+  The next turn of a conversation comes well within five minutes.
+- Claude Code writes the transcripts of these sessions, patch text included,
+  under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). A session's
+  transcript goes once no later turn can resume it. Sashiko removes the rest
+  with the working directory when a session has gone unused for five
+  minutes, the prompt cache's lifetime, checked on every claude-cli call and
+  every minute, or when more than 256 sessions are kept. It also removes
+  them all when it exits, when the daemon gets SIGINT or SIGTERM, and when the
+  `review`, `scan` or `bugs evaluate-security` command gets SIGINT, SIGTERM
+  or SIGHUP. What a process killed by any other signal left behind is
+  removed the next time a Sashiko process starts and creates a claude-cli
+  provider, while its temporary directory is still there. Transcripts whose
+  temporary directory is gone, as when `/tmp` was cleared or belonged to a
+  container since recreated, are removed only after a reboot, once nothing
+  has written to them for an hour.
 - Requests that offer Sashiko tools also pass `--json-schema`, so the model
   replies with a `tool_calls` or `content` object through Claude Code's
   StructuredOutput tool instead of free text. This needs a Claude Code version
   with `--json-schema`; it was validated with 2.1.308.
+- Claude Code is run with `--exclude-dynamic-system-prompt-sections`, which
+  moves the working directory, environment and date out of its system
+  prompt. Conversations in different directories then share that prompt in
+  the cache. The flag was validated with 2.1.323.
+- Sashiko's system prompt goes in a file next to the working directory,
+  passed with `--append-system-prompt-file`, so conversations that share it
+  share its place in the cache too. The flag was validated with 2.1.325,
+  which sets the minimum version above.
 - Earlier claude-cli response-cache entries are not reused with this restricted
   completion profile; responses are regenerated on the next request.
 - User/project settings are not loaded. CLI subscription credentials and
@@ -127,6 +180,52 @@ Context window sizes:
 
 **Note:** Each review may spawn many CLI processes. Lower
 `review.concurrency` if you hit subscription rate limits.
+
+## Antigravity CLI
+
+Uses a local [Google Antigravity CLI](https://antigravity.google/docs) (`agy`)
+installation as the completion backend. This uses your Antigravity OAuth
+subscription or enterprise login -- no standalone API key required.
+
+**Prerequisites:**
+
+- `agy` CLI installed and on `$PATH` (`agy --version`)
+- Authenticated session (run `agy` once interactively to sign in)
+
+**Apply the example config:**
+
+```bash
+cp docs/examples/Settings.agy-cli.toml Settings.toml
+```
+
+**Model and effort selection:**
+
+- Use a base model family identifier such as `gemini-4-neon`,
+  `gemini-4-carbon`, or `gemini-3.8-flash` so Sashiko can pass dynamic
+  per-stage `--effort` (`low`, `medium`, `high`), or pin a fixed effort
+  globally via `[ai.agy_cli] effort`.
+- Effort-suffixed aliases from `agy models` (such as `gemini-4-carbon-high`)
+  also work; Sashiko omits `--effort` automatically when the model name
+  already carries an effort suffix unless `[ai.agy_cli] effort` is set
+  explicitly.
+
+**What you get:**
+
+- Stateless NDJSON transport (`--input-format stream-json --output-format
+  stream-json` over `stdin`/`stdout`), avoiding `ARG_MAX` limits on large
+  kernel diffs.
+- Native tools disabled: each call runs inside a fresh temporary directory
+  with an isolated zero-tool agent (`tools: []`), a deny-all `PreToolUse`
+  hook, `--disable-slash-commands`, and `--sandbox`, keeping Sashiko's
+  `ToolBox` as the sole tool layer.
+- Disk hygiene: per-call CLI logs are written inside the temporary directory,
+  and temporary saved conversations are cleaned automatically via
+  `agy conversations clean` unless `cleanup_conversations = false`.
+- Exact prompt, completion, and cached token accounting from `agy`'s
+  `result.usage` payload.
+
+**Note:** Each review spawns many `agy` processes. Lower `review.concurrency`
+(for example, `concurrency = 2`) if you hit subscription rate limits.
 
 ## GitHub Copilot CLI
 
@@ -400,7 +499,10 @@ Uses a local [Codex CLI](https://github.com/openai/codex) (OpenAI)
 installation as the completion backend. This uses your Codex
 subscription -- no per-token charge, no API key.
 
-**Prerequisites:** Install the `codex` CLI and authenticate.
+**Prerequisites:** Install the `codex` CLI and authenticate. For automatic
+cyber-tier selection, use a CLI version that supports `codex debug models`
+and `codex exec --cyber-access-program`. An older CLI can still use the
+account default when no tier is selected explicitly.
 
 **Apply the example config:**
 
@@ -428,6 +530,32 @@ enterprise-managed requirements layer, which substitutes its own value
 whatever the origin. A run whose effort that layer substitutes fails
 rather than record a review at an effort other than the one configured.
 Leave the setting unset to accept the account default.
+
+**Cyber-policy fallback:**
+
+```toml
+[ai.codex_cli]
+effort = "medium"
+
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+effort = "high"
+```
+
+Sashiko refreshes the available model tiers once per patch-series review.
+Each route defaults to `auto`, which selects the highest advertised tier
+for that model. Sashiko honors an explicit primary tier even in a settings
+file from the repository under review. For direct runs, configure fallback
+lists in the environment or in a file outside the invocation checkout,
+target repository and any reused worktree.
+
+If a stage receives a cyber-policy refusal, it retries only that turn on
+the next configured route, passing the complete visible JSON event stream
+as context. Later turns start again on the primary model. For `auto`, a
+failed catalog refresh leaves the CLI account default in effect. Private
+reasoning is not available in the event stream. See
+[the configuration reference](configuration.md#aicodex_cli) for route
+settings and limits.
 
 ## Devin CLI
 
@@ -689,6 +817,22 @@ Everything else in `[ai.openai_compat]` applies to both, except
 a chat completion only.
 Setting any of them with `api = "responses"` is refused at startup
 rather than ignored.
+
+If a gateway closes idle requests, set `stream = true` for either
+OpenAI transport so the endpoint can send events during generation.
+Sashiko assembles the full reply before handing it to a review stage.
+
+```toml
+[ai.openai_compat]
+stream = true
+```
+
+An interrupted reply is retried from the start. Chat can treat a reply
+as complete without `[DONE]` if it has at least one choice and each
+choice has reported a finish reason other than `error`. Chat endpoints
+must accept `stream_options.include_usage`, which Sashiko requests for
+token counts. Set `api_timeout_secs` to cover the longest expected
+request, including generation.
 
 `service_tier` picks the processing tier and is sent on both endpoints,
 omitted when unset. `"flex"` halves the per-token price in exchange

@@ -24,6 +24,14 @@ symbols = [
   tests (`make check-db-invariants`).
 - Adding a column via `ALTER TABLE ... ADD COLUMN` must include a `DEFAULT` (or
   allow `NULL`) so existing rows remain valid without table rewrites.
+- Flag as `High` severity any `ALTER TABLE ... ADD COLUMN` statement with a
+  `CHECK` constraint, a `NOT NULL` column without a constant `DEFAULT`, or a
+  generated column on an existing table—especially large tables (`findings`,
+  `reviews`, `messages`, `patches`). SQLite validates every existing row
+  (`O(table size)`), whereas omitting `CHECK` on `ADD COLUMN` keeps
+  constant-default or nullable additions `O(1)`; require enforcing enum and
+  boolean value domains in Rust types at write sites instead (`CREATE TABLE`
+  on newly created empty tables may still use `CHECK`).
 - Any new foreign-key or filter column used in daemon polling, dashboard pagination,
   or join paths must have a corresponding index (`CREATE INDEX IF NOT EXISTS`).
 

@@ -20,6 +20,7 @@
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -420,6 +421,24 @@ impl<'a> FileMatcher<'a> {
             .map(|(sec, _)| sec.name.clone())
             .collect()
     }
+
+    /// Deduplicated union of [`Self::match_file`] across `file_paths`.
+    pub fn match_files<I, S>(&self, file_paths: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut matched_names = Vec::new();
+        let mut seen = HashSet::new();
+        for file_path in file_paths {
+            for sub in self.match_file(file_path.as_ref()) {
+                if seen.insert(sub.clone()) {
+                    matched_names.push(sub);
+                }
+            }
+        }
+        matched_names
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -653,6 +672,10 @@ pub struct MaintainersIndex {
     /// `bug_upstream_sections` and `patchset_upstream_sections`.
     /// [`MaintainersIndex::match_files`] never consults them.
     access_path_rules: Vec<AccessPathRule>,
+    /// Git blob OID of the top-of-trunk `MAINTAINERS` file this index was
+    /// parsed from, when loaded from git. Used by `GitSyncWorker` to detect
+    /// upstream `MAINTAINERS` updates without re-parsing unchanged files.
+    source_blob_oid: Option<String>,
 }
 
 impl MaintainersIndex {
@@ -738,6 +761,7 @@ impl MaintainersIndex {
             access_by_address: HashMap::new(),
             global_addresses,
             access_path_rules: Vec::new(),
+            source_blob_oid: None,
         };
         idx.reset_access_to_maintainers();
         idx
@@ -1070,6 +1094,69 @@ impl MaintainersIndex {
         serde_json::to_string(&entries).unwrap_or_default()
     }
 
+    /// SHA-256 fingerprint of the section-to-file mapping rules parsed from
+    /// `MAINTAINERS`.
+    ///
+    /// Renaming a section or editing its `F:`/`X:`/`N:` rules changes this
+    /// fingerprint and triggers `bug_subsystems` reconciliation. Editing only
+    /// `M:`/`R:`/`S:`/comment lines leaves it unchanged so an in-memory index
+    /// reload incurs zero database writes.
+    pub fn maintainers_sections_fingerprint(&self) -> String {
+        let mut entries: Vec<_> = self
+            .sections
+            .iter()
+            .map(|sec| {
+                let mut files: Vec<String> = sec
+                    .files
+                    .iter()
+                    .map(CompiledPattern::fingerprint_key)
+                    .collect();
+                files.sort();
+                let mut excludes: Vec<String> = sec
+                    .excludes
+                    .iter()
+                    .map(CompiledPattern::fingerprint_key)
+                    .collect();
+                excludes.sort();
+                let mut regexes: Vec<&str> = sec.regexes.iter().map(Regex::as_str).collect();
+                regexes.sort();
+                (&sec.name, sec.catch_all, files, excludes, regexes)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut hasher = Sha256::new();
+        for (name, catch_all, files, excludes, regexes) in entries {
+            hasher.update(b"S:");
+            hasher.update(name.as_bytes());
+            hasher.update(if catch_all { b"\x01" } else { b"\x00" });
+            for key in files {
+                hasher.update(b"F:");
+                hasher.update(key.as_bytes());
+                hasher.update(b"\n");
+            }
+            for key in excludes {
+                hasher.update(b"X:");
+                hasher.update(key.as_bytes());
+                hasher.update(b"\n");
+            }
+            for re in regexes {
+                hasher.update(b"N:");
+                hasher.update(re.as_bytes());
+                hasher.update(b"\n");
+            }
+            hasher.update(b"\x1e");
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Git blob OID of the `MAINTAINERS` file this index was loaded from, if
+    /// loaded via git top-of-trunk.
+    pub fn source_blob_oid(&self) -> Option<&str> {
+        self.source_blob_oid.as_deref()
+    }
+
     /// Whether any `bugs_access.toml` path rule is active.
     pub fn has_bugs_access_path_rules(&self) -> bool {
         !self.access_path_rules.is_empty()
@@ -1126,27 +1213,85 @@ impl MaintainersIndex {
         Self::from_file(path)
     }
 
+    /// Precedence of git object specs consulted for the authoritative
+    /// top-of-trunk `MAINTAINERS` file.
+    const TOP_OF_TRUNK_REFS: [&str; 4] = [
+        "linus/master:MAINTAINERS",
+        "origin/master:MAINTAINERS",
+        "master:MAINTAINERS",
+        "HEAD:MAINTAINERS",
+    ];
+
+    /// Resolves the git blob OID of the top-of-trunk `MAINTAINERS` file without
+    /// streaming or parsing its contents. Returns `None` if no candidate ref
+    /// exists in `repo_path`.
+    pub async fn top_of_trunk_blob_oid_async<P: AsRef<Path>>(repo_path: P) -> Option<String> {
+        let repo = repo_path.as_ref();
+        for git_ref in Self::TOP_OF_TRUNK_REFS {
+            let output = crate::git_cmd::in_dir_async(repo)
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    git_ref,
+                ])
+                .output()
+                .await;
+            if let Ok(out) = output
+                && out.status.success()
+            {
+                let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !oid.is_empty() {
+                    return Some(oid);
+                }
+            }
+        }
+        None
+    }
+
     /// Loads and parses MAINTAINERS from the top-of-trunk of Linus's tree in the repository.
-    /// Tries `origin/master:MAINTAINERS`, `master:MAINTAINERS`, `HEAD:MAINTAINERS`,
-    /// and falls back to reading the `MAINTAINERS` file directly on disk.
+    /// Tries `linus/master:MAINTAINERS`, `origin/master:MAINTAINERS`, `master:MAINTAINERS`,
+    /// `HEAD:MAINTAINERS`, and falls back to reading the `MAINTAINERS` file directly on disk.
     pub fn from_top_of_trunk<P: AsRef<Path>>(repo_path: P) -> Result<Self> {
         let repo = repo_path.as_ref();
-        for git_ref in [
-            "linus/master:MAINTAINERS",
-            "origin/master:MAINTAINERS",
-            "master:MAINTAINERS",
-            "HEAD:MAINTAINERS",
-        ] {
+        for git_ref in Self::TOP_OF_TRUNK_REFS {
+            let oid_output = crate::git_cmd::in_dir(repo)
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    git_ref,
+                ])
+                .output();
+            let Some(oid) = oid_output.ok().and_then(|out| {
+                out.status.success().then(|| {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                })?
+            }) else {
+                continue;
+            };
+            // Reading by resolved blob OID avoids a race with concurrent git
+            // fetches so `source_blob_oid` always matches the exact bytes parsed.
             let output = crate::git_cmd::in_dir(repo)
-                .args(["-c", "safe.bareRepository=all", "show", git_ref])
+                .args(["-c", "safe.bareRepository=all", "cat-file", "blob", &oid])
                 .output();
             if let Ok(out) = output
                 && out.status.success()
                 && !out.stdout.is_empty()
             {
-                info!("Loaded MAINTAINERS from top-of-trunk ref {}", git_ref);
+                info!(
+                    "Loaded MAINTAINERS from top-of-trunk ref {} (blob {})",
+                    git_ref, oid
+                );
                 let reader = BufReader::new(&out.stdout[..]);
-                return Self::from_reader(reader);
+                let mut idx = Self::from_reader(reader)?;
+                idx.source_blob_oid = Some(oid);
+                return Ok(idx);
             }
         }
 
@@ -1416,12 +1561,19 @@ impl MaintainersIndex {
 static GLOBAL_MAINTAINERS: RwLock<Option<Arc<MaintainersIndex>>> = RwLock::new(None);
 
 /// Initializes the global MAINTAINERS index loaded from the top-of-trunk of Linus's tree.
-/// Can only be set once at startup and is never altered during normal work.
+/// Sets the index only if none is installed yet.
 pub fn init_global_maintainers(index: Arc<MaintainersIndex>) {
     let mut guard = GLOBAL_MAINTAINERS.write().unwrap();
     if guard.is_none() {
         *guard = Some(index);
     }
+}
+
+/// Atomically replaces the global MAINTAINERS index (used when `GitSyncWorker`
+/// fetches an updated top-of-trunk `MAINTAINERS` blob).
+pub fn replace_global_maintainers(index: Arc<MaintainersIndex>) {
+    let mut guard = GLOBAL_MAINTAINERS.write().unwrap();
+    *guard = Some(index);
 }
 
 /// Clears the global MAINTAINERS index. Intended for test cleanup.
@@ -2165,5 +2317,67 @@ F:\tdrivers/alpha/
         );
         assert!(idx.subsystems_for_address("maint@example.com").is_some());
         assert!(idx.subsystems_for_address("rev@example.com").is_some());
+    }
+
+    #[test]
+    fn test_maintainers_sections_fingerprint_ignores_emails_and_tracks_renames() {
+        let base = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+F:\tmm/vma.c
+";
+        let email_only = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+R:\tBob <bob@example.org>
+F:\tmm/vma.c
+";
+        let renamed = "\
+Maintainers List
+----------------
+
+MEMORY MANAGEMENT - VMA
+M:\tAlice <alice@example.org>
+F:\tmm/vma.c
+";
+        let added_path = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+F:\tmm/vma.c
+F:\tmm/mmap.c
+";
+
+        let i_base = MaintainersIndex::from_reader(base.as_bytes()).unwrap();
+        let i_email = MaintainersIndex::from_reader(email_only.as_bytes()).unwrap();
+        let i_renamed = MaintainersIndex::from_reader(renamed.as_bytes()).unwrap();
+        let i_path = MaintainersIndex::from_reader(added_path.as_bytes()).unwrap();
+
+        assert_eq!(
+            i_base.maintainers_sections_fingerprint(),
+            i_email.maintainers_sections_fingerprint()
+        );
+        assert_ne!(
+            i_base.maintainers_sections_fingerprint(),
+            i_renamed.maintainers_sections_fingerprint()
+        );
+        assert_ne!(
+            i_base.maintainers_sections_fingerprint(),
+            i_path.maintainers_sections_fingerprint()
+        );
+
+        let matcher = i_path.file_matcher();
+        assert_eq!(
+            matcher.match_files(["mm/vma.c", "mm/mmap.c"]),
+            vec!["MEMORY MAPPING".to_string()]
+        );
     }
 }

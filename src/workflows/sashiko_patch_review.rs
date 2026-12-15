@@ -95,34 +95,12 @@ Target Commit:
     .with_var("target_commit_diff_only", |s: &SashikoPatchReviewState| {
         s.target_commit_diff_only.clone()
     })
-    .with_var("prefetched_block", |s: &SashikoPatchReviewState| {
-        if s.prefetch_failed {
-            format!(
-                "\n\nAutomatic source prefetch failed for target commit {}. Before analyzing the code, use git_read_files and git_grep at that revision to gather the source context. Do not infer source contents from the physical checkout.\n",
-                s.target_commit_sha
-            )
-        } else if s.prefetched_context.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\n<pre_fetched_context>\nThe following source excerpts were fetched from the target commit identified by Source revision below, based on the modified lines in the patch. They include modified definitions and selected dependencies. Parent and series-final revisions must be inspected separately with Git tools.\nIf it's not sufficient, you MUST use available tools to explore the source code. Don't make assumptions without actually looking into the relevant code.\n\n{}\n</pre_fetched_context>",
-                s.prefetched_context
-            )
-        }
-    })
+    .with_var("prefetched_block", SashikoPatchReviewState::prefetched_block)
     .with_var("fixes_block", move |s: &SashikoPatchReviewState| {
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
     })
     .include_file("review-core.md")
-    .with_var("custom_prompt_block", |s: &SashikoPatchReviewState| {
-        s.custom_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map_or_else(String::new, |p| {
-                format!("\n\n<custom_instructions>\n{p}\n</custom_instructions>")
-            })
-    })
+    .with_var("custom_prompt_block", SashikoPatchReviewState::custom_prompt_block)
     .include_files_from_state(|s: &SashikoPatchReviewState| {
         let mut paths = Vec::new();
         if !s.selected_guides.is_empty() {
@@ -208,11 +186,12 @@ Audit changes to `src/workflow/`, `src/workflows/`, `src/notes/`, `src/worker/pr
 
 const STAGE_SECURITY_INSTRUCTION: &str = r#"# Audit security boundaries and untrusted input handling
 
-Security of Sashiko matters a lot — flag all potential security issues immediately. Sashiko processes untrusted patches, commit messages, email headers, git trees, and webhook payloads:
+Security of Sashiko matters a lot — flag all potential security issues immediately. Sashiko processes untrusted patches, commit messages, email headers, git trees, API inputs, and webhook payloads:
 - Prompt injection: verify untrusted patch/commit content or LLM-selected guide names cannot escape XML/markdown framing or traverse directories (`sanitize_guide_name`).
-- Toolbox path traversal and command injection: verify `validate_path` confines all file reads to the worktree root, and verify `git` CLI invocations pass `--` before file paths or refs so user strings cannot be interpreted as git flags (e.g. `--upload-pack` or `--output`).
-- Forge and webhook security: verify HMAC signature checks use constant-time comparison before payload processing, and verify `is_safe_repo_url` prevents SSRF or local file cloning.
-- API authorization: verify axum routes enforce authentication and capability checks (`[server.acl]`, `read_only` mode)."#;
+- Toolbox path traversal and command injection: verify `validate_path` confines all file reads to the worktree root, and verify `git` CLI invocations (including `git remote add`/`set-url`) pass `--` before user-derived args so strings cannot be interpreted as git flags (e.g. `--upload-pack` or `--output`).
+- SSRF and remote repository fetches: verify EVERY untrusted repository URL entry point (both forge webhooks and `POST /api/submit`) validates schemes and rejects non-global IPv4/IPv6 ranges (RFC 1918, CGNAT, loopback, link-local, ULA, IPv4-mapped IPv6) and metadata hosts, and verify untrusted git fetches disable `protocol.file`, `protocol.ssh`, and HTTP redirects (`http.followRedirects=false`).
+- Cross-boundary bug disclosure & API authorization: verify axum routes enforce authentication and capability checks (`[server.acl]`, `read_only` mode) consistently across sibling query branches, and trace workflow state serialized into `ai_interactions.output_raw`, `reviews.logs`, and `review_map` to ensure blocked `SecuritySensitive` bugs, `preexisting: true` concerns, and unapproved `bugid` capability slugs never leak on public review endpoints.
+- Auth tokens, proxy IP, rate limiting, and Web UI: verify sign-in tokens are single-use and never exposed in query strings on pages loading third-party scripts; verify forwarded IP headers are trusted only from loopback/private proxies (rightmost non-proxy hop); verify rate limiters never charge global quotas on ineligible requests and bound/evict in-memory maps; verify untrusted path segments are validated before `Redirect::temporary` / `HeaderValue` construction; and verify `static/` dynamic `href` URLs validate `^https?://` and preserve baseline security headers."#;
 
 const STAGE_INTERFACES_COMPAT_INSTRUCTION: &str = r#"# Audit CLI, configuration, email safety, and API compatibility
 
@@ -436,9 +415,9 @@ pub static ANALYSIS_STAGES: &[AnalysisStage] = &[
         name: "security",
         short: "Security Audit",
         instruction: STAGE_SECURITY_INSTRUCTION,
-        guides: &["prompt-injection.md"],
+        guides: &["prompt-injection.md", "security-audit.md"],
         uses_commit_log: false,
-        optional: true,
+        optional: false,
         wants_series_context: false,
     },
     AnalysisStage {
@@ -590,16 +569,20 @@ fn validate_concerns_output(
     output: &StageConcernsOutput,
     _state: &SashikoPatchReviewState,
 ) -> Result<(), String> {
+    // Every violation at once: a model told only the first fixes one
+    // per attempt and can run out of attempts with violations unreported.
+    let mut errors = Vec::new();
     for (idx, concern) in output.concerns.iter().enumerate() {
         let Some(obj) = concern.as_object() else {
-            return Err(format!("concerns[{idx}] must be a JSON object."));
+            errors.push(format!("concerns[{idx}] must be a JSON object."));
+            continue;
         };
         let has_desc = obj
             .get("description")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !has_desc {
-            return Err(format!(
+            errors.push(format!(
                 "concerns[{idx}] must have a non-empty 'description' string."
             ));
         }
@@ -608,32 +591,34 @@ fn validate_concerns_output(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !has_reasoning {
-            return Err(format!(
+            errors.push(format!(
                 "concerns[{idx}] must have a non-empty 'reasoning' string."
             ));
         }
         if !obj.get("preexisting").is_some_and(Value::is_boolean) {
-            return Err(format!(
+            errors.push(format!(
                 "concerns[{idx}] must have a boolean 'preexisting' field (true or false)."
             ));
         }
-        let locations = obj.get("locations").and_then(Value::as_array);
-        if locations.is_none() {
-            return Err(format!("concerns[{idx}] must have a 'locations' array."));
+        match obj.get("locations").and_then(Value::as_array) {
+            Some(locations) => {
+                errors.extend(validate_locations_side(locations, "concerns", idx).err())
+            }
+            None => errors.push(format!("concerns[{idx}] must have a 'locations' array.")),
         }
-        validate_locations_side(locations.unwrap(), "concerns", idx)?;
     }
 
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
         let Some(obj) = dismissed.as_object() else {
-            return Err(format!("dismissed_concerns[{idx}] must be a JSON object."));
+            errors.push(format!("dismissed_concerns[{idx}] must be a JSON object."));
+            continue;
         };
         let has_desc = obj
             .get("description")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !has_desc {
-            return Err(format!(
+            errors.push(format!(
                 "dismissed_concerns[{idx}] must have a non-empty 'description' string."
             ));
         }
@@ -642,21 +627,25 @@ fn validate_concerns_output(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !has_reasoning {
-            return Err(format!(
+            errors.push(format!(
                 "dismissed_concerns[{idx}] must have a non-empty 'reasoning' string."
             ));
         }
         if let Some(locations) = obj.get("locations").and_then(Value::as_array) {
-            validate_locations_side(locations, "dismissed_concerns", idx)?;
+            errors.extend(validate_locations_side(locations, "dismissed_concerns", idx).err());
         }
         if !has_valid_proof_location(dismissed) {
-            return Err(format!(
+            errors.push(format!(
                 "dismissed_concerns[{idx}] must include at least one entry in 'locations' with non-empty 'file', 'function_or_symbol', valid 'side' ('PARENT' or 'REVISION'), and verbatim disproving 'code_snippet' proving the candidate concern cannot occur. If you do not have concrete code proof, move the candidate issue to 'concerns' instead."
             ));
         }
     }
 
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" "))
+    }
 }
 
 fn format_concerns_feedback(violation: &str) -> String {
@@ -854,7 +843,7 @@ pub fn planning_stage_with_effort(
         let stage_efforts_schema = build_stage_efforts_schema(ANALYSIS_STAGES);
         (
             format!(
-                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow) always run.\n1. Select which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\nInclude an optional stage when the patch touches or interacts with that domain (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types); omit stages that are clearly irrelevant to the modified code.\n\n2. Select the reasoning effort (\"medium\" or \"high\") in stage_efforts for each stage that will run (goal, implementation, execution-flow, plus each stage selected in relevant_stages):\n- Use \"high\" for stages whose domain is central to the patch or where complex control flow, subtle error/teardown paths, concurrency, or non-trivial invariants must be verified.\n- Use \"medium\" for stages performing a routine check on a straightforward aspect of the patch.\n\nRespond with ONLY a JSON object. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"], \"stage_efforts\": {{\"goal\": \"medium\", \"implementation\": \"high\", \"execution-flow\": \"high\", \"concurrency\": \"high\", \"persistence\": \"medium\"}}}}\n```"
+                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow, security) always run.\n1. Select which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\nInclude an optional stage when the patch touches or interacts with that domain (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types); omit stages that are clearly irrelevant to the modified code.\n\n2. Select the reasoning effort (\"medium\" or \"high\") in stage_efforts for each stage that will run (goal, implementation, execution-flow, security, plus each stage selected in relevant_stages):\n- Use \"high\" for stages whose domain is central to the patch or where complex control flow, subtle error/teardown paths, concurrency, or non-trivial invariants must be verified (for security, always use \"high\" when the patch touches src/server.rs, src/auth.rs, src/access.rs, src/bugs_access.rs, src/forge.rs, src/fetcher.rs, src/git_ops.rs, src/db/, src/worker/prompts.rs, src/workflows/, src/toolbox/, or static/).\n- Use \"medium\" for stages performing a routine check on a straightforward aspect of the patch.\n\nRespond with ONLY a JSON object. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"], \"stage_efforts\": {{\"goal\": \"medium\", \"implementation\": \"high\", \"execution-flow\": \"high\", \"security\": \"high\", \"concurrency\": \"high\", \"persistence\": \"medium\"}}}}\n```"
             ),
             OutputFormat::json_with_schema(json!({
                 "type": "object",
@@ -873,7 +862,7 @@ pub fn planning_stage_with_effort(
     } else {
         (
             format!(
-                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow) always run.\nSelect which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\n\nCRITICAL BIAS RULE: Err on the side of inclusion. Include any stage whose domain could plausibly be affected by the patch (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types).\n\nRespond with ONLY a JSON object listing the relevant optional stages. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"]}}\n```"
+                "You are an AI assistant planning a Sashiko patch review.\nThe core stages (goal, implementation, execution-flow, security) always run.\nSelect which optional specialized stages should also run based on the patch contents.\nAvailable optional stages: [{optional_list}]\n\nCRITICAL BIAS RULE: Err on the side of inclusion. Include any stage whose domain could plausibly be affected by the patch (for example, always include interfaces-compat when a patch touches CLI flags, src/settings.rs, src/email_policy.rs, Settings.toml, docs/examples/, email routing/delivery, subprocess flags, or HTTP API types).\n\nRespond with ONLY a JSON object listing the relevant optional stages. Example:\n```json\n{{\"relevant_stages\": [\"concurrency\", \"persistence\"]}}\n```"
             ),
             OutputFormat::json_with_schema(json!({
                 "type": "object",
@@ -1071,6 +1060,8 @@ pub static SASHIKO_VERIFICATION_PROFILE:
         problem_rule: r#""problem" (a short naming string under 80 characters starting with a Sashiko component prefix like 'workflow:', 'db:', 'reviewer:', 'toolbox:', 'api:', 'cli:', NEVER using backquotes)"#,
         example_output: "",
         wants_series_context: true,
+        commit_log_in_user_prompt: false,
+        allow_direct_concern_dismissal: false,
         system_prompt: sashiko_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
@@ -1498,12 +1489,16 @@ mod tests {
         assert!(!analysis_stage_by_name("goal").unwrap().optional);
         assert!(!analysis_stage_by_name("implementation").unwrap().optional);
         assert!(!analysis_stage_by_name("execution-flow").unwrap().optional);
+        assert!(!analysis_stage_by_name("security").unwrap().optional);
+        assert_eq!(
+            analysis_stage_by_name("security").unwrap().guides,
+            &["prompt-injection.md", "security-audit.md"]
+        );
 
         // Specialized planner-gated stages
         assert!(analysis_stage_by_name("concurrency").unwrap().optional);
         assert!(analysis_stage_by_name("persistence").unwrap().optional);
         assert!(analysis_stage_by_name("llm-pipeline").unwrap().optional);
-        assert!(analysis_stage_by_name("security").unwrap().optional);
         assert!(
             analysis_stage_by_name("interfaces-compat")
                 .unwrap()
@@ -1735,8 +1730,8 @@ mod tests {
             .unwrap();
 
         let recorded = provider.temperatures.lock().unwrap().clone();
-        // planning + 3 core analysis stages (goal, implementation, execution-flow) + summary
-        assert_eq!(recorded.len(), 5);
+        // planning + 4 core analysis stages (goal, implementation, execution-flow, security) + summary
+        assert_eq!(recorded.len(), 6);
         assert!(
             recorded.iter().all(|&t| t == Some(1.0)),
             "expected all stages including planning to receive temperature 1.0, got {recorded:?}"
@@ -1824,6 +1819,7 @@ mod tests {
         std::fs::write(prompts_dir.join("false-positive-guide.md"), "").unwrap();
         std::fs::write(prompts_dir.join("severity.md"), "").unwrap();
         std::fs::write(prompts_dir.join("prompt-injection.md"), "").unwrap();
+        std::fs::write(prompts_dir.join("security-audit.md"), "").unwrap();
 
         let provider = std::sync::Arc::new(MockVerificationProvider);
         let tools =
@@ -1839,7 +1835,7 @@ mod tests {
             all_concerns: vec![json!({
                 "stage": "security",
                 "stages": ["security"],
-                "prompts": ["prompt-injection.md"],
+                "prompts": ["prompt-injection.md", "security-audit.md"],
                 "description": "candidate"
             })],
             ..Default::default()
@@ -1848,6 +1844,7 @@ mod tests {
         let stage = verification_stage(1, 0.0);
         let rendered_ver_log = stage.user_prompt.render_for_log(&state);
         assert!(rendered_ver_log.contains("@prompt-injection.md"));
+        assert!(rendered_ver_log.contains("@security-audit.md"));
         stage.execute(&env, &mut state, None).await.unwrap();
 
         assert_eq!(state.findings.len(), 1);
@@ -1857,7 +1854,10 @@ mod tests {
         );
         assert_eq!(state.findings[0]["stage"], "security");
         assert_eq!(state.findings[0]["stages"], json!(["security"]));
-        assert_eq!(state.findings[0]["prompts"], json!(["prompt-injection.md"]));
+        assert_eq!(
+            state.findings[0]["prompts"],
+            json!(["prompt-injection.md", "security-audit.md"])
+        );
         assert_eq!(state.concerns.len(), 1);
         assert_eq!(
             state.concerns[0]["description"],
@@ -1866,7 +1866,10 @@ mod tests {
         assert_eq!(state.concerns[0]["preexisting"], true);
         assert_eq!(state.concerns[0]["stage"], "security");
         assert_eq!(state.concerns[0]["stages"], json!(["security"]));
-        assert_eq!(state.concerns[0]["prompts"], json!(["prompt-injection.md"]));
+        assert_eq!(
+            state.concerns[0]["prompts"],
+            json!(["prompt-injection.md", "security-audit.md"])
+        );
 
         // When report_preexisting is true, the verified pre-existing finding is also retained in findings,
         // and state.concerns appends without clearing earlier items.

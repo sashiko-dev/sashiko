@@ -136,12 +136,25 @@ impl EmailWorker {
                     match send_result {
                         Ok(_) => {
                             info!("Successfully sent email ID {}", email.id);
+                            let outcome = if self.settings.dry_run {
+                                crate::metrics::OutboxOutcome::DryRun
+                            } else {
+                                crate::metrics::OutboxOutcome::Sent
+                            };
+                            crate::metrics::inc_outbox_event(
+                                crate::metrics::OutboxChannel::Email,
+                                outcome,
+                            );
                             if let Err(e) = self.db.mark_email_sent(email.id).await {
                                 error!("Failed to mark email {} as sent: {}", email.id, e);
                             }
                         }
                         Err(e) => {
                             error!("Failed to send email ID {}: {}", email.id, e);
+                            crate::metrics::inc_outbox_event(
+                                crate::metrics::OutboxChannel::Email,
+                                crate::metrics::OutboxOutcome::Failed,
+                            );
                             if let Err(db_err) =
                                 self.db.mark_email_failed(email.id, &e.to_string()).await
                             {
@@ -270,7 +283,7 @@ fn build_email_message(
         builder = builder
             .header(AutoSubmitted("auto-generated".to_string()))
             .header(ListId(format!("<{}.{}>", label, from.email.domain())));
-    } else if email_row.kind == crate::db::EmailKind::ReviewNotification
+    } else if email_row.kind.is_review_thread_reply()
         && let Some(reply_to) = &settings.reply_to
     {
         match parse_lenient(reply_to) {
@@ -590,7 +603,11 @@ mod tests {
                     .to_string(),
                 // Only a vanished /proc entry means the child is gone;
                 // any other read error is a broken test, not a kill.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) =>
+                {
+                    String::new()
+                }
                 Err(e) => panic!("reading {} failed: {}", stat, e),
             };
             if state.is_empty() || state == "Z" {
@@ -811,6 +828,16 @@ mod tests {
         assert!(!review.contains("Auto-Submitted"));
         assert!(!review.contains("List-Id"));
         assert!(review.contains("Reply-To: reviews@lists.example.org\r\n"));
+
+        for kind in [
+            crate::db::EmailKind::PatchsetSummary,
+            crate::db::EmailKind::PatchsetFailure,
+        ] {
+            let reply = format(kind);
+            assert!(!reply.contains("Auto-Submitted"));
+            assert!(!reply.contains("List-Id"));
+            assert!(reply.contains("Reply-To: reviews@lists.example.org\r\n"));
+        }
 
         let unrecognized = format(crate::db::EmailKind::Unrecognized);
         assert!(!unrecognized.contains("List-Id"));

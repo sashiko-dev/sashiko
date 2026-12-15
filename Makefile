@@ -45,7 +45,7 @@ fmt:
 
 # Run all linters (clippy, fmt --check, yamllint)
 lint:
-	@cargo clippy --all-targets --all-features -- -D warnings
+	@cargo clippy --workspace --all-targets --all-features -- -D warnings
 	@cargo fmt --all -- --check
 	@yamllint .
 
@@ -59,7 +59,7 @@ lint-local-cache:
 
 # Run unit and integration tests
 test:
-	@cargo test --all-features
+	@cargo test --workspace --all-features
 
 # Remove build artifacts
 clean:
@@ -88,13 +88,13 @@ check-pr: sob
 	else \
 		echo "No YAML changes detected; skipping yamllint."; \
 	fi; \
-	if echo "$$CHANGED" | grep -qE '^src/|^tests/|\.rs$$|^Cargo\.(toml|lock)$$|^rust-toolchain\.toml$$'; then \
+	if echo "$$CHANGED" | grep -qE '^src/|^tests/|^crates/|\.rs$$|^Cargo\.(toml|lock)$$|^rust-toolchain\.toml$$'; then \
 		echo "Running Rust fmt, clippy, and tests..."; \
 		cargo fmt --all -- --check; \
-		cargo clippy --all-targets --all-features -- -D warnings; \
+		cargo clippy --workspace --all-targets --all-features -- -D warnings; \
 		cargo clippy --all-targets --no-default-features -- -D warnings; \
 		cargo clippy --all-targets --no-default-features --features cache -- -D warnings; \
-		cargo test --all-features; \
+		cargo test --workspace --all-features; \
 	else \
 		echo "No Rust changes detected; skipping local cargo lint and test."; \
 	fi

@@ -54,11 +54,20 @@ impl ClassifyAiError for ReviewError {
 
 use crate::project::ProjectId;
 use crate::workflow::{WorkflowEngine, WorkflowEnv, WorkflowEvent};
+use crate::workflows::binutils_gdb_patch_review::{
+    binutils_gdb_system_prompt, build_binutils_gdb_patch_review_workflow_with_effort,
+};
+use crate::workflows::e2fsprogs_patch_review::{
+    build_e2fsprogs_patch_review_workflow_with_effort, e2fsprogs_system_prompt,
+};
 use crate::workflows::gcc_patch_review::{
     build_gcc_patch_review_workflow_with_effort, gcc_system_prompt,
 };
 use crate::workflows::linux_patch_review::{
     LinuxPatchReviewState, build_linux_patch_review_workflow_with_effort, linux_system_prompt,
+};
+use crate::workflows::llvm_patch_review::{
+    build_llvm_patch_review_workflow_with_effort, llvm_system_prompt,
 };
 use crate::workflows::qemu_patch_review::{
     build_qemu_patch_review_workflow_with_effort, qemu_system_prompt,
@@ -422,13 +431,17 @@ impl Worker {
         };
 
         let follow_up_series_context = match self.project {
-            ProjectId::Linux | ProjectId::Gcc | ProjectId::Qemu | ProjectId::Zephyr => {
-                build_follow_up_series_context(
-                    self.series_range.as_deref(),
-                    &patchset,
-                    &target_commit_sha,
-                )
-            }
+            ProjectId::Linux
+            | ProjectId::Gcc
+            | ProjectId::Qemu
+            | ProjectId::Zephyr
+            | ProjectId::E2fsprogs
+            | ProjectId::Llvm
+            | ProjectId::BinutilsGdb => build_follow_up_series_context(
+                self.series_range.as_deref(),
+                &patchset,
+                &target_commit_sha,
+            ),
             ProjectId::Sashiko => build_sashiko_series_context(
                 self.series_range.as_deref(),
                 &patchset,
@@ -539,6 +552,9 @@ impl Worker {
             fixes: String::new(),
             fixes_analysis,
             code_history,
+            review_date: chrono::Utc::now().format("%A, %B %d, %Y").to_string(),
+            swarm_board: (self.project == ProjectId::Linux && !self.cheap)
+                .then(|| Arc::new(crate::toolbox::swarm_board::SwarmBoard::new())),
         };
 
         if self.global_history.is_empty() {
@@ -548,6 +564,9 @@ impl Worker {
                 ProjectId::Gcc => gcc_system_prompt(true),
                 ProjectId::Qemu => qemu_system_prompt(true),
                 ProjectId::Zephyr => zephyr_system_prompt(true),
+                ProjectId::E2fsprogs => e2fsprogs_system_prompt(true),
+                ProjectId::Llvm => llvm_system_prompt(true),
+                ProjectId::BinutilsGdb => binutils_gdb_system_prompt(true),
             };
             let rendered_sys = sys_template.render_for_log(&state);
             self.global_history.push(AiMessage {
@@ -586,6 +605,21 @@ impl Worker {
                 self.temperature,
                 self.effort,
             ),
+            ProjectId::E2fsprogs => build_e2fsprogs_patch_review_workflow_with_effort(
+                self.max_interactions,
+                self.temperature,
+                self.effort,
+            ),
+            ProjectId::Llvm => build_llvm_patch_review_workflow_with_effort(
+                self.max_interactions,
+                self.temperature,
+                self.effort,
+            ),
+            ProjectId::BinutilsGdb => build_binutils_gdb_patch_review_workflow_with_effort(
+                self.max_interactions,
+                self.temperature,
+                self.effort,
+            ),
         };
         let env = WorkflowEnv {
             provider: self.provider.clone(),
@@ -603,7 +637,7 @@ impl Worker {
                     WorkflowEvent::StageStarted { stage_name } => {
                         if stage_name == "pre-screen" {
                             progress_cb(WorkerProgressEvent::PreScreenStarted);
-                        } else if stage_name == "planning" {
+                        } else if matches!(stage_name, "planning" | "coordinator") {
                             progress_cb(WorkerProgressEvent::PlanningStarted);
                         } else if crate::workflows::is_counted_stage(project, stage_name) {
                             progress_cb(WorkerProgressEvent::StageStarted {
@@ -682,7 +716,23 @@ impl Worker {
         };
 
         let history_offset = self.global_history.len();
-        let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb)).await?;
+        let outcome_res =
+            WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb)).await;
+        if let Some(ref board) = state.swarm_board {
+            let stats = board.stats();
+            let refs_count = board
+                .extract_code_references(crate::toolbox::swarm_board::MAX_CODE_REF_LINES)
+                .len();
+            tracing::info!(
+                ps_id = %state.ps_id,
+                p_id = %state.p_id,
+                commit = %state.target_commit_sha,
+                refs = refs_count,
+                "Swarm board: {}",
+                stats.summary_line()
+            );
+        }
+        let outcome = outcome_res?;
         self.global_history.extend(outcome.history.clone());
 
         if state.worktree_path.is_some() {
@@ -709,6 +759,14 @@ impl Worker {
             state.all_dismissed_concerns.clone()
         };
         let dismissed_concerns_count = dismissed_concerns.len();
+        let failed_stages: Vec<Value> = outcome
+            .stage_runs
+            .iter()
+            .filter_map(|r| {
+                let error = r.error.as_ref()?;
+                Some(json!({"stage": r.name, "error": error}))
+            })
+            .collect();
 
         let review_inline = if state.review_inline.is_empty() && !self.skip_report {
             "No issues found.".to_string()
@@ -728,6 +786,7 @@ impl Worker {
             "fixes": state.fixes,
             "concerns_count": concerns_count,
             "dismissed_concerns_count": dismissed_concerns_count,
+            "failed_stages": failed_stages,
             "review_map": review_map,
         });
 

@@ -1,0 +1,92 @@
+[
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "47d3b32d6fb1c6ec8afb78d12d2420dbbb4c3499",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "amdvi_writew(), amdvi_writel() and amdvi_writeq() keep only oldval & romask, so a guest that writes 1 to clear one write-1-to-clear bit in an MMIO register clears every other W1C bit in that register too."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "c0ef803a879b97f3d269348c968fb3874c2761f6",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "amdvi_log_event() is broken: it tests the overflow condition with '|' instead of '&', so every entry raises an overflow interrupt; it never updates the event log tail MMIO register, so the guest sees head == tail and no new entries; it compares the tail byte offset against the length in entries; and it sets ComWaitInt instead of EventLogInt in the status register."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "637dc49a3ae6b72cdb6415dcdcdb22ff770f2c8d",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The IOTLB hash key is (addr >> 12) | ((uint64_t)devid << AMDVI_DEVID_SHIFT) with a shift of 36, so page-number bits at and above bit 36 overlap the device ID. High IOVAs (e.g. a guest booted with iommu.forcedac=1) collide with other devices' entries or miss."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "fdb2f65c513257c783aca6e031350e6d29f1e186",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "Command buffer entries are little-endian in guest memory, but they are decoded straight after dma_memory_read() without le64_to_cpu(), and the command handlers apply cpu_to_le*() to already decoded fields, so every command is misparsed on a big-endian host."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "0611d393031f9941fcfaf3f17c3ac2b7a0ea00d1",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The unhandled-command path extracts the opcode with extract64(cmd[1], 60, 4), but the opcode is bits [63:60] of the first quadword, cmd[0], so the ILLEGAL_COMMAND event logged to the guest and the trace report the wrong opcode."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "5788929e05e18ed5f76dc8ade4210f022c9ba5a1",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "amdvi_writeq() declares oldval as uint32_t although ldq_le_p() returns a 64-bit value, so the upper 32 read-only bits of the register are lost when the new value is merged."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "67d3077ee403472d45794399e97c9f329242fce9",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The device table length is computed as (val & AMDVI_MMIO_DEVTAB_SIZE_MASK) + 1 * ..., so by operator precedence the +1 is not applied before the multiplication, and the table holds fewer entries than the Size field of the Device Table Base Address register (MMIO offset 0000h) programs."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "c63b8d1425ba8b3b08ee4f7346457fd8a7f12a24",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The INVALIDATE_IOTLB_PAGES handler decodes the device ID correctly into devid, but passes a value extracted from the wrong command offset to amdvi_iotlb_remove_page(), so the wrong device's IOTLB entries are invalidated."
+    },
+    {
+        "Commit": "d29a09ca68428b5708024ea2e9143de0a031081d",
+        "Fixed-by": "3684717b7407cc395dc9bf522e193dbc85293dee",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The MMIO base address is split into the capability BAR low and high registers at bit 16 (& ~0xffff0000 and >> 16) instead of bit 32, so the guest reads the wrong control register base address from the capability."
+    },
+    {
+        "Commit": "8c6619f3e692c5173c9f4919dbf99fb14dc0b7e9",
+        "Fixed-by": "0f178860df3489a9d3c19a5f7f024e6aa6c26515",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "Simplifying the XTSup checks drops the kvm_enable_x2apic() call when xtsup=on. x86_cpus_init() only enables x2APIC under KVM for more than 255 vCPUs, so a guest booted in x2APIC mode with 255 or fewer vCPUs breaks."
+    },
+    {
+        "Commit": "c1f46999ef506d9854534560a94d02cf3cf9edd1",
+        "Fixed-by": "31753d5a336fbb4e9246397f4b90b6f611f27f22",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "With pt=off the device address space is switched to the nodma memory region, so a guest booted with iommu=nopt, whose devices bypass translation and DMA with untranslated addresses, reaches the nodma region and fails to set up its devices."
+    },
+    {
+        "Commit": "b12cb3819baf6d9ee8140d4dd6d36fa829e2c6d9",
+        "Fixed-by": "0266aef8cd6511e5de0c0cb818d02ae7814d4940",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The kvm_enable_x2apic() call is guarded by a condition that combines kvm_irqchip_is_split() with a runtime variable, so clang does not drop the call site in non-KVM builds and the link fails with an undefined kvm_enable_x2apic."
+    },
+    {
+        "Commit": "577c470f4326eae22e4e412946b167075f4440d2",
+        "Fixed-by": "0114c4513095598cdf1cd8d7dacdfff757628121",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "Interrupt remapping treats a request as an MSI only when the address equals APIC_DEFAULT_ADDRESS exactly, but an I/O APIC MSI can carry address bits such as dest_mode inside the APIC range (Windows sets it), so valid interrupts are rejected."
+    },
+    {
+        "Commit": "b44159fe00784f67f766ba1bf6eec14f3c709806",
+        "Fixed-by": "63dc0b8647391b372f3bb38ff1066f6b4a5e6ea1",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "The interrupt passthrough checks read the Lint0/Lint1/NMI/INIT/ExtInt pass bits from dte[3], but DTE bits 191, 190 and 187-184 are in the third quadword, dte[2], so passthrough is decided from unrelated bits."
+    },
+    {
+        "Commit": "1d5b128cbeeab638f772e88674f22e36b1b024e5",
+        "Fixed-by": "4adfb431c0c3abd84909d1228b4954bfd68a1dbc",
+        "subsystem": "hw/i386/amd_iommu",
+        "problem_description": "amdvi_setevent_bits() builds its mask with MAKE_64BIT_MASK(start, length), and amdvi_encode_event() calls it with start = 64, so the mask shifts by 64 bits, which is undefined behavior; the shift should use bitpos = start % 64."
+    }
+]

@@ -36,6 +36,14 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "server")]
 mod patch_lineage;
 #[cfg(feature = "server")]
+mod pipeline_stats;
+#[cfg(feature = "server")]
+pub use pipeline_stats::{
+    CompactPriorStat, CompactStageStat, ExtractSummaryInput, PipelineMultiWindowStats,
+    PipelineWindowAggregate, ReviewPipelineSummary, extract_review_pipeline_summary,
+    normalize_stage_name,
+};
+#[cfg(feature = "server")]
 mod preexisting_disclosures;
 #[cfg(feature = "server")]
 pub use preexisting_disclosures::{NewPreexistingDisclosure, PreexistingDisclosure};
@@ -43,6 +51,13 @@ pub use preexisting_disclosures::{NewPreexistingDisclosure, PreexistingDisclosur
 mod prior_context_queries;
 #[cfg(feature = "server")]
 pub use prior_context_queries::PriorContextOptions;
+#[cfg(feature = "server")]
+mod stats_queries;
+#[cfg(feature = "server")]
+pub use stats_queries::{
+    BugSubsystemFacetSummary, ROLLUP_RESOLUTIONS, RollupBucketRow, RollupRowLimitExceeded,
+    canonical_labels_json, decode_labels_json,
+};
 
 /// The SQL form of [`Database::is_closed_to_new_parts`], for the statements
 /// that have to ask the question of a row they are updating. The two must
@@ -363,6 +378,14 @@ pub struct PatchsetRow {
     pub mr_title: Option<String>,
     pub mr_number: Option<i64>,
     pub priority: Option<i64>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedToApplyOutcome {
+    MarkedFailedToApply,
+    RequeuedForLateCover,
+    Superseded,
 }
 
 #[cfg(feature = "server")]
@@ -1449,6 +1472,51 @@ fn authorized_bug_ids_subquery(n: usize) -> String {
     )
 }
 
+/// Builds a SQL predicate for [`BugVisibility::Scoped`] matching either
+/// authorized section membership or direct bug assignment, appending bind
+/// parameters to `params`. Returns `None` when both scope and assignee are
+/// empty (caller must fail closed and return no rows).
+#[cfg(feature = "server")]
+fn scoped_bug_visibility_predicate(
+    id_col: &str,
+    assignee_col: &str,
+    sections: &[String],
+    assignee: Option<&str>,
+    params: &mut Vec<libsql::Value>,
+) -> Option<String> {
+    let titles: Vec<&str> = sections
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let assignee_email = assignee.map(str::trim).filter(|s| !s.is_empty());
+
+    match (titles.is_empty(), assignee_email) {
+        (true, None) => None,
+        (false, None) => {
+            let subquery = authorized_bug_ids_subquery(titles.len());
+            for title in titles.iter().chain(&titles) {
+                params.push(libsql::Value::Text((*title).to_string()));
+            }
+            Some(format!("{id_col} IN ({subquery})"))
+        }
+        (true, Some(who)) => {
+            params.push(libsql::Value::Text(who.to_string()));
+            Some(format!("{assignee_col} = ? COLLATE NOCASE"))
+        }
+        (false, Some(who)) => {
+            let subquery = authorized_bug_ids_subquery(titles.len());
+            for title in titles.iter().chain(&titles) {
+                params.push(libsql::Value::Text((*title).to_string()));
+            }
+            params.push(libsql::Value::Text(who.to_string()));
+            Some(format!(
+                "({id_col} IN ({subquery}) OR {assignee_col} = ? COLLATE NOCASE)"
+            ))
+        }
+    }
+}
+
 /// Splits an attribution into the rows for the `source`-carrying table and
 /// the upstream grant titles, trimmed, without empties or duplicates.
 #[cfg(feature = "server")]
@@ -1662,15 +1730,32 @@ pub enum BugVisibility<'a> {
     /// Every bug. For Sashiko operators, the kernel security list, and
     /// maintainers of a section that claims the whole tree.
     Unrestricted,
-    /// Only bugs that the MAINTAINERS file attributes to one of these section
-    /// titles. Matching is ASCII case-insensitive, and rows attributed by a
-    /// directory prefix or by the caller are never matched.
-    Sections(&'a [String]),
+    /// Only bugs that the MAINTAINERS file or `bugs_access.toml` attributes to
+    /// one of `sections` (ASCII case-insensitive; path-prefix and
+    /// caller-supplied rows are never matched), plus any bug directly assigned
+    /// to `assignee` (ASCII case-insensitive) when present.
+    Scoped {
+        sections: &'a [String],
+        assignee: Option<&'a str>,
+    },
+}
+
+impl<'a> BugVisibility<'a> {
+    /// Convenience constructor for section-only visibility without an assignee.
+    pub const fn sections(sections: &'a [String]) -> Self {
+        Self::Scoped {
+            sections,
+            assignee: None,
+        }
+    }
 }
 
 impl Default for BugVisibility<'_> {
     fn default() -> Self {
-        BugVisibility::Sections(&[])
+        BugVisibility::Scoped {
+            sections: &[],
+            assignee: None,
+        }
     }
 }
 
@@ -1728,6 +1813,10 @@ pub enum EmailKind {
     /// A review result or a patchwork notification, tied to a patch.
     #[default]
     ReviewNotification,
+    /// A consolidated review summary for a multi-patch series, tied to a patchset.
+    PatchsetSummary,
+    /// An opt-in notification that a patchset failed to apply or failed review.
+    PatchsetFailure,
     /// A sign-in link, tied to a person.
     SignInLink,
     /// A notice to the person a bug was just assigned to.
@@ -1741,17 +1830,31 @@ impl EmailKind {
     pub fn as_str(self) -> &'static str {
         match self {
             EmailKind::ReviewNotification => "review_notification",
+            EmailKind::PatchsetSummary => "patchset_summary",
+            EmailKind::PatchsetFailure => "patchset_failure",
             EmailKind::SignInLink => "sign_in_link",
             EmailKind::BugAssignment => "bug_assignment",
             EmailKind::Unrecognized => "unrecognized",
         }
     }
 
+    /// True for replies posted into a patch or series mailing-list thread
+    /// (as opposed to transactional emails sent directly to a person).
+    pub fn is_review_thread_reply(self) -> bool {
+        matches!(
+            self,
+            EmailKind::ReviewNotification | EmailKind::PatchsetSummary | EmailKind::PatchsetFailure
+        )
+    }
+
     /// The List-Id label for email sent to a person rather than to a patch's
     /// thread, or None for review notifications.
     pub fn transactional_list_label(self) -> Option<&'static str> {
         match self {
-            EmailKind::ReviewNotification | EmailKind::Unrecognized => None,
+            EmailKind::ReviewNotification
+            | EmailKind::PatchsetSummary
+            | EmailKind::PatchsetFailure
+            | EmailKind::Unrecognized => None,
             EmailKind::SignInLink => Some("sashiko-auth"),
             EmailKind::BugAssignment => Some("sashiko-bugs"),
         }
@@ -1766,6 +1869,8 @@ impl EmailKind {
             "sign_in_link" => EmailKind::SignInLink,
             "bug_assignment" => EmailKind::BugAssignment,
             "review_notification" => EmailKind::ReviewNotification,
+            "patchset_summary" => EmailKind::PatchsetSummary,
+            "patchset_failure" => EmailKind::PatchsetFailure,
             other => {
                 tracing::warn!("Unrecognized email kind {:?}, delivering plainly", other);
                 EmailKind::Unrecognized
@@ -1812,6 +1917,7 @@ pub struct PatchworkOutboxRow {
 pub struct ForgeOutboxRow {
     pub id: i64,
     pub patchset_id: i64,
+    pub mr_url: Option<String>,
     pub provider: String,
     pub repo: String,
     pub pr_number: i64,
@@ -2412,7 +2518,7 @@ impl Database {
                     "SELECT 1 FROM patchsets ps
                      JOIN meta m ON m.key = 'patchset_active_gen:' || CAST(ps.id AS TEXT)
                      WHERE ps.id = ?
-                       AND ps.status IN ('In Review', 'Reviewed', 'Failed')
+                       AND ps.status IN ('In Review', 'Reviewed', 'Failed', 'Failed To Apply', 'FailedToApply')
                        AND CAST(m.value AS INTEGER) = ?",
                     libsql::params![claim.patchset_id, claim.generation],
                 )
@@ -3463,6 +3569,138 @@ impl Database {
             }
         }
 
+        if current_version < 23 {
+            info!("Applying database migration version 23 (patchset email outbox column)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 23 {
+                debug!(
+                    "Database already at version {} under the migration lock; skipping version 23.",
+                    locked_version
+                );
+                tx.rollback().await?;
+            } else {
+                let has_email_outbox = {
+                    let mut rows = tx
+                        .query(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'email_outbox'",
+                            (),
+                        )
+                        .await?;
+                    rows.next().await?.is_some()
+                };
+                if has_email_outbox {
+                    let (has_patchset_id, has_related_count) = {
+                        let mut columns = tx.query("PRAGMA table_info(email_outbox)", ()).await?;
+                        let mut found_patchset_id = false;
+                        let mut found_related_count = false;
+                        while let Some(row) = columns.next().await? {
+                            let name: String = row.get(1)?;
+                            found_patchset_id |= name == "patchset_id";
+                            found_related_count |= name == "related_preexisting_count";
+                        }
+                        (found_patchset_id, found_related_count)
+                    };
+                    if !has_patchset_id && !has_related_count {
+                        tx.execute_batch(include_str!("migrations/023_patchset_email_outbox.sql"))
+                            .await?;
+                    } else {
+                        if !has_patchset_id {
+                            tx.execute(
+                                "ALTER TABLE email_outbox ADD COLUMN patchset_id INTEGER REFERENCES patchsets(id)",
+                                (),
+                            )
+                            .await?;
+                        }
+                        if !has_related_count {
+                            tx.execute(
+                                "ALTER TABLE email_outbox ADD COLUMN related_preexisting_count INTEGER NOT NULL DEFAULT 0",
+                                (),
+                            )
+                            .await?;
+                        }
+                        tx.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_email_outbox_patchset_id ON email_outbox(patchset_id)",
+                            (),
+                        )
+                        .await?;
+                    }
+                }
+                tx.execute("PRAGMA user_version = 23", ()).await?;
+                tx.commit().await?;
+            }
+        }
+
+        if current_version < 24 {
+            info!("Applying database migration version 24 (O(1) statistics rollups and gauges)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 24 {
+                debug!(
+                    "Database already at version {} under the migration lock; skipping version 24.",
+                    locked_version
+                );
+                tx.rollback().await?;
+            } else {
+                tx.execute_batch(include_str!("migrations/024_stats_rollups.sql"))
+                    .await?;
+                stats_queries::apply_migration_24_seeds_and_triggers(&tx).await?;
+                tx.execute("PRAGMA user_version = 24", ()).await?;
+                tx.commit().await?;
+            }
+        }
+
+        if current_version < 25 {
+            info!("Applying database migration version 25 (submitter_email tracking)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 25 {
+                debug!(
+                    "Database already at version {} under the migration lock; skipping version 25.",
+                    locked_version
+                );
+                tx.rollback().await?;
+            } else {
+                let mut has_submitter_email = false;
+                {
+                    let mut cols = tx.query("PRAGMA table_info(patchsets)", ()).await?;
+                    while let Some(row) = cols.next().await? {
+                        if row
+                            .get::<String>(1)?
+                            .eq_ignore_ascii_case("submitter_email")
+                        {
+                            has_submitter_email = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_submitter_email {
+                    tx.execute_batch(include_str!("migrations/025_submitter_email.sql"))
+                        .await?;
+                }
+                tx.execute("PRAGMA user_version = 25", ()).await?;
+                tx.commit().await?;
+            }
+        }
+
         let has_patchwork_outbox = {
             let mut rows = self
                 .read_conn()
@@ -3480,10 +3718,83 @@ impl Database {
             )
             .await?;
         }
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stats_rollups_cover ON stats_rollups(resolution_secs, series_id, bucket_ts, value)",
+            (),
+        )
+        .await?;
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stats_bug_subsys_cover ON stats_bug_subsystem_facets(is_authorizing, subsystem, lifecycle_status, severity_int, security_rating, count)",
+            (),
+        )
+        .await?;
+        let has_bugs = {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bugs'",
+                    (),
+                )
+                .await?;
+            rows.next().await?.is_some()
+        };
+        if has_bugs {
+            self.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bugs_fixed_updated ON bugs(updated_at, id) WHERE lifecycle_status = 'fixed'",
+                (),
+            )
+            .await?;
+            self.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bugs_assignee_nocase ON bugs(assignee COLLATE NOCASE, lifecycle_status)",
+                (),
+            )
+            .await?;
+        }
 
-        debug!("Database schema is up to date at version 22.");
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS consumed_sign_in_tokens (
+                token_hash TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )",
+            (),
+        )
+        .await?;
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_consumed_sign_in_tokens_expires
+             ON consumed_sign_in_tokens(expires_at)",
+            (),
+        )
+        .await?;
+
+        debug!("Database schema is up to date at version 23.");
 
         Ok(())
+    }
+
+    /// Atomically marks a sign-in link token hash as consumed so each magic
+    /// sign-in link can only be redeemed once. Returns `true` on the first
+    /// redemption and `false` on any replay.
+    pub async fn consume_sign_in_token(
+        &self,
+        token_hash: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.begin_immediate_transaction().await?;
+        tx.execute(
+            "DELETE FROM consumed_sign_in_tokens WHERE expires_at < ?1",
+            libsql::params![now],
+        )
+        .await?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO consumed_sign_in_tokens (token_hash, expires_at)
+                 VALUES (?1, ?2)",
+                libsql::params![token_hash, expires_at],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(inserted > 0)
     }
 
     /// Repeats the borrowed name repair until it stops rewriting rows.
@@ -3938,6 +4249,33 @@ impl Database {
         inline_review: Option<&str>,
         logs: Option<&str>,
     ) -> Result<()> {
+        self.complete_review_with_model(
+            review_id,
+            status,
+            result,
+            summary,
+            interaction_id,
+            inline_review,
+            logs,
+            None,
+        )
+        .await
+    }
+
+    /// Record the worker's model attribution with the same claim and
+    /// cancellation checks as the result, even without token telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn complete_review_with_model(
+        &self,
+        review_id: i64,
+        status: &str,
+        result: &str,
+        summary: Option<&str>,
+        interaction_id: Option<&str>,
+        inline_review: Option<&str>,
+        logs: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
         let (claim_ps_id, claim_gen) = self.claim_params();
         let compressed_inline_review =
             crate::compression::compress_opt_string_async(inline_review).await;
@@ -3945,7 +4283,8 @@ impl Database {
         let updated = self
             .execute(
                 "UPDATE reviews
-                    SET status = ?, result_description = ?, summary = ?, interaction_id = ?, inline_review = ?, logs = ?
+                    SET status = ?, result_description = ?, summary = ?, interaction_id = ?,
+                        inline_review = ?, logs = ?, model = COALESCE(?, model)
                   WHERE id = ?
                     AND (
                         (? = 'Cancelled' AND EXISTS (
@@ -3976,6 +4315,7 @@ impl Database {
                     interaction_id,
                     compressed_inline_review,
                     compressed_logs,
+                    model,
                     review_id,
                     status,
                     status,
@@ -4602,6 +4942,15 @@ impl Database {
             || enrichment.tokens_out.is_some()
             || enrichment.tokens_cached.is_some()
         {
+            let ti = enrichment.tokens_in.unwrap_or(0) as u64;
+            let to = enrichment.tokens_out.unwrap_or(0) as u64;
+            let tc = enrichment.tokens_cached.unwrap_or(0) as u64;
+            crate::metrics::add_ai_tokens(
+                crate::metrics::AiWorkload::Bug,
+                ti.saturating_sub(tc),
+                tc,
+                to,
+            );
             let interaction_id = format!("bug_enrichment:{id}");
             self.execute(
                 "INSERT OR REPLACE INTO ai_interactions (
@@ -4805,6 +5154,52 @@ impl Database {
             sections.entry(bug_id).or_default().push(subsystem);
         }
         Ok(sections)
+    }
+
+    /// Returns whether `email` is currently assigned to at least one bug
+    /// (ASCII case-insensitive).
+    pub async fn has_assigned_bug(&self, email: &str) -> Result<bool> {
+        let trimmed = email.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT EXISTS(SELECT 1 FROM bugs WHERE assignee = ? COLLATE NOCASE)",
+                libsql::params![trimmed.to_string()],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        })
+    }
+
+    /// Batch-fetches non-null `assignee` values for the given `bug_ids`.
+    pub async fn assignees_for_bugs(
+        &self,
+        bug_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>> {
+        let mut assignees = std::collections::HashMap::new();
+        if bug_ids.is_empty() {
+            return Ok(assignees);
+        }
+        let placeholders = vec!["?"; bug_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT id, assignee FROM bugs WHERE assignee IS NOT NULL AND id IN ({placeholders})"
+        );
+        let params: Vec<libsql::Value> = bug_ids
+            .iter()
+            .map(|&id| libsql::Value::Integer(id))
+            .collect();
+        let mut rows = self.read_conn().query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            let id: i64 = row.get(0)?;
+            let assignee: String = row.get(1)?;
+            assignees.insert(id, assignee);
+        }
+        Ok(assignees)
     }
 
     /// Adds MAINTAINERS sections to a patchset without removing any.
@@ -5031,6 +5426,142 @@ impl Database {
         Ok(())
     }
 
+    /// Reconciles `source = 'maintainers_section'` rows in `bug_subsystems`
+    /// for a page of bugs against current `MAINTAINERS` attribution.
+    ///
+    /// Pre-checks the page on the read connection so pages with no diff never
+    /// acquire the SQLite write lock. For changed bugs, updates audit metadata
+    /// without bumping `bugs.updated_at`, deletes stale `maintainers_section`
+    /// rows, and upserts newly matched rows (leaving unrelated `path_prefix`
+    /// and `caller_supplied` rows untouched). Returns the number of bugs
+    /// updated.
+    pub async fn reconcile_bug_maintainer_sections_batch(
+        &self,
+        rows: &[(i64, Vec<String>)],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let existing_by_bug = self.maintainer_sections_for_bugs(&ids).await?;
+
+        let mut to_update: Vec<(i64, std::collections::BTreeSet<&str>)> = Vec::new();
+        for (bug_id, wanted_list) in rows {
+            let wanted: std::collections::BTreeSet<&str> = wanted_list
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let current = existing_by_bug.get(bug_id);
+            let unchanged = match current {
+                Some(cur) => {
+                    cur.len() == wanted.len() && cur.iter().all(|s| wanted.contains(s.as_str()))
+                }
+                None => wanted.is_empty(),
+            };
+            if !unchanged {
+                to_update.push((*bug_id, wanted));
+            }
+        }
+        if to_update.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        let mut updated = 0usize;
+        for (bug_id, wanted) in to_update {
+            // Re-read inside the write transaction and drain the cursor before
+            // issuing writes so concurrent bug updates cannot be clobbered.
+            let existing: std::collections::BTreeSet<String> = {
+                let mut qrows = tx_db
+                    .read_conn()
+                    .query(
+                        "SELECT subsystem FROM bug_subsystems WHERE bug_id = ? AND source = ?",
+                        libsql::params![bug_id, SubsystemSource::MaintainersSection.as_str()],
+                    )
+                    .await?;
+                let mut found = std::collections::BTreeSet::new();
+                while let Some(row) = qrows.next().await? {
+                    found.insert(row.get::<String>(0)?);
+                }
+                found
+            };
+            if existing.len() == wanted.len()
+                && existing.iter().all(|s| wanted.contains(s.as_str()))
+            {
+                continue;
+            }
+            // Stamp audit metadata without changing `updated_at` so listing
+            // sort order, fix_check cursors, and 60d fixed metrics stay stable.
+            tx_db
+                .execute(
+                    "UPDATE bugs SET audit_author = 'system', audit_tool = 'maintainers_reconcile', audit_model = NULL WHERE id = ?",
+                    libsql::params![bug_id],
+                )
+                .await?;
+            for sub in &existing {
+                if !wanted.contains(sub.as_str()) {
+                    tx_db
+                        .execute(
+                            "DELETE FROM bug_subsystems WHERE bug_id = ? AND subsystem = ? AND source = ?",
+                            libsql::params![
+                                bug_id,
+                                sub.as_str(),
+                                SubsystemSource::MaintainersSection.as_str()
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            for name in &wanted {
+                if !existing.contains(*name) {
+                    tx_db
+                        .execute(
+                            UPSERT_BUG_SUBSYSTEM_SQL,
+                            libsql::params![
+                                bug_id,
+                                *name,
+                                SubsystemSource::MaintainersSection.as_str()
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            updated += 1;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn maintainer_sections_for_bugs(
+        &self,
+        bug_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, std::collections::BTreeSet<String>>> {
+        let mut by_bug: std::collections::HashMap<i64, std::collections::BTreeSet<String>> =
+            std::collections::HashMap::new();
+        if bug_ids.is_empty() {
+            return Ok(by_bug);
+        }
+        let placeholders = vec!["?"; bug_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT bug_id, subsystem FROM bug_subsystems
+              WHERE source = '{}' AND bug_id IN ({placeholders})",
+            SubsystemSource::MaintainersSection.as_str(),
+        );
+        let params: Vec<libsql::Value> = bug_ids
+            .iter()
+            .map(|&id| libsql::Value::Integer(id))
+            .collect();
+        let mut rows = self.read_conn().query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            let bug_id: i64 = row.get(0)?;
+            let subsystem: String = row.get(1)?;
+            by_bug.entry(bug_id).or_default().insert(subsystem);
+        }
+        Ok(by_bug)
+    }
+
     /// Replaces the upstream grant rows of a page of patchsets in one short
     /// transaction.
     pub async fn replace_patchset_upstream_sections_batch(
@@ -5253,9 +5784,9 @@ impl Database {
                       ) AS model,
                       COALESCE(
                           NULLIF(NULLIF(trim(e.tool), ''), 'sashiko'),
-                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = f.id LIMIT 1),
-                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.duplicate_of_id LIMIT 1),
-                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM reviews r LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE r.patchset_id = b.discovered_in_patchset_id LIMIT 1),
+                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = f.id LIMIT 1),
+                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.duplicate_of_id LIMIT 1),
+                          (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM reviews r LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE r.patchset_id = b.discovered_in_patchset_id LIMIT 1),
                           NULLIF(trim(e.tool), '')
                       ) AS tool
                FROM family f
@@ -5351,9 +5882,9 @@ impl Database {
                         (SELECT r.model FROM reviews r WHERE r.patchset_id = b.discovered_in_patchset_id AND r.model IS NOT NULL AND trim(r.model) != '' LIMIT 1)
                     ) AS model,
                     COALESCE(
-                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.id LIMIT 1),
-                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.duplicate_of_id LIMIT 1),
-                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' ELSE 'sashiko:linux_patch_review' END FROM reviews r LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE r.patchset_id = b.discovered_in_patchset_id LIMIT 1)
+                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.id LIMIT 1),
+                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM bug_reviews rb JOIN reviews r ON r.id = rb.review_id LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE rb.bug_id = b.duplicate_of_id LIMIT 1),
+                        (SELECT CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR b.bugid LIKE 'sashiko-%' OR b.audit_tool LIKE 'sashiko:sashiko%' OR p.slug LIKE 'sashiko-%' OR p.mr_url LIKE '%/sashiko/%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_patch_review' WHEN ?2 LIKE 'sashiko:gcc%' OR b.bugid LIKE 'gcc-%' OR b.audit_tool LIKE 'sashiko:gcc%' OR p.slug LIKE 'gcc-%' OR p.mr_url LIKE '%/gcc/%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_patch_review' WHEN ?2 LIKE 'sashiko:qemu%' OR b.bugid LIKE 'qemu-%' OR b.audit_tool LIKE 'sashiko:qemu%' OR p.slug LIKE 'qemu-%' OR p.mr_url LIKE '%/qemu/%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_patch_review' WHEN ?2 LIKE 'sashiko:zephyr%' OR b.bugid LIKE 'zephyr-%' OR b.audit_tool LIKE 'sashiko:zephyr%' OR p.slug LIKE 'zephyr-%' OR p.mr_url LIKE '%/zephyr/%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_patch_review' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR b.bugid LIKE 'e2fsprogs-%' OR b.audit_tool LIKE 'sashiko:e2fsprogs%' OR p.slug LIKE 'e2fsprogs-%' OR p.mr_url LIKE '%/e2fsprogs/%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_patch_review' WHEN ?2 LIKE 'sashiko:llvm%' OR b.bugid LIKE 'llvm-%' OR b.audit_tool LIKE 'sashiko:llvm%' OR p.slug LIKE 'llvm-%' OR p.mr_url LIKE '%/llvm/%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_patch_review' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR b.bugid LIKE 'binutils-gdb-%' OR b.audit_tool LIKE 'sashiko:binutils_gdb%' OR p.slug LIKE 'binutils-gdb-%' OR p.mr_url LIKE '%/binutils-gdb/%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_patch_review' ELSE 'sashiko:linux_patch_review' END FROM reviews r LEFT JOIN patchsets p ON p.id = r.patchset_id WHERE r.patchset_id = b.discovered_in_patchset_id LIMIT 1)
                     ) AS tool
                  FROM bugs b WHERE b.id = ?1",
                 libsql::params![bug_id, self.bug_tool.as_str()],
@@ -5980,7 +6511,7 @@ impl Database {
                         attempt_count = attempt_count + 1,
                         updated_at = ?3,
                         audit_author = 'system',
-                        audit_tool = CASE WHEN ?5 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?5 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?5 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?5 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' ELSE 'sashiko:linux_bug' END,
+                        audit_tool = CASE WHEN ?5 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?5 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?5 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?5 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' WHEN ?5 LIKE 'sashiko:e2fsprogs%' OR bugid LIKE 'e2fsprogs-%' OR audit_tool LIKE 'sashiko:e2fsprogs%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_bug' WHEN ?5 LIKE 'sashiko:llvm%' OR bugid LIKE 'llvm-%' OR audit_tool LIKE 'sashiko:llvm%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_bug' WHEN ?5 LIKE 'sashiko:binutils_gdb%' OR bugid LIKE 'binutils-gdb-%' OR audit_tool LIKE 'sashiko:binutils_gdb%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_bug' ELSE 'sashiko:linux_bug' END,
                         audit_model = NULL
                   WHERE id = (
                       SELECT id FROM bugs
@@ -6143,7 +6674,7 @@ impl Database {
                         lease_expires_at = NULL,
                         updated_at = ?1,
                         audit_author = 'system',
-                        audit_tool = CASE WHEN ?3 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?3 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?3 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?3 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' ELSE 'sashiko:linux_bug' END,
+                        audit_tool = CASE WHEN ?3 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?3 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?3 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?3 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' WHEN ?3 LIKE 'sashiko:e2fsprogs%' OR bugid LIKE 'e2fsprogs-%' OR audit_tool LIKE 'sashiko:e2fsprogs%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_bug' WHEN ?3 LIKE 'sashiko:llvm%' OR bugid LIKE 'llvm-%' OR audit_tool LIKE 'sashiko:llvm%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_bug' WHEN ?3 LIKE 'sashiko:binutils_gdb%' OR bugid LIKE 'binutils-gdb-%' OR audit_tool LIKE 'sashiko:binutils_gdb%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_bug' ELSE 'sashiko:linux_bug' END,
                         audit_model = NULL
                   WHERE attempt_count >= ?2
                     AND (pipeline_state IN ('pending', 'failed')
@@ -6185,7 +6716,7 @@ impl Database {
                         lease_expires_at = NULL,
                         updated_at = ?1,
                         audit_author = 'system',
-                        audit_tool = CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?2 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?2 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?2 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' ELSE 'sashiko:linux_bug' END,
+                        audit_tool = CASE WHEN ?2 LIKE 'sashiko:sashiko%' OR bugid LIKE 'sashiko-%' OR audit_tool LIKE 'sashiko:sashiko%' OR (SELECT value FROM meta WHERE key = 'project') = 'sashiko' THEN 'sashiko:sashiko_bug' WHEN ?2 LIKE 'sashiko:gcc%' OR bugid LIKE 'gcc-%' OR audit_tool LIKE 'sashiko:gcc%' OR (SELECT value FROM meta WHERE key = 'project') = 'gcc' THEN 'sashiko:gcc_bug' WHEN ?2 LIKE 'sashiko:qemu%' OR bugid LIKE 'qemu-%' OR audit_tool LIKE 'sashiko:qemu%' OR (SELECT value FROM meta WHERE key = 'project') = 'qemu' THEN 'sashiko:qemu_bug' WHEN ?2 LIKE 'sashiko:zephyr%' OR bugid LIKE 'zephyr-%' OR audit_tool LIKE 'sashiko:zephyr%' OR (SELECT value FROM meta WHERE key = 'project') = 'zephyr' THEN 'sashiko:zephyr_bug' WHEN ?2 LIKE 'sashiko:e2fsprogs%' OR bugid LIKE 'e2fsprogs-%' OR audit_tool LIKE 'sashiko:e2fsprogs%' OR (SELECT value FROM meta WHERE key = 'project') = 'e2fsprogs' THEN 'sashiko:e2fsprogs_bug' WHEN ?2 LIKE 'sashiko:llvm%' OR bugid LIKE 'llvm-%' OR audit_tool LIKE 'sashiko:llvm%' OR (SELECT value FROM meta WHERE key = 'project') = 'llvm' THEN 'sashiko:llvm_bug' WHEN ?2 LIKE 'sashiko:binutils_gdb%' OR bugid LIKE 'binutils-gdb-%' OR audit_tool LIKE 'sashiko:binutils_gdb%' OR (SELECT value FROM meta WHERE key = 'project') = 'binutils-gdb' THEN 'sashiko:binutils_gdb_bug' ELSE 'sashiko:linux_bug' END,
                         audit_model = NULL
                   WHERE pipeline_state = 'running'
                     AND (lease_expires_at IS NULL OR lease_expires_at < ?1)",
@@ -7232,20 +7763,17 @@ impl Database {
         // The scope predicate goes in before the caller's own filters so that a
         // subsystem filter can only narrow what the principal may already see.
         // Filtering in Rust after the query would corrupt the pagination count.
-        if let BugVisibility::Sections(scope) = params.visibility {
-            let titles: Vec<&str> = scope
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if titles.is_empty() {
+        if let BugVisibility::Scoped { sections, assignee } = params.visibility {
+            let Some(pred) = scoped_bug_visibility_predicate(
+                "id",
+                "assignee",
+                sections,
+                assignee,
+                &mut query_params,
+            ) else {
                 return Ok((Vec::new(), 0));
-            }
-            let subquery = authorized_bug_ids_subquery(titles.len());
-            conditions.push(format!("id IN ({subquery})").into());
-            for title in titles.iter().chain(&titles) {
-                query_params.push(libsql::Value::Text(title.to_string()));
-            }
+            };
+            conditions.push(pred.into());
         }
 
         if let Some(subs) = params.subsystems {
@@ -7522,20 +8050,17 @@ impl Database {
         let mut params: Vec<libsql::Value> = vec![libsql::Value::Text(st.as_str().to_string())];
         let scope_clause = match visibility {
             BugVisibility::Unrestricted => String::new(),
-            BugVisibility::Sections(scope) => {
-                let titles: Vec<&str> = scope
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if titles.is_empty() {
+            BugVisibility::Scoped { sections, assignee } => {
+                let Some(pred) = scoped_bug_visibility_predicate(
+                    "b.id",
+                    "b.assignee",
+                    sections,
+                    assignee,
+                    &mut params,
+                ) else {
                     return Ok(Vec::new());
-                }
-                let subquery = authorized_bug_ids_subquery(titles.len());
-                for title in titles.iter().chain(&titles) {
-                    params.push(libsql::Value::Text((*title).to_string()));
-                }
-                format!(" AND b.id IN ({subquery})")
+                };
+                format!(" AND {pred}")
             }
         };
         let sql = format!(
@@ -8016,220 +8541,27 @@ impl Database {
     }
 
     pub async fn get_timeline_stats(&self, subsystem_id: Option<i64>) -> Result<serde_json::Value> {
-        let mut messages_data = Vec::new();
-
-        if let Some(sid) = subsystem_id {
-            let sql_msgs =
-                "SELECT strftime('%Y-%m-%d', date, 'unixepoch') as day, count(*) FROM messages m
-             JOIN messages_subsystems ms ON m.id = ms.message_id
-             WHERE ms.subsystem_id = ?
-             GROUP BY day ORDER BY day";
-            let mut rows = self
-                .read_conn()
-                .query(sql_msgs, libsql::params![sid])
-                .await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let count: i64 = row.get(1)?;
-                    messages_data.push(json!({"day": day, "count": count}));
-                }
-            }
-        } else {
-            let sql_msgs = "SELECT strftime('%Y-%m-%d', date, 'unixepoch') as day, count(*) FROM messages GROUP BY day ORDER BY day";
-            let mut rows = self.read_conn().query(sql_msgs, ()).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let count: i64 = row.get(1)?;
-                    messages_data.push(json!({"day": day, "count": count}));
-                }
-            }
-        }
-
-        let mut patchsets_data = Vec::new();
-        if let Some(sid) = subsystem_id {
-            let sql = "SELECT strftime('%Y-%m-%d', date, 'unixepoch') as day, status, count(*) FROM patchsets p
-             JOIN patchsets_subsystems ps ON p.id = ps.patchset_id
-             WHERE ps.subsystem_id = ?
-             GROUP BY day, status ORDER BY day";
-            let mut rows = self.read_conn().query(sql, libsql::params![sid]).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let status: Option<String> = row.get(1).ok();
-                    let count: i64 = row.get(2)?;
-                    patchsets_data.push(
-                        json!({"day": day, "status": status.unwrap_or_default(), "count": count}),
-                    );
-                }
-            }
-        } else {
-            let sql = "SELECT strftime('%Y-%m-%d', date, 'unixepoch') as day, status, count(*) FROM patchsets GROUP BY day, status ORDER BY day";
-            let mut rows = self.read_conn().query(sql, ()).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let status: Option<String> = row.get(1).ok();
-                    let count: i64 = row.get(2)?;
-                    patchsets_data.push(
-                        json!({"day": day, "status": status.unwrap_or_default(), "count": count}),
-                    );
-                }
-            }
-        }
-
-        // Patches stats (individual patches)
-        let mut patches_data = Vec::new();
-        if let Some(sid) = subsystem_id {
-            let sql =
-                "SELECT strftime('%Y-%m-%d', m.date, 'unixepoch') as day, count(*) FROM patches p
-              JOIN messages m ON p.message_id = m.message_id
-              JOIN patches_subsystems ps ON p.id = ps.patch_id
-              WHERE ps.subsystem_id = ?
-              GROUP BY day ORDER BY day";
-            let mut rows = self.read_conn().query(sql, libsql::params![sid]).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let count: i64 = row.get(1)?;
-                    patches_data.push(json!({"day": day, "count": count}));
-                }
-            }
-        } else {
-            let sql =
-                "SELECT strftime('%Y-%m-%d', m.date, 'unixepoch') as day, count(*) FROM patches p
-              JOIN messages m ON p.message_id = m.message_id
-              GROUP BY day ORDER BY day";
-            let mut rows = self.read_conn().query(sql, ()).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let count: i64 = row.get(1)?;
-                    patches_data.push(json!({"day": day, "count": count}));
-                }
-            }
-        }
-
-        // Reviews stats (outcomes over time)
-        let mut reviews_data = Vec::new();
-        if let Some(sid) = subsystem_id {
-            let sql = "SELECT 
-                strftime('%Y-%m-%d', r.created_at, 'unixepoch') as day,
-                r.status,
-                COUNT(*) as count
-            FROM reviews r
-            JOIN patchsets_subsystems ps ON r.patchset_id = ps.patchset_id
-            WHERE ps.subsystem_id = ?
-            GROUP BY day, status
-            ORDER BY day";
-            let mut rows = self.read_conn().query(sql, libsql::params![sid]).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let status: String = row.get(1).unwrap_or_else(|_| "unknown".to_string());
-                    let count: i64 = row.get(2)?;
-                    reviews_data.push(json!({"day": day, "status": status, "count": count}));
-                }
-            }
-        } else {
-            let sql = "SELECT 
-                strftime('%Y-%m-%d', r.created_at, 'unixepoch') as day,
-                r.status,
-                COUNT(*) as count
-            FROM reviews r
-            GROUP BY day, status
-            ORDER BY day";
-            let mut rows = self.read_conn().query(sql, ()).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let status: String = row.get(1).unwrap_or_else(|_| "unknown".to_string());
-                    let count: i64 = row.get(2)?;
-                    reviews_data.push(json!({"day": day, "status": status, "count": count}));
-                }
-            }
-        }
-
-        // Findings stats
-        let mut findings_data = Vec::new();
-        if let Some(sid) = subsystem_id {
-            let sql = "SELECT 
-                strftime('%Y-%m-%d', r.created_at, 'unixepoch') as day,
-                CASE f.severity 
-                    WHEN 1 THEN 'low' 
-                    WHEN 2 THEN 'medium' 
-                    WHEN 3 THEN 'high' 
-                    WHEN 4 THEN 'critical' 
-                    ELSE 'unknown' 
-                END as severity,
-                COUNT(*) as count
-            FROM findings f
-            JOIN reviews r ON f.review_id = r.id
-            JOIN patchsets_subsystems ps ON r.patchset_id = ps.patchset_id
-            WHERE ps.subsystem_id = ?
-            GROUP BY day, severity
-            ORDER BY day";
-            let mut rows = self.read_conn().query(sql, libsql::params![sid]).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let severity: String = row.get(1).unwrap_or_else(|_| "unknown".to_string());
-                    let count: i64 = row.get(2)?;
-                    findings_data.push(json!({"day": day, "severity": severity, "count": count}));
-                }
-            }
-        } else {
-            let sql = "SELECT 
-                strftime('%Y-%m-%d', r.created_at, 'unixepoch') as day,
-                CASE f.severity 
-                    WHEN 1 THEN 'low' 
-                    WHEN 2 THEN 'medium' 
-                    WHEN 3 THEN 'high' 
-                    WHEN 4 THEN 'critical' 
-                    ELSE 'unknown' 
-                END as severity,
-                COUNT(*) as count
-            FROM findings f
-            JOIN reviews r ON f.review_id = r.id
-            GROUP BY day, severity
-            ORDER BY day";
-            let mut rows = self.read_conn().query(sql, ()).await?;
-            while let Ok(Some(row)) = rows.next().await {
-                if let Ok(day) = row.get::<String>(0) {
-                    let severity: String = row.get(1).unwrap_or_else(|_| "unknown".to_string());
-                    let count: i64 = row.get(2)?;
-                    findings_data.push(json!({"day": day, "severity": severity, "count": count}));
-                }
-            }
-        }
-
-        Ok(json!({
-            "messages": messages_data,
-            "patchsets": patchsets_data,
-            "patches": patches_data,
-            "reviews": reviews_data,
-            "findings": findings_data
-        }))
+        self.get_timeline_stats_o1(subsystem_id).await
     }
 
     pub async fn get_review_stats(&self) -> Result<serde_json::Value> {
-        let mut total_rows = self
-            .read_conn()
-            .query(
-                "SELECT count(*) FROM reviews WHERE status NOT IN ('Pending', 'In Review')",
-                (),
-            )
+        let gauge_rows = self
+            .get_state_gauges_by_metric("sashiko_reviews_stored")
             .await?;
-        let total_reviews: i64 = if let Ok(Some(row)) = total_rows.next().await {
-            row.get(0).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut failed_rows = self
-            .read_conn()
-            .query(
-                "SELECT count(*) FROM reviews WHERE status NOT IN ('Pending', 'In Review') AND (lower(status) LIKE '%failed%' OR lower(status) LIKE '%error%')",
-                (),
-            )
-            .await?;
-        let total_failures: i64 = if let Ok(Some(row)) = failed_rows.next().await {
-            row.get(0).unwrap_or(0)
-        } else {
-            0
-        };
+        let mut total_reviews: i64 = 0;
+        let mut total_failures: i64 = 0;
+        for (lj, val) in gauge_rows {
+            let labels = decode_labels_json(&lj);
+            let st = labels.get("status").map_or("", String::as_str);
+            if matches!(st, "Pending" | "In Review") {
+                continue;
+            }
+            total_reviews += val;
+            let low = st.to_ascii_lowercase();
+            if low.contains("failed") || low.contains("error") {
+                total_failures += val;
+            }
+        }
 
         let sql = "WITH last_reviews AS (
             SELECT * FROM reviews ORDER BY id DESC LIMIT 1000
@@ -8315,8 +8647,8 @@ impl Database {
                        SELECT id FROM reviews ORDER BY id DESC LIMIT 1000 \
                    ) \
                    SELECT tu.provider, tu.model, tu.tool_name, count(*), avg(tu.output_length) \
-                   FROM tool_usages tu \
-                   JOIN last_reviews r ON tu.review_id = r.id \
+                   FROM last_reviews r \
+                   JOIN tool_usages tu INDEXED BY idx_tool_usages_review ON tu.review_id = r.id \
                    GROUP BY tu.provider, tu.model, tu.tool_name";
         let mut rows = self.read_conn().query(sql, ()).await?;
         let mut stats = Vec::new();
@@ -8478,12 +8810,20 @@ impl Database {
     }
 
     pub async fn add_subsystem_to_patch(&self, patch_id: i64, subsystem_id: i64) -> Result<()> {
-        self.execute(
-            "INSERT OR IGNORE INTO patches_subsystems (patch_id, subsystem_id) VALUES (?, ?)",
-            libsql::params![patch_id, subsystem_id],
+        if self.in_transaction {
+            self.execute(
+                "INSERT OR IGNORE INTO patches_subsystems (patch_id, subsystem_id) VALUES (?, ?)",
+                libsql::params![patch_id, subsystem_id],
+            )
+            .await?;
+            return Ok(());
+        }
+        self.add_subsystem_link_with_rollup(
+            stats_queries::SubsystemLinkTarget::Patch,
+            patch_id,
+            subsystem_id,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn add_subsystem_to_patchset(
@@ -8491,12 +8831,20 @@ impl Database {
         patchset_id: i64,
         subsystem_id: i64,
     ) -> Result<()> {
-        self.execute(
-            "INSERT OR IGNORE INTO patchsets_subsystems (patchset_id, subsystem_id) VALUES (?, ?)",
-            libsql::params![patchset_id, subsystem_id],
+        if self.in_transaction {
+            self.execute(
+                "INSERT OR IGNORE INTO patchsets_subsystems (patchset_id, subsystem_id) VALUES (?, ?)",
+                libsql::params![patchset_id, subsystem_id],
+            )
+            .await?;
+            return Ok(());
+        }
+        self.add_subsystem_link_with_rollup(
+            stats_queries::SubsystemLinkTarget::Patchset,
+            patchset_id,
+            subsystem_id,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn get_message_id_by_msg_id(&self, msg_id: &str) -> Result<Option<i64>> {
@@ -9310,6 +9658,51 @@ impl Database {
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
     ) -> Result<Option<i64>> {
+        self.create_patchset_with_default_priority_and_submitter(
+            thread_id,
+            cover_letter_message_id,
+            message_id,
+            subject,
+            author,
+            date,
+            total_parts,
+            parser_version,
+            to,
+            cc,
+            version,
+            part_index,
+            baseline_id,
+            strict_author,
+            skip_filters,
+            only_filters,
+            default_priority,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_patchset_with_default_priority_and_submitter(
+        &self,
+        thread_id: i64,
+        cover_letter_message_id: Option<&str>,
+        message_id: &str,
+        subject: &str,
+        author: &str,
+        date: i64,
+        total_parts: u32,
+        parser_version: i32,
+        to: &str,
+        cc: &str,
+        version: Option<u32>,
+        part_index: u32,
+        baseline_id: Option<i64>,
+        strict_author: bool,
+        skip_filters: Option<&Vec<String>>,
+        only_filters: Option<&Vec<String>>,
+        default_priority: i64,
+        submitter_email: Option<&str>,
+    ) -> Result<Option<i64>> {
         let res = self
             .create_patchset_inner(
                 thread_id,
@@ -9329,6 +9722,7 @@ impl Database {
                 skip_filters,
                 only_filters,
                 default_priority,
+                submitter_email,
             )
             .await?;
 
@@ -9404,6 +9798,7 @@ impl Database {
         skip_filters: Option<&Vec<String>>,
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
+        submitter_email: Option<&str>,
     ) -> Result<Option<i64>> {
         let tx_guard = if self.in_transaction {
             None
@@ -9434,6 +9829,7 @@ impl Database {
                 skip_filters,
                 only_filters,
                 default_priority,
+                submitter_email,
             )
             .await;
 
@@ -9473,7 +9869,9 @@ impl Database {
         skip_filters: Option<&Vec<String>>,
         only_filters: Option<&Vec<String>>,
         default_priority: i64,
+        submitter_email: Option<&str>,
     ) -> Result<Option<i64>> {
+        let normalized_submitter = submitter_email.and_then(crate::patch::canonicalize_email);
         let skip_filters_json = skip_filters.map(|f| serde_json::to_string(f).unwrap_or_default());
         let only_filters_json = only_filters.map(|f| serde_json::to_string(f).unwrap_or_default());
         let explicit_ver = version
@@ -9506,9 +9904,9 @@ impl Database {
             // When using the @sashiko.local fallback, scope the query
             // to the same thread to avoid cross-patchset contamination.
             let query = if scope_to_thread {
-                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts FROM patchsets WHERE cover_letter_message_id = ? AND thread_id = ?"
+                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts, COALESCE(parser_version, 0) FROM patchsets WHERE cover_letter_message_id = ? AND thread_id = ?"
             } else {
-                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts FROM patchsets WHERE cover_letter_message_id = ?"
+                "SELECT id, date, author, subject, subject_index, total_parts, status, thread_id, received_parts, COALESCE(parser_version, 0) FROM patchsets WHERE cover_letter_message_id = ?"
             };
             let mut rows = if scope_to_thread {
                 self.read_conn()
@@ -9528,6 +9926,7 @@ impl Database {
                 let existing_status: String = row.get(6).unwrap_or_else(|_| "Unknown".to_string());
                 let existing_thread_id: Option<i64> = row.get(7).ok();
                 let existing_received: u32 = row.get(8).unwrap_or(0);
+                let existing_parser_version: i64 = row.get(9).unwrap_or(0);
 
                 let is_duplicate = self.patchset_holds_message(id, message_id).await?;
                 let is_synthetic_series = clid.ends_with("@sashiko.local");
@@ -9656,13 +10055,23 @@ impl Database {
 
                 self.execute(
                         "UPDATE patchsets
-                         SET status = 'Incomplete', failed_reason = NULL
+                         SET status = 'Incomplete',
+                             failed_reason = NULL,
+                             submitter_email = CASE
+                                 WHEN status = 'Failed'
+                                  AND ? = 0
+                                  AND COALESCE(received_parts, 0) = 0
+                                  AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                  AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                 THEN ?
+                                 ELSE submitter_email
+                             END
                          WHERE id = ?
                            AND (status = 'Fetching'
                                 OR (status = 'Failed'
                                     AND (COALESCE(received_parts, 0) = 0
                                          OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
-                        libsql::params![id],
+                        libsql::params![existing_parser_version, normalized_submitter.clone(), id],
                     )
                     .await?;
 
@@ -9841,11 +10250,50 @@ impl Database {
                     if let Some(clid) = cover_letter_message_id {
                         self.adopt_series_identity(id, clid, 0, false).await?;
                     }
-                    self.execute(
+                    let subject_updated = self
+                        .execute(
                             "UPDATE patchsets SET subject = ?, subject_index = 0 WHERE id = ? AND subject_index > 0",
                             libsql::params![subject, id],
                         )
                         .await?;
+                    // When a series failed to apply before its 0/N cover letter arrived,
+                    // re-queue it once if the late cover letter supplies baseline or
+                    // prerequisite metadata that patch 1 lacked.
+                    if subject_updated > 0
+                        && matches!(
+                            ReviewStatus::from_str(&existing_status),
+                            Ok(ReviewStatus::FailedToApply)
+                        )
+                        && let Some(clid) = cover_letter_message_id
+                    {
+                        let cover_body = self.get_message_body(clid).await?;
+                        if crate::baseline::cover_letter_adds_baseline_metadata(
+                            &existing_subject,
+                            subject,
+                            cover_body.as_deref(),
+                        ) {
+                            let requeued = self
+                                .execute(
+                                    "UPDATE patchsets
+                                        SET status = 'Pending',
+                                            baseline_id = NULL,
+                                            baseline_logs = NULL,
+                                            failed_reason = NULL
+                                      WHERE id = ?
+                                        AND status IN ('Failed To Apply', 'FailedToApply')
+                                        AND cover_letter_message_id = ?",
+                                    libsql::params![id, clid],
+                                )
+                                .await?;
+                            if requeued > 0 {
+                                self.reset_patchset_review_state(id).await?;
+                                info!(
+                                    "Patchset {} received late cover letter {} with baseline/prerequisite metadata; requeued from Failed To Apply to Pending",
+                                    id, clid
+                                );
+                            }
+                        }
+                    }
                     return Ok(Some(id));
                 }
                 continue;
@@ -9934,6 +10382,57 @@ impl Database {
             let mut current_subject_index = matches[0].subject_index;
             let mut best_merged_subject: Option<(u32, String)> = None;
             let mut merged_cover_ids: Vec<String> = Vec::new();
+            // Check before any merge loop moves patches onto target_id whether
+            // target_id is an empty Failed placeholder whose submitter_email
+            // should be replaced when reopened to Incomplete below. If any
+            // merged row is NOT an empty Failed placeholder (e.g. a non-empty
+            // NNTP or prior-user patchset), preserve the lowest-ID non-empty
+            // row's submitter_email (including NULL) rather than attributing it
+            // to either the stale placeholder or the incoming caller.
+            let reopen_submitter_email: Option<Option<String>> = {
+                let mut rows = self
+                    .read_conn()
+                    .query(
+                        "SELECT 1 FROM patchsets
+                          WHERE id = ?
+                            AND status = 'Failed'
+                            AND COALESCE(parser_version, 0) = 0
+                            AND COALESCE(received_parts, 0) = 0
+                            AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                            AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)",
+                        libsql::params![target_id],
+                    )
+                    .await?;
+                let target_is_empty_failed = rows.next().await?.is_some();
+                drop(rows);
+                if target_is_empty_failed {
+                    let mut adopted: Option<Option<String>> = None;
+                    for merge_from in matches.iter().skip(1) {
+                        let mut m_rows = self
+                            .read_conn()
+                            .query(
+                                "SELECT submitter_email FROM patchsets
+                                  WHERE id = ?
+                                    AND NOT (
+                                        status = 'Failed'
+                                        AND COALESCE(parser_version, 0) = 0
+                                        AND COALESCE(received_parts, 0) = 0
+                                        AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                        AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                    )",
+                                libsql::params![merge_from.id],
+                            )
+                            .await?;
+                        if let Some(m_row) = m_rows.next().await? {
+                            adopted = Some(m_row.get::<Option<String>>(0)?);
+                            break;
+                        }
+                    }
+                    Some(adopted.unwrap_or_else(|| normalized_submitter.clone()))
+                } else {
+                    None
+                }
+            };
 
             // If we have multiple matches, merge others into target_id inside the
             // enclosing immediate transaction.
@@ -10057,6 +10556,43 @@ impl Database {
                     )
                     .await?;
 
+                    // Preserve Sent/Sending patchset-level outbox rows across
+                    // duplicate patchset merges and avoid duplicate rows per kind.
+                    tx.execute(
+                        "DELETE FROM email_outbox
+                          WHERE patch_id IS NULL
+                            AND patchset_id = ?
+                            AND status NOT IN ('Sent', 'Sending', 'Locked')
+                            AND kind IN (
+                                SELECT kind FROM email_outbox
+                                 WHERE patch_id IS NULL
+                                   AND patchset_id = ?
+                                   AND status IN ('Sent', 'Sending', 'Locked')
+                            )",
+                        libsql::params![target_id, merge_from_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE email_outbox
+                            SET patchset_id = ?
+                          WHERE patch_id IS NULL
+                            AND patchset_id = ?
+                            AND NOT EXISTS (
+                                SELECT 1 FROM email_outbox teo
+                                 WHERE teo.patch_id IS NULL
+                                   AND teo.patchset_id = ?
+                                   AND teo.kind = email_outbox.kind
+                            )",
+                        libsql::params![target_id, merge_from_id, target_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "DELETE FROM email_outbox
+                          WHERE patch_id IS NULL AND patchset_id = ?",
+                        libsql::params![merge_from_id],
+                    )
+                    .await?;
+
                     tx.execute(
                         "INSERT OR IGNORE INTO patches_subsystems (patch_id, subsystem_id)
                          SELECT tp.id, ps.subsystem_id
@@ -10173,6 +10709,11 @@ impl Database {
                         libsql::params![target_id, merge_from_id],
                     )
                     .await?;
+                    tx.execute(
+                        "UPDATE review_pipeline_stats SET patchset_id = ? WHERE patchset_id = ?",
+                        libsql::params![target_id, merge_from_id],
+                    )
+                    .await?;
 
                     // Merge subsystems
                     tx.execute(
@@ -10269,6 +10810,9 @@ impl Database {
 
                     // Preserve lineage metadata across merged rows and re-point any
                     // patchsets whose previous_patchset_id referenced merge_from_id.
+                    // Never copy merge_from_id.submitter_email onto target_id:
+                    // target_id owns its attribution (including NULL for NNTP/anonymous
+                    // series) and must not be retroactively claimed via merge.
                     tx.execute(
                         "UPDATE patchsets
                             SET change_id = COALESCE(change_id, (SELECT change_id FROM patchsets WHERE id = ?)),
@@ -10446,15 +10990,21 @@ impl Database {
             // Reopen Fetching or partially-ingested Failed patchsets before
             // recalculating received_parts so a merge that reaches total_parts
             // transitions cleanly to Pending below.
+            let (replace_submitter, replacement_submitter) = match reopen_submitter_email {
+                Some(email) => (1i64, email),
+                None => (0i64, None),
+            };
             self.execute(
                 "UPDATE patchsets
-                     SET status = 'Incomplete', failed_reason = NULL
+                     SET status = 'Incomplete',
+                         failed_reason = NULL,
+                         submitter_email = CASE WHEN ? THEN ? ELSE submitter_email END
                      WHERE id = ?
                        AND (status = 'Fetching'
                             OR (status = 'Failed'
                                 AND (COALESCE(received_parts, 0) = 0
                                      OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
-                libsql::params![target_id],
+                libsql::params![replace_submitter, replacement_submitter, target_id],
             )
             .await?;
 
@@ -10530,9 +11080,9 @@ impl Database {
 
         let id = self
             .query_returning_i64(
-                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version],
+                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version, submitter_email)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version, normalized_submitter],
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to retrieve patchset ID after insert"))?;
@@ -10974,13 +11524,23 @@ impl Database {
     }
 
     pub async fn clear_patchset_embargo(&self, id: i64) -> Result<()> {
-        self.execute(
-            "UPDATE patchsets
+        let updated = self
+            .execute(
+                "UPDATE patchsets
                  SET embargo_until = NULL, embargo_release_started_at = NULL
                  WHERE id = ?",
-            libsql::params![id],
-        )
-        .await?;
+                libsql::params![id],
+            )
+            .await?;
+        if updated > 0
+            && !self.in_transaction
+            && let Err(e) = self.record_patchset_release_rollups(id).await
+        {
+            warn!(
+                "Failed to record post-embargo rollup telemetry for patchset {}: {}",
+                id, e
+            );
+        }
         Ok(())
     }
 
@@ -11546,6 +12106,21 @@ impl Database {
             self.reconcile_version_lineage(patchset_id).await?;
         }
         Ok(())
+    }
+
+    /// Returns the stored canonical `submitter_email` for a patchset, if any.
+    pub async fn get_patchset_submitter_email(&self, patchset_id: i64) -> Result<Option<String>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT submitter_email FROM patchsets WHERE id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(row.get::<Option<String>>(0)?)
     }
 
     pub async fn get_patchset_details(
@@ -12370,6 +12945,44 @@ impl Database {
         Ok(diffs)
     }
 
+    /// Returns the message that patchset-level replies (consolidated series
+    /// summaries and failure notifications) should thread under: the cover
+    /// letter message when stored in `messages` (ignoring synthetic
+    /// `(placeholder)` rows created for missing thread roots), otherwise the
+    /// first patch.
+    pub async fn get_patchset_reply_target_message(
+        &self,
+        patchset_id: i64,
+        cover_msg_id: Option<&str>,
+    ) -> Result<Option<MessageRow>> {
+        let is_placeholder = |msg: &MessageRow| {
+            msg.author.as_deref() == Some("unknown")
+                && msg.subject.as_deref() == Some("(placeholder)")
+        };
+
+        if let Some(mid) = cover_msg_id.map(str::trim).filter(|m| !m.is_empty())
+            && let Some(msg) = self.get_message_details_by_msgid(mid).await?
+            && !is_placeholder(&msg)
+        {
+            return Ok(Some(msg));
+        }
+
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT message_id FROM patches
+                  WHERE patchset_id = ?
+                  ORDER BY part_index ASC
+                  LIMIT 1",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let first_mid: String = row.get(0)?;
+        self.get_message_details_by_msgid(&first_mid).await
+    }
     /// Returns the Git patch ID stored for `patch_id`, if the ingest path
     /// computed one.
     pub async fn get_patch_git_patch_id(&self, patch_id: i64) -> Result<Option<String>> {
@@ -12714,7 +13327,7 @@ impl Database {
         let sql = format!(
             "SELECT p.id, p.subject, p.status, p.thread_id, p.author, p.date, p.cover_letter_message_id, p.total_parts, p.received_parts, p.baseline_id, p.failed_reason, p.target_review_count, p.skip_filters, p.only_filters, p.embargo_until, p.slug, p.mr_url, p.mr_title, p.mr_number, p.priority
              FROM patchsets p
-             WHERE (p.status = 'Reviewed' OR (p.status = 'Failed' AND p.mr_url IS NOT NULL))
+             WHERE p.status IN ('Reviewed', 'Failed', 'Failed To Apply')
              AND p.embargo_until IS NOT NULL
              AND (p.embargo_release_started_at IS NULL OR p.embargo_release_started_at <= ?)
              AND (
@@ -12995,7 +13608,7 @@ impl Database {
         let sql = format!(
             "UPDATE patchsets AS p SET embargo_release_started_at = ?
              WHERE p.id = ?
-               AND (p.status = 'Reviewed' OR (p.status = 'Failed' AND p.mr_url IS NOT NULL))
+               AND p.status IN ('Reviewed', 'Failed', 'Failed To Apply')
                AND p.embargo_until IS NOT NULL
                AND (p.embargo_release_started_at IS NULL OR p.embargo_release_started_at <= ?)
                AND (p.embargo_until <= ? OR (p.status = 'Reviewed' AND ({CLEAN_PATCHSET_PREDICATE})))"
@@ -13198,6 +13811,110 @@ impl Database {
 
     pub async fn complete_patchset_review_status(&self, id: i64, status: &str) -> Result<bool> {
         self.complete_patchset_review(id, status, None).await
+    }
+
+    /// Atomically marks an `'In Review'` patchset as `'Failed To Apply'`, or
+    /// re-queues it to `'Pending'` if a late 0/N cover letter carrying baseline
+    /// or prerequisite metadata arrived while this worker was trying baselines.
+    ///
+    /// Running inside an immediate write transaction serializes against
+    /// `create_patchset_in_tx`, eliminating the race where a late cover letter
+    /// lands during baseline resolution and would otherwise be stranded behind
+    /// `'Failed To Apply'`.
+    pub async fn complete_failed_to_apply_or_requeue(
+        &self,
+        id: i64,
+        started_cover_id: Option<&str>,
+        started_subject: &str,
+        started_had_body: bool,
+    ) -> Result<FailedToApplyOutcome> {
+        if let Some(claim) = self.patchset_claim
+            && claim.patchset_id != id
+        {
+            return Ok(FailedToApplyOutcome::Superseded);
+        }
+
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+
+        let current_row = if let Some(claim) = tx_db.patchset_claim {
+            let mut rows = tx_db
+                .read_conn()
+                .query(
+                    "SELECT cover_letter_message_id, subject, subject_index
+                       FROM patchsets
+                      WHERE id = ?
+                        AND status = 'In Review'
+                        AND EXISTS (
+                            SELECT 1 FROM meta m
+                             WHERE m.key = 'patchset_active_gen:' || CAST(patchsets.id AS TEXT)
+                               AND CAST(m.value AS INTEGER) = ?
+                        )",
+                    libsql::params![id, claim.generation],
+                )
+                .await?;
+            rows.next().await?
+        } else {
+            let mut rows = tx_db
+                .read_conn()
+                .query(
+                    "SELECT cover_letter_message_id, subject, subject_index
+                       FROM patchsets
+                      WHERE id = ?
+                        AND status != 'Cancelled'",
+                    libsql::params![id],
+                )
+                .await?;
+            rows.next().await?
+        };
+
+        let Some(row) = current_row else {
+            tx.commit().await?;
+            return Ok(FailedToApplyOutcome::Superseded);
+        };
+
+        let current_cover_id: Option<String> = row.get(0).ok();
+        let current_subject: String = row.get::<Option<String>>(1)?.unwrap_or_default();
+        let subject_index: u32 = row.get::<Option<u32>>(2)?.unwrap_or(9999);
+        drop(row);
+
+        let cover_arrived_after_start = subject_index == 0
+            && current_cover_id.is_some()
+            && (current_cover_id.as_deref() != started_cover_id || !started_had_body);
+
+        if cover_arrived_after_start && let Some(ref cover_id) = current_cover_id {
+            let cover_body = tx_db.get_message_body(cover_id).await?;
+            if crate::baseline::cover_letter_adds_baseline_metadata(
+                started_subject,
+                &current_subject,
+                cover_body.as_deref(),
+            ) {
+                tx_db
+                    .execute(
+                        "UPDATE patchsets
+                            SET status = 'Pending',
+                                baseline_id = NULL,
+                                baseline_logs = NULL,
+                                failed_reason = NULL
+                          WHERE id = ?",
+                        libsql::params![id],
+                    )
+                    .await?;
+                tx_db.reset_patchset_review_state(id).await?;
+                tx.commit().await?;
+                return Ok(FailedToApplyOutcome::RequeuedForLateCover);
+            }
+        }
+
+        let updated = tx_db
+            .complete_patchset_review(id, ReviewStatus::FailedToApply.as_str(), None)
+            .await?;
+        tx.commit().await?;
+        Ok(if updated {
+            FailedToApplyOutcome::MarkedFailedToApply
+        } else {
+            FailedToApplyOutcome::Superseded
+        })
     }
 
     /// Moves a patchset to its final review status and records why it
@@ -13449,8 +14166,11 @@ impl Database {
             "UPDATE email_outbox
                  SET status = 'Cancelled', error_log = ?, locked_at = NULL
                  WHERE status IN ('Pending', 'Embargoed')
-                   AND patch_id IN (SELECT id FROM patches WHERE patchset_id = ?)",
-            libsql::params![reason.to_string(), id],
+                   AND (
+                       patch_id IN (SELECT id FROM patches WHERE patchset_id = ?)
+                       OR patchset_id = ?
+                   )",
+            libsql::params![reason.to_string(), id, id],
         )
         .await?;
 
@@ -13557,7 +14277,7 @@ impl Database {
                 )
                 .await?;
         }
-        tx_db
+        let cancelled_reviews = tx_db
             .execute(
                 "UPDATE reviews
                     SET status = 'Cancelled', interaction_id = NULL
@@ -13565,6 +14285,10 @@ impl Database {
                 libsql::params![id],
             )
             .await?;
+        crate::metrics::add_reviews_completed(
+            crate::metrics::ReviewOutcomeMetric::Cancelled,
+            cancelled_reviews,
+        );
         tx_db
             .execute(
                 "UPDATE patches
@@ -15019,6 +15743,15 @@ impl Database {
         .await?;
 
         self.execute(
+            "DELETE FROM email_outbox
+              WHERE patch_id IS NULL
+                AND patchset_id = ?
+                AND status IN ('Pending', 'Embargoed', 'Skipped', 'Muted', 'Disabled', 'Dry-Run', 'Cancelled')",
+            libsql::params![id],
+        )
+        .await?;
+
+        self.execute(
             &format!(
                 "DELETE FROM patchwork_outbox
                   WHERE status IN ('Pending', 'Cancelled')
@@ -15110,23 +15843,42 @@ impl Database {
                 libsql::params![review_id],
             )
             .await?;
+        let mut transitioned = 0u64;
         if id_opt.is_some() {
             tx_db
                 .delete_aborted_review_children_in_tx(review_id)
                 .await?;
-            tx_db
+            transitioned = tx_db
                 .execute(
                     "UPDATE reviews
                         SET status = 'Cancelled',
                             result_description = ?,
                             interaction_id = NULL
                       WHERE id = ?
-                        AND status IN ('Pending', 'In Review', 'Cancelled')",
+                        AND status IN ('Pending', 'In Review')",
                     libsql::params![reason, review_id],
                 )
                 .await?;
+            if transitioned == 0 {
+                // Row was already marked Cancelled (e.g. by cancel_patchset());
+                // still record the abort reason without double-counting the metric.
+                tx_db
+                    .execute(
+                        "UPDATE reviews
+                            SET result_description = ?,
+                                interaction_id = NULL
+                          WHERE id = ?
+                            AND status = 'Cancelled'",
+                        libsql::params![reason, review_id],
+                    )
+                    .await?;
+            }
         }
         tx.commit().await?;
+        crate::metrics::add_reviews_completed(
+            crate::metrics::ReviewOutcomeMetric::Cancelled,
+            transitioned,
+        );
         Ok(())
     }
 
@@ -15156,11 +15908,12 @@ impl Database {
                 libsql::params![patchset_id, patch_id],
             )
             .await?;
+        let mut transitioned = 0u64;
         if let Some(review_id) = id_opt {
             tx_db
                 .delete_aborted_review_children_in_tx(review_id)
                 .await?;
-            tx_db
+            transitioned = tx_db
                 .execute(
                     "UPDATE reviews
                         SET status = 'Cancelled',
@@ -15172,6 +15925,10 @@ impl Database {
                 .await?;
         }
         tx.commit().await?;
+        crate::metrics::add_reviews_completed(
+            crate::metrics::ReviewOutcomeMetric::Cancelled,
+            transitioned,
+        );
         Ok(())
     }
 
@@ -15423,9 +16180,37 @@ impl Database {
         mr_number: Option<i64>,
         slug: Option<&str>,
     ) -> Result<i64> {
+        self.create_fetching_patchset_with_submitter(
+            root_msg_id,
+            subject,
+            skip_filters,
+            only_filters,
+            mr_url,
+            mr_title,
+            mr_number,
+            slug,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_fetching_patchset_with_submitter(
+        &self,
+        root_msg_id: &str,
+        subject: &str,
+        skip_filters: Option<&Vec<String>>,
+        only_filters: Option<&Vec<String>>,
+        mr_url: Option<&str>,
+        mr_title: Option<&str>,
+        mr_number: Option<i64>,
+        slug: Option<&str>,
+        submitter_email: Option<&str>,
+    ) -> Result<i64> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
+        let normalized_submitter = submitter_email.and_then(crate::patch::canonicalize_email);
 
         let clid_candidates = Self::get_msgid_candidates(root_msg_id);
 
@@ -15643,10 +16428,44 @@ impl Database {
                     if let Some(s) = slug {
                         tx_db.rotate_mr_slug(s, Some(id)).await?;
                     }
-                    tx_db.execute(
-                        "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?, mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
-                        libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, id]
-                    ).await?;
+                    if status == "Fetching" {
+                        // Preserve existing submitter_email (including NULL) while a
+                        // fetch is already in flight so a concurrent caller cannot
+                        // overwrite or hijack attribution.
+                        tx_db.execute(
+                            "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?, mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
+                            libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, id]
+                        ).await?;
+                    } else {
+                        // Only replace submitter_email on terminal reset when the row
+                        // is an empty placeholder with no ingested patches or reviews.
+                        // Non-empty terminal rows retain existing patches/reviews via
+                        // reset_patchset_review_state and must keep their original
+                        // attribution (including NULL for NNTP/anonymous patchsets).
+                        tx_db.execute(
+                            "UPDATE patchsets
+                                SET status = 'Fetching',
+                                    failed_reason = NULL,
+                                    subject = ?,
+                                    skip_filters = ?,
+                                    only_filters = ?,
+                                    mr_url = ?,
+                                    mr_title = ?,
+                                    mr_number = ?,
+                                    slug = ?,
+                                    version = COALESCE(?, version),
+                                    submitter_email = CASE
+                                        WHEN COALESCE(parser_version, 0) = 0
+                                         AND COALESCE(received_parts, 0) = 0
+                                         AND NOT EXISTS (SELECT 1 FROM patches WHERE patchset_id = patchsets.id)
+                                         AND NOT EXISTS (SELECT 1 FROM reviews WHERE patchset_id = patchsets.id)
+                                        THEN ?
+                                        ELSE submitter_email
+                                    END
+                              WHERE id = ?",
+                            libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, normalized_submitter.clone(), id]
+                        ).await?;
+                    }
                     tx_db.reset_patchset_review_state(id).await?;
                     tx_db
                         .execute(
@@ -15674,9 +16493,9 @@ impl Database {
         // 2. Create the fetching patchset atomically inside the transaction
         let id = tx_db
             .query_returning_i64(
-                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, status, date, skip_filters, only_filters, mr_url, mr_title, mr_number, slug, version)
-                     VALUES (?, ?, ?, 'Fetching', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                libsql::params![thread_id, root_msg_id, effective_subject, now, skip_filters_json, only_filters_json, mr_url, mr_title, mr_number, slug, effective_ver],
+                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, status, date, skip_filters, only_filters, mr_url, mr_title, mr_number, slug, version, submitter_email)
+                     VALUES (?, ?, ?, 'Fetching', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                libsql::params![thread_id, root_msg_id, effective_subject, now, skip_filters_json, only_filters_json, mr_url, mr_title, mr_number, slug, effective_ver, normalized_submitter],
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to get patchset ID"))?;
@@ -16003,6 +16822,7 @@ impl Database {
             references_hdr,
             body,
             None,
+            0,
         )
         .await
     }
@@ -16025,6 +16845,7 @@ impl Database {
         references_hdr: &str,
         body: &str,
         disclose_for: Option<&str>,
+        related_preexisting_count: usize,
     ) -> Result<bool> {
         // Prevent duplicate emails for the same patch; if an unsent row from an
         // aborted attempt exists, refresh its payload with the latest review.
@@ -16076,6 +16897,189 @@ impl Database {
                     "UPDATE email_outbox
                         SET status = ?, to_addresses = ?, cc_addresses = ?,
                             subject = ?, in_reply_to = ?, references_hdr = ?, body = ?,
+                            related_preexisting_count = ?, error_log = NULL
+                      WHERE id = ?",
+                    libsql::params![
+                        status,
+                        to_addresses,
+                        cc_addresses,
+                        subject,
+                        in_reply_to,
+                        references_hdr,
+                        body,
+                        related_preexisting_count as i64,
+                        existing_id,
+                    ],
+                )
+                .await?;
+                Self::stamp_disclosures_in(&tx, status, disclose_for).await?;
+                tx.commit().await?;
+                if existing_status != status {
+                    Self::record_initial_outbox_outcome(
+                        crate::metrics::OutboxChannel::Email,
+                        status,
+                    );
+                }
+                return Ok(true);
+            }
+            tracing::debug!(
+                "Email outbox entry already exists for patch_id {} (status {}), skipping to prevent duplicates.",
+                patch_id,
+                existing_status
+            );
+            return Ok(false);
+        }
+
+        let created_at = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, related_preexisting_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            libsql::params![
+                patch_id,
+                status,
+                to_addresses,
+                cc_addresses,
+                subject,
+                in_reply_to,
+                references_hdr,
+                body,
+                related_preexisting_count as i64,
+                created_at,
+            ],
+        )
+        .await?;
+        Self::stamp_disclosures_in(&tx, status, disclose_for).await?;
+        tx.commit().await?;
+        Self::record_initial_outbox_outcome(crate::metrics::OutboxChannel::Email, status);
+        Ok(true)
+    }
+
+    /// Returns true if `patch_id` already has a non-Cancelled `email_outbox`
+    /// row (reads on the write connection so a recently committed outbox row is
+    /// never missed behind an older WAL snapshot).
+    pub async fn has_active_email_outbox_for_patch(&self, patch_id: i64) -> Result<bool> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT 1 FROM email_outbox
+                  WHERE patch_id = ?
+                    AND status != 'Cancelled'
+                  LIMIT 1",
+                libsql::params![patch_id],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    /// Returns the recorded `related_preexisting_count` from the latest
+    /// non-Cancelled `email_outbox` row for each patch in `patchset_id`.
+    pub async fn get_patch_related_preexisting_counts(
+        &self,
+        patchset_id: i64,
+    ) -> Result<std::collections::HashMap<i64, usize>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT e.patch_id, e.related_preexisting_count
+                   FROM email_outbox e
+                   JOIN patches p ON p.id = e.patch_id
+                  WHERE p.patchset_id = ?
+                    AND e.status != 'Cancelled'
+                  ORDER BY e.id ASC",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        let mut counts = std::collections::HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let patch_id: i64 = row.get(0)?;
+            let count = row.get::<Option<i64>>(1)?.unwrap_or(0).max(0) as usize;
+            counts.insert(patch_id, count);
+        }
+        Ok(counts)
+    }
+
+    /// Inserts or refreshes a patchset-level email (`PatchsetSummary` or
+    /// `PatchsetFailure`), deduplicating on `(patchset_id, kind)` with
+    /// `patch_id IS NULL`. Returns `false` if the claim is no longer active,
+    /// the patchset is `Cancelled`, or an already-sent/in-flight row exists.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_patchset_email_outbox(
+        &self,
+        patchset_id: i64,
+        kind: EmailKind,
+        status: &str,
+        to_addresses: &str,
+        cc_addresses: &str,
+        subject: &str,
+        in_reply_to: &str,
+        references_hdr: &str,
+        body: &str,
+    ) -> Result<bool> {
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        if !tx_db
+            .is_patchset_claim_active_for_outbox(Some(patchset_id))
+            .await?
+        {
+            return Ok(false);
+        }
+        let mut ps_rows = tx
+            .query(
+                "SELECT status FROM patchsets WHERE id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        if let Some(ps_row) = ps_rows.next().await?
+            && ps_row.get::<Option<String>>(0)?.as_deref() == Some("Cancelled")
+        {
+            return Ok(false);
+        }
+        drop(ps_rows);
+
+        let kind_str = kind.as_str();
+        let existing = {
+            let mut rows = tx
+                .query(
+                    "SELECT id, status FROM email_outbox
+                      WHERE patchset_id = ? AND patch_id IS NULL AND kind = ?
+                      ORDER BY id DESC LIMIT 1",
+                    libsql::params![patchset_id, kind_str],
+                )
+                .await?;
+            if let Some(row) = rows.next().await? {
+                let id: i64 = row.get(0)?;
+                let existing_status: String = row.get::<Option<String>>(1)?.unwrap_or_default();
+                Some((id, existing_status))
+            } else {
+                None
+            }
+        };
+
+        if let Some((existing_id, existing_status)) = existing {
+            if matches!(
+                existing_status.as_str(),
+                "Pending"
+                    | "Embargoed"
+                    | "Skipped"
+                    | "Muted"
+                    | "Disabled"
+                    | "Dry-Run"
+                    | "Cancelled"
+            ) {
+                tx.execute(
+                    "UPDATE email_outbox
+                        SET status = ?, to_addresses = ?, cc_addresses = ?,
+                            subject = ?, in_reply_to = ?, references_hdr = ?, body = ?,
                             error_log = NULL
                       WHERE id = ?",
                     libsql::params![
@@ -16090,13 +17094,19 @@ impl Database {
                     ],
                 )
                 .await?;
-                Self::stamp_disclosures_in(&tx, status, disclose_for).await?;
                 tx.commit().await?;
+                if existing_status != status {
+                    Self::record_initial_outbox_outcome(
+                        crate::metrics::OutboxChannel::Email,
+                        status,
+                    );
+                }
                 return Ok(true);
             }
             tracing::debug!(
-                "Email outbox entry already exists for patch_id {} (status {}), skipping to prevent duplicates.",
-                patch_id,
+                "Patchset email outbox entry already exists for patchset_id {} kind {} (status {}), skipping.",
+                patchset_id,
+                kind_str,
                 existing_status
             );
             return Ok(false);
@@ -16104,10 +17114,11 @@ impl Database {
 
         let created_at = chrono::Utc::now().timestamp();
         tx.execute(
-            "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             libsql::params![
-                patch_id,
+                patchset_id,
+                kind_str,
                 status,
                 to_addresses,
                 cc_addresses,
@@ -16119,9 +17130,22 @@ impl Database {
             ],
         )
         .await?;
-        Self::stamp_disclosures_in(&tx, status, disclose_for).await?;
         tx.commit().await?;
+        Self::record_initial_outbox_outcome(crate::metrics::OutboxChannel::Email, status);
         Ok(true)
+    }
+
+    fn record_initial_outbox_outcome(channel: crate::metrics::OutboxChannel, status: &str) {
+        let outcome = match status {
+            "Muted" => Some(crate::metrics::OutboxOutcome::Muted),
+            "Skipped" | "Disabled" => Some(crate::metrics::OutboxOutcome::Skipped),
+            "Dry-Run" => Some(crate::metrics::OutboxOutcome::DryRun),
+            "Embargoed" => Some(crate::metrics::OutboxOutcome::Embargoed),
+            _ => None,
+        };
+        if let Some(out) = outcome {
+            crate::metrics::inc_outbox_event(channel, out);
+        }
     }
 
     /// Stamps the live reservations of `disclose_for` as mailed inside the
@@ -16156,10 +17180,16 @@ impl Database {
                  error_log = 'Cancelled because patchset was cancelled',
                  locked_at = NULL
              WHERE status IN ('Pending', 'Embargoed')
-               AND EXISTS (
-                   SELECT 1 FROM patches p
-                   JOIN patchsets ps ON ps.id = p.patchset_id
-                   WHERE p.id = email_outbox.patch_id AND ps.status = 'Cancelled'
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM patches p
+                       JOIN patchsets ps ON ps.id = p.patchset_id
+                       WHERE p.id = email_outbox.patch_id AND ps.status = 'Cancelled'
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM patchsets ps
+                       WHERE ps.id = email_outbox.patchset_id AND ps.status = 'Cancelled'
+                   )
                )",
             (),
         )
@@ -16490,9 +17520,9 @@ impl Database {
                    AND id > ?
                    AND mr_url IS NOT NULL
                    AND (
-                       mr_url LIKE '%/' || ? || '/pull/%'
-                       OR mr_url LIKE '%/' || ? || '/-/merge_requests/%'
-                       OR mr_url LIKE '%/' || ? || '/merge_requests/%'
+                       instr(lower(mr_url), '/' || lower(?) || '/pull/') > 0
+                       OR instr(lower(mr_url), '/' || lower(?) || '/-/merge_requests/') > 0
+                       OR instr(lower(mr_url), '/' || lower(?) || '/merge_requests/') > 0
                    )
                  LIMIT 1",
                 libsql::params![pr_number, patchset_id, repo, repo, repo],
@@ -16572,6 +17602,12 @@ impl Database {
                 )
                 .await?;
                 tx.commit().await?;
+                if existing_status != status {
+                    Self::record_initial_outbox_outcome(
+                        crate::metrics::OutboxChannel::Forge,
+                        status,
+                    );
+                }
                 return Ok(());
             }
             tx.commit().await?;
@@ -16600,6 +17636,7 @@ impl Database {
         )
         .await?;
         tx.commit().await?;
+        Self::record_initial_outbox_outcome(crate::metrics::OutboxChannel::Forge, status);
         Ok(())
     }
 
@@ -16622,9 +17659,9 @@ impl Database {
                          AND ps2.id > forge_outbox.patchset_id
                          AND ps2.mr_url IS NOT NULL
                          AND (
-                             ps2.mr_url LIKE '%/' || forge_outbox.repo || '/pull/%'
-                             OR ps2.mr_url LIKE '%/' || forge_outbox.repo || '/-/merge_requests/%'
-                             OR ps2.mr_url LIKE '%/' || forge_outbox.repo || '/merge_requests/%'
+                             instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/pull/') > 0
+                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/-/merge_requests/') > 0
+                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/merge_requests/') > 0
                          )
                    )
                )",
@@ -16644,7 +17681,9 @@ impl Database {
                            AND (next_retry_at IS NULL OR next_retry_at <= ?)
                          LIMIT 1
                      )
-                     RETURNING id, patchset_id, provider, repo, pr_number, head_sha, body, target_url, status, retry_count, next_retry_at, locked_at, error_log, created_at",
+                     RETURNING id, patchset_id, provider, repo, pr_number, head_sha, body, target_url, status, retry_count, next_retry_at, locked_at, error_log, created_at,
+                         (SELECT mr_url FROM patchsets
+                          WHERE id = forge_outbox.patchset_id AND mr_number = forge_outbox.pr_number)",
                     libsql::params![now, now],
                 )
                 .await?;
@@ -16665,6 +17704,7 @@ impl Database {
                     locked_at: row.get(11)?,
                     error_log: row.get(12)?,
                     created_at: row.get(13)?,
+                    mr_url: row.get(14)?,
                 })
             } else {
                 None
@@ -17368,7 +18408,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 22);
+        assert_eq!(version, 25);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -18167,7 +19207,7 @@ mod tests {
         let scope = vec!["btrfs file system".to_string()];
         let (items, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18193,7 +19233,7 @@ mod tests {
         let counts = db
             .get_subsystems_bug_counts(
                 Some(BugLifecycleStatus::New),
-                BugVisibility::Sections(&scope),
+                BugVisibility::sections(&scope),
             )
             .await?;
         assert_eq!(counts, vec![("BTRFS FILE SYSTEM".to_string(), 1)]);
@@ -18207,6 +19247,92 @@ mod tests {
             .get_subsystems_bug_counts(Some(BugLifecycleStatus::New), BugVisibility::Unrestricted)
             .await?;
         assert_eq!(counts.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_has_assigned_bug_and_scoped_assignee_visibility() -> Result<()> {
+        let db = setup_db().await;
+
+        let mut mm_bug: NewBug = serde_json::from_value(json!({"bugid": "mm-1", "title": "mm"}))?;
+        mm_bug.subsystems = vec![AttributedSubsystem::from_maintainers("MEMORY MAPPING")];
+        let mm_id = db.create_bug(&mm_bug).await?;
+
+        let mut other_mm: NewBug =
+            serde_json::from_value(json!({"bugid": "mm-2", "title": "mm2"}))?;
+        other_mm.subsystems = vec![AttributedSubsystem::from_maintainers("MEMORY MAPPING")];
+        let _other_mm_id = db.create_bug(&other_mm).await?;
+
+        let mut vma_bug: NewBug =
+            serde_json::from_value(json!({"bugid": "vma-1", "title": "vma"}))?;
+        vma_bug.subsystems = vec![AttributedSubsystem::from_maintainers(
+            "MEMORY MANAGEMENT - VMA",
+        )];
+        let vma_id = db.create_bug(&vma_bug).await?;
+
+        assert!(!db.has_assigned_bug("dev@example.org").await?);
+
+        db.assign_bug(mm_id, Some("Dev@Example.Org"), None, None)
+            .await?;
+        assert!(db.has_assigned_bug("dev@example.org").await?);
+        assert!(db.has_assigned_bug("  DEV@EXAMPLE.ORG ").await?);
+        assert!(!db.has_assigned_bug("other@example.org").await?);
+
+        let batch = db.assignees_for_bugs(&[mm_id, vma_id]).await?;
+        assert_eq!(
+            batch.get(&mm_id).map(String::as_str),
+            Some("Dev@Example.Org")
+        );
+        assert!(!batch.contains_key(&vma_id));
+
+        // Assignee-only caller (empty sections) sees only the assigned bug.
+        let assignee_only = BugVisibility::Scoped {
+            sections: &[],
+            assignee: Some("dev@example.org"),
+        };
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: assignee_only,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, mm_id);
+
+        // Subsystem facet counts for assignee-only caller reflect only the
+        // assigned bug (count 1, not 2 for both MEMORY MAPPING bugs).
+        let counts = db
+            .get_subsystems_bug_counts(Some(BugLifecycleStatus::New), assignee_only)
+            .await?;
+        assert_eq!(counts, vec![("MEMORY MAPPING".to_string(), 1)]);
+
+        // Maintainer with section scope + assignee sees the union of both.
+        let vma_scope = vec!["MEMORY MANAGEMENT - VMA".to_string()];
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: BugVisibility::Scoped {
+                    sections: &vma_scope,
+                    assignee: Some("dev@example.org"),
+                },
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 2);
+        let ids: std::collections::HashSet<i64> = items.into_iter().map(|b| b.id).collect();
+        assert!(ids.contains(&mm_id));
+        assert!(ids.contains(&vma_id));
+
+        // Unassigning revokes sign-in eligibility and assignee visibility.
+        db.assign_bug(mm_id, None, None, None).await?;
+        assert!(!db.has_assigned_bug("dev@example.org").await?);
+        let (items, total) = db
+            .list_bugs(ListBugsParams {
+                visibility: assignee_only,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(total, 0);
+        assert!(items.is_empty());
         Ok(())
     }
 
@@ -18241,7 +19367,7 @@ mod tests {
         let scope = vec![soc.to_ascii_lowercase()];
         let (items, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18249,7 +19375,7 @@ mod tests {
         let counts = db
             .get_subsystems_bug_counts(
                 Some(BugLifecycleStatus::New),
-                BugVisibility::Sections(&scope),
+                BugVisibility::sections(&scope),
             )
             .await?;
         assert_eq!(counts, vec![("ARM/QUALCOMM SUPPORT".to_string(), 1)]);
@@ -18268,7 +19394,7 @@ mod tests {
         );
         let (_, total) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18309,7 +19435,7 @@ mod tests {
         );
         let (_, total_after_fold) = db
             .list_bugs(ListBugsParams {
-                visibility: BugVisibility::Sections(&scope),
+                visibility: BugVisibility::sections(&scope),
                 ..Default::default()
             })
             .await?;
@@ -18771,6 +19897,189 @@ mod tests {
             .await?;
         let zephyr_audit: String = zephyr_rows.next().await?.unwrap().get(0)?;
         assert_eq!(zephyr_audit, "sashiko:zephyr_bug");
+
+        // Verify an e2fsprogs-* bug gets sashiko:e2fsprogs_patch_review and
+        // sashiko:e2fsprogs_bug attribution.
+        let e2fs_bug = NewBug {
+            bugid: "e2fsprogs-fallback-test".to_string(),
+            title: "e2fsprogs fallback test".to_string(),
+            lifecycle_status: BugLifecycleStatus::New,
+            pipeline_state: BugPipelineState::Pending,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 6000,
+            discovered_in_patchset_id: Some(ps_id),
+            discovered_in_patch_id: None,
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![AttributedSubsystem::from_path_prefix("lib/ext2fs")],
+        };
+        let e2fs_bug_id = db
+            .create_bug_with_enrichment(
+                &e2fs_bug,
+                Some(&NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: String::new(),
+                    model: None,
+                    created_at: 6000,
+                    content: Some("e2fsprogs candidate".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        db.link_review_to_bug(rev_id, e2fs_bug_id, true).await?;
+
+        let e2fs_summaries = db.bug_discovery_summaries(&[e2fs_bug_id]).await?;
+        assert_eq!(
+            e2fs_summaries[&e2fs_bug_id]["tools"],
+            json!(["sashiko:e2fsprogs_patch_review"])
+        );
+        let e2fs_resolved = db.resolve_bug_model_and_tool(e2fs_bug_id).await?;
+        assert_eq!(
+            e2fs_resolved,
+            Some((
+                Some("sashiko-model".to_string()),
+                Some("sashiko:e2fsprogs_patch_review".to_string()),
+            ))
+        );
+        let claimed_e2fs = db
+            .claim_pending_bug("worker-1", 60, 2)
+            .await?
+            .expect("expected pending e2fsprogs bug to be claimed");
+        assert_eq!(claimed_e2fs.id, e2fs_bug_id);
+        let mut e2fs_rows = db
+            .conn
+            .query(
+                "SELECT audit_tool FROM bugs WHERE id = ?",
+                libsql::params![e2fs_bug_id],
+            )
+            .await?;
+        let e2fs_audit: String = e2fs_rows.next().await?.unwrap().get(0)?;
+        assert_eq!(e2fs_audit, "sashiko:e2fsprogs_bug");
+
+        // Verify an llvm-* bug gets sashiko:llvm_patch_review and
+        // sashiko:llvm_bug attribution.
+        let llvm_bug = NewBug {
+            bugid: "llvm-fallback-test".to_string(),
+            title: "LLVM fallback test".to_string(),
+            lifecycle_status: BugLifecycleStatus::New,
+            pipeline_state: BugPipelineState::Pending,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 7000,
+            discovered_in_patchset_id: Some(ps_id),
+            discovered_in_patch_id: None,
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![AttributedSubsystem::from_path_prefix("clang/lib/Sema")],
+        };
+        let llvm_bug_id = db
+            .create_bug_with_enrichment(
+                &llvm_bug,
+                Some(&NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: String::new(),
+                    model: None,
+                    created_at: 7000,
+                    content: Some("llvm candidate".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        db.link_review_to_bug(rev_id, llvm_bug_id, true).await?;
+
+        let llvm_summaries = db.bug_discovery_summaries(&[llvm_bug_id]).await?;
+        assert_eq!(
+            llvm_summaries[&llvm_bug_id]["tools"],
+            json!(["sashiko:llvm_patch_review"])
+        );
+        let llvm_resolved = db.resolve_bug_model_and_tool(llvm_bug_id).await?;
+        assert_eq!(
+            llvm_resolved,
+            Some((
+                Some("sashiko-model".to_string()),
+                Some("sashiko:llvm_patch_review".to_string()),
+            ))
+        );
+        let claimed_llvm = db
+            .claim_pending_bug("worker-1", 60, 2)
+            .await?
+            .expect("expected pending llvm bug to be claimed");
+        assert_eq!(claimed_llvm.id, llvm_bug_id);
+        let mut llvm_rows = db
+            .conn
+            .query(
+                "SELECT audit_tool FROM bugs WHERE id = ?",
+                libsql::params![llvm_bug_id],
+            )
+            .await?;
+        let llvm_audit: String = llvm_rows.next().await?.unwrap().get(0)?;
+        assert_eq!(llvm_audit, "sashiko:llvm_bug");
+
+        // Verify a binutils-gdb-* bug gets sashiko:binutils_gdb_patch_review
+        // and sashiko:binutils_gdb_bug attribution.
+        let bg_bug = NewBug {
+            bugid: "binutils-gdb-fallback-test".to_string(),
+            title: "binutils-gdb fallback test".to_string(),
+            lifecycle_status: BugLifecycleStatus::New,
+            pipeline_state: BugPipelineState::Pending,
+            assignee: None,
+            reporter: "sashiko".to_string(),
+            reported_at: 8000,
+            discovered_in_patchset_id: Some(ps_id),
+            discovered_in_patch_id: None,
+            discovered_in_commit: None,
+            source_ref: None,
+            vector_json: None,
+            duplicate_of_id: None,
+            subsystems: vec![AttributedSubsystem::from_path_prefix("bfd")],
+        };
+        let bg_bug_id = db
+            .create_bug_with_enrichment(
+                &bg_bug,
+                Some(&NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: String::new(),
+                    model: None,
+                    created_at: 8000,
+                    content: Some("binutils-gdb candidate".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        db.link_review_to_bug(rev_id, bg_bug_id, true).await?;
+
+        let bg_summaries = db.bug_discovery_summaries(&[bg_bug_id]).await?;
+        assert_eq!(
+            bg_summaries[&bg_bug_id]["tools"],
+            json!(["sashiko:binutils_gdb_patch_review"])
+        );
+        let bg_resolved = db.resolve_bug_model_and_tool(bg_bug_id).await?;
+        assert_eq!(
+            bg_resolved,
+            Some((
+                Some("sashiko-model".to_string()),
+                Some("sashiko:binutils_gdb_patch_review".to_string()),
+            ))
+        );
+        let claimed_bg = db
+            .claim_pending_bug("worker-1", 60, 2)
+            .await?
+            .expect("expected pending binutils-gdb bug to be claimed");
+        assert_eq!(claimed_bg.id, bg_bug_id);
+        let mut bg_rows = db
+            .conn
+            .query(
+                "SELECT audit_tool FROM bugs WHERE id = ?",
+                libsql::params![bg_bug_id],
+            )
+            .await?;
+        let bg_audit: String = bg_rows.next().await?.unwrap().get(0)?;
+        assert_eq!(bg_audit, "sashiko:binutils_gdb_bug");
 
         Ok(())
     }
@@ -28617,6 +29926,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forge_outbox_treats_repository_names_as_literals() {
+        let db = setup_db().await;
+        let mut ids = Vec::new();
+        for repo in ["my_repo", "myXrepo"] {
+            let url = format!("https://github.com/org/{repo}/pull/42");
+            let id = db
+                .create_fetching_patchset(
+                    &format!("{repo}@test"),
+                    "Test PR",
+                    None,
+                    None,
+                    Some(&url),
+                    None,
+                    Some(42),
+                    None,
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        db.insert_forge_outbox(
+            ids[0],
+            "github",
+            "org/my_repo",
+            42,
+            None,
+            "summary",
+            "test",
+            "Pending",
+        )
+        .await
+        .unwrap();
+        let entry = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+        assert_eq!(entry.patchset_id, ids[0]);
+    }
+
+    #[tokio::test]
     async fn test_forge_outbox_lifecycle_and_deduplication() {
         let db = setup_db().await;
 
@@ -31572,7 +32918,7 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 25);
 
         for (table, expected_cols) in [
             (
@@ -36099,7 +37445,16 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         );
         assert!(
             worker1_db
-                .complete_review(rev2_id, "Failed", "stale fail", None, None, None, None)
+                .complete_review_with_model(
+                    rev2_id,
+                    "Failed",
+                    "stale fail",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("stale")
+                )
                 .await
                 .is_err()
         );
@@ -36120,9 +37475,26 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         // Worker 2's active claim, review row, and patch status are completely untouched.
         assert!(worker2_db.is_patchset_claim_active(ps_id).await?);
         assert!(worker2_db.mark_review_in_review_if_active(rev2_id).await?);
+        assert_eq!(
+            db.get_review_details(rev2_id).await?.unwrap()["model"],
+            "pro"
+        );
         worker2_db
-            .complete_review(rev2_id, "Reviewed", "clean", Some("ok"), None, None, None)
+            .complete_review_with_model(
+                rev2_id,
+                "Reviewed",
+                "clean",
+                Some("ok"),
+                None,
+                None,
+                None,
+                Some("mixed:pro+sol"),
+            )
             .await?;
+        assert_eq!(
+            db.get_review_details(rev2_id).await?.unwrap()["model"],
+            "mixed:pro+sol"
+        );
         worker2_db.update_patch_status(patch_id, "Reviewed").await?;
         assert!(
             worker2_db
@@ -38224,6 +39596,1156 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             db.get_last_article_num("org.kernel.vger.linux-kernel")
                 .await?,
             99
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_late_cover_with_baseline_metadata_requeues_failed_to_apply_once() -> Result<()> {
+        let db = setup_db().await;
+        let cover_id = "cover.1794584066.git.ralf@mandelbit.com";
+        let p1_id = "p1.1794584066.git.ralf@mandelbit.com";
+        let p2_id = "p2.1794584066.git.ralf@mandelbit.com";
+        let author = "Ralf Lici <ralf@mandelbit.com>";
+
+        // Patches arrive before cover letter, creating a placeholder cover message.
+        let tid = db.ensure_thread_for_message(cover_id, 1000).await?;
+        db.create_message(
+            p1_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 1/2] ovpn: part 1",
+            1001,
+            "patch 1 body",
+            "openvpn-devel@lists.sourceforge.net",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                tid,
+                Some(p1_id),
+                p1_id,
+                "[PATCH 1/2] ovpn: part 1",
+                author,
+                1001,
+                2,
+                1,
+                "openvpn-devel@lists.sourceforge.net",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.create_patch(ps_id, p1_id, 1, "diff 1").await?;
+
+        db.create_message(
+            p2_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 2/2] ovpn: part 2",
+            1002,
+            "patch 2 body",
+            "openvpn-devel@lists.sourceforge.net",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        db.create_patchset(
+            tid,
+            Some(p2_id),
+            p2_id,
+            "[PATCH 2/2] ovpn: part 2",
+            author,
+            1002,
+            2,
+            1,
+            "openvpn-devel@lists.sourceforge.net",
+            "",
+            None,
+            2,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await?;
+        db.create_patch(ps_id, p2_id, 2, "diff 2").await?;
+
+        // Worker runs before cover arrives and marks Failed To Apply with stale logs.
+        let claim_gen = db.enter_patchset_review_with_gen(ps_id).await?.unwrap();
+        let claimed_db = db.with_patchset_claim(ps_id, claim_gen);
+        claimed_db
+            .update_patchset_baseline_info(
+                ps_id,
+                None,
+                Some("model"),
+                Some("hash"),
+                Some("[{\"baseline\":\"net-next\",\"status\":\"Failed\"}]"),
+                Some("gemini"),
+            )
+            .await?;
+        assert!(
+            claimed_db
+                .complete_patchset_review_status(ps_id, ReviewStatus::FailedToApply.as_str())
+                .await?
+        );
+
+        // Late cover letter arrives carrying base-commit and prerequisite trailers.
+        let cover_body = "Hi,\n\nbase-commit: 7b6ab4dbc156e2f96419715130b3d5738a306c93\n\
+            prerequisite-message-id: cover.1794244231.git.ralf@mandelbit.com\n\
+            prerequisite-patch-id: 0cc7597aca91a5984596d971b1b066ad6616c329\n";
+        db.create_message(
+            cover_id,
+            tid,
+            None,
+            author,
+            "[PATCH 0/2] ovpn: cover",
+            1000,
+            cover_body,
+            "openvpn-devel@lists.sourceforge.net",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let matched = db
+            .create_patchset(
+                tid,
+                Some(cover_id),
+                cover_id,
+                "[PATCH 0/2] ovpn: cover",
+                author,
+                1000,
+                2,
+                1,
+                "openvpn-devel@lists.sourceforge.net",
+                "",
+                None,
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(matched, Some(ps_id));
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT status, cover_letter_message_id, subject_index, baseline_logs
+                   FROM patchsets WHERE id = ?",
+                libsql::params![ps_id],
+            )
+            .await?;
+        let row = rows.next().await?.unwrap();
+        assert_eq!(row.get::<String>(0)?, "Pending");
+        assert_eq!(row.get::<Option<String>>(1)?.as_deref(), Some(cover_id));
+        assert_eq!(row.get::<u32>(2)?, 0);
+        assert_eq!(row.get::<Option<String>>(3)?, None);
+
+        // If the retry still fails to apply, redelivering the same cover must not loop.
+        let claim_gen2 = db.enter_patchset_review_with_gen(ps_id).await?.unwrap();
+        let claimed_db2 = db.with_patchset_claim(ps_id, claim_gen2);
+        assert!(
+            claimed_db2
+                .complete_patchset_review_status(ps_id, ReviewStatus::FailedToApply.as_str())
+                .await?
+        );
+        db.create_patchset(
+            tid,
+            Some(cover_id),
+            cover_id,
+            "[PATCH 0/2] ovpn: cover",
+            author,
+            1000,
+            2,
+            1,
+            "openvpn-devel@lists.sourceforge.net",
+            "",
+            None,
+            0,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some("Failed To Apply")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_late_cover_without_baseline_metadata_does_not_requeue() -> Result<()> {
+        let db = setup_db().await;
+        let cover_id = "cover-plain@example.org";
+        let p1_id = "p1-plain@example.org";
+        let p2_id = "p2-plain@example.org";
+        let author = "Dev <dev@example.org>";
+
+        let tid = db.ensure_thread_for_message(cover_id, 1000).await?;
+        db.create_message(
+            p1_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 1/2] net: p1",
+            1001,
+            "p1",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                tid,
+                Some(p1_id),
+                p1_id,
+                "[PATCH 1/2] net: p1",
+                author,
+                1001,
+                2,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.create_patch(ps_id, p1_id, 1, "diff 1").await?;
+        db.create_message(
+            p2_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 2/2] net: p2",
+            1002,
+            "p2",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        db.create_patch(ps_id, p2_id, 2, "diff 2").await?;
+        db.execute(
+            "UPDATE patchsets SET received_parts = 2, status = 'Failed To Apply' WHERE id = ?",
+            libsql::params![ps_id],
+        )
+        .await?;
+
+        db.create_message(
+            cover_id,
+            tid,
+            None,
+            author,
+            "[PATCH 0/2] net: plain cover",
+            1000,
+            "Just a prose overview with no trailers.",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        db.create_patchset(
+            tid,
+            Some(cover_id),
+            cover_id,
+            "[PATCH 0/2] net: plain cover",
+            author,
+            1000,
+            2,
+            1,
+            "",
+            "",
+            None,
+            0,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await?;
+
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some("Failed To Apply")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_complete_failed_to_apply_requeues_when_late_cover_arrived_during_review()
+    -> Result<()> {
+        let db = setup_db().await;
+        let cover_id = "cover-race@example.org";
+        let p1_id = "p1-race@example.org";
+        let p2_id = "p2-race@example.org";
+        let author = "Dev <dev@example.org>";
+
+        let tid = db.ensure_thread_for_message(cover_id, 1000).await?;
+        db.create_message(
+            p1_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 1/2] ovpn: p1",
+            1001,
+            "p1 body",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                tid,
+                Some(p1_id),
+                p1_id,
+                "[PATCH 1/2] ovpn: p1",
+                author,
+                1001,
+                2,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.create_patch(ps_id, p1_id, 1, "diff 1").await?;
+        db.create_message(
+            p2_id,
+            tid,
+            Some(cover_id),
+            author,
+            "[PATCH 2/2] ovpn: p2",
+            1002,
+            "p2 body",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        db.create_patch(ps_id, p2_id, 2, "diff 2").await?;
+        db.execute(
+            "UPDATE patchsets SET received_parts = 2, status = 'Pending' WHERE id = ?",
+            libsql::params![ps_id],
+        )
+        .await?;
+
+        // Worker starts reviewing with patch 1's identity before cover arrives.
+        let claim_gen = db.enter_patchset_review_with_gen(ps_id).await?.unwrap();
+        let claimed_db = db.with_patchset_claim(ps_id, claim_gen);
+
+        // Late cover letter arrives while patchset is In Review.
+        db.create_message(
+            cover_id,
+            tid,
+            None,
+            author,
+            "[PATCH 0/2] ovpn: cover",
+            1000,
+            "Cover\nbase-commit: 7b6ab4dbc156e2f96419715130b3d5738a306c93\n",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        db.create_patchset(
+            tid,
+            Some(cover_id),
+            cover_id,
+            "[PATCH 0/2] ovpn: cover",
+            author,
+            1000,
+            2,
+            1,
+            "",
+            "",
+            None,
+            0,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some("In Review")
+        );
+
+        // Worker finishes failing baselines and tries to mark Failed To Apply -> requeued!
+        let outcome = claimed_db
+            .complete_failed_to_apply_or_requeue(ps_id, Some(p1_id), "[PATCH 1/2] ovpn: p1", true)
+            .await?;
+        assert_eq!(outcome, FailedToApplyOutcome::RequeuedForLateCover);
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some("Pending")
+        );
+
+        // Next run starts with the cover letter; if it still fails, it marks Failed To Apply.
+        let claim_gen2 = db.enter_patchset_review_with_gen(ps_id).await?.unwrap();
+        let claimed_db2 = db.with_patchset_claim(ps_id, claim_gen2);
+        let outcome2 = claimed_db2
+            .complete_failed_to_apply_or_requeue(
+                ps_id,
+                Some(cover_id),
+                "[PATCH 0/2] ovpn: cover",
+                true,
+            )
+            .await?;
+        assert_eq!(outcome2, FailedToApplyOutcome::MarkedFailedToApply);
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some("Failed To Apply")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_patchset_email_outbox_dedup_claim_and_cancel() -> Result<()> {
+        let db = setup_db().await;
+        let thread_id = db
+            .create_thread("cover@example.org", "[PATCH 0/2] test", 100)
+            .await?;
+        db.create_message(
+            "cover@example.org",
+            thread_id,
+            None,
+            "Author <author@example.org>",
+            "[PATCH 0/2] test",
+            100,
+            "Cover body",
+            "list@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                Some("cover@example.org"),
+                "cover@example.org",
+                "[PATCH 0/2] test",
+                "Author <author@example.org>",
+                100,
+                2,
+                0,
+                "list@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .expect("patchset created");
+
+        // Claim the patchset, transition to Failed To Apply, and verify the claim
+        // still allows queueing a PatchsetFailure email.
+        db.update_patchset_status(ps_id, "Pending").await?;
+        let claim_gen = db
+            .enter_patchset_review_with_gen(ps_id)
+            .await?
+            .expect("claimed");
+        let claimed_db = db.with_patchset_claim(ps_id, claim_gen);
+        assert!(
+            claimed_db
+                .complete_patchset_review_status(ps_id, "Failed To Apply")
+                .await?
+        );
+
+        let inserted = claimed_db
+            .insert_patchset_email_outbox(
+                ps_id,
+                EmailKind::PatchsetFailure,
+                "Pending",
+                "[\"author@example.org\"]",
+                "[]",
+                "Re: [PATCH 0/2] test",
+                "cover@example.org",
+                "cover@example.org",
+                "Failed to apply v1",
+            )
+            .await?;
+        assert!(inserted);
+
+        // Second insert for same (patchset_id, kind) refreshes the unsent row in place.
+        let refreshed = claimed_db
+            .insert_patchset_email_outbox(
+                ps_id,
+                EmailKind::PatchsetFailure,
+                "Pending",
+                "[\"author@example.org\"]",
+                "[]",
+                "Re: [PATCH 0/2] test",
+                "cover@example.org",
+                "cover@example.org",
+                "Failed to apply v2",
+            )
+            .await?;
+        assert!(refreshed);
+
+        let count: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_failure'",
+                libsql::params![ps_id],
+            )
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get(0)?;
+        assert_eq!(count, 1);
+
+        // Lock and mark Sent; subsequent insert must not overwrite a Sent row.
+        let claimed_row = db.lock_pending_email().await?.expect("locked email");
+        assert_eq!(claimed_row.kind, EmailKind::PatchsetFailure);
+        assert_eq!(claimed_row.body, "Failed to apply v2");
+        db.mark_email_sent(claimed_row.id).await?;
+
+        let overwritten = claimed_db
+            .insert_patchset_email_outbox(
+                ps_id,
+                EmailKind::PatchsetFailure,
+                "Pending",
+                "[\"author@example.org\"]",
+                "[]",
+                "Re: [PATCH 0/2] test",
+                "cover@example.org",
+                "cover@example.org",
+                "Duplicate",
+            )
+            .await?;
+        assert!(!overwritten);
+
+        // A different kind (PatchsetSummary) on the same patchset can still be queued,
+        // and cancelling the patchset cancels the pending patchset-level outbox row.
+        let summary_inserted = claimed_db
+            .insert_patchset_email_outbox(
+                ps_id,
+                EmailKind::PatchsetSummary,
+                "Pending",
+                "[\"author@example.org\"]",
+                "[]",
+                "Re: [PATCH 0/2] test",
+                "cover@example.org",
+                "cover@example.org",
+                "Series summary",
+            )
+            .await?;
+        assert!(summary_inserted);
+
+        db.update_patchset_status(ps_id, "Cancelled").await?;
+        assert!(db.lock_pending_email().await?.is_none());
+
+        let summary_status: String = db
+            .conn
+            .query(
+                "SELECT status FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps_id],
+            )
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get(0)?;
+        assert_eq!(summary_status, "Cancelled");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_submitter_email_migration_and_helpers() -> Result<()> {
+        let db = setup_db().await;
+
+        let ps_id = db
+            .create_fetching_patchset_with_submitter(
+                "sub-1@sashiko.local",
+                "mm: test submitter",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Alice Example <Alice+tag@Example.COM>"),
+            )
+            .await?;
+        assert_eq!(
+            db.get_patchset_submitter_email(ps_id).await?.as_deref(),
+            Some("alice@example.com")
+        );
+
+        // Re-running migration 25 after rewinding user_version must be idempotent.
+        db.execute("PRAGMA user_version = 24", ()).await?;
+        db.migrate().await?;
+        let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
+        let version: u32 = ver_rows.next().await?.unwrap().get(0)?;
+        assert_eq!(version, 25);
+
+        // Merging a later row into a pre-existing anonymous/NNTP target row
+        // must NOT copy merge_from_id.submitter_email onto target_id.
+        let thread_id = db
+            .ensure_thread_for_message("merge-cover@example.org", 1_700_000_000)
+            .await?;
+        let target_row_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH 1/2] merge part 1', 'Incomplete', 1700000000, 2, 1, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![thread_id],
+            )
+            .await?
+            .expect("target row id");
+        let merge_from_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 2/2] merge part 2', 'Incomplete', 1700000001, 2, 1, 'Author <author@example.org>', 'attacker@example.org')
+                 RETURNING id",
+                libsql::params![thread_id],
+            )
+            .await?
+            .expect("merge_from row id");
+        assert!(target_row_id < merge_from_id);
+        let merged_id = db
+            .create_patchset(
+                thread_id,
+                None,
+                "merge-cover@example.org",
+                "[PATCH 0/2] merge test",
+                "Author <author@example.org>",
+                1_700_000_002,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .expect("merged patchset id");
+        assert_eq!(merged_id, target_row_id);
+        assert_eq!(db.get_patchset_submitter_email(merged_id).await?, None);
+
+        // When target_id already has a submitter_email, merging preserves it.
+        let owned_thread_id = db
+            .ensure_thread_for_message("owned-merge-cover@example.org", 1_700_000_010)
+            .await?;
+        let owned_target_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 1/2] owned part 1', 'Incomplete', 1700000010, 2, 1, 'Author <author@example.org>', 'owner@example.org')
+                 RETURNING id",
+                libsql::params![owned_thread_id],
+            )
+            .await?
+            .expect("owned target row id");
+        let owned_merge_from_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '[PATCH 2/2] owned part 2', 'Incomplete', 1700000011, 2, 1, 'Author <author@example.org>', 'other@example.org')
+                 RETURNING id",
+                libsql::params![owned_thread_id],
+            )
+            .await?
+            .expect("owned merge_from row id");
+        assert!(owned_target_id < owned_merge_from_id);
+        let owned_merged_id = db
+            .create_patchset(
+                owned_thread_id,
+                None,
+                "owned-merge-cover@example.org",
+                "[PATCH 0/2] owned merge test",
+                "Author <author@example.org>",
+                1_700_000_012,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .expect("owned merged patchset id");
+        assert_eq!(owned_merged_id, owned_target_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(owned_merged_id)
+                .await?
+                .as_deref(),
+            Some("owner@example.org")
+        );
+
+        // Concurrent Fetching resubmission preserves existing submitter_email
+        // (including NULL) so a second caller cannot overwrite or hijack it.
+        let fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: concurrent fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("alice@example.com"),
+            )
+            .await?;
+        let same_fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: concurrent fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("bob@example.com"),
+            )
+            .await?;
+        assert_eq!(same_fetching_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
+        );
+
+        let anon_fetching_id = db
+            .create_fetching_patchset_with_submitter(
+                "anon-fetch@sashiko.local",
+                "mm: anon fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        let same_anon_id = db
+            .create_fetching_patchset_with_submitter(
+                "anon-fetch@sashiko.local",
+                "mm: anon fetch",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(same_anon_id, anon_fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(anon_fetching_id).await?,
+            None
+        );
+
+        // Resetting a terminal (Failed/Cancelled) row replaces submitter_email
+        // unconditionally, including clearing stale attribution to NULL.
+        db.update_patchset_status(fetching_id, "Failed").await?;
+        let reset_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: retry as anon",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(reset_id, fetching_id);
+        assert_eq!(db.get_patchset_submitter_email(fetching_id).await?, None);
+
+        db.update_patchset_status(fetching_id, "Cancelled").await?;
+        let reset_bob_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: retry as bob",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Bob+retry@Example.ORG"),
+            )
+            .await?;
+        assert_eq!(reset_bob_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("bob@example.org")
+        );
+
+        // Resetting a non-empty terminal row (with ingested patches) must NOT
+        // overwrite its existing submitter_email (neither NULL nor prior owner).
+        db.create_patch(fetching_id, "concurrent-fetch@sashiko.local", 1, "diff")
+            .await?;
+        db.update_patchset_status(fetching_id, "Failed To Apply")
+            .await?;
+        let non_empty_reset_id = db
+            .create_fetching_patchset_with_submitter(
+                "concurrent-fetch@sashiko.local",
+                "mm: hijack attempt",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(non_empty_reset_id, fetching_id);
+        assert_eq!(
+            db.get_patchset_submitter_email(fetching_id)
+                .await?
+                .as_deref(),
+            Some("bob@example.org")
+        );
+
+        // Matching a pre-existing non-placeholder patchset (e.g. NNTP with
+        // submitter_email IS NULL) must NOT retroactively stamp a later
+        // caller's submitter_email onto it.
+        let nntp_thread_id = db
+            .ensure_thread_for_message("nntp-root@example.org", 1_700_000_100)
+            .await?;
+        let nntp_ps_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                nntp_thread_id,
+                Some("nntp-root@example.org"),
+                "nntp-root@example.org",
+                "[PATCH] nntp existing",
+                "Author <author@example.org>",
+                1_700_000_100,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("nntp patchset id");
+        assert_eq!(db.get_patchset_submitter_email(nntp_ps_id).await?, None);
+        let matched_nntp_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                nntp_thread_id,
+                Some("nntp-root@example.org"),
+                "nntp-root@example.org",
+                "[PATCH] nntp existing",
+                "Author <author@example.org>",
+                1_700_000_100,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("attacker@example.com"),
+            )
+            .await?
+            .expect("matched nntp patchset id");
+        assert_eq!(matched_nntp_id, nntp_ps_id);
+        assert_eq!(db.get_patchset_submitter_email(nntp_ps_id).await?, None);
+
+        // Reopening an empty Failed placeholder via create_patchset_in_tx
+        // (cover_letter_message_id match) replaces stale submitter_email with
+        // the reopening caller's email (including clearing to NULL on NNTP).
+        let failed_clid_id = db
+            .create_fetching_patchset_with_submitter(
+                "failed-clid@example.org",
+                "Fetching thread...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("stale@example.com"),
+            )
+            .await?;
+        db.update_patchset_status(failed_clid_id, "Failed").await?;
+        let failed_clid_thread = db
+            .ensure_thread_for_message("failed-clid@example.org", 1_700_000_200)
+            .await?;
+        let reopened_nntp = db
+            .create_patchset_with_default_priority_and_submitter(
+                failed_clid_thread,
+                Some("failed-clid@example.org"),
+                "failed-clid@example.org",
+                "[PATCH] reopened by nntp",
+                "Author <author@example.org>",
+                1_700_000_200,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("reopened clid patchset id");
+        assert_eq!(reopened_nntp, failed_clid_id);
+        assert_eq!(db.get_patchset_submitter_email(failed_clid_id).await?, None);
+
+        // Reopening an empty anonymous Failed placeholder via thread/author match
+        // updates submitter_email to the reopening API caller.
+        let failed_thread_id = db
+            .ensure_thread_for_message("failed-thread@example.org", 1_700_000_300)
+            .await?;
+        let failed_thread_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH] reopened by caller b', 'Failed', 1700000300, 1, 0, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![failed_thread_id],
+            )
+            .await?
+            .expect("failed thread placeholder id");
+        let reopened_by_caller = db
+            .create_patchset_with_default_priority_and_submitter(
+                failed_thread_id,
+                None,
+                "failed-thread-part1@example.org",
+                "[PATCH] reopened by caller b",
+                "Author <author@example.org>",
+                1_700_000_301,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("CallerB+tag@Example.ORG"),
+            )
+            .await?
+            .expect("reopened thread patchset id");
+        assert_eq!(reopened_by_caller, failed_thread_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(failed_thread_ps)
+                .await?
+                .as_deref(),
+            Some("callerb@example.org")
+        );
+
+        // Merging a later non-empty NNTP row (submitter_email IS NULL) into an
+        // earlier empty Failed placeholder (stale submitter_email) must preserve
+        // the non-empty row's NULL attribution rather than keeping stale or
+        // adopting the incoming API caller's email.
+        let mixed_merge_thread = db
+            .ensure_thread_for_message("mixed-merge-cover@example.org", 1_700_000_400)
+            .await?;
+        let empty_failed_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author, submitter_email)
+                 VALUES (?, '(placeholder)', 'Failed', 1700000400, 2, 0, '', 'stale@example.com')
+                 RETURNING id",
+                libsql::params![mixed_merge_thread],
+            )
+            .await?
+            .expect("empty failed placeholder id");
+        let nntp_non_empty_ps = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (thread_id, subject, status, date, total_parts, received_parts, author)
+                 VALUES (?, '[PATCH 1/2] real nntp part 1', 'Incomplete', 1700000401, 2, 1, 'Author <author@example.org>')
+                 RETURNING id",
+                libsql::params![mixed_merge_thread],
+            )
+            .await?
+            .expect("nntp non-empty id");
+        db.create_patch(
+            nntp_non_empty_ps,
+            "mixed-merge-cover@example.org",
+            1,
+            "diff",
+        )
+        .await?;
+        assert!(empty_failed_ps < nntp_non_empty_ps);
+        let mixed_merged_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                mixed_merge_thread,
+                None,
+                "mixed-merge-part2@example.org",
+                "[PATCH 2/2] api part 2",
+                "Author <author@example.org>",
+                1_700_000_402,
+                2,
+                1,
+                "",
+                "",
+                None,
+                2,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("attacker@example.com"),
+            )
+            .await?
+            .expect("mixed merged patchset id");
+        assert_eq!(mixed_merged_id, empty_failed_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(mixed_merged_id).await?,
+            None
+        );
+
+        // An ingested 0/N cover-letter-only series (parser_version > 0,
+        // received_parts = 0, no patches/reviews) that moved to Failed must NOT
+        // be treated as an uningested placeholder on reset or reopen.
+        let cover_thread = db
+            .ensure_thread_for_message("cover-only@example.org", 1_700_000_500)
+            .await?;
+        let cover_only_ps = db
+            .create_patchset_with_default_priority_and_submitter(
+                cover_thread,
+                Some("cover-only@example.org"),
+                "cover-only@example.org",
+                "[PATCH 0/2] cover only series",
+                "Author <author@example.org>",
+                1_700_000_500,
+                2,
+                1,
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+                500,
+                Some("alice@example.com"),
+            )
+            .await?
+            .expect("cover-only patchset id");
+        db.update_patchset_status(cover_only_ps, "Failed").await?;
+        let reset_cover_id = db
+            .create_fetching_patchset_with_submitter(
+                "cover-only@example.org",
+                "Fetching thread...",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("attacker@example.com"),
+            )
+            .await?;
+        assert_eq!(reset_cover_id, cover_only_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(cover_only_ps)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
+        );
+
+        db.update_patchset_status(cover_only_ps, "Failed").await?;
+        let reopened_cover_id = db
+            .create_patchset_with_default_priority_and_submitter(
+                cover_thread,
+                Some("cover-only@example.org"),
+                "cover-only-part1@example.org",
+                "[PATCH 1/2] cover only part 1",
+                "Author <author@example.org>",
+                1_700_000_501,
+                2,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+                500,
+                None,
+            )
+            .await?
+            .expect("reopened cover-only patchset id");
+        assert_eq!(reopened_cover_id, cover_only_ps);
+        assert_eq!(
+            db.get_patchset_submitter_email(cover_only_ps)
+                .await?
+                .as_deref(),
+            Some("alice@example.com")
         );
         Ok(())
     }

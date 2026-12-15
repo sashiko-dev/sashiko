@@ -125,6 +125,65 @@ async fn sections_for_patchset(db: &Database, id: i64) -> Result<Vec<AttributedS
 /// Records which upstream grants the stored grant rows were derived from.
 const UPSTREAM_GRANTS_FINGERPRINT_KEY: &str = "upstream_grants_fingerprint";
 
+/// Records which `MAINTAINERS` file-matching rules the stored
+/// `bug_subsystems` (`source = 'maintainers_section'`) rows were derived from.
+const MAINTAINERS_SECTIONS_FINGERPRINT_KEY: &str = "maintainers_sections_fingerprint";
+
+/// Re-derives stored `bug_subsystems` (`source = 'maintainers_section'`) rows
+/// whenever the loaded `MAINTAINERS` section-to-file rules change (for example
+/// after upstream renames or splits a section).
+///
+/// Runs only when a non-empty `MAINTAINERS` index is loaded and its
+/// `maintainers_sections_fingerprint()` differs from the last completed walk.
+/// Bugs without recorded `attributable_files()` are skipped rather than wiped.
+pub async fn reconcile_bug_maintainer_sections(db: &Database) -> Result<()> {
+    let Some(index) = crate::maintainers::get_global_maintainers()
+        .filter(|i| i.is_ready_for_reconcile() && !i.sections().is_empty())
+    else {
+        return Ok(());
+    };
+    let fingerprint = index.maintainers_sections_fingerprint();
+    if db
+        .get_meta(MAINTAINERS_SECTIONS_FINGERPRINT_KEY)
+        .await?
+        .as_deref()
+        == Some(&fingerprint)
+    {
+        return Ok(());
+    }
+
+    let matcher = index.file_matcher();
+    let (mut after_id, mut walked, mut updated, mut skipped) = (0i64, 0usize, 0usize, 0usize);
+    loop {
+        let ids = db.bug_ids_after(after_id, PAGE).await?;
+        let Some(&last) = ids.last() else {
+            break;
+        };
+        after_id = last;
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(bug) = db.get_bug(id).await? else {
+                continue;
+            };
+            walked += 1;
+            let Some(files) = bug.attributable_files().filter(|f| !f.is_empty()) else {
+                skipped += 1;
+                continue;
+            };
+            rows.push((id, matcher.match_files(&files)));
+        }
+        updated += db.reconcile_bug_maintainer_sections_batch(&rows).await?;
+    }
+
+    db.set_meta(MAINTAINERS_SECTIONS_FINGERPRINT_KEY, &fingerprint)
+        .await?;
+    info!(
+        "Reconciled MAINTAINERS bug sections: walked {walked} bugs, updated {updated}, \
+         skipped {skipped} without recorded files."
+    );
+    Ok(())
+}
+
 /// Re-derives every stored `bugs_access.toml` path-rule row when the active
 /// path rules change.
 ///
@@ -501,6 +560,114 @@ F:	net/
         assert_ne!(
             db.get_meta(UPSTREAM_GRANTS_FINGERPRINT_KEY).await.unwrap(),
             recorded
+        );
+
+        clear_global_maintainers();
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_bug_maintainer_sections_updates_renamed_section_and_preserves_updated_at()
+     {
+        let _guard = GLOBAL_INDEX_TEST_LOCK.lock().await;
+        let db = setup_db().await;
+
+        let mut vma_bug: crate::db::NewBug =
+            serde_json::from_value(serde_json::json!({"bugid": "b-vma", "title": "vma bug"}))
+                .unwrap();
+        vma_bug.subsystems = vec![
+            AttributedSubsystem::from_maintainers("MEMORY MAPPING"),
+            AttributedSubsystem::from_path_prefix("mm"),
+        ];
+        let vma_id = db
+            .create_bug_with_enrichment(
+                &vma_bug,
+                Some(&crate::db::NewBugEnrichment {
+                    kind: "candidate".to_string(),
+                    tool: "test".to_string(),
+                    created_at: 1,
+                    data_json: Some(serde_json::json!({"source_files": ["mm/vma.c"]})),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        // A legacy bug with no recorded files must keep its existing rows.
+        let mut bare_bug: crate::db::NewBug =
+            serde_json::from_value(serde_json::json!({"bugid": "b-bare", "title": "bare bug"}))
+                .unwrap();
+        bare_bug.subsystems = vec![AttributedSubsystem::from_maintainers("MEMORY MAPPING")];
+        let bare_id = db.create_bug(&bare_bug).await.unwrap();
+
+        // Pin updated_at to an older timestamp so we verify reconciliation does
+        // not bump updated_at.
+        db.execute(
+            "UPDATE bugs SET updated_at = 123456 WHERE id IN (?, ?)",
+            libsql::params![vma_id, bare_id],
+        )
+        .await
+        .unwrap();
+
+        let renamed_maintainers = "\
+Maintainers List
+===================
+
+MEMORY MANAGEMENT - VMA
+M:\tLorenzo Stoakes <ljs@kernel.org>
+S:\tMaintained
+F:\tmm/vma.c
+";
+        let index = MaintainersIndex::from_reader(renamed_maintainers.as_bytes()).unwrap();
+        clear_global_maintainers();
+        init_global_maintainers(Arc::new(index));
+
+        reconcile_bug_maintainer_sections(&db).await.unwrap();
+
+        assert_eq!(
+            db.authorizing_sections_for_bug(vma_id).await.unwrap(),
+            vec!["MEMORY MANAGEMENT - VMA".to_string()]
+        );
+        // Non-maintainers provenance rows (path_prefix) are preserved.
+        let mut display_subs = db.get_subsystems_for_bug(vma_id).await.unwrap();
+        display_subs.sort();
+        assert_eq!(
+            display_subs,
+            vec!["MEMORY MANAGEMENT - VMA".to_string(), "mm".to_string()]
+        );
+        // Bare bug without attributable files is left untouched.
+        assert_eq!(
+            db.authorizing_sections_for_bug(bare_id).await.unwrap(),
+            vec!["MEMORY MAPPING".to_string()]
+        );
+        // updated_at was not bumped on either bug.
+        assert_eq!(
+            db.get_bug(vma_id).await.unwrap().unwrap().updated_at,
+            123456
+        );
+        assert_eq!(
+            db.get_bug(bare_id).await.unwrap().unwrap().updated_at,
+            123456
+        );
+        let fp = db
+            .get_meta(MAINTAINERS_SECTIONS_FINGERPRINT_KEY)
+            .await
+            .unwrap();
+        assert!(fp.is_some());
+
+        // Projects without MAINTAINERS (`without_maintainers()`) must not wipe
+        // stored rows or overwrite the fingerprint.
+        clear_global_maintainers();
+        init_global_maintainers(Arc::new(MaintainersIndex::without_maintainers()));
+        reconcile_bug_maintainer_sections(&db).await.unwrap();
+        assert_eq!(
+            db.authorizing_sections_for_bug(vma_id).await.unwrap(),
+            vec!["MEMORY MANAGEMENT - VMA".to_string()]
+        );
+        assert_eq!(
+            db.get_meta(MAINTAINERS_SECTIONS_FINGERPRINT_KEY)
+                .await
+                .unwrap(),
+            fp
         );
 
         clear_global_maintainers();

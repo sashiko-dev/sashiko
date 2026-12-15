@@ -50,7 +50,7 @@ Optional. Describes the project this configuration is for.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `kind` | string | -- | Project this file is for: `"linux"`, `"sashiko"`, `"gcc"`, `"qemu"`, or `"zephyr"`. When set, it is checked against the project selected by `--project` / `SASHIKO_PROJECT`, and a mismatch is an error. When absent, the file is accepted for any project. |
+| `kind` | string | -- | Project this file is for: `"linux"`, `"sashiko"`, `"gcc"`, `"qemu"`, `"zephyr"`, `"e2fsprogs"`, `"llvm"`, or `"binutils-gdb"`. When set, it is checked against the project selected by `--project` / `SASHIKO_PROJECT`, and a mismatch is an error. When absent, the file is accepted for any project. |
 | `name` | string | `""` | Display name shown in the web UI. |
 | `description` | string | `""` | Optional instance note shown in the web UI About dialog (in addition to the standard Sashiko overview). |
 | `domain` | string | `""` | Public hostname used to build links to the web UI in forge comments (`https://<domain>/#/patchset/...`). Falls back to `sashiko.sashiko.dev` when empty. |
@@ -145,7 +145,7 @@ Core AI settings that apply to all providers.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `provider` | string | -- | LLM provider: `gemini`, `claude`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
+| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
 | `model` | string | -- | Model identifier (provider-specific). |
 | `max_input_tokens` | integer | `150000` | Maximum input tokens per request. |
 | `max_interactions` | integer | `100` | Maximum tool-call rounds per review turn. |
@@ -166,8 +166,10 @@ Settings specific to the Claude API provider (`provider = "claude"`).
 | `prompt_caching` | bool | `true` | Enable Anthropic prompt caching (5-minute TTL). |
 | `max_tokens` | integer | `32768` | Max output tokens per response, thinking included. |
 | `base_url` | string | -- | Full Messages endpoint URL, e.g. `https://proxy.example.com/v1/messages`, for proxies like Portkey. Defaults to `$ANTHROPIC_BASE_URL/v1/messages`, or the Anthropic API. |
+| `client_cert` | path | -- | PEM file holding a certificate and its private key, presented as the TLS client identity to endpoints that authenticate callers with mutual TLS. |
 | `thinking` | string | -- | Thinking mode, sent as `thinking.type`: `"adaptive"` (Opus 4.6, Sonnet 4.6, and later), or `"disabled"` where the model allows it. |
 | `effort` | string | -- | Effort level, sent as `output_config.effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Which levels a model accepts, and its default, vary by model. |
+| `stream` | bool | `false` | Request server-sent events to help keep idle connections open during generation. Sashiko assembles the full message before returning it to the review stage and also accepts a regular JSON reply. |
 
 #### `[ai.claude_cli]`
 
@@ -177,13 +179,91 @@ Settings for the Claude Code CLI provider (`provider = "claude-cli"`).
 |-----|------|---------|-------------|
 | `effort` | string | -- | Thinking effort: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. |
 
+#### `[ai.agy_cli]`
+
+Settings for the Google Antigravity CLI provider (`provider = "agy-cli"`).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary` | string | `"agy"` | Path to the `agy` binary. |
+| `effort` | string | -- | Reasoning effort passed via `--effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Leave unset on base model names (such as `"gemini-4-carbon"`) to use per-stage `[review] effort`. |
+| `context_window_size` | integer | `150000` | Context window size advertised to Sashiko's token budgeter. Keep `max_input_tokens` below this (e.g. `120000`) to fit within `agy`'s internal trajectory serializer budget. |
+| `cleanup_conversations` | bool | `true` | Delete each temporary CLI conversation after completion via `agy conversations clean`. |
+
 #### `[ai.codex_cli]`
 
 Settings for the Codex CLI provider (`provider = "codex-cli"`).
+Automatic tier detection requires a Codex CLI with `codex debug models`
+and `--cyber-access-program` support. Explicit tier selection requires
+`--cyber-access-program`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Passed as `-c model_reasoning_effort=<effort>`, which outranks `~/.codex/config.toml` but not an enterprise-managed requirements layer. A run whose effort that layer substitutes fails. |
+| `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier advertised for the model by `codex debug models`. Sashiko refreshes that catalog once per patch-series review and shares the result across its stages. If refresh fails or the model is absent, Sashiko warns and leaves the CLI account default in effect, without passing a tier flag. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
+| `fallbacks` | array of tables | `[]` | Ordered alternatives used only when Codex reports a cybersecurity-policy refusal. Sashiko tries each configured route once, including models at the same cyber tier. The fallback applies only to that refused turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
+
+For example, keep Astra for ordinary stages and retry a rejected stage on a
+Blue-capable model at a higher reasoning effort:
+
+```toml
+[ai]
+provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[ai.codex_cli]
+effort = "medium"
+
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+effort = "high"
+```
+
+Each fallback accepts `model`, `effort`, and `cyber_access_program`. The cyber
+tier defaults to `"auto"` independently for each model. A fallback with no
+`effort` uses that model's Codex account default rather than inheriting the
+primary model's effort. The refreshed catalog is held only for the current
+review, not cached by Sashiko across reviews. It is an advisory capability
+snapshot, not an authorization grant; a refusal at the highest available tier
+remains an error.
+
+If a stage is refused and no configured route remains, its error recommends
+configuring a fallback when the review's refreshed catalog advertises
+untried models with access to a higher cyber tier. It lists their model names
+and tiers, including an eligible primary model at a higher tier if its
+current tier was explicitly lowered. These are candidates, not automatic
+retries or guarantees of acceptance. No recommendation is inferred from a
+failed catalog refresh.
+
+On a cyber-policy refusal, the retry receives the original stage conversation
+and all visible JSON events from the refused attempt. It is instructed to use
+relevant observations and tool results as incomplete context, while verifying
+conclusions against source. Private model reasoning is not available through
+the CLI. A stage conversation ID is required for fallback; ordinary Sashiko
+review stages provide one. The fresh model catalog also supplies each
+model's context window for an advisory size warning. A large partial
+stream can exceed the fallback model's context limit; Sashiko still sends
+the complete stream and reports the provider's error instead of silently
+truncating it.
+
+The primary tier follows normal settings precedence, including for a
+repository's own settings file. `SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM`
+overrides the file. If neither specifies a tier, Sashiko uses `auto`, even
+if the file omits `[ai.codex_cli]`. A value other than `auto` requests that
+exact tier, not a minimum. Codex enforces the account's access.
+
+Fallbacks receive review context, so direct reviews, scans, benchmarks
+and bug evaluation ignore fallback lists from both the checkout where
+the command was invoked and the target repository. This applies even
+when `--repo` or the settings file selects a different target. Direct
+workers also check the worktree passed to `--reuse-worktree`. A plain
+directory outside a Git worktree does not count as a checkout.
+`benchmark --analyze-only` ignores `--repo`.
+Daemon workers using stdio leave model selection to the parent.
+Configure fallbacks outside these checkouts or in the environment.
+`SASHIKO__AI__CODEX_CLI__FALLBACKS` replaces the entire list with a JSON
+array, for example `[{"model":"gpt-6-sol","effort":"high"}]`. Set it to
+`[]` to clear the list.
 
 #### `[ai.gemini]`
 
@@ -214,6 +294,7 @@ Settings for the OpenAI providers (`provider = "openai"` or `provider = "openai-
 | `extra_body` | table | empty | Top-level JSON fields added to every request body. Fields Sashiko sets itself (`model`, `messages`, `tools`, `temperature`, `max_tokens`, `max_completion_tokens`, `response_format`, `reasoning_effort`, `service_tier`) are rejected at startup; set reasoning effort with `effort` instead. |
 | `api` | string | `"chat"` | Which OpenAI endpoint to speak: `"chat"` for `/v1/chat/completions`, or `"responses"` for `/v1/responses`. Only OpenAI's own API serves the latter, and it is the only endpoint that accepts function tools and a reasoning effort in the same request. |
 | `service_tier` | string | -- | Processing tier, one of `"auto"`, `"default"`, `"flex"`, `"priority"`, or `"scale"`, sent as `service_tier` on both endpoints and omitted when unset. `"flex"` runs at half the standard per-token price with higher latency and more 429s, which the usual retry absorbs; raise `api_timeout_secs` to at least `900` with it, since a flex response can take longer than the default timeout and a timed-out request is retried and billed again. `"priority"` pays more for lower latency. Only OpenAI's own API accepts the field, so it is an error with `provider = "openai-compatible"`. |
+| `stream` | bool | `false` | Request server-sent events on either endpoint. Sashiko assembles the full reply and accepts regular JSON as a fallback. Chat requests ask for `stream_options.include_usage` to get token counts. With streaming enabled, `extra_body` cannot set `stream` or `stream_options`. `api_timeout_secs` still bounds the whole request. |
 
 #### `[ai.ollama]`
 
@@ -314,8 +395,12 @@ Settings for the goose provider (`provider = "goose"`).
 | `read_only` | bool | `false` | When true, disables write API endpoints. Set automatically by `--no-api`. |
 | `public_base_url` | string | -- | The URL the service is reachable at from outside, with no trailing slash. Required whenever `[smtp]` is configured: sign-in links and bug links are mailed, and the bind address names no host a recipient can open. The server refuses to start without it. |
 | `jwt_secret` | string | -- | Signs sign-in links and session tokens. Without it, sign-in returns `501` and no identity can be established. Keep it stable: replacing it invalidates every session and every unopened link. Prefer `SASHIKO__SERVER__JWT_SECRET` over writing it to disk. |
+| `metrics_token` | string | -- | Optional bearer token required on `GET /metrics` (`Authorization: Bearer <token>`). Prefer `SASHIKO__SERVER__METRICS_TOKEN` over writing it to disk. When unset, `GET /metrics` is readable without authentication (and never includes restricted per-subsystem bug counts). Accepted exclusively on `/metrics`; never grants API or bug access. |
 | `log_sign_in_links` | bool | `false` | Writes sign-in links to the log. For a developer machine with no real users; a link in a log is a credential anyone reading the log can spend. |
+| `analytics_id` | string | -- | Optional Google Analytics measurement ID (for example `G-...`) loaded on non-auth web UI pages. Unset by default so self-hosted deployments make no third-party analytics requests; never loaded on `/auth/verify`. |
 | `testing_mode` | bool | `false` | **Never enable on a reachable server.** Grants every caller operator capabilities and full bug access without signing in. For automated tests only. |
+| `caller_identity_header` | string | -- | Optional trusted reverse-proxy request header (for example `"X-Sashiko-Caller"`) carrying the caller's email for submitter attribution and blocklist checks on `/api/submit`. Does not grant ACL permissions. When set, identity is taken exclusively from that single header (never falling back to JWT, failing closed with `400` on duplicate or malformed headers); when unset, verified `AuthUser` JWT sessions are attributed automatically. |
+| `allow_non_loopback_proxy_header` | bool | `false` | When `false`, setting `caller_identity_header` refuses non-loopback `server.host` bind addresses (`127.0.0.0/8`, `::1`, or `localhost`). Set `true` only when isolated behind a firewall/perimeter proxy. |
 
 Local tooling (`sashiko-cli`, the benchmark) authenticates with a token
 rather than an address. On every start the server writes a random one to
@@ -425,13 +510,17 @@ pass.
 | `max_total_tokens` | integer | `10000000` | Maximum cumulative uncached tokens (input + output, including thinking tokens) per review. Cached tokens are excluded. Set to 0 to disable. |
 | `use_code_notes` | bool | `true` | Load code notes (`notes/<set>/` in the project's prompt directory, built with `sashiko notes build`) into reviews. |
 | `code_notes_scope` | string | `"unit"` | `"unit"` inlines the whole note of every unit the patch touches; `"touched"` keeps only the rules that name an identifier the patch's diff touches. |
-| `max_total_output_tokens` | integer | `1000000` | Maximum cumulative output tokens (including thinking tokens) per review. Set to 0 to disable. |
+| `max_total_output_tokens` | integer | `2000000` | Maximum cumulative output tokens (including thinking tokens) per review. Set to 0 to disable. |
 | `skip_unchanged_clean` | bool | `false` | Skip the model run for a patch whose diff matches, modulo rebase noise (mail headers and footers, `index` lines, and the line ranges on `@@` hunk headers), a patch already reviewed to completion with no findings. The patch gets a `Skipped` review that names the review it inherits from. Reviews that had findings are never reused, and neither is a review that ran less of the pipeline than this one would: a `cheap` or `--stages` review is reused only by a review narrowed the same way. A review whose patch mail drew a reply from anyone but Sashiko is not reused either. An inherited verdict posts a Patchwork check and sends no mail. |
 | `skip_unchanged_clean_max_age_days` | integer | `90` | Only a clean review completed within this many days is reused. |
 | `skip_unchanged_clean_any_model` | bool | `false` | Reuse a clean review produced by a different model or prompt set. Off by default so a model or prompt change re-reviews everything. Does not extend to a `cheap` or `--stages` review. |
 | `skip_unchanged_clean_require_same_baseline` | bool | `false` | Reuse a clean review only when it ran against the same tree: the same baseline commit, with the patches ahead of it in the series unchanged as well. Off by default because a reposted series nearly always lands on a newer tip. |
 | `effort` | string | `"mid"` (Gemini 4+) | Reasoning effort mode for Gemini models (defaults to `"mid"` on Gemini 4+ when unset, always honored on Gemini when explicitly set, and ignored on non-Gemini providers). Options: `"low"` (uniform `Low` effort across all stages), `"mid"` (alias `"medium"`; uniform `Medium` effort across all stages, default), `"high"` (`High` effort across screening, planning, analysis, and verification stages; `Medium` for report formatting), or `"dynamic"` (`Low` for screening/planning/summary, planned `Medium` or `High` per analysis stage, `High` for verification stages, `Medium` for report formatting). Can also be set via `--effort`. |
 | `cheap` | bool | `false` | Combine all exploratory analysis stages into a single `"analysis"` pass (skipping `planning`) while keeping consolidation and ground-truth verification intact. Reduces prompt-prefix token usage at some cost in deep specialist recall. Can also be enabled per run via `--cheap`. |
+| `design` | bool | `false` | Experimental (`sashiko review` only; ignored by the daemon). Run the four-stage series design assessment alongside bug review and append a separate Design Assessment section / `design_assessment` JSON field. Can also be enabled per run via `--design`. |
+| `local_exec` | bool | `false` | Allow the model to run build/compile commands in the review worktree through a restricted `local_exec` tool. Off by default (also enabled per run with `--allow-local-exec`) and only honoured for a single-commit local `sashiko review HEAD` against the operator's own checkout (`current_tree`); it is never offered for a range or a named branch, and the daemon ignores it with a warning. This is an allowlist, not a sandbox: it runs the reviewed tree's own build recipes as the operator (with a reduced environment), so reviewing an untrusted patch means running its code; whether the tree is trusted is the operator's responsibility. In a checkout that ships its own Settings.toml the user config is not read, so enable it via --settings with an absolute path outside the checkout, or SASHIKO_CONFIG. |
+| `local_exec_commands` | list | `[]` | Exact commands the `local_exec` tool may run, each executed in the review worktree. An empty or blank list disables the tool. |
+| `local_exec_timeout_seconds` | integer | `600` | Seconds one `local_exec` command may run before it is killed, clamped to 1..=600; at most 4 builds run per review. |
 | `default_priority` | integer | `500` | Default queue dispatch priority for patchsets without matching priority rules. |
 | `batch_window_secs` | integer | `30` | Sliding window duration in seconds for author batch submission deprioritization. Set to 0 to disable sliding-window deprioritization. |
 | `batch_tiers` | list | `[]` | Sliding-window batch thresholds (`[[review.batch_tiers]]`) that demote queue priority for bulk submissions. Fields: `min_size` (integer), `priority` (integer). |
@@ -439,7 +528,7 @@ pass.
 
 ### `[linux_bug]`
 
-Controls pre-existing bug tracking and background analysis for the configured project (`linux`, `gcc`, `sashiko`, `qemu`, or `zephyr`).
+Controls pre-existing bug tracking and background analysis for the configured project (`linux`, `gcc`, `sashiko`, `qemu`, `zephyr`, `e2fsprogs`, `llvm`, or `binutils-gdb`).
 The section is also accepted as `[bugs]` (preferred for non-Linux configurations), and `fix_check_enabled` as
 `verify_fixes`.
 By default (`enabled = false`), pre-existing issues discovered during patch
@@ -497,13 +586,13 @@ Controls which mailing lists Sashiko tracks via NNTP, embargo delays, how Sashik
 | `defaults.track` | bool | `true` | Whether listed mailing lists are tracked via NNTP by default. |
 | `defaults.embargo_hours` | integer | `0` | Hours to wait before publishing a review with findings. Clean reviews are released immediately after the complete patchset review succeeds. |
 | `defaults.reply_to` | list | `[]` | Recipient targets when findings are present: `"author"`, `"list"`, `"recipients"`. |
-| `defaults.positive_review` | string | `"none"` | Who receives a review email when 0 issues are found: `"none"`, `"author"`, or `"all"`. |
+| `defaults.positive_review` | string | `"none"` | Who receives a review email when patches review clean: `"none"`, `"author"`, or `"all"`. Single-patch submissions receive a reply on the patch; multi-patch series receive a single consolidated summary email replying to the cover letter (or patch 1) whenever at least one patch is clean, while patches with findings still receive individual inline replies. |
+| `defaults.failed_review` | string | `"none"` | Opt-in notification when a patchset fails to apply or fails review after exhausting all retries: `"none"` (default), `"author"`, or `"all"`. |
 | `defaults.mute_all` | bool | `false` | Suppress all email sending for this scope. |
 | `defaults.cc` | list | `[]` | Static CC addresses always included on review emails. |
 | `defaults.ignored_emails` | list | `[]` | Author addresses whose patches are skipped at ingestion, so they are never reviewed or mailed. Matched as case-insensitive substrings of the author address. |
 | `defaults.patchwork` | table | disabled | Patchwork settings (same keys as `patchwork.*` below) for patches that match no list section. |
-| `defaults.related_preexisting.enabled` | bool | `true` | Whether reviews of the first non-RFC posting of a series (an RFC never reports, and neither does a later round) mention a pre-existing bug that sits in the code the patch touches or repeats the defect it fixes. Only Linux reviews do this. At most one such bug is mentioned for small patches and two for larger ones, only after a check that it is not security-sensitive and is still present with the patch applied, and each bug is mentioned at most once across all reviews. See [designs/DESIGN_RELATED_PREEXISTING_BUGS.md](../designs/DESIGN_RELATED_PREEXISTING_BUGS.md). |
-| `defaults.related_preexisting.min_severity` | string | `"medium"` | Lowest severity of such a bug: `"low"`, `"medium"`, `"high"` or `"critical"` (case-insensitive). |
+| `defaults.report_preexisting_bugs` | bool or string | `true` (`"high"`) | Whether reviews of the first non-RFC posting of a series (an RFC never reports, and neither does a later round) mention a pre-existing bug that sits in the code the patch touches or repeats the defect it fixes. Accepts `true`, `false` (or `"none"`), or a severity floor (`"low"`, `"medium"`, `"high"`, `"critical"`, case-insensitive; `true` uses `"high"`). Only Linux reviews do this. At most one such bug is mentioned for small patches and two for larger ones, only after a check that it is not security-sensitive and is still present with the patch applied, and each bug is mentioned at most once across all reviews. Also accepted as `[defaults.related_preexisting]` (`enabled`, `min_severity`). See [designs/DESIGN_RELATED_PREEXISTING_BUGS.md](../designs/DESIGN_RELATED_PREEXISTING_BUGS.md). |
 
 Each mailing list is configured as a `["<list-email>"]` table (e.g. `["bpf@vger.kernel.org"]`). Omitted fields inherit from `[defaults]`. Each mailing list section accepts:
 
@@ -515,6 +604,7 @@ Each mailing list is configured as a `["<list-email>"]` table (e.g. `["bpf@vger.
 | `subject_prefixes` | list | `[]` | Subject prefix tags (e.g. `["net", "net-next"]`) used to disambiguate `embargo_hours` on cross-posted series. Only considered on a list that sets `embargo_hours` itself. |
 | `reply_to` | list | `defaults.reply_to` | Recipient targets for this list (`"author"`, `"list"`, `"recipients"`). |
 | `positive_review` | string | `defaults.positive_review` | Positive review delivery mode (`"none"`, `"author"`, `"all"`). |
+| `failed_review` | string | `defaults.failed_review` | Opt-in failure notification mode (`"none"`, `"author"`, `"all"`) for patchsets that fail to apply or fail review after retries. Cross-posted lists that do not opt in never receive failure emails. |
 | `mute_all` | bool | `defaults.mute_all` | Suppress all email sending for patches matching this list. |
 | `cc` | list | `[]` | Additional static CC addresses for this list (merged with `defaults.cc`). |
 | `ignored_emails` | list | `[]` | Additional ignored author addresses, with the same meaning as `defaults.ignored_emails`. They apply to patches on every list, not only this one. |
@@ -524,8 +614,12 @@ Each mailing list is configured as a `["<list-email>"]` table (e.g. `["bpf@vger.
 | `patchwork.email` | string | -- | Email address for email-based Patchwork notifications. |
 | `patchwork.min_severity` | string | -- | Minimum finding severity to include in patchwork checks. Findings below this threshold are excluded. Accepts: `Low`, `Medium`, `High`, `Critical` (case-insensitive). Default: all findings included. |
 | `patchwork.fail_severity` | string | `High` | Minimum severity of NEW findings that triggers the `fail` check state instead of `warning`. New findings at or above this threshold produce `fail`; below it produce `warning`. Pre-existing findings never affect the check state. |
-| `related_preexisting.enabled` | bool | `defaults.related_preexisting.enabled` | Turns related pre-existing bug mentions off (or on) for patches sent to this list. For a patch sent to several lists, any matched list that sets `false` turns them off. |
-| `related_preexisting.min_severity` | string | `defaults.related_preexisting.min_severity` | Lowest severity of a related pre-existing bug for this list. For a patch sent to several lists, the strictest matched value wins. |
+| `report_preexisting_bugs` | bool or string | `defaults.report_preexisting_bugs` | Turns related pre-existing bug mentions off (`false` or `"none"`), on (`true`), or sets the minimum severity floor (`"low"`, `"medium"`, `"high"`, `"critical"`) for patches sent to this list. For a patch sent to several lists, any matched list that sets `false` (or `"none"`) turns them off; otherwise the strictest matched floor wins. Also accepted as `related_preexisting.enabled` and `related_preexisting.min_severity`. |
+| `ingest_filter.allowed_subject_prefixes` | list | `[]` | Subject prefix tags (e.g. `["e2fsprogs"]`, case-insensitive) that explicitly mark an NNTP patch or cover letter on a shared mailing list as belonging to this project unless `ignored_paths` matches. |
+| `ingest_filter.ignored_subject_prefixes` | list | `[]` | Subject prefix tags (e.g. `["fstests", "xfstests"]`, case-insensitive) whose NNTP patches and cover letters are skipped at ingestion on this list. |
+| `ingest_filter.allowed_paths` | list | `[]` | Repository path patterns (directory prefixes ending in `/`, narrow prefix globs ending in `*`, or exact file paths) used on shared NNTP lists. When non-empty and no `allowed_subject_prefixes` tag matched, only patches or cover-letter diffstats touching at least one matching path (and no `ignored_paths`) create patchsets. |
+| `ingest_filter.ignored_paths` | list | `[]` | Repository path patterns whose NNTP patches or cover-letter diffstats are skipped at ingestion on this list. |
+| `baselines` | list of tables | `[]` | Ordered list of per-subsystem baseline tree rules (`[["<list>".baselines]]`) tried ahead of the `MAINTAINERS` heuristic, `[[git.custom_remotes]]`, `linux-next`, and mainline (after explicit `base-commit:` and version/stable tags). Each entry accepts `url` (required git URL), `branches` (optional ordered literal branch list), `branch_patterns` (optional list of single-`*` git refspec patterns such as `["nvme-*"]` expanded against the remote's tracking refs in descending committer-date then version order), `max_branches` (optional cap from `1` to `16` on branches expanded by `branch_patterns`, default `3`; only valid with `branch_patterns`), `subject_prefixes` (optional case-insensitive bracketed tags such as `["bpf-next"]`), and `paths` (optional repository path patterns; rules with non-empty `paths` apply only when at least one touched file matches). When both `branches` and `branch_patterns` are omitted, the remote's `HEAD` is used. Matched rules run by specificity (prefix+path > prefix > path > unconditional > sibling fallback), preserving declaration order on ties. |
 
 ### Author-only delivery
 
@@ -695,7 +789,7 @@ startup reconciles stored access rows across existing bugs and patchsets.
 | `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT` | GCP project ID for the Vertex AI provider, in that order. |
 | `CLOUD_ML_REGION`, `GOOGLE_CLOUD_LOCATION` | GCP region for the Vertex AI provider, in that order. |
 | `SASHIKO_CONFIG` | Settings file to read when `--settings` is not given. |
-| `SASHIKO_PROJECT` | Project to review (`linux`, `sashiko`, `gcc`, `qemu` or `zephyr`), like `--project`. |
+| `SASHIKO_PROJECT` | Project to review (`linux`, `sashiko`, `gcc`, `qemu`, `zephyr`, `e2fsprogs`, `llvm` or `binutils-gdb`), like `--project`. |
 | `SASHIKO_SERVER` | Override daemon URL for CLI commands. |
 | `SASHIKO__*` | Override any Settings.toml value (e.g. `SASHIKO__AI__PROVIDER`). |
 | `SASHIKO__FORGE__WEBHOOK_SECRET` | Override webhook secret from Settings.toml. Avoids storing the secret on disk. |

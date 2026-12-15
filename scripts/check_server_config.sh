@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Check if Sashiko server is properly configured for GitLab webhooks
 
 SERVER="http://localhost:9080"

@@ -1,0 +1,44 @@
+[
+    {
+        "Commit": "fb9f592623b0f9bb82a88d68d7921fb581918ef5",
+        "Fixed-by": "0b363b61f1b7530572d7f4d26a3cff390a2100d5",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "build_amd_iommu() writes the IVHD Length as 0x24 (36 bytes), but the IVHD block it emits, from the Type byte through the single 4-byte 'all devices' device entry, is 28 bytes, so the guest parses 8 bytes beyond the end of the block."
+    },
+    {
+        "Commit": "fb9f592623b0f9bb82a88d68d7921fb581918ef5",
+        "Fixed-by": "978301bc33e3f662a072020848bfaaa08e01a0bf",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "The IVHD 10h IOMMU Feature Reporting field is hard-coded instead of derived from the extended feature register. HATS (bits 31:30) and GATS (bits 29:28) are 2-bit encodings, but the code shifts the bit count 48 into them: (48UL << 30) and (48UL << 28) only set bits 32-35, which the 4-byte append truncates, so the guest is told HATS = GATS = 0."
+    },
+    {
+        "Commit": "fb9f592623b0f9bb82a88d68d7921fb581918ef5",
+        "Fixed-by": "235d9fc58103e2a5605d621b320b81f9d656388a",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "The IVHD 10h Flags byte sets PPRSup (bit 7) and PrefSup (bit 6), advertising peripheral page request support to the guest, although the emulated IOMMU has no PPR log and does not implement peripheral page requests."
+    },
+    {
+        "Commit": "fb9f592623b0f9bb82a88d68d7921fb581918ef5",
+        "Fixed-by": "3b9b7dcc4c0979ee90045cb98835cddf83b26da3",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "IVinfo is a hard-coded constant, 40UL << 8, that reports only PASize = 40 and leaves VAsize (bits 21:15) and GVAsize (bits 7:5) at 0, instead of using the AMDVI_MAX_* size macros the device model writes to the IOMMU capability, so the guest sees address sizes that do not match the IOMMU."
+    },
+    {
+        "Commit": "b44159fe00784f67f766ba1bf6eec14f3c709806",
+        "Fixed-by": "c028818d573ab3d86ed916a70359fedb2d24a8ad",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "Interrupt remapping is enabled for the I/O APIC, which issues its interrupts with requester ID AMDVI_IOAPIC_SB_DEVID, but the IVRS IVHD has no special device entry (type 48h, I/O APIC variety) mapping the I/O APIC to the IOMMU, so the guest cannot find the I/O APIC behind the IOMMU and Linux disables interrupt remapping."
+    },
+    {
+        "Commit": "77ef8f8db2b2dd9d646a47a6a4154e27a96c929a",
+        "Fixed-by": "977aff1045b01579e73020a271336e559cdd6b58",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "Once PCI DMA aliases decide the IOMMU address space of a device, every device behind a conventional PCI bus issues DMA with the requester ID of its bridge, but build_amd_iommu() still describes the devices with the single Type 1 'all devices' IVHD entry. The IVRS has no alias range (a type 43h start of range carrying DevIDb, closed by an end of range) for those buses, and such a range cannot overlap an 'all devices' entry, so the guest never learns which requester ID the aliased devices use."
+    },
+    {
+        "Commit": "f864a3235ea1d1d714b3cde2d9a810ea6344a7b5",
+        "Fixed-by": "c125828fafec1942148abedfd4da6fa934f49b38",
+        "subsystem": "hw/i386/acpi-build",
+        "problem_description": "build_amd_iommu() fills the IVHD 10h and 11h DeviceID from the AMDVI-PCI device's 'addr' property, which holds only the device and function number. With the new pci-id option the AMDVI-PCI device can be placed on any bus, so the advertised DeviceID loses the bus number and does not identify the IOMMU function."
+    }
+]

@@ -42,7 +42,7 @@ use tracing::warn;
 use crate::ai::quota::QuotaManager;
 use crate::ai::{
     AiErrorClass, AiProvider, AiProviderDecorator, AiRequest, AiResponse, CacheStats,
-    ProviderCapabilities, classify_ai_error, get_log_prefix,
+    ProviderCapabilities, classify_ai_error, classify_ai_error_detail, get_log_prefix,
 };
 
 /// Maximum number of attempts (initial try plus retries) for a single call
@@ -345,11 +345,39 @@ impl BackoffProvider {
     }
 }
 
+pub(crate) fn record_ai_error_class_metric(err_class: &AiErrorClass) {
+    match err_class {
+        AiErrorClass::RateLimit { .. } => {
+            crate::metrics::inc_ai_error(crate::metrics::AiErrorKind::RateLimit);
+        }
+        AiErrorClass::Transient { .. } => {
+            crate::metrics::inc_ai_error(crate::metrics::AiErrorKind::Transient);
+        }
+        AiErrorClass::Fatal => {
+            crate::metrics::inc_ai_error(crate::metrics::AiErrorKind::Fatal);
+        }
+    }
+}
+
+pub(crate) fn record_ai_error_metric(err: &anyhow::Error) {
+    let err_class = classify_ai_error(err);
+    record_ai_error_class_metric(&err_class);
+}
+
 #[async_trait]
 impl AiProvider for BackoffProvider {
+    async fn prepare(&self) -> Result<()> {
+        self.inner.prepare().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+        // A shared catalog refresh can outlast several pacing intervals.
+        // Reserve each slot and start request timing only after it finishes.
+        self.inner.prepare().await?;
+
         let mut attempt: u32 = 0;
         let mut transient_streak: i32 = 0;
+        let record_telemetry = !self.inner.handles_request_telemetry();
         loop {
             // Honour any active global rate-limit window before trying. The
             // wait is reported so a caller can keep it off its own deadline.
@@ -369,6 +397,7 @@ impl AiProvider for BackoffProvider {
                 budget.check()?;
             }
 
+            let call_started = record_telemetry.then(std::time::Instant::now);
             let response_res = {
                 let _active_guard = (!self.inner.handles_active_budget())
                     .then(|| {
@@ -380,6 +409,9 @@ impl AiProvider for BackoffProvider {
                     .flatten();
                 self.inner.generate_content(request.clone()).await
             };
+            if let Some(started) = call_started {
+                crate::metrics::observe_ai_request_duration(started.elapsed());
+            }
 
             match response_res {
                 Ok(response) => {
@@ -390,17 +422,23 @@ impl AiProvider for BackoffProvider {
                 }
                 Err(e) => {
                     attempt += 1;
+                    let err_class = classify_ai_error(&e);
+                    if record_telemetry {
+                        record_ai_error_class_metric(&err_class);
+                    }
                     if let Some(max) = self.max_attempts
                         && attempt >= max
                     {
                         return Err(e);
                     }
-                    match classify_ai_error(&e) {
+                    match err_class {
                         AiErrorClass::RateLimit { retry_after } => {
                             // Account-wide: block every concurrent request
                             // until it clears. The next iteration's
                             // wait_for_access() performs the sleep.
-                            self.quota.report_quota_error(retry_after).await;
+                            self.quota
+                                .report_quota_error(retry_after, classify_ai_error_detail(&e))
+                                .await;
                         }
                         AiErrorClass::Transient { retry_after } => {
                             // Server-side blip. Exponential backoff with
@@ -445,12 +483,24 @@ impl AiProvider for BackoffProvider {
         }))
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         self.inner.get_capabilities()
     }
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn response_model(&self, request: &AiRequest) -> String {
+        self.inner.response_model(request)
+    }
+
+    fn response_provenance(&self, request: &AiRequest) -> Option<super::AiResponseProvenance> {
+        self.inner.response_provenance(request)
     }
 
     fn cache_stats(&self) -> Option<CacheStats> {
@@ -559,6 +609,48 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shared_preparation_preserves_request_spacing() {
+        struct SlowStart {
+            ready: tokio::sync::OnceCell<()>,
+            inner: Arc<MockProvider>,
+        }
+
+        #[async_trait]
+        impl AiProvider for SlowStart {
+            async fn prepare(&self) -> Result<()> {
+                self.ready
+                    .get_or_init(|| sleep(Duration::from_secs(5)))
+                    .await;
+                Ok(())
+            }
+
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                // Like Codex, also prepare when called without a wrapper.
+                self.prepare().await?;
+                self.inner.generate_content(request).await
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                self.inner.get_capabilities()
+            }
+        }
+
+        let inner = Arc::new(SlowStart {
+            ready: tokio::sync::OnceCell::new(),
+            inner: mock(Behaviour::Fatal, 0, Duration::ZERO),
+        });
+        let quota = Arc::new(QuotaManager::with_limits(Some(1.0), None));
+        let provider = BackoffProvider::new(inner, quota, None);
+        let start = tokio::time::Instant::now();
+        let call = || async {
+            provider.generate_content(dummy_request()).await.unwrap();
+            start.elapsed()
+        };
+        let (a, b) = tokio::join!(call(), call());
+        assert!(a.abs_diff(b) >= Duration::from_secs(1), "{a:?}, {b:?}");
+    }
+
     #[tokio::test]
     async fn transient_backs_off_then_succeeds() {
         let m = mock(Behaviour::Transient, 3, Duration::ZERO);
@@ -602,7 +694,7 @@ mod tests {
             Some(Arc::new(Expired)),
         );
         assert!(provider.generate_content(dummy_request()).await.is_err());
-        // The budget gates the loop, so the inner provider is never reached.
+        // The budget gates dispatch even after preparation.
         assert_eq!(m.calls.load(Ordering::SeqCst), 0);
     }
 

@@ -50,14 +50,8 @@ mod tests {
         assert_eq!(toolbox.virtualize_ref("HEAD"), "abc123e");
         assert_eq!(toolbox.virtualize_ref("HEAD~1"), "abc123e~1");
         assert_eq!(toolbox.virtualize_ref("HEAD^"), "abc123e^");
-        assert_eq!(
-            toolbox.virtualize_ref("baseline..HEAD"),
-            "baseline..abc123e"
-        );
-        assert_eq!(
-            toolbox.virtualize_ref("HEAD..baseline"),
-            "abc123e..baseline"
-        );
+        assert_eq!(toolbox.virtualize_ref("def4567..HEAD"), "def4567..abc123e");
+        assert_eq!(toolbox.virtualize_ref("HEAD..def4567"), "abc123e..def4567");
         assert_eq!(toolbox.virtualize_ref("HEAD:file.c"), "abc123e:file.c");
 
         // Non-replacements

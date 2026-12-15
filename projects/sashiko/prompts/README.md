@@ -11,7 +11,7 @@ directory into the prompt bundle under the `sashiko/` namespace.
 | `review-core.md` | Every stage's system prompt: orientation and review priorities |
 | `false-positive-guide.md`, `severity.md` | The verification and post-verification stages |
 | `github-summary-template.md` | The inline report stage |
-| `prompt-injection.md` | The security stage |
+| `prompt-injection.md`, `security-audit.md` | The always-on security stage |
 | `maintainers/*.md` | Maintainer notes: subjective preferences, policies, and conventions of Sashiko's maintainers, selected deterministically per patch by their `paths` and `symbols` front matter (see `src/notes/maintainer_notes.rs`) |
 | `notes/` | Code notes: the `component_map` profile, domain agenda, and source-verified notes sets built from the codebase by `sashiko --project sashiko notes build` |
 

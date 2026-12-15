@@ -89,6 +89,7 @@ impl<T: Clone> AsyncCache<T> {
 struct AsyncMapCache<K, V> {
     inner: RwLock<std::collections::HashMap<K, CachedValue<V>>>,
     ttl: Duration,
+    max_entries: Option<usize>,
 }
 
 impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
@@ -96,6 +97,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
         Self {
             inner: RwLock::new(std::collections::HashMap::new()),
             ttl,
+            max_entries: None,
+        }
+    }
+
+    fn new_bounded(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            inner: RwLock::new(std::collections::HashMap::new()),
+            ttl,
+            max_entries: Some(max_entries.max(1)),
         }
     }
 
@@ -103,6 +113,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<V, E>>,
+    {
+        self.get_or_fetch_if(key, fetch, |_| true).await
+    }
+
+    async fn get_or_fetch_if<F, Fut, E, P>(&self, key: K, fetch: F, should_cache: P) -> Result<V, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<V, E>>,
+        P: FnOnce(&V) -> bool,
     {
         if let Some(cached) = self.inner.read().await.get(&key)
             && cached.timestamp.elapsed() < self.ttl
@@ -118,13 +137,29 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
         }
 
         let value = fetch().await?;
-        write_guard.insert(
-            key,
-            CachedValue {
-                value: value.clone(),
-                timestamp: Instant::now(),
-            },
-        );
+        if should_cache(&value) {
+            if let Some(cap) = self.max_entries
+                && write_guard.len() >= cap
+            {
+                let ttl = self.ttl;
+                write_guard.retain(|_, v| v.timestamp.elapsed() < ttl);
+                if write_guard.len() >= cap
+                    && let Some(oldest_key) = write_guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.timestamp)
+                        .map(|(k, _)| k.clone())
+                {
+                    write_guard.remove(&oldest_key);
+                }
+            }
+            write_guard.insert(
+                key,
+                CachedValue {
+                    value: value.clone(),
+                    timestamp: Instant::now(),
+                },
+            );
+        }
         Ok(value)
     }
 }
@@ -132,9 +167,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> AsyncMapCache<K, V> {
 /// In-process rate limiter for sign-in link requests.
 ///
 /// Limits:
+/// Hard caps on tracked rate-limiter keys to prevent unbounded heap growth.
+const SIGN_IN_MAX_EMAIL_LEN: usize = 320;
+const SIGN_IN_MAX_TRACKED_IPS: usize = 4_096;
+const SIGN_IN_MAX_TRACKED_ADDRESSES: usize = 4_096;
+
+/// Rate limiter for magic sign-in links:
 /// - Per address: 3 requests per 15 minutes, 10 requests per 24 hours (caps mail bombs)
 /// - Per source IP: 10 requests per 15 minutes (caps enumeration sweeps)
-/// - Global: 100 requests per 1 hour (caps total outbound login mail)
+/// - Global: 100 eligible outbound requests per 1 hour (caps total outbound login mail)
 #[derive(Default)]
 pub struct SignInLinkRateLimiter {
     state: std::sync::Mutex<SignInLinkRateLimiterState>,
@@ -147,6 +188,29 @@ struct SignInLinkRateLimiterState {
     global: Vec<Instant>,
 }
 
+fn evict_bucket_map_if_full(
+    map: &mut std::collections::HashMap<String, Vec<Instant>>,
+    now: Instant,
+    window: Duration,
+    max_keys: usize,
+) {
+    if map.len() < max_keys {
+        return;
+    }
+    map.retain(|_, attempts| {
+        attempts.retain(|&t| now.saturating_duration_since(t) < window);
+        !attempts.is_empty()
+    });
+    if map.len() >= max_keys
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, attempts)| attempts.last().copied().unwrap_or(now))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
 impl SignInLinkRateLimiter {
     pub fn new() -> Self {
         Self {
@@ -154,34 +218,115 @@ impl SignInLinkRateLimiter {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SignInLinkRateLimiterState> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Checks and records the per-IP rate limit (10 per 15 minutes) without
+    /// charging the global or per-address outbound buckets.
+    pub fn check_and_record_ip(&self, client_ip: &str) -> bool {
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+            ip_attempts.push(now);
+            return true;
+        }
+
+        evict_bucket_map_if_full(
+            &mut guard.per_ip,
+            now,
+            fifteen_mins,
+            SIGN_IN_MAX_TRACKED_IPS,
+        );
+        guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        true
+    }
+
+    /// Checks and records per-address (3/15m, 10/day) and global (100/hr)
+    /// outbound email quotas. Must only be called for eligible addresses so
+    /// random unauthenticated inputs cannot exhaust the global sign-in quota.
+    pub fn check_and_record_outbound(&self, email: &str) -> bool {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.is_empty() || normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
+            return false;
+        }
+
+        let now = Instant::now();
+        let fifteen_mins = Duration::from_secs(15 * 60);
+        let one_hour = Duration::from_secs(60 * 60);
+        let one_day = Duration::from_secs(24 * 60 * 60);
+        let mut guard = self.lock_state();
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
+            let in_15m = addr_attempts
+                .iter()
+                .filter(|&&t| now.saturating_duration_since(t) < fifteen_mins)
+                .count();
+            if in_15m >= 3 || addr_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
+        guard
+            .global
+            .retain(|&t| now.saturating_duration_since(t) < one_hour);
+        if guard.global.len() >= 100 {
+            return false;
+        }
+
+        if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+            addr_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(
+                &mut guard.per_address,
+                now,
+                one_day,
+                SIGN_IN_MAX_TRACKED_ADDRESSES,
+            );
+            guard.per_address.insert(normalized_email, vec![now]);
+        }
+        guard.global.push(now);
+        true
+    }
+
     /// Checks if a request is allowed by all rate-limit buckets.
     /// If allowed, records the attempt in all buckets and returns true.
-    /// If any limit is exceeded, returns false without recording an outbound grant.
+    /// If any limit is exceeded, returns false without allocating or recording.
     pub fn check_and_record(&self, email: &str, client_ip: &str) -> bool {
         let now = Instant::now();
         let fifteen_mins = Duration::from_secs(15 * 60);
         let one_hour = Duration::from_secs(60 * 60);
         let one_day = Duration::from_secs(24 * 60 * 60);
 
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        // 1. Per client IP: 10 per 15 minutes
-        let ip_attempts = guard.per_ip.entry(client_ip.to_string()).or_default();
-        ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
-        if ip_attempts.len() >= 10 {
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.len() > SIGN_IN_MAX_EMAIL_LEN {
             return false;
         }
 
+        let mut guard = self.lock_state();
+
+        // 1. Per client IP: 10 per 15 minutes (no insertion on rejection)
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.retain(|&t| now.saturating_duration_since(t) < fifteen_mins);
+            if ip_attempts.len() >= 10 {
+                return false;
+            }
+        }
+
         // 2. Per address: 3 per 15 minutes, 10 per day
-        let normalized_email = email.trim().to_lowercase();
-        if !normalized_email.is_empty() {
-            let addr_attempts = guard
-                .per_address
-                .entry(normalized_email.clone())
-                .or_default();
+        if !normalized_email.is_empty()
+            && let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email)
+        {
             addr_attempts.retain(|&t| now.saturating_duration_since(t) < one_day);
             let in_15m = addr_attempts
                 .iter()
@@ -200,22 +345,300 @@ impl SignInLinkRateLimiter {
             return false;
         }
 
-        // Passed all limits; record the attempt
-        guard
-            .per_ip
-            .entry(client_ip.to_string())
-            .or_default()
-            .push(now);
+        // Passed all limits; record the attempt with bounded map eviction
+        if let Some(ip_attempts) = guard.per_ip.get_mut(client_ip) {
+            ip_attempts.push(now);
+        } else {
+            evict_bucket_map_if_full(
+                &mut guard.per_ip,
+                now,
+                fifteen_mins,
+                SIGN_IN_MAX_TRACKED_IPS,
+            );
+            guard.per_ip.insert(client_ip.to_string(), vec![now]);
+        }
         if !normalized_email.is_empty() {
-            guard
-                .per_address
-                .entry(normalized_email)
-                .or_default()
-                .push(now);
+            if let Some(addr_attempts) = guard.per_address.get_mut(&normalized_email) {
+                addr_attempts.push(now);
+            } else {
+                evict_bucket_map_if_full(
+                    &mut guard.per_address,
+                    now,
+                    one_day,
+                    SIGN_IN_MAX_TRACKED_ADDRESSES,
+                );
+                guard.per_address.insert(normalized_email, vec![now]);
+            }
         }
         guard.global.push(now);
 
         true
+    }
+}
+
+const STATS_PER_IP_BURST: f64 = 30.0;
+const STATS_PER_IP_REFILL_PER_SEC: f64 = 2.0;
+const STATS_GLOBAL_BURST: f64 = 120.0;
+const STATS_GLOBAL_REFILL_PER_SEC: f64 = 20.0;
+const STATS_MAX_TRACKED_IPS: usize = 4_096;
+const STATS_IDLE_EVICT_SECS: u64 = 300;
+const STATS_MAX_INFLIGHT: usize = 8;
+const STATS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const STATS_MAX_CACHED_BUCKET_ROWS: usize = 10_000;
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(burst: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant, burst: f64, refill_per_sec: f64) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * refill_per_sec).min(burst);
+        self.last_refill = now;
+    }
+}
+
+struct StatsRateLimiterState {
+    per_ip: std::collections::HashMap<String, TokenBucket>,
+    global: TokenBucket,
+}
+
+/// Bounds request rate, concurrency, and execution time across all stats and
+/// Prometheus HTTP endpoints so loop or distributed floods cannot starve
+/// SQLite reads or Tokio worker threads.
+pub struct StatsApiGuard {
+    rate: std::sync::Mutex<StatsRateLimiterState>,
+    inflight: Arc<tokio::sync::Semaphore>,
+}
+
+impl StatsApiGuard {
+    pub fn new() -> Self {
+        Self::with_max_inflight(STATS_MAX_INFLIGHT)
+    }
+
+    fn with_max_inflight(max_inflight: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            rate: std::sync::Mutex::new(StatsRateLimiterState {
+                per_ip: std::collections::HashMap::new(),
+                global: TokenBucket::new(STATS_GLOBAL_BURST, now),
+            }),
+            inflight: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
+        }
+    }
+
+    /// Checks per-IP and global token buckets. Per-IP is checked before
+    /// debiting the global bucket so a single flooding client cannot starve
+    /// legitimate users on other IPs.
+    pub fn check_rate(&self, client_ip: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = match self.rate.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if !guard.per_ip.contains_key(client_ip) && guard.per_ip.len() >= STATS_MAX_TRACKED_IPS {
+            let idle_cutoff = Duration::from_secs(STATS_IDLE_EVICT_SECS);
+            guard
+                .per_ip
+                .retain(|_, b| now.saturating_duration_since(b.last_refill) < idle_cutoff);
+            if guard.per_ip.len() >= STATS_MAX_TRACKED_IPS
+                && let Some(oldest_ip) = guard
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.per_ip.remove(&oldest_ip);
+            }
+        }
+
+        let ip_allowed = {
+            let ip_bucket = guard
+                .per_ip
+                .entry(client_ip.to_string())
+                .or_insert_with(|| TokenBucket::new(STATS_PER_IP_BURST, now));
+            ip_bucket.refill(now, STATS_PER_IP_BURST, STATS_PER_IP_REFILL_PER_SEC);
+            ip_bucket.tokens >= 1.0
+        };
+        if !ip_allowed {
+            return false;
+        }
+
+        guard
+            .global
+            .refill(now, STATS_GLOBAL_BURST, STATS_GLOBAL_REFILL_PER_SEC);
+        if guard.global.tokens < 1.0 {
+            return false;
+        }
+
+        if let Some(ip_bucket) = guard.per_ip.get_mut(client_ip) {
+            ip_bucket.tokens -= 1.0;
+        }
+        guard.global.tokens -= 1.0;
+        true
+    }
+
+    pub fn try_acquire_inflight(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.inflight.clone().try_acquire_owned().ok()
+    }
+}
+
+impl Default for StatsApiGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type RollupBucketsCacheKey = (Vec<String>, String, i64, i64, i64);
+
+pub(crate) struct StatsApiResources {
+    pub guard: StatsApiGuard,
+    backfill_done_flag: std::sync::atomic::AtomicBool,
+    backfill_done_cache: AsyncCache<bool>,
+    rollup_buckets_cache: AsyncMapCache<RollupBucketsCacheKey, Vec<crate::db::RollupBucketRow>>,
+    label_values_cache: AsyncMapCache<String, Vec<String>>,
+    public_subsystems_cache: AsyncCache<Vec<String>>,
+}
+
+impl StatsApiResources {
+    pub fn new() -> Self {
+        Self {
+            guard: StatsApiGuard::new(),
+            backfill_done_flag: std::sync::atomic::AtomicBool::new(false),
+            backfill_done_cache: AsyncCache::new(Duration::from_secs(30)),
+            rollup_buckets_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 64),
+            label_values_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 64),
+            public_subsystems_cache: AsyncCache::new(Duration::from_secs(60)),
+        }
+    }
+}
+
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Resolves the rate-limit client key safely: remote clients cannot spoof
+/// `X-Forwarded-For` to bypass per-IP rate limiting because proxy headers are
+/// only consulted when the direct TCP peer is a loopback/private reverse proxy,
+/// and walking right-to-left skips internal proxy hops to pick the rightmost
+/// non-proxy client address appended by the edge proxy.
+fn stats_rate_limit_client_ip(peer: Option<SocketAddr>, headers: &axum::http::HeaderMap) -> String {
+    let Some(sock) = peer else {
+        return "local".to_string();
+    };
+    let peer_ip = sock.ip();
+    if is_trusted_proxy_ip(peer_ip) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let mut rightmost_valid = None;
+            for part in xff.rsplit(',') {
+                if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
+                    if !is_trusted_proxy_ip(ip) {
+                        return ip.to_string();
+                    }
+                    rightmost_valid.get_or_insert(ip);
+                }
+            }
+            if let Some(ip) = rightmost_valid {
+                return ip.to_string();
+            }
+        }
+        if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+            && let Ok(ip) = real.trim().parse::<std::net::IpAddr>()
+        {
+            return ip.to_string();
+        }
+    }
+    peer_ip.to_string()
+}
+
+fn stats_guard_error_response(
+    path: &str,
+    status: StatusCode,
+    error_type: &'static str,
+    message: &'static str,
+    retry_after: Option<&'static str>,
+) -> axum::response::Response {
+    let mut resp = if path.starts_with("/api/v1/") {
+        (
+            status,
+            axum::Json(serde_json::json!({
+                "status": "error",
+                "errorType": error_type,
+                "error": message,
+            })),
+        )
+            .into_response()
+    } else {
+        (status, message).into_response()
+    };
+    if let Some(secs) = retry_after {
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(secs),
+        );
+    }
+    resp
+}
+
+async fn guard_stats_api(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path().to_string();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_ip = stats_rate_limit_client_ip(peer, request.headers());
+
+    if !state.stats_api.guard.check_rate(&client_ip) {
+        return stats_guard_error_response(
+            &path,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "stats API rate limit exceeded; retry shortly",
+            Some("1"),
+        );
+    }
+
+    let Some(_permit) = state.stats_api.guard.try_acquire_inflight() else {
+        return stats_guard_error_response(
+            &path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "too many concurrent stats API requests; retry shortly",
+            Some("1"),
+        );
+    };
+
+    match tokio::time::timeout(STATS_REQUEST_TIMEOUT, next.run(request)).await {
+        Ok(resp) => resp,
+        Err(_) => stats_guard_error_response(
+            &path,
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "stats API query timed out",
+            None,
+        ),
     }
 }
 
@@ -241,6 +664,9 @@ pub struct ServerOptions {
     pub email_worker_heartbeat: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
+type StateGaugeRows = Vec<(String, std::collections::BTreeMap<String, String>, i64)>;
+type RollupSumCacheKey = (Vec<String>, i64, i64, i64, i64, i64);
+
 pub struct AppState {
     pub settings: Arc<crate::settings::Settings>,
     pub db: Arc<Database>,
@@ -262,6 +688,297 @@ pub struct AppState {
     patchsets_homepage_cache: AsyncCache<Vec<crate::db::PatchsetRow>>,
     messages_homepage_cache: AsyncCache<Vec<crate::db::MessageRow>>,
     bug_subsystems_cache: AsyncMapCache<Option<String>, Vec<serde_json::Value>>,
+    pipeline_stats_cache: AsyncCache<crate::db::PipelineMultiWindowStats>,
+    stats_state_gauges_cache: AsyncCache<StateGaugeRows>,
+    stats_bug_facets_unrestricted_cache: AsyncCache<Vec<crate::db::BugSubsystemFacetSummary>>,
+    stats_rollup_sum_cache: AsyncMapCache<RollupSumCacheKey, Vec<crate::db::RollupBucketRow>>,
+    project_releases_cache: AsyncCache<Vec<(String, i64)>>,
+    pub(crate) stats_api: StatsApiResources,
+}
+
+impl AppState {
+    pub async fn get_cached_pipeline_stats(
+        &self,
+        now_ts: i64,
+    ) -> anyhow::Result<crate::db::PipelineMultiWindowStats> {
+        self.pipeline_stats_cache
+            .get_or_fetch(|| async { self.db.get_pipeline_multi_window_stats(now_ts).await })
+            .await
+    }
+
+    pub async fn get_cached_state_gauges(&self) -> anyhow::Result<StateGaugeRows> {
+        self.stats_state_gauges_cache
+            .get_or_fetch(|| async { self.db.get_all_state_gauges().await })
+            .await
+    }
+
+    pub async fn get_cached_unrestricted_bug_facets(
+        &self,
+    ) -> anyhow::Result<Vec<crate::db::BugSubsystemFacetSummary>> {
+        self.stats_bug_facets_unrestricted_cache
+            .get_or_fetch(|| async {
+                self.db
+                    .get_bug_subsystem_facets_o1(None, crate::db::BugVisibility::Unrestricted, 200)
+                    .await
+            })
+            .await
+    }
+
+    /// Returns recent major upstream release tags for the configured project
+    /// and their UNIX timestamps from the target git repository, cached for
+    /// 1 hour.
+    pub async fn get_cached_project_releases(&self) -> Vec<(String, i64)> {
+        let project = self.settings.project.kind.unwrap_or_default();
+        let repo_path = self.settings.git.repository_path.clone();
+        self.project_releases_cache
+            .get_or_fetch(|| async move {
+                Ok::<Vec<(String, i64)>, anyhow::Error>(
+                    load_recent_release_tags(project, &repo_path).await,
+                )
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn get_cached_rollup_sums(
+        &self,
+        metrics: Vec<String>,
+        resolution_secs: i64,
+        query_start: i64,
+        full_start: i64,
+        full_end: i64,
+        query_end: i64,
+    ) -> anyhow::Result<Vec<crate::db::RollupBucketRow>> {
+        let key = (
+            metrics.clone(),
+            resolution_secs,
+            query_start,
+            full_start,
+            full_end,
+            query_end,
+        );
+        self.stats_rollup_sum_cache
+            .get_or_fetch(key, || async move {
+                self.db
+                    .query_rollup_sums_filtered(
+                        &metrics,
+                        resolution_secs,
+                        query_start,
+                        full_start,
+                        full_end,
+                        query_end,
+                        |_, _| true,
+                    )
+                    .await
+            })
+            .await
+    }
+
+    pub async fn get_cached_stats_backfill_done(&self) -> bool {
+        if self
+            .stats_api
+            .backfill_done_flag
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        let done = self
+            .stats_api
+            .backfill_done_cache
+            .get_or_fetch(|| async { self.db.is_stats_backfill_done().await })
+            .await
+            .unwrap_or(false);
+        if done {
+            self.stats_api
+                .backfill_done_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        done
+    }
+
+    pub async fn get_cached_rollup_buckets<F>(
+        &self,
+        metrics: Vec<String>,
+        filter_key: String,
+        resolution_secs: i64,
+        min_bucket_ts: i64,
+        max_bucket_ts: i64,
+        accept_series: F,
+    ) -> anyhow::Result<Vec<crate::db::RollupBucketRow>>
+    where
+        F: Fn(&str, &std::collections::BTreeMap<String, String>) -> bool,
+    {
+        let key = (
+            metrics.clone(),
+            filter_key,
+            resolution_secs,
+            min_bucket_ts,
+            max_bucket_ts,
+        );
+        self.stats_api
+            .rollup_buckets_cache
+            .get_or_fetch_if(
+                key,
+                || async move {
+                    self.db
+                        .query_rollup_buckets_filtered(
+                            &metrics,
+                            resolution_secs,
+                            min_bucket_ts,
+                            max_bucket_ts,
+                            accept_series,
+                        )
+                        .await
+                },
+                |rows| rows.len() <= STATS_MAX_CACHED_BUCKET_ROWS,
+            )
+            .await
+    }
+
+    pub async fn get_cached_series_label_values(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let key = name.to_string();
+        let db = self.db.clone();
+        self.stats_api
+            .label_values_cache
+            .get_or_fetch(key.clone(), || async move {
+                db.list_series_label_values(&key, 200).await
+            })
+            .await
+    }
+
+    pub async fn get_cached_public_subsystems(&self) -> anyhow::Result<Vec<String>> {
+        self.stats_api
+            .public_subsystems_cache
+            .get_or_fetch(|| async { self.db.list_public_subsystem_names(200).await })
+            .await
+    }
+}
+
+async fn load_recent_release_tags(
+    project: crate::project::ProjectId,
+    repo_path: &str,
+) -> Vec<(String, i64)> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() || !std::path::Path::new(trimmed).exists() {
+        return Vec::new();
+    }
+    let output = match crate::git_cmd::in_dir_async(trimmed)
+        .args([
+            "tag",
+            "-l",
+            "--sort=-creatordate",
+            "--format=%(refname:short)\t%(creatordate:unix)",
+        ])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let cutoff = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(2 * 365 * 86_400);
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((tag, ts_str)) = line.split_once('\t') else {
+            continue;
+        };
+        let Ok(ts) = ts_str.trim().parse::<i64>() else {
+            continue;
+        };
+        if ts < cutoff {
+            break;
+        }
+        if let Some(label) = release_tag_display_label(project, tag) {
+            out.push((label, ts));
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_two_part_version(s: &str) -> bool {
+    let mut parts = s.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), None) => is_ascii_digits(major) && is_ascii_digits(minor),
+        _ => false,
+    }
+}
+
+fn parse_three_part_version(s: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = s.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), Some(patch), None)
+            if is_ascii_digits(major) && is_ascii_digits(minor) && is_ascii_digits(patch) =>
+        {
+            Some((major, minor, patch))
+        }
+        _ => None,
+    }
+}
+
+/// Filters git tags down to major upstream release milestones for `project`
+/// and returns the short display label used on statistics charts.
+///
+/// Project-specific filtering keeps stable point releases (for example Linux
+/// `v6.12.118` or Sashiko `v.0.9.5`) from crowding out mainline milestones
+/// while supporting non-`vX.Y` conventions such as GCC `releases/gcc-X.Y.0`.
+fn release_tag_display_label(project: crate::project::ProjectId, tag: &str) -> Option<String> {
+    use crate::project::ProjectId;
+
+    match project {
+        ProjectId::Linux => {
+            let rest = tag.strip_prefix('v')?;
+            let core = rest.strip_suffix("-rc1").unwrap_or(rest);
+            is_two_part_version(core).then(|| tag.to_string())
+        }
+        ProjectId::Sashiko => {
+            let rest = tag.strip_prefix("v.").or_else(|| tag.strip_prefix('v'))?;
+            let (_, _, patch) = parse_three_part_version(rest)?;
+            (patch == "0").then(|| tag.to_string())
+        }
+        ProjectId::Gcc => {
+            let rest = tag.strip_prefix("releases/gcc-")?;
+            let (major, minor, patch) = parse_three_part_version(rest)?;
+            (patch == "0").then(|| format!("gcc-{major}.{minor}.{patch}"))
+        }
+        ProjectId::Qemu | ProjectId::Zephyr => {
+            let rest = tag.strip_prefix('v')?;
+            let matches = is_two_part_version(rest)
+                || parse_three_part_version(rest).is_some_and(|(_, _, patch)| patch == "0");
+            matches.then(|| tag.to_string())
+        }
+        ProjectId::E2fsprogs => {
+            let rest = tag.strip_prefix('v')?;
+            let matches = is_two_part_version(rest) || parse_three_part_version(rest).is_some();
+            matches.then(|| tag.to_string())
+        }
+        // llvm-project tags releases as `llvmorg-<major>.<minor>.<patch>`;
+        // release candidates carry a `-rcN` suffix and are not releases.
+        ProjectId::Llvm => {
+            let rest = tag.strip_prefix("llvmorg-")?;
+            parse_three_part_version(rest).map(|_| tag.to_string())
+        }
+        // binutils-gdb uses two independent release trains:
+        // `binutils-2_45` / `binutils-2_45_1` and `gdb-16.3-release`.
+        ProjectId::BinutilsGdb => {
+            if let Some(rest) = tag.strip_prefix("binutils-") {
+                let ok = rest
+                    .split('_')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+                return ok.then(|| tag.to_string());
+            }
+            let rest = tag.strip_prefix("gdb-")?;
+            let rest = rest.strip_suffix("-release")?;
+            is_two_part_version(rest).then(|| tag.to_string())
+        }
+    }
 }
 
 async fn redirect_www(req: Request, next: Next) -> impl IntoResponse {
@@ -307,7 +1024,7 @@ pub fn build_router(
         local_token: options.local_token,
         email_worker_heartbeat: options.email_worker_heartbeat,
         sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-        stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+        stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
         stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
         stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
         messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -315,11 +1032,57 @@ pub fn build_router(
         patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
         messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
         bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+        pipeline_stats_cache: AsyncCache::new(Duration::from_secs(60)),
+        stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+        stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(60)),
+        stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
+        project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+        stats_api: StatsApiResources::new(),
     });
+
+    let stats_routes = Router::new()
+        .route("/metrics", get(crate::prom_api::prometheus_metrics))
+        .route(
+            "/api/v1/query",
+            get(crate::prom_api::prom_query)
+                .post(crate::prom_api::prom_query)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/query_range",
+            get(crate::prom_api::prom_query_range)
+                .post(crate::prom_api::prom_query_range)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/query_batch",
+            post(crate::prom_api::prom_query_batch)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/labels",
+            get(crate::prom_api::prom_labels)
+                .post(crate::prom_api::prom_labels)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/label/{name}/values",
+            get(crate::prom_api::prom_label_values),
+        )
+        .route("/api/v1/metadata", get(crate::prom_api::prom_metadata))
+        .route("/api/stats", get(get_stats))
+        .route("/api/stats/timeline", get(stats_timeline))
+        .route("/api/stats/reviews", get(stats_reviews))
+        .route("/api/stats/tools", get(stats_tools))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_stats_api,
+        ));
 
     Router::new()
         .route("/health", get(health_check))
         .route("/api/health", get(health_check))
+        .merge(stats_routes)
         .route("/api/config", get(get_config))
         .route("/api/lists", get(list_mailing_lists))
         .route("/api/patchsets", get(list_patchsets))
@@ -329,10 +1092,6 @@ pub fn build_router(
         .route("/api/message", get(get_message))
         .route("/api/review", get(get_review))
         .route("/api/review_log", get(get_review_log))
-        .route("/api/stats", get(get_stats))
-        .route("/api/stats/timeline", get(stats_timeline))
-        .route("/api/stats/reviews", get(stats_reviews))
-        .route("/api/stats/tools", get(stats_tools))
         .route(
             "/api/submit",
             post(submit_patch).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
@@ -341,7 +1100,12 @@ pub fn build_router(
             "/api/auth/request-link",
             post(request_link).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/api/auth/verify", get(verify_link))
+        .route(
+            "/api/auth/verify",
+            get(verify_link)
+                .post(verify_link_post)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/auth/refresh", post(refresh_token))
         .route(
             "/api/auth/token",
@@ -372,17 +1136,45 @@ pub fn build_router(
         )
         .route("/", get_service(ServeFile::new("static/index.html")))
         .route("/robots.txt", get(robots_txt))
-        .route(
-            "/auth/verify",
-            get_service(ServeFile::new("static/index.html")),
-        )
+        .route("/auth/verify", get(serve_auth_verify_page))
         .nest_service("/static", ServeDir::new("static"))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             reject_invalid_authorization,
         ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            add_security_headers,
+        ))
         .layer(middleware::from_fn(redirect_www))
         .with_state(state)
+}
+
+async fn add_security_headers(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    headers
+        .entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    let csp = if state.settings.server.analytics_id.is_some() {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    };
+    headers
+        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(csp));
+    response
 }
 
 async fn reject_invalid_authorization(
@@ -391,8 +1183,11 @@ async fn reject_invalid_authorization(
     next: middleware::Next,
 ) -> Result<axum::response::Response, (StatusCode, &'static str)> {
     let headers = request.headers();
+    let is_metrics_scrape = request.uri().path() == "/metrics"
+        && crate::prom_api::presents_metrics_token(headers, &state);
     if headers.contains_key(axum::http::header::AUTHORIZATION)
         && !presents_local_token(headers, &state)
+        && !is_metrics_scrape
     {
         crate::auth::authenticate_bearer_header(headers, &state)?;
     }
@@ -482,6 +1277,26 @@ async fn submit_patch(
         return Err(StatusCode::FORBIDDEN.into_response());
     }
 
+    let verified_caller =
+        match extract_verified_caller(&state.settings.server, &headers, auth.0.as_ref()) {
+            Ok(caller) => caller,
+            Err(reason) => {
+                warn!(
+                    "Refused submission with invalid caller identity header from {}: {}",
+                    addr, reason
+                );
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            }
+        };
+    if verified_caller
+        .as_ref()
+        .is_some_and(|c| c.is_blocklisted(&state.settings.server.acl))
+    {
+        warn!("Refused blocklisted caller on /api/submit from {}", addr);
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let submitter_email = verified_caller.map(|c| c.canonical);
+
     use axum::extract::FromRequest;
     let Json(payload) = Json::<SubmitRequest>::from_request(request, &state)
         .await
@@ -525,6 +1340,7 @@ async fn submit_patch(
                 skip_subjects,
                 only_subjects,
                 submitted_at,
+                submitter_email,
             };
 
             if let Err(e) = state.sender.send(event).await {
@@ -612,6 +1428,17 @@ async fn submit_patch(
                 repo.clone()
             };
 
+            if let Some(ref repo_url) = effective_repo
+                && !crate::forge::is_safe_submit_repo_url(repo_url)
+            {
+                warn!(
+                    "Refused remote fetch request for {}: rejected unsafe repository URL {}",
+                    sha,
+                    crate::utils::redact_secret(repo_url)
+                );
+                return Err(StatusCode::BAD_REQUEST.into_response());
+            }
+
             let repo_display = if already_local {
                 "local".to_string()
             } else {
@@ -622,7 +1449,7 @@ async fn submit_patch(
             // Create a placeholder record in the DB so the user can track status
             let ps_id = match state
                 .db
-                .create_fetching_patchset(
+                .create_fetching_patchset_with_submitter(
                     &placeholder_id,
                     &format!("Fetching {} from {}...", sha, repo_display),
                     skip_subjects.as_ref(),
@@ -631,6 +1458,7 @@ async fn submit_patch(
                     None,
                     None,
                     None,
+                    submitter_email.as_deref(),
                 )
                 .await
             {
@@ -713,7 +1541,7 @@ async fn submit_patch(
             // Create a placeholder record in the DB so the user can track status
             if let Err(e) = state
                 .db
-                .create_fetching_patchset(
+                .create_fetching_patchset_with_submitter(
                     &clean_msgid,
                     &format!("Fetching thread {}...", clean_msgid),
                     None,
@@ -722,6 +1550,7 @@ async fn submit_patch(
                     None,
                     None,
                     None,
+                    submitter_email.as_deref(),
                 )
                 .await
             {
@@ -733,7 +1562,9 @@ async fn submit_patch(
             let sender = state.sender.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = fetch_and_inject_thread(&msgid_clone, sender.clone()).await {
+                if let Err(e) =
+                    fetch_and_inject_thread(&msgid_clone, sender.clone(), submitter_email).await
+                {
                     tracing::error!("Failed to fetch thread {}: {}", msgid_clone, e);
                     let _ = sender
                         .send(Event::IngestionFailed {
@@ -765,6 +1596,7 @@ async fn fail_fetching_patchset_logged(db: &Database, root_msg_id: &str, err_msg
 async fn fetch_and_inject_thread(
     msgid: &str,
     sender: tokio::sync::mpsc::Sender<Event>,
+    submitter_email: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw = LoreMboxClient::new()?.fetch_thread(msgid).await?;
     let raw = tokio::task::spawn_blocking(move || String::from_utf8(raw)).await??;
@@ -783,6 +1615,7 @@ async fn fetch_and_inject_thread(
         skip_subjects: None,
         only_subjects: None,
         submitted_at,
+        submitter_email,
     };
 
     sender.send(event).await?;
@@ -1333,6 +2166,7 @@ async fn get_patchset_summary(
                 false,
             )
             .await?;
+            redact_embedded_bugs(&state, &principal, &mut details).await?;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -1384,22 +2218,25 @@ async fn get_review_log(
 }
 
 /// Resolves what the caller may do to one bug, from the MAINTAINERS sections
-/// attributed to it. Subsystem names derived from a path prefix or supplied by
-/// the reporter name nobody and are excluded by the accessor.
+/// attributed to it and its optional `assignee`. Subsystem names derived from
+/// a path prefix or supplied by the reporter name nobody and are excluded by
+/// the accessor.
 async fn bug_access(
     state: &AppState,
     principal: &Principal,
     bug_id: i64,
+    assignee: Option<&str>,
 ) -> Result<BugAccess, StatusCode> {
-    bug_access_for_query(state, principal, bug_id, false).await
+    bug_access_for_query(state, principal, bug_id, assignee, false).await
 }
 
-/// Resolves what the caller may do to one bug, accounting for whether the
-/// request addressed the bug by its `bugid` / `slug`.
+/// Resolves what the caller may do to one bug, accounting for its optional
+/// `assignee` and whether the request addressed the bug by its `bugid` / `slug`.
 async fn bug_access_for_query(
     state: &AppState,
     principal: &Principal,
     bug_id: i64,
+    assignee: Option<&str>,
     by_bugid: bool,
 ) -> Result<BugAccess, StatusCode> {
     let sections = state
@@ -1411,7 +2248,7 @@ async fn bug_access_for_query(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     let titles: Vec<SectionTitle> = sections.iter().map(|s| SectionTitle::new(s)).collect();
-    Ok(principal.access_to_with_bugid(&titles, by_bugid))
+    Ok(principal.access_to_bug(&titles, assignee, by_bugid))
 }
 
 /// Resolves the caller's standing for a single-bug read route.
@@ -1433,7 +2270,8 @@ fn resolve_bug_read_principal(
     }
 }
 
-/// The subset of the given bugs the caller may read, resolved in one query.
+/// The subset of the given bugs the caller may read, resolved in two batch
+/// queries (authorizing sections and assignees).
 async fn readable_bug_ids(
     state: &AppState,
     principal: &Principal,
@@ -1447,6 +2285,10 @@ async fn readable_bug_ids(
             tracing::error!("Database error resolving bug authority: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    let assignees = state.db.assignees_for_bugs(bug_ids).await.map_err(|e| {
+        tracing::error!("Database error resolving bug assignees: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(bug_ids
         .iter()
         .copied()
@@ -1455,7 +2297,8 @@ async fn readable_bug_ids(
                 .get(id)
                 .map(|names| names.iter().map(|s| SectionTitle::new(s)).collect())
                 .unwrap_or_default();
-            principal.access_to(&titles).can_read()
+            let assignee = assignees.get(id).map(String::as_str);
+            principal.access_to_bug(&titles, assignee, false).can_read()
         })
         .collect())
 }
@@ -1487,7 +2330,10 @@ async fn readable_bug(
     query: &BugQuery,
 ) -> Result<crate::db::Bug, StatusCode> {
     let bug = lookup_bug(state, query).await?;
-    if !bug_access(state, principal, bug.id).await?.can_read() {
+    if !bug_access(state, principal, bug.id, bug.assignee.as_deref())
+        .await?
+        .can_read()
+    {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(bug)
@@ -1501,7 +2347,14 @@ async fn readable_bug_for_view(
     query: &BugQuery,
 ) -> Result<(crate::db::Bug, BugAccess), StatusCode> {
     let bug = lookup_bug(state, query).await?;
-    let access = bug_access_for_query(state, principal, bug.id, query.by_bugid()).await?;
+    let access = bug_access_for_query(
+        state,
+        principal,
+        bug.id,
+        bug.assignee.as_deref(),
+        query.by_bugid(),
+    )
+    .await?;
     if !access.can_read() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -1587,29 +2440,1131 @@ async fn transcript_bug(
     Ok(bug)
 }
 
-/// Removes embedded bug summaries the caller may not read.
-///
-/// The patchset and review payloads carry each bug's problem statement,
-/// severity and inline review. That is bug data and answers to the same
-/// authority as `/api/bug`, so it is filtered here rather than being left to
-/// the single-bug endpoints to protect.
+/// Removes embedded bug summaries the caller may not read, and strips private
+/// pre-existing bug artifacts (dismissed related candidates, `preexisting: true`
+/// concerns, capability `bugid` slugs, and transcripts containing them) from
+/// review payloads when the caller does not hold global bug visibility.
 async fn redact_embedded_bugs(
     state: &AppState,
     principal: &Principal,
     payload: &mut serde_json::Value,
 ) -> Result<(), StatusCode> {
-    let Some(bugs) = payload.get("bugs").and_then(|b| b.as_array()) else {
-        return Ok(());
-    };
-    if bugs.is_empty() {
-        return Ok(());
-    };
-    let ids: Vec<i64> = bugs.iter().filter_map(|b| b["id"].as_i64()).collect();
-    let readable = readable_bug_ids(state, principal, &ids).await?;
-    if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
-        array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+    let had_bugs = payload
+        .get("bugs")
+        .and_then(|b| b.as_array())
+        .is_some_and(|b| !b.is_empty());
+
+    if had_bugs {
+        let ids: Vec<i64> = payload
+            .get("bugs")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["id"].as_i64())
+            .collect();
+        let readable = readable_bug_ids(state, principal, &ids).await?;
+        if let Some(array) = payload.get_mut("bugs").and_then(|b| b.as_array_mut()) {
+            array.retain(|b| b["id"].as_i64().is_some_and(|id| readable.contains(&id)));
+        }
     }
+
+    if !principal.has_global_bug_visibility() {
+        // Patchset endpoints embed an array under `reviews`; single-review
+        // endpoints place `output`/`logs`/`input` at the top level.
+        if let Some(reviews) = payload.get_mut("reviews").and_then(|r| r.as_array_mut()) {
+            for review in reviews.iter_mut() {
+                redact_review_private_preexisting(review, had_bugs);
+            }
+        } else {
+            redact_review_private_preexisting(payload, had_bugs);
+        }
+    }
+
     Ok(())
+}
+
+/// Strips private pre-existing bug details and capability `bugid` slugs from a
+/// single review JSON object (`output`, `logs`, `input`) for callers without
+/// global bug visibility.
+fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: bool) {
+    let Some(obj) = review.as_object_mut() else {
+        return;
+    };
+
+    let mut touched_private = false;
+    if let Some(output_str) = obj
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
+            if redact_review_output_json(&mut parsed) {
+                touched_private = true;
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    obj.insert("output".to_string(), serde_json::Value::String(serialized));
+                }
+            }
+        } else if raw_text_mentions_private_bug_data(&output_str) {
+            touched_private = true;
+            obj.insert("output".to_string(), serde_json::Value::Null);
+        }
+    }
+
+    let logs_sensitive = obj
+        .get("logs")
+        .is_some_and(logs_value_may_contain_private_bugs);
+    if had_bugs || touched_private || logs_sensitive {
+        if obj.contains_key("logs") {
+            obj.insert("logs".to_string(), serde_json::Value::Null);
+        }
+        if obj.contains_key("input") {
+            obj.insert("input".to_string(), serde_json::Value::Null);
+        }
+    }
+}
+
+/// Removes private pre-existing fields from parsed `ai_interactions.output_raw`.
+/// Returns `true` if any private field, `preexisting: true` item (or upstream
+/// concern/cluster linked to one), or `related-preexisting-*` stage was removed.
+fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
+    let Some(map) = output.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if let Some(removed) = map.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(failed) = map.get_mut("failed_stages").and_then(|v| v.as_array_mut()) {
+        let before = failed.len();
+        failed.retain(|entry| {
+            !entry.get("stage").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if failed.len() != before {
+            changed = true;
+        }
+    }
+
+    let private_ids = collect_private_preexisting_ids(map);
+
+    let mut top_concerns_removed_count = 0usize;
+    if let Some(arr) = map.get_mut("concerns").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, &private_ids));
+        top_concerns_removed_count = before.saturating_sub(arr.len());
+    }
+
+    let mut top_dismissed_removed = false;
+    if let Some(arr) = map
+        .get_mut("dismissed_concerns")
+        .and_then(|v| v.as_array_mut())
+    {
+        let before = arr.len();
+        changed |=
+            strip_items_and_bugids(arr, |item| is_private_dismissal(item, false, &private_ids));
+        top_dismissed_removed = arr.len() != before;
+    }
+
+    if let Some(arr) = map.get_mut("findings").and_then(|v| v.as_array_mut()) {
+        changed |=
+            strip_items_and_bugids(arr, |item| is_private_verified_finding(item, &private_ids));
+    }
+
+    let mut raw_concerns_after: Option<usize> = None;
+    let mut raw_concerns_removed = false;
+    if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
+        let before_raw = rm
+            .get("raw_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        changed |= redact_review_map_json(rm, &private_ids);
+        let after_raw = rm
+            .get("raw_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        if let (Some(b), Some(a)) = (before_raw, after_raw)
+            && a != b
+        {
+            raw_concerns_removed = true;
+            raw_concerns_after = Some(a);
+        }
+    }
+
+    if map.contains_key("concerns_count") {
+        if raw_concerns_removed && let Some(count) = raw_concerns_after {
+            map.insert("concerns_count".to_string(), serde_json::json!(count));
+        } else if top_concerns_removed_count > 0
+            && !map.contains_key("review_map")
+            && let Some(prev) = map.get("concerns_count").and_then(|v| v.as_u64())
+        {
+            // Pre-review_map rows store total raw concerns in concerns_count while
+            // top-level concerns holds only preexisting: true items, so decrement by
+            // the removed count rather than overwriting with concerns.len().
+            let updated = prev.saturating_sub(top_concerns_removed_count as u64);
+            map.insert("concerns_count".to_string(), serde_json::json!(updated));
+        }
+    }
+
+    if top_dismissed_removed
+        && map.contains_key("dismissed_concerns_count")
+        && let Some(count) = map
+            .get("dismissed_concerns")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+    {
+        map.insert(
+            "dismissed_concerns_count".to_string(),
+            serde_json::json!(count),
+        );
+    }
+
+    changed
+}
+
+fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
+    item.get("preexisting")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || item.get("outcome").and_then(|v| v.as_str()) == Some("preexisting_concern")
+}
+
+/// Partitioned sets of IDs associated with private `preexisting: true` items.
+///
+/// Keeping verdict, inconclusive, raw-concern, and cluster IDs separate lets
+/// redaction propagate strictly upstream without letting a private finding
+/// poison a sibling `preexisting: false` finding that shares the same
+/// deduplication cluster, inconclusive candidate, or raw concern.
+#[derive(Default)]
+struct PrivatePreexistingIds {
+    verdict_ids: std::collections::HashSet<String>,
+    inconclusive_ids: std::collections::HashSet<String>,
+    raw_ids: std::collections::HashSet<String>,
+    cluster_ids: std::collections::HashSet<String>,
+}
+
+impl PrivatePreexistingIds {
+    fn total_len(&self) -> usize {
+        self.verdict_ids.len()
+            + self.inconclusive_ids.len()
+            + self.raw_ids.len()
+            + self.cluster_ids.len()
+    }
+}
+
+const OWN_ID_KEYS: [&str; 2] = ["id", "stage_item_id"];
+const CLUSTER_SCALAR_KEYS: [&str; 1] = ["cluster_id"];
+const CLUSTER_ARRAY_KEYS: [&str; 1] = ["cluster_ids"];
+const RAW_REF_ARRAY_KEYS: [&str; 5] = [
+    "source_ids",
+    "raw_source_ids",
+    "raw_concern_ids",
+    "raw_dismissed_ids",
+    "concern_ids",
+];
+
+fn insert_str_keys(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for key in keys {
+        if let Some(s) = item.get(*key).and_then(|v| v.as_str())
+            && !s.is_empty()
+        {
+            ids.insert(s.to_string());
+        }
+    }
+}
+
+fn insert_array_keys(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    for key in keys {
+        if let Some(arr) = item.get(*key).and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !s.is_empty() {
+                    ids.insert(s.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn has_any_str_key(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &std::collections::HashSet<String>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| ids.contains(s))
+    })
+}
+
+fn has_any_array_key(
+    item: &serde_json::Value,
+    keys: &[&str],
+    ids: &std::collections::HashSet<String>,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|s| ids.contains(s))
+            })
+    })
+}
+
+fn has_own_id_in(item: &serde_json::Value, ids: &std::collections::HashSet<String>) -> bool {
+    has_any_str_key(item, &OWN_ID_KEYS, ids)
+}
+
+fn has_any_non_empty_array_key(item: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        item.get(*key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|s| !s.is_empty()))
+    })
+}
+
+/// Verified findings are redacted only when marked `preexisting: true` or when
+/// their own verdict ID (`id`/`stage_item_id`) belongs to a private verdict.
+/// Shared `cluster_ids` or `source_ids` never redact a public finding.
+fn is_private_verified_finding(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    is_private_preexisting_item(item) || has_own_id_in(item, &private.verdict_ids)
+}
+
+fn record_private_finding_refs(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &mut PrivatePreexistingIds,
+) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if is_post_verification
+        || item
+            .get("post_verification_stage")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        || item
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("post-verification"))
+    {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_inconclusive(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    if is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.inconclusive_ids)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+    {
+        return true;
+    }
+    !has_any_non_empty_array_key(item, &RAW_REF_ARRAY_KEYS)
+        && (has_any_str_key(item, &CLUSTER_SCALAR_KEYS, &private.cluster_ids)
+            || has_any_array_key(item, &CLUSTER_ARRAY_KEYS, &private.cluster_ids))
+}
+
+fn record_private_inconclusive_refs(item: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.inconclusive_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_dismissal(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &PrivatePreexistingIds,
+) -> bool {
+    is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_own_id_in(item, &private.raw_ids)
+        || has_any_str_key(item, &["inconclusive_id"], &private.inconclusive_ids)
+        || (is_post_verification
+            && has_any_array_key(item, &["source_ids"], &private.inconclusive_ids))
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+}
+
+fn record_private_dismissal_refs(
+    item: &serde_json::Value,
+    is_post_verification: bool,
+    private: &mut PrivatePreexistingIds,
+) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if is_post_verification {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_raw_item(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    is_private_preexisting_item(item)
+        || has_own_id_in(item, &private.raw_ids)
+        || has_own_id_in(item, &private.verdict_ids)
+        || has_any_str_key(item, &["inconclusive_id"], &private.inconclusive_ids)
+        || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+}
+
+fn record_private_raw_refs(item: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    insert_str_keys(item, &OWN_ID_KEYS, &mut private.raw_ids);
+    if is_private_preexisting_item(item) {
+        insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+    }
+    insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_str_keys(item, &["inconclusive_id"], &mut private.inconclusive_ids);
+    if item
+        .get("post_verification_stage")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+        || item
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("post-verification"))
+    {
+        insert_array_keys(item, &["source_ids"], &mut private.inconclusive_ids);
+    }
+    insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn is_private_thread(thread: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    if is_private_preexisting_item(thread) {
+        return true;
+    }
+    // A verified public finding thread (`outcome == "finding"`, not marked
+    // preexisting) is redacted only if its own verdict ID is private, never
+    // because it shares raw concerns or an inconclusive candidate with a
+    // pre-existing sibling.
+    if thread.get("outcome").and_then(|v| v.as_str()) == Some("finding") {
+        if let Some(pvid) = thread
+            .get("post_verification_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return private.verdict_ids.contains(pvid);
+        }
+        return has_any_str_key(
+            thread,
+            &["verification_id", "id", "stage_item_id"],
+            &private.verdict_ids,
+        ) || has_any_array_key(thread, &["verification_ids"], &private.verdict_ids);
+    }
+    has_any_str_key(
+        thread,
+        &[
+            "post_verification_id",
+            "verification_id",
+            "id",
+            "stage_item_id",
+        ],
+        &private.verdict_ids,
+    ) || has_any_array_key(thread, &["verification_ids"], &private.verdict_ids)
+        || has_any_str_key(
+            thread,
+            &["verification_id", "inconclusive_id", "id"],
+            &private.inconclusive_ids,
+        )
+        || has_any_array_key(thread, &["verification_ids"], &private.inconclusive_ids)
+        || has_any_array_key(thread, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+        || has_any_str_key(thread, &CLUSTER_SCALAR_KEYS, &private.cluster_ids)
+        || has_any_array_key(thread, &CLUSTER_ARRAY_KEYS, &private.cluster_ids)
+}
+
+fn record_private_thread_refs(thread: &serde_json::Value, private: &mut PrivatePreexistingIds) {
+    let has_pv_id = thread
+        .get("post_verification_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    insert_str_keys(thread, &["post_verification_id"], &mut private.verdict_ids);
+    let verif_is_inconclusive = has_pv_id
+        || matches!(
+            thread.get("verification_kind").and_then(|v| v.as_str()),
+            Some("inconclusive" | "hard_case")
+        );
+    if verif_is_inconclusive {
+        insert_str_keys(
+            thread,
+            &["verification_id", "inconclusive_id"],
+            &mut private.inconclusive_ids,
+        );
+        insert_array_keys(thread, &["verification_ids"], &mut private.inconclusive_ids);
+    } else {
+        insert_str_keys(
+            thread,
+            &["verification_id", "id", "stage_item_id"],
+            &mut private.verdict_ids,
+        );
+        insert_array_keys(thread, &["verification_ids"], &mut private.verdict_ids);
+    }
+    insert_str_keys(thread, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
+    insert_array_keys(thread, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
+    insert_array_keys(thread, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
+}
+
+fn cluster_has_private_nested_item(
+    cluster: &serde_json::Value,
+    private: &PrivatePreexistingIds,
+) -> bool {
+    for key in ["concerns", "dismissed_concerns"] {
+        if let Some(items) = cluster.get(key).and_then(|v| v.as_array())
+            && items
+                .iter()
+                .any(|c| is_private_preexisting_item(c) || has_own_id_in(c, &private.raw_ids))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_public_finding_raw_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+    private: &PrivatePreexistingIds,
+) -> std::collections::HashSet<String> {
+    let mut public_raw = std::collections::HashSet::new();
+    let mut visit_findings = |arr: &[serde_json::Value]| {
+        for item in arr {
+            if !is_private_verified_finding(item, private) {
+                insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut public_raw);
+            }
+        }
+    };
+    if let Some(arr) = map.get("findings").and_then(|v| v.as_array()) {
+        visit_findings(arr);
+    }
+    if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
+        for key in ["verification_findings", "post_verification_findings"] {
+            if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+                visit_findings(arr);
+            }
+        }
+        for section in ["verification", "post_verification"] {
+            if let Some(arr) = rm
+                .get(section)
+                .and_then(|v| v.get("findings"))
+                .and_then(|v| v.as_array())
+            {
+                visit_findings(arr);
+            }
+        }
+        if let Some(threads) = rm.get("threads").and_then(|v| v.as_array()) {
+            for t in threads {
+                if t.get("outcome").and_then(|v| v.as_str()) == Some("finding")
+                    && !is_private_thread(t, private)
+                {
+                    insert_array_keys(t, &RAW_REF_ARRAY_KEYS, &mut public_raw);
+                }
+            }
+        }
+    }
+    public_raw
+}
+
+fn collect_private_from_clusters(
+    clusters: &[serde_json::Value],
+    public_raw_ids: &std::collections::HashSet<String>,
+    private: &mut PrivatePreexistingIds,
+) {
+    for cluster in clusters {
+        let cluster_directly_private = is_private_preexisting_item(cluster)
+            || has_own_id_in(cluster, &private.cluster_ids)
+            || has_own_id_in(cluster, &private.raw_ids);
+        let has_private_member = has_any_array_key(cluster, &["source_ids"], &private.raw_ids)
+            || cluster_has_private_nested_item(cluster, private);
+        if !cluster_directly_private && !has_private_member {
+            continue;
+        }
+        // Any cluster touching a private item is stripped so its LLM-generated
+        // title cannot leak the pre-existing bug, while sibling raw concerns
+        // explicitly referenced by a public finding remain intact.
+        insert_str_keys(cluster, &OWN_ID_KEYS, &mut private.cluster_ids);
+        if cluster_directly_private
+            && let Some(sids) = cluster.get("source_ids").and_then(|v| v.as_array())
+        {
+            for sid in sids.iter().filter_map(|v| v.as_str()) {
+                if !sid.is_empty() && !public_raw_ids.contains(sid) {
+                    private.raw_ids.insert(sid.to_string());
+                }
+            }
+        }
+        for key in ["concerns", "dismissed_concerns"] {
+            if let Some(items) = cluster.get(key).and_then(|v| v.as_array()) {
+                for c in items {
+                    if is_private_preexisting_item(c)
+                        || has_own_id_in(c, &private.raw_ids)
+                        || (cluster_directly_private && !has_own_id_in(c, public_raw_ids))
+                    {
+                        insert_str_keys(c, &OWN_ID_KEYS, &mut private.raw_ids);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects verdict, inconclusive, raw-concern, and cluster IDs linked to any
+/// `preexisting: true` item across top-level outputs and `review_map` subfields
+/// so upstream items reclassified as pre-existing during verification are
+/// stripped without poisoning sibling `preexisting: false` findings.
+fn collect_private_preexisting_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> PrivatePreexistingIds {
+    let mut private = PrivatePreexistingIds::default();
+    // Iterate until fixpoint (bounded at 4 passes) so downstream -> inconclusive
+    // -> cluster -> raw_concern chains propagate completely.
+    for _ in 0..4 {
+        let before = private.total_len();
+        if let Some(arr) = map.get("findings").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_verified_finding(item, &private) {
+                    record_private_finding_refs(item, false, &mut private);
+                }
+            }
+        }
+        if let Some(arr) = map.get("concerns").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_raw_item(item, &private) {
+                    record_private_raw_refs(item, &mut private);
+                }
+            }
+        }
+        if let Some(arr) = map.get("dismissed_concerns").and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_dismissal(item, false, &private) {
+                    record_private_dismissal_refs(item, false, &mut private);
+                }
+            }
+        }
+        if let Some(rm) = map.get("review_map").and_then(|v| v.as_object()) {
+            collect_private_ids_from_review_map(rm, map, &mut private);
+        }
+        if private.total_len() == before {
+            break;
+        }
+    }
+    private
+}
+
+fn collect_private_ids_from_review_map(
+    rm: &serde_json::Map<String, serde_json::Value>,
+    root: &serde_json::Map<String, serde_json::Value>,
+    private: &mut PrivatePreexistingIds,
+) {
+    for (section, is_post_verification) in [("post_verification", true), ("verification", false)] {
+        if let Some(sec) = rm.get(section).and_then(|v| v.as_object()) {
+            if let Some(arr) = sec.get("findings").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if is_private_verified_finding(item, private) {
+                        record_private_finding_refs(item, is_post_verification, private);
+                    }
+                }
+            }
+            if !is_post_verification {
+                for ic_key in ["inconclusive_concerns", "hard_cases"] {
+                    if let Some(arr) = sec.get(ic_key).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if is_private_inconclusive(item, private) {
+                                record_private_inconclusive_refs(item, private);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = sec.get("dismissed_concerns").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if is_private_dismissal(item, is_post_verification, private) {
+                        record_private_dismissal_refs(item, is_post_verification, private);
+                    }
+                }
+            }
+        }
+    }
+    // Legacy flat review_map aliases supported by the web UI.
+    for (key, is_post_verification) in [
+        ("post_verification_findings", true),
+        ("verification_findings", false),
+    ] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_verified_finding(item, private) {
+                    record_private_finding_refs(item, is_post_verification, private);
+                }
+            }
+        }
+    }
+    for key in ["inconclusive_concerns", "hard_cases"] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_inconclusive(item, private) {
+                    record_private_inconclusive_refs(item, private);
+                }
+            }
+        }
+    }
+    for (key, is_post_verification) in [
+        ("post_verification_dismissed", true),
+        ("verification_dismissed", false),
+    ] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_dismissal(item, is_post_verification, private) {
+                    record_private_dismissal_refs(item, is_post_verification, private);
+                }
+            }
+        }
+    }
+    if let Some(threads) = rm.get("threads").and_then(|v| v.as_array()) {
+        for thread in threads {
+            if is_private_thread(thread, private) {
+                record_private_thread_refs(thread, private);
+            }
+        }
+    }
+    for key in ["raw_concerns", "raw_dismissed_concerns"] {
+        if let Some(arr) = rm.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if is_private_raw_item(item, private) {
+                    record_private_raw_refs(item, private);
+                }
+            }
+        }
+    }
+    if let Some(clusters) = rm.get("deduplicated_clusters").and_then(|v| v.as_array()) {
+        let public_raw_ids = collect_public_finding_raw_ids(root, private);
+        collect_private_from_clusters(clusters, &public_raw_ids, private);
+    }
+}
+
+fn redact_review_map_json(
+    rm: &mut serde_json::Map<String, serde_json::Value>,
+    private_ids: &PrivatePreexistingIds,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(removed) = rm.remove("related_preexisting_dismissed")
+        && !removed.is_null()
+        && removed.as_array().is_none_or(|a| !a.is_empty())
+    {
+        changed = true;
+    }
+
+    if let Some(stages) = rm.get_mut("stages").and_then(|v| v.as_array_mut()) {
+        let before = stages.len();
+        stages.retain(|stage| {
+            !stage.get("name").and_then(|v| v.as_str()).is_some_and(
+                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
+            )
+        });
+        if stages.len() != before {
+            changed = true;
+        }
+    }
+
+    for key in ["raw_concerns", "raw_dismissed_concerns"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, private_ids));
+        }
+    }
+    if let Some(arr) = rm.get_mut("threads").and_then(|v| v.as_array_mut()) {
+        changed |= strip_items_and_bugids(arr, |item| is_private_thread(item, private_ids));
+    }
+
+    for (section, is_post_verification) in [("verification", false), ("post_verification", true)] {
+        if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
+            if let Some(arr) = sec.get_mut("findings").and_then(|v| v.as_array_mut()) {
+                changed |= strip_items_and_bugids(arr, |item| {
+                    is_private_verified_finding(item, private_ids)
+                });
+            }
+            if !is_post_verification {
+                for ic_key in ["inconclusive_concerns", "hard_cases"] {
+                    if let Some(arr) = sec.get_mut(ic_key).and_then(|v| v.as_array_mut()) {
+                        changed |= strip_items_and_bugids(arr, |item| {
+                            is_private_inconclusive(item, private_ids)
+                        });
+                    }
+                }
+            }
+            if let Some(arr) = sec
+                .get_mut("dismissed_concerns")
+                .and_then(|v| v.as_array_mut())
+            {
+                changed |= strip_items_and_bugids(arr, |item| {
+                    is_private_dismissal(item, is_post_verification, private_ids)
+                });
+            }
+        }
+    }
+
+    for key in ["verification_findings", "post_verification_findings"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |=
+                strip_items_and_bugids(arr, |item| is_private_verified_finding(item, private_ids));
+        }
+    }
+    for key in ["inconclusive_concerns", "hard_cases"] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |=
+                strip_items_and_bugids(arr, |item| is_private_inconclusive(item, private_ids));
+        }
+    }
+    for (key, is_post_verification) in [
+        ("verification_dismissed", false),
+        ("post_verification_dismissed", true),
+    ] {
+        if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            changed |= strip_items_and_bugids(arr, |item| {
+                is_private_dismissal(item, is_post_verification, private_ids)
+            });
+        }
+    }
+
+    if let Some(clusters) = rm
+        .get_mut("deduplicated_clusters")
+        .and_then(|v| v.as_array_mut())
+    {
+        clusters.retain_mut(|cluster| {
+            if is_private_preexisting_item(cluster)
+                || has_own_id_in(cluster, &private_ids.cluster_ids)
+                || has_own_id_in(cluster, &private_ids.raw_ids)
+                || has_any_array_key(cluster, &["source_ids"], &private_ids.raw_ids)
+                || cluster_has_private_nested_item(cluster, private_ids)
+            {
+                changed = true;
+                return false;
+            }
+            if let Some(obj) = cluster.as_object_mut() {
+                if obj.remove("bugid").is_some() {
+                    changed = true;
+                }
+                for key in ["concerns", "dismissed_concerns"] {
+                    if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                        changed |= strip_items_and_bugids(items, |item| {
+                            is_private_raw_item(item, private_ids)
+                        });
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    if changed {
+        recompute_redacted_stage_counts(rm);
+    }
+
+    changed
+}
+
+fn collect_rm_section_items(
+    rm: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    subkey: &str,
+    legacy_key: &str,
+) -> (bool, Vec<serde_json::Value>) {
+    let mut present = false;
+    let mut items = Vec::new();
+    if let Some(arr) = rm
+        .get(section)
+        .and_then(|v| v.get(subkey))
+        .and_then(|v| v.as_array())
+    {
+        present = true;
+        items.extend(arr.iter().cloned());
+    }
+    if let Some(arr) = rm.get(legacy_key).and_then(|v| v.as_array()) {
+        present = true;
+        items.extend(arr.iter().cloned());
+    }
+    (present, items)
+}
+
+fn matches_verification_stage(item: &serde_json::Value, stage_name: &str) -> bool {
+    let origin = item
+        .get("verification_stage")
+        .or_else(|| item.get("origin"))
+        .and_then(|v| v.as_str());
+    match origin {
+        Some(s) => s == stage_name,
+        None => stage_name == "verification",
+    }
+}
+
+fn matches_post_verification_stage(item: &serde_json::Value, stage_name: &str) -> bool {
+    item.get("post_verification_stage")
+        .or_else(|| item.get("origin"))
+        .and_then(|v| v.as_str())
+        == Some(stage_name)
+}
+
+/// Recomputes `review_map.stages[*].concerns_count` and `dismissed_count` from
+/// the surviving redacted arrays so redacted pre-existing items do not leak
+/// through per-stage telemetry counts.
+fn recompute_redacted_stage_counts(rm: &mut serde_json::Map<String, serde_json::Value>) {
+    let clusters_len = rm
+        .get("deduplicated_clusters")
+        .and_then(|v| v.as_array())
+        .map(Vec::len);
+    let has_raw_concerns = rm.get("raw_concerns").is_some_and(|v| v.is_array());
+    let raw_concerns = rm
+        .get("raw_concerns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_raw_dismissed = rm
+        .get("raw_dismissed_concerns")
+        .is_some_and(|v| v.is_array());
+    let raw_dismissed = rm
+        .get("raw_dismissed_concerns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let (has_vf, vf_items) =
+        collect_rm_section_items(rm, "verification", "findings", "verification_findings");
+    let (has_ic_a, mut ic_items) = collect_rm_section_items(
+        rm,
+        "verification",
+        "inconclusive_concerns",
+        "inconclusive_concerns",
+    );
+    let (has_ic_b, hc_items) =
+        collect_rm_section_items(rm, "verification", "hard_cases", "hard_cases");
+    ic_items.extend(hc_items);
+    let has_verif_kept = has_vf || has_ic_a || has_ic_b;
+    let (has_vd, vd_items) = collect_rm_section_items(
+        rm,
+        "verification",
+        "dismissed_concerns",
+        "verification_dismissed",
+    );
+    let (has_pvf, pvf_items) = collect_rm_section_items(
+        rm,
+        "post_verification",
+        "findings",
+        "post_verification_findings",
+    );
+    let (has_pvd, pvd_items) = collect_rm_section_items(
+        rm,
+        "post_verification",
+        "dismissed_concerns",
+        "post_verification_dismissed",
+    );
+
+    let Some(stages) = rm.get_mut("stages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for stage in stages.iter_mut() {
+        let Some(obj) = stage.as_object_mut() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let (next_c, next_d) = if name == "deduplication" {
+            (clusters_len, None)
+        } else if name == "verification" || name.starts_with("verification-") {
+            let kept = has_verif_kept.then(|| {
+                vf_items
+                    .iter()
+                    .filter(|f| matches_verification_stage(f, &name))
+                    .count()
+                    .saturating_add(
+                        ic_items
+                            .iter()
+                            .filter(|h| matches_verification_stage(h, &name))
+                            .count(),
+                    )
+            });
+            let dismissed = has_vd.then(|| {
+                vd_items
+                    .iter()
+                    .filter(|d| matches_verification_stage(d, &name))
+                    .count()
+            });
+            (kept, dismissed)
+        } else if name.starts_with("post-verification") {
+            let confirmed = has_pvf.then(|| {
+                pvf_items
+                    .iter()
+                    .filter(|f| matches_post_verification_stage(f, &name))
+                    .count()
+            });
+            let dismissed = has_pvd.then(|| {
+                pvd_items
+                    .iter()
+                    .filter(|d| matches_post_verification_stage(d, &name))
+                    .count()
+            });
+            (confirmed, dismissed)
+        } else {
+            let concerns = has_raw_concerns.then(|| {
+                raw_concerns
+                    .iter()
+                    .filter(|c| c.get("stage").and_then(|v| v.as_str()) == Some(name.as_str()))
+                    .count()
+            });
+            let dismissed = has_raw_dismissed.then(|| {
+                raw_dismissed
+                    .iter()
+                    .filter(|d| d.get("stage").and_then(|v| v.as_str()) == Some(name.as_str()))
+                    .count()
+            });
+            (concerns, dismissed)
+        };
+        if let Some(count) = next_c
+            && obj.contains_key("concerns_count")
+        {
+            obj.insert("concerns_count".to_string(), serde_json::json!(count));
+        }
+        if let Some(count) = next_d
+            && obj.contains_key("dismissed_count")
+        {
+            obj.insert("dismissed_count".to_string(), serde_json::json!(count));
+        }
+    }
+}
+
+fn strip_items_and_bugids(
+    items: &mut Vec<serde_json::Value>,
+    should_remove: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
+    let mut changed = false;
+    items.retain_mut(|item| {
+        if should_remove(item) {
+            changed = true;
+            return false;
+        }
+        if let Some(obj) = item.as_object_mut()
+            && obj.remove("bugid").is_some()
+        {
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
+fn raw_text_mentions_private_bug_data(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("related_preexisting_dismissed")
+        || lower.contains("related-preexisting-")
+        || lower.contains("pick related pre-existing bugs")
+        || lower.contains("already-verified pre-existing bugs")
+        || lower.contains("security_sensitivity")
+        || lower.contains("securitysensitive")
+        || lower.contains("\"bugid\"")
+        || lower.contains("\\\"bugid\\\"")
+}
+
+fn assistant_text_has_preexisting_true(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"preexisting";
+    let mut pos = 0;
+    while let Some(idx) = text[pos..].find("preexisting") {
+        let mut i = pos + idx + needle.len();
+        // Skip optional closing quote/backslash before ':'
+        while i < bytes.len() && matches!(bytes[i], b'\\' | b'"' | b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if bytes[i..].starts_with(b"true") {
+                return true;
+            }
+        }
+        pos += idx + needle.len();
+    }
+    false
+}
+
+fn logs_value_may_contain_private_bugs(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                json_logs_contain_private_bugs(&parsed, false)
+            } else {
+                raw_text_mentions_private_bug_data(s)
+            }
+        }
+        other => json_logs_contain_private_bugs(other, false),
+    }
+}
+
+fn json_logs_contain_private_bugs(val: &serde_json::Value, in_assistant: bool) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            raw_text_mentions_private_bug_data(s)
+                || (in_assistant && assistant_text_has_preexisting_true(s))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_logs_contain_private_bugs(v, in_assistant)),
+        serde_json::Value::Object(map) => {
+            for name_key in ["stage", "stage_name", "name"] {
+                if let Some(stage) = map.get(name_key).and_then(|v| v.as_str())
+                    && crate::workflows::related_preexisting::is_related_preexisting_stage_name(
+                        stage,
+                    )
+                {
+                    return true;
+                }
+            }
+            if map.contains_key("related_preexisting_dismissed")
+                || map.contains_key("security_sensitivity")
+                || map.contains_key("security_reasoning")
+                || map.contains_key("bugid")
+            {
+                return true;
+            }
+            if in_assistant
+                && map
+                    .get("preexisting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            let next_assistant = in_assistant
+                || map.get("role").and_then(|v| v.as_str()).is_some_and(|r| {
+                    r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("model")
+                });
+            map.values()
+                .any(|v| json_logs_contain_private_bugs(v, next_assistant))
+        }
+        _ => false,
+    }
 }
 
 fn attach_security_fields(
@@ -1828,12 +3783,20 @@ async fn readable_canonical_target(
     let Some(canonical_id) = bug.duplicate_of_id else {
         return Ok(None);
     };
-    if !bug_access(state, principal, canonical_id).await?.can_read() {
-        return Ok(None);
-    }
     let Some(canonical) = state.db.get_bug(canonical_id).await.ok().flatten() else {
         return Ok(None);
     };
+    if !bug_access(
+        state,
+        principal,
+        canonical.id,
+        canonical.assignee.as_deref(),
+    )
+    .await?
+    .can_read()
+    {
+        return Ok(None);
+    }
     Ok(Some((
         canonical.id,
         crate::bug_markdown::CanonicalDuplicate {
@@ -2181,6 +4144,14 @@ async fn get_bug_markdown(
     render_bug_markdown_response(principal, &state, &headers, &query).await
 }
 
+fn is_valid_bugid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 async fn bug_path_handler(
     OptionalPrincipal(principal): OptionalPrincipal,
     State(state): State<Arc<AppState>>,
@@ -2188,7 +4159,7 @@ async fn bug_path_handler(
     Path(bugid): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
     if let Some(stem) = bugid.strip_suffix(".md") {
-        if stem.trim().is_empty() {
+        if !is_valid_bugid_slug(stem) {
             return Err(StatusCode::NOT_FOUND);
         }
         let query = BugQuery {
@@ -2197,6 +4168,9 @@ async fn bug_path_handler(
             slug: None,
         };
         return render_bug_markdown_response(principal, &state, &headers, &query).await;
+    }
+    if !is_valid_bugid_slug(&bugid) {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Redirect::temporary(&format!("/#/bug/{}", bugid)).into_response())
 }
@@ -2583,6 +4557,7 @@ async fn get_config(
         "bugs_enabled": state.settings.linux_bug.enabled,
         "bug_fix_check_enabled": state.settings.linux_bug.fix_check_enabled,
         "read_only": state.read_only,
+        "analytics_id": state.settings.server.analytics_id,
         "permissions": {
             "review": can_review,
             "cancel": can_cancel,
@@ -2727,6 +4702,22 @@ async fn forge_webhook(
     if crate::fetcher::url_has_embedded_credentials(metadata.repo_url.as_deref()) {
         warn!(
             "Rejected {} PR #{} webhook with credentialed repository URL",
+            forge.name(),
+            metadata.pr_number
+        );
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+
+    // The request URL survives the fetch queue. It must not identify a
+    // different provider than the one that authenticated this delivery.
+    if let Some(url) = metadata.pr_url.as_deref()
+        && state
+            .forge_registry
+            .request_target(url, metadata.pr_number)
+            .is_none_or(|(target, _)| target != provider)
+    {
+        warn!(
+            "Rejected webhook: request URL does not identify {} request #{}",
             forge.name(),
             metadata.pr_number
         );
@@ -3056,7 +5047,10 @@ async fn list_bug_subsystems(
     // reach. Every principal who reads everything shares one entry.
     let scope_key = match visibility {
         crate::db::BugVisibility::Unrestricted => "*".to_string(),
-        crate::db::BugVisibility::Sections(sections) => sections.join("\n"),
+        crate::db::BugVisibility::Scoped { sections, assignee } => {
+            let assignee_key = assignee.map(str::to_ascii_lowercase).unwrap_or_default();
+            format!("a:{}\n{}", assignee_key, sections.join("\n"))
+        }
     };
     let cache_key = Some(format!("{}|{}", lifecycle_status.as_str(), scope_key));
 
@@ -3193,14 +5187,34 @@ fn build_bug_assignment_email(
     (subject, body)
 }
 
-/// Whether an assignment notice may go to `address`.
+/// Whether `bare` (already lowercased) appears as an `L:` mailing list entry in
+/// `maintainers`.
+fn is_maintainers_mailing_list(
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
+    bare: &str,
+) -> bool {
+    maintainers.is_some_and(|index| {
+        index.sections().iter().any(|section| {
+            section
+                .mailing_lists
+                .iter()
+                .any(|list| list.eq_ignore_ascii_case(bare))
+        })
+    })
+}
+
+/// Whether `address` is a deliverable individual email address — a plain
+/// `lettre::Address` that is not a known or `MAINTAINERS` mailing list, not
+/// Sashiko's own SMTP sender address, and not on the ACL blocklist.
 ///
-/// Email to a list address lands in the list's public archive with the bug's
-/// link, and an address that is not a plain one, Sashiko's own, or a
-/// blocklisted one is not a person to notify.
+/// Email to a list address lands in the list's public archive with a bug
+/// capability link or sign-in bearer token, and an angle-bracket string that
+/// fails plain `lettre::Address` parsing would mint a token for the full string
+/// while SMTP delivers to the bracketed inner address.
 fn is_notifiable_address(
-    state: &AppState,
-    smtp: &crate::settings::SmtpSettings,
+    acl: &crate::settings::AclSettings,
+    smtp: Option<&crate::settings::SmtpSettings>,
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
     address: &str,
 ) -> bool {
     if address.parse::<lettre::Address>().is_err() {
@@ -3208,8 +5222,9 @@ fn is_notifiable_address(
     }
     let bare = address.to_ascii_lowercase();
     !crate::email_router::is_known_mailing_list_bare(&bare)
-        && crate::email_policy::extract_bare_email(&smtp.sender_address) != bare
-        && !state.settings.server.acl.is_blocklisted(address)
+        && !is_maintainers_mailing_list(maintainers, &bare)
+        && smtp.is_none_or(|s| crate::email_policy::extract_bare_email(&s.sender_address) != bare)
+        && !acl.is_blocklisted(address)
 }
 
 /// The notice to queue with an assignment.
@@ -3235,7 +5250,13 @@ fn assignment_notice(
     if assigner.is_empty() || assignee.eq_ignore_ascii_case(assigner) {
         return None;
     }
-    if !is_notifiable_address(state, smtp, assignee) {
+    let maintainers = crate::maintainers::get_global_maintainers();
+    if !is_notifiable_address(
+        &state.settings.server.acl,
+        Some(smtp),
+        maintainers.as_deref(),
+        assignee,
+    ) {
         tracing::warn!(
             "Not emailing the new assignee of bug {}: {} is a list, Sashiko's own, \
              blocklisted or not a plain address",
@@ -3278,11 +5299,12 @@ async fn bug_action(
     }
 
     // The check can only run once the bug is loaded, because what the caller
-    // may do depends on which subsystems the bug is attributed to.
+    // may do depends on which subsystems the bug is attributed to and whether
+    // the bug is assigned to the caller.
     let bug = readable_bug(&state, &principal, &query)
         .await
         .map_err(bug_lookup_denial)?;
-    let access = bug_access(&state, &principal, bug.id)
+    let access = bug_access(&state, &principal, bug.id, bug.assignee.as_deref())
         .await
         .map_err(bug_lookup_denial)?;
     let required = required_access(&payload.action);
@@ -3374,9 +5396,10 @@ async fn bug_action(
             // Marking a bug duplicate of one the caller cannot manage would
             // both disclose that the target exists and rewrite its history, so
             // that case answers exactly like a target that is not there.
-            let target_access = bug_access(&state, &principal, target.id)
-                .await
-                .map_err(bug_lookup_denial)?;
+            let target_access =
+                bug_access(&state, &principal, target.id, target.assignee.as_deref())
+                    .await
+                    .map_err(bug_lookup_denial)?;
             if !target_access.can_manage() {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -4880,7 +6903,7 @@ mod tests {
             local_token: None,
             email_worker_heartbeat: None,
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-            stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
             stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
             messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -4888,6 +6911,12 @@ mod tests {
             patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
         });
 
         let blocked_user = crate::auth::AuthUser::new("blocked@example.com");
@@ -4987,7 +7016,7 @@ mod tests {
         assert!(
             email
                 .body
-                .contains("https://sashiko.dev/auth/verify?token=")
+                .contains("https://sashiko.dev/auth/verify#token=")
         );
         assert!(email.body.contains("Requested from 198.51.100.24."));
         assert!(email.body.contains("Open this link within 30 minutes"));
@@ -5298,6 +7327,47 @@ mod tests {
     }
 
     #[test]
+    fn test_stats_api_guard_rate_concurrency_and_proxy_ip() {
+        let guard = StatsApiGuard::with_max_inflight(2);
+        // Single flooding IP exhausts its own burst without starving another IP.
+        let mut allowed_a = 0;
+        for _ in 0..40 {
+            if guard.check_rate("198.51.100.10") {
+                allowed_a += 1;
+            }
+        }
+        assert_eq!(allowed_a, STATS_PER_IP_BURST as usize);
+        assert!(!guard.check_rate("198.51.100.10"));
+        assert!(guard.check_rate("198.51.100.11"));
+
+        // Concurrency permits cap in-flight work and release cleanly on drop.
+        let p1 = guard.try_acquire_inflight();
+        let p2 = guard.try_acquire_inflight();
+        assert!(p1.is_some() && p2.is_some());
+        assert!(guard.try_acquire_inflight().is_none());
+        drop(p1);
+        assert!(guard.try_acquire_inflight().is_some());
+
+        // Public peers cannot spoof X-Forwarded-For; trusted loopback proxies
+        // resolve to the rightmost proxy-appended client IP.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.1, 198.51.100.77".parse().unwrap(),
+        );
+        let public_peer: SocketAddr = "198.51.100.5:44321".parse().unwrap();
+        assert_eq!(
+            stats_rate_limit_client_ip(Some(public_peer), &headers),
+            "198.51.100.5"
+        );
+        let loopback_peer: SocketAddr = "127.0.0.1:44321".parse().unwrap();
+        assert_eq!(
+            stats_rate_limit_client_ip(Some(loopback_peer), &headers),
+            "198.51.100.77"
+        );
+    }
+
+    #[test]
     fn test_sign_in_link_rate_limiter_buckets() {
         let limiter = SignInLinkRateLimiter::new();
 
@@ -5331,6 +7401,55 @@ mod tests {
         }
         // 101st request fails globally
         assert!(!global_limiter.check_and_record("overflow@example.org", "198.51.100.254"));
+    }
+
+    #[test]
+    fn test_sign_in_link_ip_extraction_bounded_maps_and_global_isolation() {
+        // Untrusted public peer cannot spoof X-Forwarded-For / X-Real-Ip.
+        let public_peer: SocketAddr = "198.51.100.5:43210".parse().unwrap();
+        let mut spoofed = axum::http::HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.99".parse().unwrap(),
+        );
+        spoofed.insert("x-real-ip", "203.0.113.7".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&public_peer, &spoofed),
+            Some("198.51.100.5".parse().unwrap())
+        );
+
+        // Trusted loopback proxy uses the rightmost valid XFF entry (appended
+        // by the proxy), ignoring spoofed leftmost entries.
+        let proxy_peer: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&proxy_peer, &spoofed),
+            Some("198.51.100.99".parse().unwrap())
+        );
+
+        // 150 ineligible per-IP checks do not touch the 100/hr global outbound
+        // quota, so a legitimate eligible user still succeeds.
+        let limiter = SignInLinkRateLimiter::new();
+        for i in 0..150 {
+            assert!(limiter.check_and_record_ip(&format!("203.0.113.{}", i % 250)));
+        }
+        assert!(limiter.check_and_record_outbound("maintainer@example.org"));
+
+        // Overlong emails are rejected without allocating a map entry.
+        let huge = format!("{}@example.org", "a".repeat(SIGN_IN_MAX_EMAIL_LEN));
+        assert!(!limiter.check_and_record_outbound(&huge));
+        assert!(!limiter.check_and_record(&huge, "203.0.113.250"));
+
+        // Map sizes stay bounded by SIGN_IN_MAX_TRACKED_IPS / ADDRESSES.
+        let bounded = SignInLinkRateLimiter::new();
+        for i in 0..(SIGN_IN_MAX_TRACKED_IPS + 25) {
+            assert!(bounded.check_and_record_ip(&format!(
+                "10.{}.{}.{}",
+                (i >> 16) & 255,
+                (i >> 8) & 255,
+                i & 255
+            )));
+        }
+        assert!(bounded.lock_state().per_ip.len() <= SIGN_IN_MAX_TRACKED_IPS);
     }
 
     #[tokio::test]
@@ -5450,7 +7569,7 @@ mod tests {
                 local_token: None,
                 email_worker_heartbeat: None,
                 sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-                stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+                stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
                 stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
                 stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
                 messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -5458,6 +7577,12 @@ mod tests {
                 patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
                 messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
                 bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+                pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+                stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+                stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+                stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+                project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+                stats_api: StatsApiResources::new(),
             })
         };
 
@@ -5517,7 +7642,7 @@ mod tests {
                 local_token,
                 email_worker_heartbeat: None,
                 sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-                stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+                stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
                 stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
                 stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
                 messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -5525,6 +7650,12 @@ mod tests {
                 patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
                 messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
                 bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+                pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+                stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+                stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+                stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+                project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+                stats_api: StatsApiResources::new(),
             })
         };
 
@@ -5688,7 +7819,7 @@ mod tests {
             dry_run: true,
             forge_registry: Arc::new(crate::forge::ForgeRegistry::new()),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-            stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
             stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
             messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -5696,6 +7827,12 @@ mod tests {
             patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
             local_token: None,
             email_worker_heartbeat: None,
         });
@@ -6104,6 +8241,7 @@ mod tests {
         // Presenting an invalid or expired Authorization header is rejected
         // with 401 across public and capability-addressed routes rather than
         // silently downgrading to anonymous.
+        let expired_key = jsonwebtoken::EncodingKey::from_secret(SECRET.as_ref()).unwrap();
         let expired = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &crate::auth::Claims {
@@ -6114,7 +8252,7 @@ mod tests {
                 typ: Some("session".to_string()),
                 max_bug_access: None,
             },
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_ref()),
+            &expired_key,
         )
         .unwrap();
         for bad_bearer in ["nonsense".to_string(), expired] {
@@ -6699,6 +8837,1609 @@ F:	net/
     }
 
     #[tokio::test]
+    async fn test_assignee_sign_in_eligibility_and_triage_access() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-assignee".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        settings.server.acl.blocklist = vec!["blocked@example.org".to_string()];
+        settings.server.read_only = false;
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(587),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "Sashiko <sashiko@sashiko.dev>".to_string(),
+            reply_to: None,
+            dry_run: false,
+        });
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let maintainers = crate::maintainers::MaintainersIndex::from_reader(
+            "\
+Maintainers List
+===================
+
+CUSTOM SUBSYSTEM
+L:\tcustom-list@example.org (open list)
+F:\tdrivers/custom/
+"
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let mut assigned_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-assign-1",
+            "title": "assigned mm bug"
+        }))
+        .unwrap();
+        assigned_bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let assigned_id = db.create_bug(&assigned_bug).await.unwrap();
+
+        let mut other_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-assign-2",
+            "title": "unassigned mm bug"
+        }))
+        .unwrap();
+        other_bug.subsystems = vec![crate::db::AttributedSubsystem::from_maintainers(
+            "MEMORY MAPPING",
+        )];
+        let other_id = db.create_bug(&other_bug).await.unwrap();
+
+        let acl = &settings.server.acl;
+        let smtp = settings.smtp.as_ref();
+        assert!(
+            !is_sign_in_eligible_for_request("ljs@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+
+        // Assigning a bug makes a deliverable individual email sign-in eligible,
+        // while blocklisted, mailing-list, sender, and non-plain addresses stay
+        // ineligible even when stored in bugs.assignee.
+        db.assign_bug(assigned_id, Some("ljs@kernel.org"), None, None)
+            .await
+            .unwrap();
+        assert!(
+            is_sign_in_eligible_for_request("LJS@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+        for rejected in [
+            "blocked@example.org",
+            "kvmarm@lists.linux.dev",
+            "linux-mm@kvack.org",
+            "custom-list@example.org",
+            "sashiko@sashiko.dev",
+            "x<y@example.com>@example.org",
+        ] {
+            db.assign_bug(other_id, Some(rejected), None, None)
+                .await
+                .unwrap();
+            assert!(
+                !is_sign_in_eligible_for_request(rejected, acl, smtp, Some(&maintainers), &db)
+                    .await,
+                "assignee {rejected} must not be eligible for sign-in links"
+            );
+        }
+        db.assign_bug(other_id, Some("blocked@example.org"), None, None)
+            .await
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(
+            settings.clone(),
+            db.clone(),
+            event_tx,
+            fetch_tx,
+            ServerOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let ljs_token = crate::auth::create_token(
+            "ljs@kernel.org",
+            "test-jwt-secret-assignee",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+
+        // Assignee gets can_comment + can_manage on the assigned bug via slug.
+        let view = client
+            .get(format!("http://{addr}/api/bug?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(view.status(), 200);
+        let view_body: serde_json::Value = view.json().await.unwrap();
+        assert_eq!(view_body["can_comment"], true);
+        assert_eq!(view_body["can_manage"], true);
+
+        // Assignee sees only their assigned bug in /api/bugs?assignee=me.
+        let list: serde_json::Value = client
+            .get(format!("http://{addr}/api/bugs?assignee=me"))
+            .bearer_auth(&ljs_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["bugid"], "linux-assign-1");
+
+        // Assignee can dismiss their assigned bug, but cannot touch an unrelated bug.
+        let dismiss = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "dismiss",
+                "reason": "Not a bug"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dismiss.status(), 200);
+
+        let forbidden = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-2"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "comment",
+                "content": "nope"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), 404);
+
+        // End-to-end request-link: assigning to a mailing list or non-plain
+        // address must never queue a sign-in bearer token, while a real
+        // individual assignee gets one.
+        for rejected in ["kvmarm@lists.linux.dev", "x<y@example.com>@example.org"] {
+            db.assign_bug(other_id, Some(rejected), None, None)
+                .await
+                .unwrap();
+            let res = client
+                .post(format!("http://{addr}/api/auth/request-link"))
+                .json(&serde_json::json!({ "email": rejected }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }
+        assert!(db.lock_pending_email().await.unwrap().is_none());
+
+        let ok_link = client
+            .post(format!("http://{addr}/api/auth/request-link"))
+            .json(&serde_json::json!({ "email": "ljs@kernel.org" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_link.status(), 200);
+        let queued = db
+            .lock_pending_email()
+            .await
+            .unwrap()
+            .expect("individual assignee receives sign-in link");
+        assert_eq!(queued.kind, crate::db::EmailKind::SignInLink);
+        assert_eq!(queued.to_addresses, r#"["ljs@kernel.org"]"#);
+        db.mark_email_sent(queued.id).await.unwrap();
+
+        // Unassigning revokes sign-in eligibility and bug access.
+        db.assign_bug(assigned_id, None, None, None).await.unwrap();
+        assert!(
+            !is_sign_in_eligible_for_request("ljs@kernel.org", acl, smtp, Some(&maintainers), &db)
+                .await
+        );
+        let revoked = client
+            .post(format!("http://{addr}/api/bug/action?slug=linux-assign-1"))
+            .bearer_auth(&ljs_token)
+            .json(&serde_json::json!({
+                "action": "comment",
+                "content": "after unassign"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 404);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_public_review_endpoints_redact_private_preexisting_bugs_and_logs() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-redact".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let secret_bugid = "linux-00000000-0000-0000-0000-000000000042";
+        let output_raw = serde_json::json!({
+            "findings": [
+                {"id": "VF2", "description": "Patch-introduced null deref", "severity": "High", "preexisting": false}
+            ],
+            "concerns": [
+                {"id": "VF1", "description": "Private pre-existing UAF", "preexisting": true, "bugid": secret_bugid},
+                {"id": "C99", "description": "Patch concern", "preexisting": false}
+            ],
+            "related_preexisting_dismissed": [
+                {
+                    "bug_id": 1,
+                    "bugid": secret_bugid,
+                    "description": "Secret SecuritySensitive bug",
+                    "security_sensitivity": "SecuritySensitive",
+                    "security_reasoning": "Exploitable by unprivileged user"
+                }
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ],
+                "raw_concerns": [
+                    {"id": "C1", "description": "Private raw concern", "preexisting": true, "bugid": secret_bugid},
+                    {"id": "C2", "description": "Reclassified upstream raw concern", "preexisting": false},
+                    {"id": "C3", "description": "Public raw concern", "preexisting": false}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Private dismissed concern", "preexisting": true}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "source_ids": ["C2"],
+                        "concerns": [
+                            {"id": "C2", "description": "Reclassified cluster concern", "preexisting": false}
+                        ]
+                    },
+                    {
+                        "id": "G2",
+                        "source_ids": ["C3"],
+                        "concerns": [
+                            {"id": "C3", "description": "Public cluster concern", "preexisting": false}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "source_ids": ["C2"], "cluster_ids": ["G1"], "problem": "Private verified finding", "preexisting": true},
+                        {"id": "VF2", "source_ids": ["C3"], "cluster_ids": ["G2"], "problem": "Public verified finding", "preexisting": false}
+                    ],
+                    "inconclusive_concerns": [
+                        {"id": "H1", "problem": "Private inconclusive concern", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "problem": "Private verification dismissal", "preexisting": true}
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {"id": "PVF1", "problem": "Private post-verification finding", "preexisting": true}
+                    ],
+                    "dismissed_concerns": [
+                        {"id": "PVD1", "problem": "Private post-verification dismissal", "preexisting": true}
+                    ]
+                },
+                "threads": [
+                    {"outcome": "preexisting_concern", "title": "Private thread title", "preexisting": true, "raw_concern_ids": ["C2"], "verification_id": "VF1"},
+                    {"outcome": "finding", "title": "Public thread title", "preexisting": false, "raw_concern_ids": ["C3"], "verification_id": "VF2"}
+                ]
+            }
+        })
+        .to_string();
+        let logs_json = serde_json::json!([
+            {
+                "role": "user",
+                "content": format!("Candidate bugid {secret_bugid}")
+            }
+        ])
+        .to_string();
+        // Review 3 simulates a failed/aborted related-preexisting-selection stage
+        // where related_preexisting_dismissed is absent and reviews.logs is a
+        // production Vec<AiMessage> (no stage key, user message without bugid).
+        let output_selection_stage_only = serde_json::json!({
+            "findings": [],
+            "failed_stages": [
+                {"stage": "related-preexisting-selection", "error": "timeout"}
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "skipped": false},
+                    {"name": "related-preexisting-selection", "skipped": false}
+                ]
+            }
+        })
+        .to_string();
+        let selection_only_logs = serde_json::json!([
+            {
+                "role": "system",
+                "content": "You are a senior Linux kernel maintainer deciding which already-verified pre-existing bugs are worth mentioning"
+            },
+            {
+                "role": "user",
+                "content": "# Pick related pre-existing bugs worth telling the author about\n\nCandidates:\n[{\"id\":\"RP1\",\"bug_id\":77,\"description\":\"Unpublished open kernel UAF\"}]"
+            }
+        ])
+        .to_string();
+
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+             VALUES (1, 'qa-patch-1', 'Reviewed', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 1, 1),
+                    (2, 'qa-clean-2', 'Reviewed', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 1, 1),
+                    (3, 'qa-sel-3', 'Reviewed', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('<qa-1@example.org>', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 'body'),
+                    ('<qa-2@example.org>', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 'body'),
+                    ('<qa-3@example.org>', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 'body')",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index)
+             VALUES (1, 1, '<qa-1@example.org>', 1),
+                    (2, 2, '<qa-2@example.org>', 1),
+                    (3, 3, '<qa-3@example.org>', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ai_interactions (id, provider, model, input_context, output_raw, tokens_in, tokens_out, created_at)
+             VALUES ('ai-1', 'test', 'm', 'secret prompt input', ?1, 10, 5, 1000),
+                    ('ai-2', 'test', 'm', 'clean prompt input', '{\"findings\":[]}', 10, 5, 1001),
+                    ('ai-3', 'test', 'm', 'secret selection input', ?2, 10, 5, 1002)",
+            libsql::params![output_raw, output_selection_stage_only],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
+            libsql::params![logs_json, selection_only_logs],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // Anonymous callers must not receive dismissed related bugs,
+        // preexisting:true concerns, bugid slugs, or sensitive logs/inputs.
+        for path in [
+            "/api/patch?id=qa-patch-1",
+            "/api/patchset?id=qa-patch-1",
+            "/api/review?id=1",
+            "/api/review_log?id=1",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!text.contains(secret_bugid), "{path} leaked bugid");
+            assert!(
+                !text.contains("related_preexisting_dismissed"),
+                "{path} leaked related_preexisting_dismissed"
+            );
+            assert!(
+                !text.contains("SecuritySensitive"),
+                "{path} leaked SecuritySensitive"
+            );
+            assert!(
+                !text.contains("Private pre-existing UAF"),
+                "{path} leaked preexisting concern"
+            );
+            assert!(
+                !text.contains("Private raw concern"),
+                "{path} leaked preexisting raw_concern"
+            );
+            assert!(
+                !text.contains("Reclassified upstream raw concern"),
+                "{path} leaked upstream raw_concern reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Reclassified cluster concern"),
+                "{path} leaked deduplicated_clusters item reclassified as preexisting"
+            );
+            assert!(
+                !text.contains("Private verified finding"),
+                "{path} leaked review_map.verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private inconclusive concern"),
+                "{path} leaked review_map.verification.inconclusive_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private verification dismissal"),
+                "{path} leaked review_map.verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification finding"),
+                "{path} leaked review_map.post_verification.findings preexisting item"
+            );
+            assert!(
+                !text.contains("Private post-verification dismissal"),
+                "{path} leaked review_map.post_verification.dismissed_concerns preexisting item"
+            );
+            assert!(
+                !text.contains("Private thread title"),
+                "{path} leaked review_map.threads preexisting item"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked related-preexisting stage entry"
+            );
+            assert!(
+                !text.contains("secret prompt input"),
+                "{path} leaked sensitive input_context"
+            );
+            assert!(
+                text.contains("Patch-introduced null deref"),
+                "{path} must keep non-preexisting patch findings"
+            );
+            assert!(
+                text.contains("Public thread title"),
+                "{path} must keep non-preexisting review_map threads"
+            );
+        }
+
+        // Review 3: failed/aborted related-preexisting-selection with no
+        // related_preexisting_dismissed and standard Vec<AiMessage> logs must
+        // still withhold logs and input_context from anonymous callers.
+        for path in [
+            "/api/patch?id=qa-sel-3",
+            "/api/review?id=3",
+            "/api/review_log?id=3",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                !text.contains("Unpublished open kernel UAF"),
+                "{path} leaked related-preexisting-selection candidate log"
+            );
+            assert!(
+                !text.contains("secret selection input"),
+                "{path} leaked related-preexisting-selection input_context"
+            );
+            assert!(
+                !text.contains("related-preexisting-selection"),
+                "{path} leaked failed/stage related-preexisting-selection metadata"
+            );
+        }
+
+        // Operators with global bug visibility still receive full output & logs.
+        let op_token = crate::auth::create_token(
+            "operator@example.org",
+            "test-jwt-secret-redact",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+        let op_text = client
+            .get(format!("http://{addr}/api/review?id=1"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(op_text.contains("related_preexisting_dismissed"));
+        assert!(op_text.contains(secret_bugid));
+
+        // Ordinary public reviews with no private pre-existing bug data keep
+        // their public logs readable.
+        let clean_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/review?id=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            clean_body["logs"]
+                .as_str()
+                .is_some_and(|s| s.contains("clean"))
+        );
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_redact_preserves_public_findings_in_mixed_clusters_and_shared_concerns() {
+        // Case 1: Mixed deduplication cluster G1 split into VF1 (preexisting: false, Medium)
+        // and VF2 (preexisting: true), plus separate private cluster G2 (VF3) and public
+        // dismissal cluster G3 (VD1 / D1).
+        let mut mixed_cluster = serde_json::json!({
+            "concerns_count": 3,
+            "dismissed_concerns_count": 1,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Private preexisting null deref in __hist_entry__get_data_type",
+                    "severity": "Medium",
+                    "preexisting": true,
+                    "source_ids": ["C2"],
+                    "cluster_ids": ["G1"]
+                },
+                {
+                    "id": "VF3",
+                    "stage_item_id": "VF3",
+                    "description": "Private preexisting leak in unrelated caller",
+                    "severity": "Low",
+                    "preexisting": true,
+                    "source_ids": ["C3"],
+                    "cluster_ids": ["G2"]
+                }
+            ],
+            "dismissed_concerns": [
+                {"id": "D1", "description": "Public dismissed concern", "preexisting": false}
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public cache poisoning concern"},
+                    {"id": "C2", "description": "Private preexisting NULL sym concern"},
+                    {"id": "C3", "description": "Private preexisting caller leak concern"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Public dismissed concern"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Mixed cluster mentioning secret preexisting NULL sym bug",
+                        "source_ids": ["C1", "C2"],
+                        "concerns": [
+                            {"id": "C1", "description": "Public cache poisoning concern"},
+                            {"id": "C2", "description": "Private preexisting NULL sym concern"}
+                        ]
+                    },
+                    {
+                        "id": "G2",
+                        "title": "Private cluster G2 title",
+                        "source_ids": ["C3"],
+                        "concerns": [
+                            {"id": "C3", "description": "Private preexisting caller leak concern"}
+                        ]
+                    },
+                    {
+                        "id": "G3",
+                        "title": "Public dismissed cluster G3",
+                        "source_ids": ["D1"],
+                        "dismissed_concerns": [
+                            {"id": "D1", "description": "Public dismissed concern"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "stage_item_id": "VF1",
+                            "problem": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "stage_item_id": "VF2",
+                            "problem": "Private preexisting null deref in __hist_entry__get_data_type",
+                            "severity": "Medium",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF3",
+                            "stage_item_id": "VF3",
+                            "problem": "Private preexisting leak in unrelated caller",
+                            "severity": "Low",
+                            "preexisting": true,
+                            "source_ids": ["C3"],
+                            "cluster_ids": ["G2"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "source_ids": ["D1"], "cluster_ids": ["G3"], "description": "Public dismissal"}
+                    ]
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: dtype_cache poisons entries when he->ms differs from dl",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "verification_ids": ["VF1"],
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting null deref in __hist_entry__get_data_type",
+                        "severity": "Medium",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "verification_ids": ["VF2"],
+                        "raw_concern_ids": ["C2"]
+                    },
+                    {
+                        "thread_id": "T3",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting leak in unrelated caller",
+                        "severity": "Low",
+                        "preexisting": true,
+                        "verification_id": "VF3",
+                        "verification_ids": ["VF3"],
+                        "raw_concern_ids": ["C3"]
+                    },
+                    {
+                        "thread_id": "T4",
+                        "outcome": "dismissed_1b",
+                        "title": "Public dismissal",
+                        "preexisting": false,
+                        "verification_id": "VD1",
+                        "verification_ids": ["VD1"],
+                        "raw_dismissed_ids": ["D1"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut mixed_cluster));
+        let serialized = mixed_cluster.to_string();
+
+        // Public finding, its public raw concern C1, its thread, and public dismissal survive.
+        assert_eq!(mixed_cluster["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed_cluster["findings"][0]["id"], "VF1");
+        assert_eq!(mixed_cluster["findings"][0]["severity"], "Medium");
+        assert_eq!(
+            mixed_cluster["review_map"]["verification"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["verification"]["findings"][0]["id"],
+            "VF1"
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(mixed_cluster["review_map"]["raw_concerns"][0]["id"], "C1");
+        assert_eq!(mixed_cluster["concerns_count"], 1);
+        assert_eq!(mixed_cluster["dismissed_concerns_count"], 1);
+        assert_eq!(
+            mixed_cluster["review_map"]["deduplicated_clusters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mixed_cluster["review_map"]["deduplicated_clusters"][0]["id"],
+            "G3"
+        );
+        let thread_ids: Vec<&str> = mixed_cluster["review_map"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["thread_id"].as_str())
+            .collect();
+        assert_eq!(thread_ids, vec!["T1", "T4"]);
+
+        // Private findings, private concerns, and mixed/private cluster titles are gone.
+        assert!(!serialized.contains("Private preexisting null deref"));
+        assert!(!serialized.contains("Private preexisting leak"));
+        assert!(!serialized.contains("Private preexisting NULL sym concern"));
+        assert!(!serialized.contains("Private preexisting caller leak concern"));
+        assert!(!serialized.contains("secret preexisting NULL sym bug"));
+        assert!(!serialized.contains("Private cluster G2 title"));
+
+        // Case 2: Single raw concern C1 spawning BOTH VF1 (preexisting: false) and VF2
+        // (preexisting: true). C1 and G1 must be redacted (C1 may discuss the private bug),
+        // while VF1 and its public thread must survive.
+        let mut shared_concern = serde_json::json!({
+            "concerns_count": 1,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: new regression from shared concern",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Private bug from shared concern",
+                    "severity": "High",
+                    "preexisting": true,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Raw concern discussing both new and secret preexisting bug"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Cluster G1 secret title",
+                        "source_ids": ["C1"],
+                        "concerns": [
+                            {"id": "C1", "description": "Raw concern discussing both new and secret preexisting bug"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "problem": "perf: new regression from shared concern",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "problem": "Private bug from shared concern",
+                            "severity": "High",
+                            "preexisting": true,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: new regression from shared concern",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "verification_ids": ["VF1"],
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private bug from shared concern",
+                        "severity": "High",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "verification_ids": ["VF2"],
+                        "raw_concern_ids": ["C1"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut shared_concern));
+        let shared_str = shared_concern.to_string();
+        assert_eq!(shared_concern["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(shared_concern["findings"][0]["id"], "VF1");
+        assert_eq!(
+            shared_concern["review_map"]["verification"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            shared_concern["review_map"]["threads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            shared_concern["review_map"]["threads"][0]["thread_id"],
+            "T1"
+        );
+        assert!(
+            shared_concern["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            shared_concern["review_map"]["deduplicated_clusters"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(shared_concern["concerns_count"], 0);
+        assert!(!shared_str.contains("Private bug from shared concern"));
+        assert!(!shared_str.contains("secret preexisting bug"));
+        assert!(!shared_str.contains("Cluster G1 secret title"));
+
+        // Case 3: Historical pre-review_map row (no review_map) where concerns_count holds
+        // total raw concerns (3) while top-level concerns only holds preexisting: true items (1).
+        // Redacting the preexisting item must decrement concerns_count to 2, not zero it.
+        let mut legacy_no_map = serde_json::json!({
+            "concerns_count": 3,
+            "findings": [
+                {"problem": "mm: public regression", "severity": "Medium", "preexisting": false}
+            ],
+            "concerns": [
+                {"description": "Private preexisting bug", "severity": "High", "preexisting": true}
+            ]
+        });
+        assert!(redact_review_output_json(&mut legacy_no_map));
+        assert_eq!(legacy_no_map["findings"].as_array().unwrap().len(), 1);
+        assert!(legacy_no_map["concerns"].as_array().unwrap().is_empty());
+        assert_eq!(legacy_no_map["concerns_count"], 2);
+
+        // Case 4: review_map.stages per-stage counts are recomputed after redaction so
+        // hidden pre-existing items do not leak via stage counts.
+        let mut with_stages = serde_json::json!({
+            "concerns_count": 2,
+            "findings": [
+                {"id": "VF1", "problem": "Public bug", "severity": "Medium", "preexisting": false, "source_ids": ["C1"], "cluster_ids": ["G1"]}
+            ],
+            "review_map": {
+                "stages": [
+                    {"name": "goal", "concerns_count": 1, "dismissed_count": 0},
+                    {"name": "security", "concerns_count": 1, "dismissed_count": 1},
+                    {"name": "deduplication", "concerns_count": 2, "dismissed_count": 0},
+                    {"name": "verification-1", "concerns_count": 2, "dismissed_count": 1},
+                    {"name": "post-verification-1", "concerns_count": 1, "dismissed_count": 0}
+                ],
+                "raw_concerns": [
+                    {"id": "C1", "stage": "goal", "description": "Public concern"},
+                    {"id": "C2", "stage": "security", "description": "Private preexisting concern"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "stage": "security", "description": "Public dismissal"}
+                ],
+                "deduplicated_clusters": [
+                    {"id": "G1", "source_ids": ["C1", "C2"], "concerns": [{"id": "C1"}, {"id": "C2"}]},
+                    {"id": "G2", "source_ids": ["D1"], "dismissed_concerns": [{"id": "D1"}]}
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "verification_stage": "verification-1", "preexisting": false, "source_ids": ["C1"], "cluster_ids": ["G1"]},
+                        {"id": "VF2", "verification_stage": "verification-1", "preexisting": true, "source_ids": ["C2"], "cluster_ids": ["G1"]}
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": [
+                        {"id": "VD1", "verification_stage": "verification-1", "source_ids": ["D1"], "cluster_ids": ["G2"]}
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {"id": "PVF1", "post_verification_stage": "post-verification-1", "preexisting": true, "source_ids": ["C2"]}
+                    ],
+                    "dismissed_concerns": []
+                },
+                "threads": []
+            }
+        });
+        assert!(redact_review_output_json(&mut with_stages));
+        let stages = with_stages["review_map"]["stages"].as_array().unwrap();
+        assert_eq!(stages[0]["concerns_count"], 1);
+        assert_eq!(stages[1]["concerns_count"], 0);
+        assert_eq!(stages[1]["dismissed_count"], 1);
+        assert_eq!(stages[2]["concerns_count"], 1);
+        assert_eq!(stages[3]["concerns_count"], 1);
+        assert_eq!(stages[3]["dismissed_count"], 1);
+        assert_eq!(stages[4]["concerns_count"], 0);
+    }
+
+    #[test]
+    fn test_redact_post_verification_splits_reclassifications_and_legacy_aliases() {
+        let mut payload = serde_json::json!({
+            "findings": [
+                {
+                    "id": "PVF1",
+                    "problem": "mm: public regression split from I1",
+                    "severity": "High",
+                    "preexisting": false,
+                    "source_ids": ["I1"],
+                    "raw_source_ids": ["C1"]
+                },
+                {
+                    "id": "PVF3",
+                    "problem": "mm: public regression reclassified from preexisting I2",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["I2"],
+                    "raw_source_ids": ["C2"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Raw C1 feeding split I1"},
+                    {"id": "C2", "description": "Raw C2 feeding preexisting I2"},
+                    {"id": "C3", "description": "Raw C3 feeding dismissed preexisting I3"}
+                ],
+                "verification": {
+                    "findings": [],
+                    "inconclusive_concerns": [
+                        {"id": "I1", "description": "Inconclusive I1 split into pub+priv", "preexisting": false, "source_ids": ["C1"]},
+                        {"id": "I2", "description": "Inconclusive I2 thought preexisting", "preexisting": true, "source_ids": ["C2"]},
+                        {"id": "I3", "description": "Inconclusive I3 preexisting later dismissed", "preexisting": true, "source_ids": ["C3"]}
+                    ],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {
+                    "findings": [
+                        {
+                            "id": "PVF1",
+                            "problem": "mm: public regression split from I1",
+                            "severity": "High",
+                            "preexisting": false,
+                            "source_ids": ["I1"],
+                            "raw_source_ids": ["C1"]
+                        },
+                        {
+                            "id": "PVF2",
+                            "problem": "Private preexisting bug split from I1",
+                            "severity": "High",
+                            "preexisting": true,
+                            "source_ids": ["I1"],
+                            "raw_source_ids": ["C1"]
+                        },
+                        {
+                            "id": "PVF3",
+                            "problem": "mm: public regression reclassified from preexisting I2",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["I2"],
+                            "raw_source_ids": ["C2"]
+                        }
+                    ],
+                    "dismissed_concerns": [
+                        {
+                            "id": "PVD1",
+                            "description": "Dismissal discussing preexisting I3",
+                            "source_ids": ["I3"],
+                            "raw_source_ids": ["C3"]
+                        }
+                    ]
+                },
+                "verification_findings": [
+                    {"id": "VF_PUB", "problem": "Legacy public finding", "preexisting": false, "source_ids": ["C1"]},
+                    {"id": "VF_PRIV", "problem": "Legacy private finding", "preexisting": true, "source_ids": ["C1"]}
+                ],
+                "hard_cases": [
+                    {"id": "H_PRIV", "description": "Legacy private hard case", "preexisting": true}
+                ],
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "mm: public regression split from I1",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I1",
+                        "post_verification_id": "PVF1",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Private preexisting bug split from I1",
+                        "preexisting": true,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I1",
+                        "post_verification_id": "PVF2",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T3",
+                        "outcome": "finding",
+                        "title": "mm: public regression reclassified from preexisting I2",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I2",
+                        "post_verification_id": "PVF3",
+                        "raw_concern_ids": ["C2"]
+                    },
+                    {
+                        "thread_id": "T4",
+                        "outcome": "dismissed_post_verification",
+                        "title": "Dismissal discussing preexisting I3",
+                        "preexisting": false,
+                        "verification_kind": "inconclusive",
+                        "verification_id": "I3",
+                        "post_verification_id": "PVD1",
+                        "raw_concern_ids": ["C3"]
+                    }
+                ]
+            }
+        });
+
+        assert!(redact_review_output_json(&mut payload));
+        let text = payload.to_string();
+
+        // Public post-verification findings PVF1 and PVF3 + legacy VF_PUB survive.
+        let top_ids: Vec<&str> = payload["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert_eq!(top_ids, vec!["PVF1", "PVF3"]);
+        let pv_ids: Vec<&str> = payload["review_map"]["post_verification"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert_eq!(pv_ids, vec!["PVF1", "PVF3"]);
+        let thread_ids: Vec<&str> = payload["review_map"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["thread_id"].as_str())
+            .collect();
+        assert_eq!(thread_ids, vec!["T1", "T3"]);
+        assert_eq!(
+            payload["review_map"]["verification_findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            payload["review_map"]["verification_findings"][0]["id"],
+            "VF_PUB"
+        );
+
+        // Private PVF2, I1/I2/I3, PVD1, raw concerns C1/C2/C3, and legacy private items are redacted.
+        assert!(!text.contains("Private preexisting bug split from I1"));
+        assert!(!text.contains("Inconclusive I1 split into pub+priv"));
+        assert!(!text.contains("Inconclusive I2 thought preexisting"));
+        assert!(!text.contains("Inconclusive I3 preexisting later dismissed"));
+        assert!(!text.contains("Dismissal discussing preexisting I3"));
+        assert!(!text.contains("Raw C1 feeding split I1"));
+        assert!(!text.contains("Raw C2 feeding preexisting I2"));
+        assert!(!text.contains("Raw C3 feeding dismissed preexisting I3"));
+        assert!(!text.contains("Legacy private finding"));
+        assert!(!text.contains("Legacy private hard case"));
+    }
+
+    #[tokio::test]
+    async fn test_public_patchset_endpoints_keep_medium_finding_from_mixed_cluster() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-mixed".to_string());
+        settings.server.acl.admins = vec!["operator@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let output_raw = serde_json::json!({
+            "concerns_count": 2,
+            "findings": [
+                {
+                    "id": "VF1",
+                    "stage_item_id": "VF1",
+                    "problem": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "stage_item_id": "VF2",
+                    "description": "Secret preexisting NULL deref",
+                    "severity": "Medium",
+                    "preexisting": true,
+                    "source_ids": ["C2"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public cache poisoning concern"},
+                    {"id": "C2", "description": "Secret preexisting NULL deref concern"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Secret mixed cluster title",
+                        "source_ids": ["C1", "C2"],
+                        "concerns": [
+                            {"id": "C1", "description": "Public cache poisoning concern"},
+                            {"id": "C2", "description": "Secret preexisting NULL deref concern"}
+                        ]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "problem": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "problem": "Secret preexisting NULL deref",
+                            "severity": "Medium",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G1"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": [
+                    {
+                        "thread_id": "T1",
+                        "outcome": "finding",
+                        "title": "perf: dtype_cache uses he->ms instead of annotated symbol",
+                        "severity": "Medium",
+                        "preexisting": false,
+                        "verification_id": "VF1",
+                        "raw_concern_ids": ["C1"]
+                    },
+                    {
+                        "thread_id": "T2",
+                        "outcome": "preexisting_concern",
+                        "title": "Secret preexisting NULL deref",
+                        "severity": "Medium",
+                        "preexisting": true,
+                        "verification_id": "VF2",
+                        "raw_concern_ids": ["C2"]
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let tx = db.begin_immediate_transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+             VALUES (1, 'mixed-cluster-1', 'Reviewed', '[PATCH] perf: cache dtype', 'Dev <dev@example.org>', 1000, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('<mixed-1@example.org>', '[PATCH] perf: cache dtype', 'Dev <dev@example.org>', 1000, 'body')",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO patches (id, patchset_id, message_id, part_index)
+             VALUES (1, 1, '<mixed-1@example.org>', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ai_interactions (id, provider, model, input_context, output_raw, tokens_in, tokens_out, created_at)
+             VALUES ('ai-mixed', 'test', 'm', 'secret prompt', ?1, 10, 5, 1000)",
+            libsql::params![output_raw],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, inline_review, logs, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-mixed', '[Severity: Medium]\nCache poisoning', '[{\"role\":\"assistant\",\"content\":\"preexisting: true\"}]', 1000)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (review_id, severity, problem, preexisting)
+             VALUES (1, 2, 'perf: dtype_cache uses he->ms instead of annotated symbol', 0),
+                    (1, 2, 'Secret preexisting NULL deref', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // /api/patchsets reports findings_medium = 1 from SQL.
+        let list_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/patchsets"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_body["items"][0]["findings_medium"], 1);
+
+        // /api/patchset, /api/patch, and /api/review all preserve the 1 Medium public
+        // finding while still redacting the private preexisting sibling and logs.
+        for path in [
+            "/api/patchset?id=mixed-cluster-1",
+            "/api/patch?id=mixed-cluster-1",
+            "/api/review?id=1",
+        ] {
+            let body: serde_json::Value = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let review = if body.get("reviews").is_some() {
+                &body["reviews"][0]
+            } else {
+                &body
+            };
+            let output_str = review["output"].as_str().expect("redacted output JSON");
+            let output: serde_json::Value = serde_json::from_str(output_str).unwrap();
+            assert_eq!(
+                output["findings"].as_array().unwrap().len(),
+                1,
+                "{path} must preserve the public Medium finding"
+            );
+            assert_eq!(output["findings"][0]["severity"], "Medium");
+            assert_eq!(output["concerns_count"], 1);
+            assert!(
+                review.get("logs").is_none_or(|v| v.is_null()),
+                "{path} must withhold logs when private preexisting items were redacted"
+            );
+            assert!(
+                review.get("input").is_none_or(|v| v.is_null()),
+                "{path} must withhold input when private preexisting items were redacted"
+            );
+            assert!(!output_str.contains("Secret preexisting NULL deref"));
+            assert!(!output_str.contains("Secret mixed cluster title"));
+        }
+
+        // Operators with global bug visibility still receive full unredacted output and logs.
+        let op_token = crate::auth::create_token(
+            "operator@example.org",
+            "test-jwt-secret-mixed",
+            Some("session".to_string()),
+            3600,
+        )
+        .unwrap();
+        let op_body: serde_json::Value = client
+            .get(format!("http://{addr}/api/review?id=1"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            op_body["output"]
+                .as_str()
+                .unwrap()
+                .contains("Secret preexisting NULL deref")
+        );
+        assert!(op_body["logs"].as_str().is_some());
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_auth_verify_page_isolation_and_single_use_sign_in_token() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.jwt_secret = Some("test-jwt-secret-single-use".to_string());
+        settings.server.acl.admins = vec!["admin@example.org".to_string()];
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // /auth/verify serves a minimal page with strict security headers and
+        // no third-party scripts (no Google Analytics, no jsDelivr).
+        let page = client
+            .get(format!("http://{addr}/auth/verify?token=dummy-token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(
+            page.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            page.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            page.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(page.headers().get("content-security-policy").is_some());
+        let html = page.text().await.unwrap();
+        assert!(!html.contains("googletagmanager"));
+        assert!(!html.contains("G-MWD10CMTCP"));
+        assert!(!html.contains("jsdelivr"));
+        assert!(html.contains("sashiko_session_token"));
+        assert!(html.contains("sashiko_session_email"));
+        assert!(!html.contains("sashiko_api_token"));
+
+        // Sign-in link JWT is strictly single-use across both POST and GET.
+        let sign_in_jwt = crate::auth::create_token(
+            "admin@example.org",
+            "test-jwt-secret-single-use",
+            Some("sign_in_link".to_string()),
+            1800,
+        )
+        .unwrap();
+
+        let first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let first_body: serde_json::Value = first.json().await.unwrap();
+        assert!(first_body["token"].as_str().is_some());
+
+        // Replaying the same sign-in JWT via POST or GET must be rejected.
+        let replay_post = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": sign_in_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_post.status(), 401);
+
+        let replay_get = client
+            .get(format!(
+                "http://{addr}/api/auth/verify?token={}",
+                sign_in_jwt
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_get.status(), 401);
+
+        // Even a token whose nominal `exp` is slightly in the past (still within
+        // jsonwebtoken's 60-second validation leeway) must remain single-use.
+        let now_secs = chrono::Utc::now().timestamp() as u64;
+        let leeway_claims = crate::auth::Claims {
+            sub: "admin@example.org".to_string(),
+            exp: now_secs.saturating_sub(10),
+            typ: Some("sign_in_link".to_string()),
+            iat: Some(now_secs.saturating_sub(100)),
+            sid: None,
+            max_bug_access: None,
+        };
+        let leeway_jwt = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &leeway_claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"test-jwt-secret-single-use").unwrap(),
+        )
+        .unwrap();
+        let leeway_first = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_first.status(), 200);
+        let leeway_replay = client
+            .post(format!("http://{addr}/api/auth/verify"))
+            .json(&serde_json::json!({ "token": leeway_jwt }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leeway_replay.status(), 401);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_bug_path_rejects_control_chars_and_sets_security_headers() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        let settings = Arc::new(settings);
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+        let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Percent-encoded control chars must return 400 rather than panicking
+        // inside Redirect::temporary.
+        let bad = client
+            .get(format!("http://{addr}/bug/linux-123%0d%0aSet-Cookie:a=b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+
+        // Valid slug redirects cleanly and includes baseline security headers.
+        let ok = client
+            .get(format!("http://{addr}/bug/linux-abc_123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 307);
+        assert_eq!(
+            ok.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/#/bug/linux-abc_123")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            ok.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(ok.headers().get("content-security-policy").is_some());
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
     async fn test_health_check_email_worker_heartbeat() {
         let mut settings = crate::settings::Settings::new().unwrap();
         settings.database.url = ":memory:".to_string();
@@ -6907,10 +10648,16 @@ F:	*
             messages_homepage_cache: AsyncCache::new(Duration::from_secs(2)),
             patchsets_count_cache: AsyncCache::new(Duration::from_secs(10)),
             messages_count_cache: AsyncCache::new(Duration::from_secs(10)),
-            stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
             stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
             bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(60)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
         });
 
@@ -7280,7 +11027,7 @@ F:	*
             local_token: None,
             email_worker_heartbeat: None,
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
-            stats_timeline_cache: AsyncMapCache::new(Duration::from_secs(60)),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
             stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
             messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
@@ -7288,6 +11035,12 @@ F:	*
             patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
             bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
         });
 
         let payload = serde_json::json!({
@@ -7306,22 +11059,37 @@ F:	*
                 "clone_url": "https://github.com/sashiko-dev/sashiko.git"
             }
         });
-        let body_bytes = serde_json::to_vec(&payload).unwrap();
 
-        let make_req = || {
+        let make_req = |payload: &serde_json::Value| {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("x-github-event", "pull_request".parse().unwrap());
             let request = axum::http::Request::builder()
                 .method("POST")
                 .uri("/api/webhook/github")
                 .header("x-github-event", "pull_request")
-                .body(axum::body::Body::from(body_bytes.clone()))
+                .body(axum::body::Body::from(serde_json::to_vec(payload).unwrap()))
                 .unwrap();
             (headers, request)
         };
 
         let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let (headers, request) = make_req();
+        let mut cross_provider = payload.clone();
+        cross_provider["pull_request"]["html_url"] =
+            serde_json::json!("https://gitlab.example/org/repo/-/merge_requests/42");
+        let (headers, request) = make_req(&cross_provider);
+        let response = forge_webhook(
+            ConnectInfo(addr),
+            State(state.clone()),
+            Path("github".into()),
+            headers,
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(db.lock_pending_fetch_queue().await.unwrap().is_none());
+
+        let (headers, request) = make_req(&payload);
         let Json(resp) = forge_webhook(
             ConnectInfo(addr),
             State(state.clone()),
@@ -7366,7 +11134,7 @@ F:	*
             .unwrap();
 
         // Duplicate webhook redelivery after ingestion/review must not reset or re-enqueue.
-        let (headers2, request2) = make_req();
+        let (headers2, request2) = make_req(&payload);
         let Json(resp2) = forge_webhook(
             ConnectInfo(addr),
             State(state),
@@ -7918,6 +11686,748 @@ F:	net/
 
         crate::maintainers::clear_global_maintainers();
     }
+
+    #[tokio::test]
+    async fn test_prometheus_endpoints_metrics_token_and_bug_subsystem_acl() {
+        let _guard = crate::maintainers::GLOBAL_INDEX_TEST_LOCK.lock().await;
+        crate::maintainers::clear_global_maintainers();
+        let maint = "Maintainers List\n===================\n\nBTRFS FILE SYSTEM\nM:\tbtrfs-maint@example.org\nS:\tMaintained\nF:\tfs/btrfs/\n\nNETWORKING [GENERAL]\nM:\tnet-maint@example.org\nS:\tMaintained\nF:\tnet/\n";
+        let index =
+            Arc::new(crate::maintainers::MaintainersIndex::from_reader(maint.as_bytes()).unwrap());
+        crate::maintainers::init_global_maintainers(index.clone());
+
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.testing_mode = false;
+        settings.server.jwt_secret = Some("test-prom-jwt-secret".to_string());
+        settings.server.metrics_token = Some("prom-scrape-secret-token".to_string());
+        settings.server.acl.admins = vec!["admin@example.org".to_string()];
+        settings.linux_bug.enabled = true;
+
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        db.ensure_subsystem("netdev", "netdev@vger.kernel.org")
+            .await
+            .unwrap();
+        db.flush_rollup_samples(
+            now,
+            &[crate::metrics::RollupSample {
+                metric: "sashiko_messages_ingested_total",
+                labels: vec![("source", "nntp")],
+                delta: 42.0,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut btrfs_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-prom-btrfs",
+            "title": "btrfs: deadlock"
+        }))
+        .unwrap();
+        btrfs_bug.subsystems = index.attribute_files(["fs/btrfs/inode.c"]);
+        let btrfs_id = db
+            .create_bug_with_enrichment(&btrfs_bug, None)
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE bugs SET lifecycle_status = 'open', severity_int = 3 WHERE id = ?",
+            libsql::params![btrfs_id],
+        )
+        .await
+        .unwrap();
+
+        let mut net_bug: crate::db::NewBug = serde_json::from_value(serde_json::json!({
+            "bugid": "linux-prom-net",
+            "title": "net: skb leak"
+        }))
+        .unwrap();
+        net_bug.subsystems = index.attribute_files(["net/core/skbuff.c"]);
+        let net_id = db.create_bug_with_enrichment(&net_bug, None).await.unwrap();
+        db.execute(
+            "UPDATE bugs SET lifecycle_status = 'open', severity_int = 4 WHERE id = ?",
+            libsql::params![net_id],
+        )
+        .await
+        .unwrap();
+
+        let local_tok = crate::auth::LocalToken::generate().unwrap();
+        let local_secret = local_tok.secret().to_string();
+        let (tx, _rx) = mpsc::channel(4);
+        let (ftx, _frx) = mpsc::channel(4);
+        let app = build_router(
+            Arc::new(settings),
+            db.clone(),
+            tx,
+            ftx,
+            ServerOptions {
+                local_token: Some(local_tok),
+                ..ServerOptions::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. GET /metrics requires metrics_token when configured, and metrics_token
+        //    is rejected on non-/metrics API routes.
+        let unauth_m = client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_m.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_m = client
+            .get(format!("http://{addr}/metrics"))
+            .header("Authorization", "Bearer wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_m.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_m = client
+            .get(format!("http://{addr}/metrics"))
+            .header("Authorization", "Bearer prom-scrape-secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_m.status(), StatusCode::OK);
+        let m_body = ok_m.text().await.unwrap();
+        assert!(m_body.contains("sashiko_bugs_total"));
+        assert!(!m_body.contains("BTRFS FILE SYSTEM"));
+
+        let rejected_on_api = client
+            .get(format!("http://{addr}/api/bugs"))
+            .header("Authorization", "Bearer prom-scrape-secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected_on_api.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Anonymous and LocalToken callers see global bug totals & rollups,
+        //    but zero sashiko_bugs_by_subsystem rows and no restricted section names.
+        let q_tot: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/v1/query?query=sum(sashiko_bugs_total{{status=\"open\"}})"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_tot["status"], "success");
+        assert_eq!(q_tot["data"]["result"][0]["value"][1], "2");
+
+        for hdr in [None, Some(format!("Bearer {local_secret}"))] {
+            let mut req = client.get(format!(
+                "http://{addr}/api/v1/query?query=sashiko_bugs_by_subsystem"
+            ));
+            if let Some(ref h) = hdr {
+                req = req.header("Authorization", h);
+            }
+            let body: serde_json::Value = req.send().await.unwrap().json().await.unwrap();
+            assert_eq!(body["data"]["result"].as_array().unwrap().len(), 0);
+        }
+
+        let anon_subs: serde_json::Value = client
+            .get(format!("http://{addr}/api/v1/label/subsystem/values"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let anon_list: Vec<String> = serde_json::from_value(anon_subs["data"].clone()).unwrap();
+        assert_eq!(anon_list, vec!["netdev".to_string()]);
+
+        // 3. BTRFS maintainer sees only BTRFS FILE SYSTEM; admin sees both.
+        let btrfs_jwt = crate::auth::create_token(
+            "btrfs-maint@example.org",
+            "test-prom-jwt-secret",
+            Some("session".into()),
+            3600,
+        )
+        .unwrap();
+        let btrfs_q: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/v1/query?query=sashiko_bugs_by_subsystem{{facet=\"open\"}}"
+            ))
+            .header("Authorization", format!("Bearer {btrfs_jwt}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let btrfs_res = btrfs_q["data"]["result"].as_array().unwrap();
+        assert_eq!(btrfs_res.len(), 1);
+        assert_eq!(btrfs_res[0]["metric"]["subsystem"], "BTRFS FILE SYSTEM");
+        assert_eq!(btrfs_res[0]["value"][1], "1");
+
+        let admin_jwt = crate::auth::create_token(
+            "admin@example.org",
+            "test-prom-jwt-secret",
+            Some("session".into()),
+            3600,
+        )
+        .unwrap();
+        let admin_q: serde_json::Value = client
+            .post(format!("http://{addr}/api/v1/query"))
+            .header("Authorization", format!("Bearer {admin_jwt}"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("query=sashiko_bugs_by_subsystem%7Bfacet%3D%22open%22%7D")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_q["data"]["result"].as_array().unwrap().len(), 2);
+
+        // 4. query_range and metadata succeed in O(1).
+        let qr: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/v1/query_range?query=sum(increase(sashiko_messages_ingested_total[1h]))&start={}&end={}&step=300s",
+                now - 600,
+                now
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(qr["status"], "success");
+        assert_eq!(qr["data"]["resultType"], "matrix");
+
+        // Historical instant query older than 48h falls back to the 1h tier after 5m reaping.
+        let three_days_ago = ((now - 3 * 86_400) / 3600) * 3600 + 1800;
+        db.flush_rollup_samples(
+            three_days_ago,
+            &[crate::metrics::RollupSample {
+                metric: "sashiko_messages_ingested_total",
+                labels: vec![("source", "nntp")],
+                delta: 17.0,
+            }],
+        )
+        .await
+        .unwrap();
+        db.reap_expired_rollups(now, 500).await.unwrap();
+        let hist_q: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/v1/query?query=sum(increase(sashiko_messages_ingested_total[1h]))&time={}",
+                three_days_ago + 1800
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist_q["status"], "success");
+        assert_eq!(hist_q["data"]["result"][0]["value"][1], "17");
+
+        // Batch endpoint executes mixed instant + range queries and enforces ACLs.
+        let batch_resp: serde_json::Value = client
+            .post(format!("http://{addr}/api/v1/query_batch"))
+            .header("Authorization", format!("Bearer {btrfs_jwt}"))
+            .json(&serde_json::json!({
+                "queries": [
+                    { "id": "btrfs", "query": "sashiko_bugs_by_subsystem{facet=\"open\"}" },
+                    { "id": "hist", "query": "sum(increase(sashiko_messages_ingested_total[1h]))", "time": (three_days_ago + 1800).to_string() },
+                    { "id": "rng", "query": "sum(increase(sashiko_messages_ingested_total[300s]))", "start": (now - 600).to_string(), "end": now.to_string(), "step": "300s" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(batch_resp["status"], "success");
+        assert_eq!(
+            batch_resp["data"]["btrfs"]["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(batch_resp["data"]["hist"]["result"][0]["value"][1], "17");
+        assert_eq!(batch_resp["data"]["rng"]["resultType"], "matrix");
+
+        use crate::project::ProjectId;
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "v7.3").as_deref(),
+            Some("v7.3")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "v7.4-rc1").as_deref(),
+            Some("v7.4-rc1")
+        );
+        assert_eq!(release_tag_display_label(ProjectId::Linux, "v7.3.5"), None);
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "v6.18.64"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "v7.4-rc2"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "v7.3.1-rc1"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Linux, "release-1"),
+            None
+        );
+
+        assert_eq!(
+            release_tag_display_label(ProjectId::Sashiko, "v.0.9.0").as_deref(),
+            Some("v.0.9.0")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Sashiko, "v0.10.0").as_deref(),
+            Some("v0.10.0")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Sashiko, "v.0.9.5"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Sashiko, "v0.9.4"),
+            None
+        );
+
+        assert_eq!(
+            release_tag_display_label(ProjectId::Gcc, "releases/gcc-16.2.0").as_deref(),
+            Some("gcc-16.2.0")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Gcc, "releases/gcc-16.2.1"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Gcc, "basepoints/gcc-17"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Gcc, "vendors/ARM/release-12.3.rel1"),
+            None
+        );
+
+        assert_eq!(
+            release_tag_display_label(ProjectId::Qemu, "v10.1.0").as_deref(),
+            Some("v10.1.0")
+        );
+        assert_eq!(release_tag_display_label(ProjectId::Qemu, "v10.1.2"), None);
+        assert_eq!(
+            release_tag_display_label(ProjectId::Zephyr, "v4.3.0").as_deref(),
+            Some("v4.3.0")
+        );
+        assert_eq!(release_tag_display_label(ProjectId::Zephyr, "v4.3.1"), None);
+        assert_eq!(
+            release_tag_display_label(ProjectId::E2fsprogs, "v1.47.2").as_deref(),
+            Some("v1.47.2")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::E2fsprogs, "v1.47.2-rc1"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Llvm, "llvmorg-21.1.0").as_deref(),
+            Some("llvmorg-21.1.0")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Llvm, "llvmorg-21.1.0-rc1"),
+            None
+        );
+        for tag in ["binutils-2_45", "binutils-2_45_1"] {
+            assert_eq!(
+                release_tag_display_label(ProjectId::BinutilsGdb, tag).as_deref(),
+                Some(tag)
+            );
+        }
+        assert_eq!(
+            release_tag_display_label(ProjectId::BinutilsGdb, "binutils-2_45-branch"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::BinutilsGdb, "gdb-16.3-release").as_deref(),
+            Some("gdb-16.3-release")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::BinutilsGdb, "gdb-16-branchpoint"),
+            None
+        );
+
+        let meta_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/v1/metadata"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(meta_resp["status"], "success");
+        assert!(meta_resp["data"]["sashiko_messages_ingested_total"].is_array());
+
+        // Unknown label names return an empty array without scanning stats_series.
+        let unknown_lbl: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/v1/label/nonexistent_label/values"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unknown_lbl["status"], "success");
+        assert_eq!(unknown_lbl["data"], serde_json::json!([]));
+
+        // Oversized batch evaluation-point budget is rejected with 400 Bad Request.
+        let big_batch: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("q{i}"),
+                    "query": "sum(increase(sashiko_messages_ingested_total[1h]))",
+                    "start": (now - 350 * 3600).to_string(),
+                    "end": now.to_string(),
+                    "step": "3600s"
+                })
+            })
+            .collect();
+        let batch_reject = client
+            .post(format!("http://{addr}/api/v1/query_batch"))
+            .json(&serde_json::json!({ "queries": big_batch }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_reject.status(), StatusCode::BAD_REQUEST);
+
+        // Looping against the stats API trips per-IP rate limiting (429 Too Many Requests).
+        let mut saw_429 = false;
+        for _ in 0..40 {
+            let r = client
+                .get(format!("http://{addr}/api/v1/metadata"))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                assert!(r.headers().contains_key(axum::http::header::RETRY_AFTER));
+                let body: serde_json::Value = r.json().await.unwrap();
+                assert_eq!(body["errorType"], "rate_limited");
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_429,
+            "expected 429 Too Many Requests when polling stats API in a loop"
+        );
+
+        // 5. EXPLAIN QUERY PLAN on stats_series + stats_rollups proves index seeks only.
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT id, metric, labels_json FROM stats_series WHERE metric IN ('sashiko_messages_ingested_total')",
+            "EXPLAIN QUERY PLAN SELECT series_id, bucket_ts, value FROM stats_rollups WHERE series_id IN (1) AND resolution_secs = 300 AND bucket_ts >= 0 AND bucket_ts <= 9999999999",
+        ] {
+            let mut eqp = db.read_conn().query(sql, ()).await.unwrap();
+            while let Some(r) = eqp.next().await.unwrap() {
+                let detail: String = r.get(3).unwrap();
+                assert!(
+                    !detail.starts_with("SCAN "),
+                    "unexpected full scan in rollup query plan: {detail}"
+                );
+            }
+        }
+
+        crate::maintainers::clear_global_maintainers();
+    }
+
+    #[test]
+    fn test_extract_verified_caller_modes_and_validation() {
+        let auth_user = crate::auth::AuthUser {
+            email: "Jwt.User+tag@Example.COM".to_string(),
+            iat: Some(1_700_000_000),
+            sid: None,
+            typ: None,
+            max_bug_access: None,
+        };
+
+        // 1. Proxy-header mode (caller_identity_header = Some): canonicalizes,
+        // strips +tag, and rejects duplicates/invalid/oversized/multi-value headers.
+        let mut srv = crate::settings::ServerSettings {
+            caller_identity_header: Some("X-Sashiko-Caller".to_string()),
+            ..Default::default()
+        };
+
+        let mut h1 = axum::http::HeaderMap::new();
+        h1.insert(
+            "x-sashiko-caller",
+            "Alice Example <Alice+ci1@Example.COM>".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_verified_caller(&srv, &h1, Some(&auth_user)),
+            Ok(Some(VerifiedCaller {
+                canonical: "alice@example.com".to_string(),
+                raw_mailbox: "alice+ci1@example.com".to_string(),
+            }))
+        );
+
+        // Missing header returns Ok(None) in Header mode (does not fall back to JWT).
+        let empty = axum::http::HeaderMap::new();
+        assert_eq!(
+            extract_verified_caller(&srv, &empty, Some(&auth_user)),
+            Ok(None)
+        );
+
+        // Duplicate header must fail closed with Err rather than picking first or Ok(None).
+        let mut h_dup = axum::http::HeaderMap::new();
+        h_dup.append("x-sashiko-caller", "a@example.com".parse().unwrap());
+        h_dup.append("x-sashiko-caller", "b@example.com".parse().unwrap());
+        assert!(extract_verified_caller(&srv, &h_dup, None).is_err());
+
+        // Oversized (> 512 bytes) header rejected with Err.
+        let big = format!("{}@example.com", "a".repeat(510));
+        let mut h_big = axum::http::HeaderMap::new();
+        h_big.insert("x-sashiko-caller", big.parse().unwrap());
+        assert!(extract_verified_caller(&srv, &h_big, None).is_err());
+
+        // Non-ASCII and control characters rejected with Err.
+        let mut h_nonascii = axum::http::HeaderMap::new();
+        h_nonascii.insert(
+            "x-sashiko-caller",
+            axum::http::HeaderValue::from_bytes("alice\u{00e9}@example.com".as_bytes()).unwrap(),
+        );
+        assert!(extract_verified_caller(&srv, &h_nonascii, None).is_err());
+
+        // Multi-address / delimiter injection rejected with Err.
+        for bad in [
+            "a@example.com, b@example.com",
+            "a@example.com; b@example.com",
+            "<a@example.com> trailing",
+            "a <b <c@example.com>>",
+            "a@example.com <b@example.com>",
+            "not-an-email",
+            "   ",
+        ] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("x-sashiko-caller", bad.parse().unwrap());
+            assert!(
+                extract_verified_caller(&srv, &h, None).is_err(),
+                "expected Err rejection for header value {bad:?}"
+            );
+        }
+
+        // 2. Default mode (caller_identity_header = None) extracts from verified
+        // AuthUser JWT session and ignores any proxy header.
+        srv.caller_identity_header = None;
+        assert_eq!(
+            extract_verified_caller(&srv, &h1, Some(&auth_user)),
+            Ok(Some(VerifiedCaller {
+                canonical: "jwt.user@example.com".to_string(),
+                raw_mailbox: "jwt.user+tag@example.com".to_string(),
+            }))
+        );
+        assert_eq!(extract_verified_caller(&srv, &h1, None), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn test_submit_patch_header_caller_and_blocklist() {
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.server.host = "127.0.0.1".to_string();
+        settings.server.caller_identity_header = Some("X-Sashiko-Caller".to_string());
+        settings.server.acl.blocklist = vec![
+            "blocked@example.com".to_string(),
+            "alice+bot@example.com".to_string(),
+        ];
+
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (fetch_tx, _fetch_rx) = tokio::sync::mpsc::channel(8);
+        let state = Arc::new(AppState {
+            settings: Arc::new(settings),
+            db,
+            sender: tx,
+            fetch_sender: fetch_tx,
+            read_only: false,
+            forge_registry: Arc::new(crate::forge::ForgeRegistry::new()),
+            allow_all_submit: true,
+            smtp_enabled: false,
+            dry_run: true,
+            local_token: None,
+            email_worker_heartbeat: None,
+            sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
+            stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
+            stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
+            stats_tools_cache: AsyncCache::new(Duration::from_secs(60)),
+            messages_count_cache: AsyncCache::new(Duration::from_secs(30)),
+            patchsets_count_cache: AsyncCache::new(Duration::from_secs(30)),
+            patchsets_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
+            messages_homepage_cache: AsyncCache::new(Duration::from_secs(10)),
+            bug_subsystems_cache: AsyncMapCache::new(Duration::from_secs(5)),
+            pipeline_stats_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_state_gauges_cache: AsyncCache::new(Duration::from_secs(5)),
+            stats_bug_facets_unrestricted_cache: AsyncCache::new(Duration::from_secs(15)),
+            stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
+            project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
+            stats_api: StatsApiResources::new(),
+        });
+
+        let raw_mbox = "From: Author <author@example.org>\n\
+Subject: [PATCH] mm: test caller identity\n\
+Message-ID: <caller-test-1@example.org>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+\n\
+diff --git a/foo.c b/foo.c\n\
+--- a/foo.c\n\
++++ b/foo.c\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n";
+        let body = serde_json::json!({
+            "type": "inject",
+            "raw": raw_mbox,
+        })
+        .to_string();
+
+        // Allowed verified caller succeeds and propagates canonical submitter_email.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("x-sashiko-caller", "Alice+ci@Example.COM".parse().unwrap());
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let res = submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            headers,
+            State(state.clone()),
+            req,
+        )
+        .await;
+        assert!(res.is_ok(), "allowed caller should succeed");
+        match rx.try_recv().expect("expected RawMboxSubmitted event") {
+            Event::RawMboxSubmitted {
+                submitter_email, ..
+            } => assert_eq!(submitter_email.as_deref(), Some("alice@example.com")),
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        // Blocklisted verified caller (even with +tag) is refused with 403.
+        let mut blocked_headers = axum::http::HeaderMap::new();
+        blocked_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        blocked_headers.insert(
+            "x-sashiko-caller",
+            "Blocked+alias@Example.COM".parse().unwrap(),
+        );
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            blocked_headers,
+            State(state.clone()),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("blocklisted caller must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 403");
+
+        // A +tag-specific blocklist entry (alice+bot@example.com) must also match
+        // the unstripped header mailbox even though canonicalize_email strips +bot.
+        let mut tagged_block_headers = axum::http::HeaderMap::new();
+        tagged_block_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        tagged_block_headers.insert(
+            "x-sashiko-caller",
+            "Alice Bot <Alice+bot@Example.COM>".parse().unwrap(),
+        );
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            tagged_block_headers,
+            State(state.clone()),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("+tag blocklisted caller must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 403");
+
+        // Duplicate or malformed caller header must fail closed with 400
+        // rather than downgrading to unattributed and bypassing blocklist.
+        let mut dup_headers = axum::http::HeaderMap::new();
+        dup_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        dup_headers.append("x-sashiko-caller", "blocked@example.com".parse().unwrap());
+        dup_headers.append("x-sashiko-caller", "alice@example.com".parse().unwrap());
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let err = match submit_patch(
+            crate::auth::OptionalAuthUser(None),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            dup_headers,
+            State(state),
+            req,
+        )
+        .await
+        {
+            Ok(_) => panic!("duplicate caller header must be refused"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(rx.try_recv().is_err(), "no event should be queued on 400");
+    }
 }
 
 /// Whether the caller may exercise a capability.
@@ -7975,6 +12485,105 @@ pub fn is_authorized(
     false
 }
 
+/// Verified email identity extracted at the HTTP trust boundary.
+///
+/// Carries both the canonical (+tag-stripped) email stored in
+/// `patchsets.submitter_email` and the unstripped lowercase mailbox so ACL
+/// blocklist checks match both canonical and `+tag`-specific entries. Does
+/// not grant ACL capabilities on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCaller {
+    pub canonical: String,
+    pub raw_mailbox: String,
+}
+
+impl VerifiedCaller {
+    pub fn is_blocklisted(&self, acl: &crate::settings::AclSettings) -> bool {
+        acl.is_blocklisted(&self.canonical) || acl.is_blocklisted(&self.raw_mailbox)
+    }
+}
+
+const MAX_CALLER_IDENTITY_HEADER_LEN: usize = 512;
+
+/// Single trust-boundary extractor for caller identity across HTTP handlers.
+///
+/// - When `server.caller_identity_header` is `Some(name)`: extracts strictly
+///   from that single configured reverse-proxy header, returning `Ok(None)`
+///   when absent (never falling back to JWT) and `Err(...)` when present but
+///   duplicate, non-ASCII, containing control characters, oversized
+///   (`> 512` bytes), multi-valued, or uncanonicalizable so callers fail
+///   closed rather than silently bypassing blocklist checks.
+/// - When `server.caller_identity_header` is `None`: extracts from the
+///   already-verified `AuthUser` JWT session if present.
+pub fn extract_verified_caller(
+    server: &crate::settings::ServerSettings,
+    headers: &axum::http::HeaderMap,
+    auth_user: Option<&crate::auth::AuthUser>,
+) -> Result<Option<VerifiedCaller>, &'static str> {
+    if let Some(ref configured_header) = server.caller_identity_header {
+        let header_name =
+            axum::http::header::HeaderName::from_bytes(configured_header.trim().as_bytes())
+                .map_err(|_| "invalid caller_identity_header configuration")?;
+        let mut values = headers.get_all(&header_name).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            debug!("Rejecting duplicate {} caller header", header_name);
+            return Err("duplicate caller identity header");
+        }
+        let bytes = first.as_bytes();
+        if bytes.len() > MAX_CALLER_IDENTITY_HEADER_LEN
+            || bytes.iter().any(|b| !b.is_ascii() || b.is_ascii_control())
+        {
+            debug!("Rejecting malformed {} caller header bytes", header_name);
+            return Err("malformed caller identity header bytes");
+        }
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| "invalid UTF-8 in caller identity header")?
+            .trim();
+        if raw.is_empty() || raw.contains([',', ';']) {
+            debug!(
+                "Rejecting empty or multi-value {} caller header",
+                header_name
+            );
+            return Err("empty or multi-value caller identity header");
+        }
+        if let Some(gt_idx) = raw.find('>') {
+            if !raw[gt_idx + 1..].trim().is_empty()
+                || raw[..gt_idx].matches('<').count() != 1
+                || raw[..gt_idx]
+                    .split_once('<')
+                    .is_some_and(|(display, _)| display.contains('@'))
+            {
+                debug!(
+                    "Rejecting trailing or ambiguous angle brackets in {} caller header",
+                    header_name
+                );
+                return Err("ambiguous angle brackets in caller identity header");
+            }
+        } else if raw.contains('<') {
+            return Err("unclosed angle bracket in caller identity header");
+        }
+        let canonical = crate::patch::canonicalize_email(raw)
+            .ok_or("uncanonicalizable caller identity header")?;
+        let raw_mailbox = crate::patch::extract_email(raw).to_ascii_lowercase();
+        Ok(Some(VerifiedCaller {
+            canonical,
+            raw_mailbox,
+        }))
+    } else {
+        Ok(auth_user.and_then(|u| {
+            let canonical = crate::patch::canonicalize_email(&u.email)?;
+            let raw_mailbox = crate::patch::extract_email(&u.email).to_ascii_lowercase();
+            Some(VerifiedCaller {
+                canonical,
+                raw_mailbox,
+            })
+        }))
+    }
+}
+
 /// Whether the request carries the local operator token this process wrote.
 ///
 /// The token shares the Authorization header with session JWTs, which is safe
@@ -8015,15 +12624,10 @@ fn extract_client_ip(
     addr: &std::net::SocketAddr,
     headers: &axum::http::HeaderMap,
 ) -> Option<std::net::IpAddr> {
-    for name in ["x-forwarded-for", "x-real-ip", "forwarded"] {
-        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let first = val.split(',').next().unwrap_or("").trim();
-            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    Some(addr.ip())
+    stats_rate_limit_client_ip(Some(*addr), headers)
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| Some(addr.ip()))
 }
 
 fn build_sign_in_link_email(
@@ -8061,6 +12665,35 @@ fn is_sign_in_eligible(
             || maintainers.is_some_and(|m| m.has_access_for_address(email)))
 }
 
+async fn is_sign_in_eligible_for_request(
+    email: &str,
+    acl: &crate::settings::AclSettings,
+    smtp: Option<&crate::settings::SmtpSettings>,
+    maintainers: Option<&crate::maintainers::MaintainersIndex>,
+    db: &Database,
+) -> bool {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || acl.is_blocklisted(trimmed) {
+        return false;
+    }
+    if is_sign_in_eligible(trimmed, acl, maintainers) {
+        return true;
+    }
+    if !is_notifiable_address(acl, smtp, maintainers, trimmed) {
+        return false;
+    }
+    match db.has_assigned_bug(trimmed).await {
+        Ok(assigned) => assigned,
+        Err(e) => {
+            tracing::error!(
+                "Database error checking bug assignment for sign-in eligibility: {}",
+                e
+            );
+            false
+        }
+    }
+}
+
 use crate::db::SIGN_IN_LINK_LIFETIME_SECONDS;
 
 async fn request_link(
@@ -8078,13 +12711,28 @@ async fn request_link(
         let client_ip_str = client_ip
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| addr.ip().to_string());
-        let rate_ok = state
+        let ip_ok = state
             .sign_in_link_rate_limiter
-            .check_and_record(email, &client_ip_str);
+            .check_and_record_ip(&client_ip_str);
 
         let acl = &state.settings.server.acl;
         let maintainers = crate::maintainers::get_global_maintainers();
-        let is_eligible = is_sign_in_eligible(email, acl, maintainers.as_deref());
+        let is_eligible = ip_ok
+            && email.len() <= SIGN_IN_MAX_EMAIL_LEN
+            && is_sign_in_eligible_for_request(
+                email,
+                acl,
+                state.settings.smtp.as_ref(),
+                maintainers.as_deref(),
+                &state.db,
+            )
+            .await;
+
+        let rate_ok = ip_ok
+            && (!is_eligible
+                || state
+                    .sign_in_link_rate_limiter
+                    .check_and_record_outbound(email));
 
         if is_eligible && rate_ok {
             let token = crate::auth::create_token(
@@ -8095,7 +12743,7 @@ async fn request_link(
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let base_url = state.settings.server.sign_in_base_url();
-            let link = format!("{}/auth/verify?token={}", base_url, token);
+            let link = format!("{}/auth/verify#token={}", base_url, token);
 
             if state.settings.smtp.is_some() {
                 let body = build_sign_in_link_email(email, &link, &base_url, lifetime, client_ip);
@@ -8166,35 +12814,179 @@ async fn request_link(
 const SESSION_TOKEN_LIFETIME_SECONDS: u64 = 30 * 24 * 3600;
 const MAX_SESSION_LIFETIME_SECONDS: u64 = 365 * 24 * 3600;
 
+const AUTH_VERIFY_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>Signing in - Sashiko</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; margin: 3rem auto; max-width: 32rem; padding: 0 1rem; color: #24292f; }
+        .err { color: #b71c1c; }
+    </style>
+</head>
+<body>
+    <p id="status">Signing in to Sashiko...</p>
+    <script>
+        (async function () {
+            const statusEl = document.getElementById('status');
+            const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+            const queryParams = new URLSearchParams(window.location.search);
+            const token = hashParams.get('token') || queryParams.get('token');
+            window.history.replaceState({}, document.title, '/auth/verify');
+            if (!token) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Missing sign-in token.';
+                return;
+            }
+            try {
+                const res = await fetch('/api/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token }),
+                });
+                if (!res.ok) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = res.status === 403
+                        ? 'Sign-in rejected: this account is not authorized or is blocked.'
+                        : 'Sign-in link is invalid, already used, or has expired.';
+                    return;
+                }
+                const data = await res.json();
+                if (!data.token) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = 'Sign-in failed: no session token returned.';
+                    return;
+                }
+                let user = 'Authorized User';
+                try {
+                    const parts = data.token.split('.');
+                    if (parts.length === 3) {
+                        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                        const payload = JSON.parse(atob(b64));
+                        if (payload && payload.sub) user = payload.sub;
+                    }
+                } catch (_) {}
+                try {
+                    localStorage.setItem('sashiko_session_token', data.token);
+                    localStorage.setItem('sashiko_session_email', user);
+                } catch (_) {}
+                window.location.replace('/');
+            } catch (_) {
+                statusEl.className = 'err';
+                statusEl.textContent = 'Network error while completing sign-in.';
+            }
+        })();
+    </script>
+</body>
+</html>
+"#;
+
+async fn serve_auth_verify_page() -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/html; charset=utf-8",
+            ),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        AUTH_VERIFY_PAGE_HTML,
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct VerifyLinkBody {
+    token: String,
+}
+
+async fn verify_sign_in_token(
+    state: &Arc<AppState>,
+    token: &str,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    let Some(secret) = resolve_jwt_secret(state) else {
+        return Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"));
+    };
+    let claims = crate::auth::verify_token(token, &secret)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
+    if claims.typ.as_deref() != Some("sign_in_link") {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
+    }
+    if state.settings.server.acl.is_blocklisted(&claims.sub) {
+        return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
+    }
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let mut token_hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut token_hash, "{byte:02x}");
+    }
+    // Retain consumed token rows past jsonwebtoken's default 60-second `exp`
+    // validation leeway so a consumed JWT can never be replayed during leeway.
+    const JWT_EXP_LEEWAY_BUFFER_SECONDS: i64 = 120;
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = i64::try_from(claims.exp)
+        .unwrap_or(now + SIGN_IN_LINK_LIFETIME_SECONDS)
+        .saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS)
+        .max(now.saturating_add(JWT_EXP_LEEWAY_BUFFER_SECONDS));
+    let first_use = state
+        .db
+        .consume_sign_in_token(&token_hash, expires_at, now)
+        .await
+        .map_err(|e| {
+            error!("Failed to record sign-in token consumption: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify sign-in link",
+            )
+        })?;
+    if !first_use {
+        return Err((StatusCode::UNAUTHORIZED, "Sign-in link already used"));
+    }
+
+    let session_token = crate::auth::create_token(
+        &claims.sub,
+        &secret,
+        Some("session".to_string()),
+        SESSION_TOKEN_LIFETIME_SECONDS,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to create session",
+        )
+    })?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "token": session_token })),
+    )
+        .into_response())
+}
+
 async fn verify_link(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<VerifyLinkQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
-    if let Some(secret) = resolve_jwt_secret(&state) {
-        let claims = crate::auth::verify_token(&query.token, &secret)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid sign-in link"))?;
-        if claims.typ.as_deref() != Some("sign_in_link") {
-            return Err((StatusCode::UNAUTHORIZED, "Invalid token type"));
-        }
-        if state.settings.server.acl.is_blocklisted(&claims.sub) {
-            return Err((StatusCode::FORBIDDEN, "User is blocklisted"));
-        }
-        let session_token = crate::auth::create_token(
-            &claims.sub,
-            &secret,
-            Some("session".to_string()),
-            SESSION_TOKEN_LIFETIME_SECONDS,
-        )
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to create session",
-            )
-        })?;
-        Ok(Json(serde_json::json!({ "token": session_token })))
-    } else {
-        Err((StatusCode::NOT_IMPLEMENTED, "JWT not configured"))
-    }
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &query.token).await
+}
+
+async fn verify_link_post(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Json(body): Json<VerifyLinkBody>,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    verify_sign_in_token(&state, &body.token).await
 }
 
 async fn refresh_token(

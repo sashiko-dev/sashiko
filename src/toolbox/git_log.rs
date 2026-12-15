@@ -278,7 +278,7 @@ impl LlmTool<SashikoToolContext> for GitLogTool {
         json!({
             "type": "object",
             "properties": {
-                "range": { "type": "string", "description": "The commit range or reference to view logs for (e.g., 'baseline..HEAD' or 'HEAD')." },
+                "range": { "type": "string", "description": "The commit range or reference to view logs for (e.g., '<Baseline SHA>..HEAD' with the Baseline SHA given in the prompt, or 'HEAD')." },
                 "limit": { "type": "integer", "description": "Limit the number of commits returned (defaults to 10, max 100)." },
                 "paths": {
                     "type": "array",

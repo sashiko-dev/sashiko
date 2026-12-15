@@ -23,9 +23,12 @@ use serde_json::{Value, json};
 
 use crate::project::ProjectId;
 use crate::workflow::StageRunRecord;
+use crate::workflows::binutils_gdb_patch_review;
+use crate::workflows::e2fsprogs_patch_review;
 use crate::workflows::gcc_patch_review;
 use crate::workflows::guard::sanitize_prompt_relpath;
 use crate::workflows::linux_patch_review::{self, LinuxPatchReviewState};
+use crate::workflows::llvm_patch_review;
 use crate::workflows::qemu_patch_review;
 use crate::workflows::sashiko_patch_review;
 use crate::workflows::zephyr_patch_review;
@@ -281,6 +284,9 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
             ProjectId::Gcc => gcc_patch_review::ANALYSIS_STAGES,
             ProjectId::Qemu => qemu_patch_review::ANALYSIS_STAGES,
             ProjectId::Zephyr => zephyr_patch_review::ANALYSIS_STAGES,
+            ProjectId::E2fsprogs => e2fsprogs_patch_review::ANALYSIS_STAGES,
+            ProjectId::Llvm => llvm_patch_review::ANALYSIS_STAGES,
+            ProjectId::BinutilsGdb => binutils_gdb_patch_review::ANALYSIS_STAGES,
         };
         for def in all_defs {
             for g in def.guides {
@@ -298,6 +304,9 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
         ProjectId::Gcc => gcc_patch_review::analysis_stage_by_name(stage_name),
         ProjectId::Qemu => qemu_patch_review::analysis_stage_by_name(stage_name),
         ProjectId::Zephyr => zephyr_patch_review::analysis_stage_by_name(stage_name),
+        ProjectId::E2fsprogs => e2fsprogs_patch_review::analysis_stage_by_name(stage_name),
+        ProjectId::Llvm => llvm_patch_review::analysis_stage_by_name(stage_name),
+        ProjectId::BinutilsGdb => binutils_gdb_patch_review::analysis_stage_by_name(stage_name),
     };
     if let Some(def) = analysis_def {
         for g in def.guides {
@@ -320,7 +329,13 @@ fn static_stage_guides(project: ProjectId, stage_name: &str) -> Vec<String> {
             push_unique(&mut guides, "severity.md");
         }
         "report" => match project {
-            ProjectId::Linux | ProjectId::Gcc => push_unique(&mut guides, "inline-template.md"),
+            ProjectId::Linux
+            | ProjectId::Gcc
+            | ProjectId::E2fsprogs
+            | ProjectId::Llvm
+            | ProjectId::BinutilsGdb => {
+                push_unique(&mut guides, "inline-template.md");
+            }
             ProjectId::Sashiko => push_unique(&mut guides, "github-summary-template.md"),
             ProjectId::Qemu | ProjectId::Zephyr => push_unique(&mut guides, "report-template.md"),
         },
@@ -382,7 +397,11 @@ fn build_prompts_manifest(
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
         ],
-        ProjectId::Qemu | ProjectId::Zephyr => vec![
+        ProjectId::Qemu
+        | ProjectId::Zephyr
+        | ProjectId::E2fsprogs
+        | ProjectId::Llvm
+        | ProjectId::BinutilsGdb => vec![
             "review-core.md".to_string(),
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),
@@ -1137,6 +1156,7 @@ pub fn build_review_map(
                 "dismissed_count": dismissed_count,
                 "log_start": r.history_start.saturating_add(history_offset),
                 "log_end": r.history_end.saturating_add(history_offset),
+                "error": r.error,
             })
         })
         .collect();
@@ -1254,6 +1274,7 @@ mod tests {
                 tokens_cached: 0,
                 history_start: 0,
                 history_end: 2,
+                error: None,
             },
             StageRunRecord {
                 name: "verification".to_string(),
@@ -1264,6 +1285,7 @@ mod tests {
                 tokens_cached: 0,
                 history_start: 2,
                 history_end: 6,
+                error: Some("LLM output was truncated by provider".to_string()),
             },
         ];
 
@@ -1273,8 +1295,13 @@ mod tests {
         assert_eq!(map["stages"][0]["log_start"], 1);
         assert_eq!(map["stages"][0]["log_end"], 3);
         assert_eq!(map["stages"][0]["concerns_count"], 1);
+        assert_eq!(map["stages"][0]["error"], Value::Null);
         assert_eq!(map["stages"][1]["concerns_count"], 2);
         assert_eq!(map["stages"][1]["dismissed_count"], 1);
+        assert_eq!(
+            map["stages"][1]["error"],
+            "LLM output was truncated by provider"
+        );
 
         let threads = map["threads"].as_array().unwrap();
         assert_eq!(threads.len(), 3);

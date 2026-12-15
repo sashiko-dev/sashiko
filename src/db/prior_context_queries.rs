@@ -1239,10 +1239,8 @@ impl Database {
         else {
             return Ok(Vec::new());
         };
-        let Some(repo) = crate::forge::extract_owner_repo_from_mr_url(mr_url) else {
-            return Ok(Vec::new());
-        };
-        let Some(provider) = resolve_forge_provider(mr_url, opts.forge_provider) else {
+        let Some((provider, repo)) = resolve_forge_target(mr_url, pr_number, opts.forge_provider)
+        else {
             return Ok(Vec::new());
         };
 
@@ -1847,23 +1845,21 @@ fn collect_reply_subtree<'a>(
 /// Forge provider for `forge_comments` lookups: the configured one, else the
 /// provider whose public host serves `mr_url`. Unknown hosts yield `None`
 /// rather than a guess.
-fn resolve_forge_provider(mr_url: &str, configured: Option<&str>) -> Option<String> {
-    if let Some(p) = configured.map(str::trim).filter(|p| !p.is_empty()) {
-        return Some(p.to_ascii_lowercase());
-    }
-    let after_scheme = mr_url.split_once("://").map_or(mr_url, |(_, rest)| rest);
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
-    let host = authority
-        .rsplit('@')
-        .next()?
-        .split(':')
-        .next()?
-        .to_ascii_lowercase();
-    match host.as_str() {
-        "github.com" | "www.github.com" => Some("github".to_string()),
-        "gitlab.com" | "www.gitlab.com" => Some("gitlab".to_string()),
-        _ => None,
-    }
+fn resolve_forge_target(
+    mr_url: &str,
+    number: i64,
+    configured: Option<&str>,
+) -> Option<(String, String)> {
+    let configured = configured.map(str::trim).filter(|id| !id.is_empty());
+    let registry = crate::forge::ForgeRegistry::builtins();
+    let (provider, repo) = registry.request_target(mr_url, number)?;
+    let matches = match configured {
+        Some(id) => provider.eq_ignore_ascii_case(id),
+        None => registry
+            .get(provider)?
+            .accepts_unconfigured_host(url::Url::parse(mr_url).ok()?.host_str()?),
+    };
+    matches.then(|| (provider.to_owned(), repo))
 }
 
 /// Picks the ancestor patch a forge comment anchored to commit patch `pid`
@@ -3876,27 +3872,41 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_forge_provider_prefers_configuration_over_url() {
-        let gh = "https://github.com/sashiko-dev/sashiko/pull/77";
-        assert_eq!(resolve_forge_provider(gh, None).as_deref(), Some("github"));
+    fn test_resolve_forge_target_requires_a_verified_provider() {
+        let target = |url, number, configured| resolve_forge_target(url, number, configured);
         assert_eq!(
-            resolve_forge_provider("https://gitlab.com/a/b/-/merge_requests/3", None).as_deref(),
-            Some("gitlab")
-        );
-        // A path or self-hosted name mentioning gitlab is not a provider.
-        assert_eq!(
-            resolve_forge_provider("https://github.com/gitlab-org/tool/pull/1", None).as_deref(),
-            Some("github")
+            target("https://github.com/acme/pull/pull/42/files", 42, None),
+            Some(("github".into(), "acme/pull".into()))
         );
         assert_eq!(
-            resolve_forge_provider("https://code.example.com/a/b/pull/1", None),
+            target("https://github.com/gitlab-org/tool/pull/1", 1, None),
+            Some(("github".into(), "gitlab-org/tool".into()))
+        );
+        assert_eq!(
+            target("https://code.example.com/a/b/-/merge_requests/1", 1, None),
             None
         );
         assert_eq!(
-            resolve_forge_provider("https://code.example.com/a/b/pull/1", Some("GitLab"))
-                .as_deref(),
-            Some("gitlab")
+            target("https://gitlab.com/a/b/-/merge_requests/1", 1, None),
+            Some(("gitlab".into(), "a/b".into()))
         );
+        assert_eq!(target("https://code.example.com/a/b/pull/1", 1, None), None);
+        assert_eq!(
+            target(
+                "https://code.example.com/a/b/-/merge_requests/1",
+                1,
+                Some("GitLab")
+            ),
+            Some(("gitlab".into(), "a/b".into()))
+        );
+        for url in [
+            "https://code.example.com/a/b/pull/1",
+            "https://github.com/a/b/pull/1",
+            "https://gitlab.com/a/b/-/merge_requests/2",
+            "https://user@gitlab.com/a/b/-/merge_requests/1",
+        ] {
+            assert_eq!(target(url, 1, Some("gitlab")), None);
+        }
     }
 
     #[tokio::test]

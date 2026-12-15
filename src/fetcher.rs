@@ -903,7 +903,7 @@ impl FetchAgent {
                 );
                 let output = crate::git_cmd::in_dir_async(&self.repo_path)
                     .args(["-c", "safe.bareRepository=all"])
-                    .args(["remote", "set-url", name, &authenticated_url])
+                    .args(["remote", "set-url", "--", name, &authenticated_url])
                     .output()
                     .await?;
 
@@ -922,7 +922,7 @@ impl FetchAgent {
             );
             let output = crate::git_cmd::in_dir_async(&self.repo_path)
                 .args(["-c", "safe.bareRepository=all"])
-                .args(["remote", "add", name, &authenticated_url])
+                .args(["remote", "add", "--", name, &authenticated_url])
                 .output()
                 .await?;
 
@@ -949,7 +949,7 @@ impl FetchAgent {
             let output = timeout(
                 GIT_FETCH_TIMEOUT,
                 crate::git_cmd::in_dir_async(&self.repo_path)
-                    .args(crate::git_ops::GIT_PROTOCOL_RESTRICTIONS)
+                    .args(crate::git_ops::GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS)
                     .arg("fetch")
                     .args(args)
                     .output(),

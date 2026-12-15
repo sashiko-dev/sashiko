@@ -103,6 +103,11 @@ pub enum PositiveReviewPolicy {
     All,
 }
 
+/// Who receives an opt-in notification email when a patchset fails to apply
+/// or fails review after exhausting all retries. Shares the same scopes as
+/// [`PositiveReviewPolicy`]: `"none"` (default), `"author"`, or `"all"`.
+pub type FailedReviewPolicy = PositiveReviewPolicy;
+
 fn default_true() -> bool {
     true
 }
@@ -110,17 +115,18 @@ fn default_true() -> bool {
 /// Whether reviews mention pre-existing bugs that relate to the patch, and
 /// how severe such a bug must be. See
 /// designs/DESIGN_RELATED_PREEXISTING_BUGS.md.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+///
+/// Configured via `report_preexisting_bugs = true | false | "none" | "low" |
+/// "medium" | "high" | "critical"`, or via the legacy `related_preexisting`
+/// table (`{ enabled = ..., min_severity = ... }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelatedPreexistingPolicy {
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_related_preexisting_min_severity")]
     pub min_severity: SeverityFloor,
 }
 
 fn default_related_preexisting_min_severity() -> SeverityFloor {
-    SeverityFloor::Medium
+    SeverityFloor::High
 }
 
 impl Default for RelatedPreexistingPolicy {
@@ -132,13 +138,86 @@ impl Default for RelatedPreexistingPolicy {
     }
 }
 
+impl<'de> Deserialize<'de> for RelatedPreexistingPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let over = RelatedPreexistingOverride::deserialize(deserializer)?;
+        let defaults = Self::default();
+        Ok(Self {
+            enabled: over.enabled.unwrap_or(defaults.enabled),
+            min_severity: over.min_severity.unwrap_or(defaults.min_severity),
+        })
+    }
+}
+
 /// Per-list override of [`RelatedPreexistingPolicy`]; unset fields fall back
-/// to `[defaults.related_preexisting]`.
-#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+/// to `defaults.report_preexisting_bugs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelatedPreexistingOverride {
     pub enabled: Option<bool>,
     pub min_severity: Option<SeverityFloor>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelatedPreexistingTable {
+    enabled: Option<bool>,
+    min_severity: Option<SeverityFloor>,
+}
+
+impl<'de> Deserialize<'de> for RelatedPreexistingOverride {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PreexistingVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PreexistingVisitor {
+            type Value = RelatedPreexistingOverride;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a boolean, \"none\", a severity floor (\"low\", \"medium\", \"high\", \"critical\"), or a table",
+                )
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(RelatedPreexistingOverride {
+                    enabled: Some(v),
+                    min_severity: None,
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+                if raw.trim().eq_ignore_ascii_case("none") {
+                    return Ok(RelatedPreexistingOverride {
+                        enabled: Some(false),
+                        min_severity: None,
+                    });
+                }
+                let floor = raw.parse::<SeverityFloor>().map_err(|_| {
+                    E::custom(format!(
+                        "invalid severity {raw:?}: expected true, false, \"none\", \"low\", \"medium\", \"high\", or \"critical\""
+                    ))
+                })?;
+                Ok(RelatedPreexistingOverride {
+                    enabled: Some(true),
+                    min_severity: Some(floor),
+                })
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let raw = RawRelatedPreexistingTable::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(RelatedPreexistingOverride {
+                    enabled: raw.enabled,
+                    min_severity: raw.min_severity,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(PreexistingVisitor)
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -151,6 +230,8 @@ pub struct DefaultListPolicy {
     #[serde(default)]
     pub positive_review: PositiveReviewPolicy,
     #[serde(default)]
+    pub failed_review: FailedReviewPolicy,
+    #[serde(default)]
     pub mute_all: bool,
     #[serde(default)]
     pub cc: Vec<String>,
@@ -160,8 +241,8 @@ pub struct DefaultListPolicy {
     pub patchwork: PatchworkPolicy,
     #[serde(default)]
     pub embargo_hours: u32,
-    #[serde(default)]
-    pub related_preexisting: RelatedPreexistingPolicy,
+    #[serde(default, alias = "related_preexisting")]
+    pub report_preexisting_bugs: RelatedPreexistingPolicy,
 }
 
 impl Default for DefaultListPolicy {
@@ -170,13 +251,226 @@ impl Default for DefaultListPolicy {
             track: true,
             reply_to: Vec::new(),
             positive_review: PositiveReviewPolicy::None,
+            failed_review: FailedReviewPolicy::None,
             mute_all: false,
             cc: Vec::new(),
             ignored_emails: Vec::new(),
             patchwork: PatchworkPolicy::default(),
             embargo_hours: 0,
-            related_preexisting: RelatedPreexistingPolicy::default(),
+            report_preexisting_bugs: RelatedPreexistingPolicy::default(),
         }
+    }
+}
+
+/// Per-mailing-list filter applied during NNTP ingestion so shared lists
+/// carrying patches for multiple trees only create patchsets for submissions
+/// belonging to the configured project.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IngestFilterPolicy {
+    #[serde(default)]
+    pub allowed_subject_prefixes: Vec<String>,
+    #[serde(default)]
+    pub ignored_subject_prefixes: Vec<String>,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
+}
+
+pub(crate) fn path_matches_pattern(path: &str, pattern: &str) -> bool {
+    let norm_path = path.trim_start_matches("./").trim_start_matches('/');
+    let norm_pat = pattern
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    if norm_pat.is_empty() {
+        return false;
+    }
+    if norm_pat.ends_with('/') {
+        norm_path.starts_with(norm_pat)
+    } else if let Some(stem) = norm_pat.strip_suffix('*') {
+        norm_path.starts_with(stem)
+    } else {
+        norm_path == norm_pat
+    }
+}
+
+impl IngestFilterPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.allowed_subject_prefixes.is_empty()
+            && self.ignored_subject_prefixes.is_empty()
+            && self.allowed_paths.is_empty()
+            && self.ignored_paths.is_empty()
+    }
+
+    pub fn validate(&self, list_key: &str) -> Result<(), String> {
+        for (field, items) in [
+            ("allowed_subject_prefixes", &self.allowed_subject_prefixes),
+            ("ignored_subject_prefixes", &self.ignored_subject_prefixes),
+            ("allowed_paths", &self.allowed_paths),
+            ("ignored_paths", &self.ignored_paths),
+        ] {
+            if items.iter().any(|s| s.trim().is_empty()) {
+                return Err(format!(
+                    "Mailing list {:?} has an empty entry in `ingest_filter.{}`",
+                    list_key, field
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates whether an NNTP submission with `subject_prefixes` and
+    /// `touched_paths` (from a unified diff or cover-letter diffstat) belongs
+    /// to this project.
+    pub fn allows_submission(&self, subject_prefixes: &[String], touched_paths: &[String]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if subject_prefixes.iter().any(|prefix| {
+            self.ignored_subject_prefixes
+                .iter()
+                .any(|ignored| prefix.eq_ignore_ascii_case(ignored.trim()))
+        }) {
+            return false;
+        }
+        if touched_paths.iter().any(|path| {
+            self.ignored_paths
+                .iter()
+                .any(|pat| path_matches_pattern(path, pat))
+        }) {
+            return false;
+        }
+        if subject_prefixes.iter().any(|prefix| {
+            self.allowed_subject_prefixes
+                .iter()
+                .any(|allowed| prefix.eq_ignore_ascii_case(allowed.trim()))
+        }) {
+            return true;
+        }
+        if !self.allowed_paths.is_empty() {
+            return !touched_paths.is_empty()
+                && touched_paths.iter().any(|path| {
+                    self.allowed_paths
+                        .iter()
+                        .any(|pat| path_matches_pattern(path, pat))
+                });
+        }
+        self.allowed_subject_prefixes.is_empty()
+    }
+}
+
+/// Default cap on the number of remote branches expanded from a
+/// [`BaselineRule::branch_patterns`] entry when `max_branches` is omitted.
+pub const DEFAULT_BASELINE_PATTERN_MAX_BRANCHES: usize = 3;
+
+/// Hard upper bound on [`BaselineRule::max_branches`] so a broad glob pattern
+/// cannot expand dozens of historical branches for every review.
+pub const MAX_BASELINE_PATTERN_BRANCHES: usize = 16;
+
+/// Per-mailing-list baseline rule selecting which git tree(s) and branch(es)
+/// Sashiko should try first when applying patchsets sent to that list.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineRule {
+    pub url: String,
+    #[serde(default)]
+    pub branches: Vec<String>,
+    #[serde(default)]
+    pub branch_patterns: Vec<String>,
+    #[serde(default)]
+    pub max_branches: Option<usize>,
+    #[serde(default)]
+    pub subject_prefixes: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl BaselineRule {
+    /// Returns the configured `max_branches` cap, or
+    /// [`DEFAULT_BASELINE_PATTERN_MAX_BRANCHES`] when omitted.
+    pub fn effective_max_branches(&self) -> usize {
+        self.max_branches
+            .unwrap_or(DEFAULT_BASELINE_PATTERN_MAX_BRANCHES)
+    }
+
+    pub fn validate(&self, list_key: &str) -> Result<(), String> {
+        let url = self.url.trim();
+        let valid_scheme = ["https://", "http://", "git://", "ssh://", "file://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme));
+        if url.is_empty()
+            || !valid_scheme
+            || url.starts_with('-')
+            || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "Mailing list {:?} has an invalid `baselines.url` ({:?}): expected an \
+                 https://, http://, git://, ssh://, or file:// URL without whitespace",
+                list_key, self.url
+            ));
+        }
+
+        for branch in &self.branches {
+            let trimmed = branch.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.contains("..")
+                || trimmed.contains('*')
+                || trimmed.contains('?')
+                || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(format!(
+                    "Mailing list {:?} has an invalid branch {:?} in `baselines.branches`",
+                    list_key, branch
+                ));
+            }
+        }
+
+        for pattern in &self.branch_patterns {
+            let trimmed = pattern.trim();
+            if trimmed.starts_with('-') || !crate::git_ops::is_valid_refspec_pattern(trimmed) {
+                return Err(format!(
+                    "Mailing list {:?} has an invalid branch pattern {:?} in \
+                     `baselines.branch_patterns`: expected a valid git refspec pattern with \
+                     exactly one '*' wildcard",
+                    list_key, pattern
+                ));
+            }
+        }
+
+        if let Some(max_branches) = self.max_branches {
+            if self.branch_patterns.is_empty() {
+                return Err(format!(
+                    "Mailing list {:?} sets `baselines.max_branches` without `branch_patterns`",
+                    list_key
+                ));
+            }
+            if max_branches == 0 || max_branches > MAX_BASELINE_PATTERN_BRANCHES {
+                return Err(format!(
+                    "Mailing list {:?} has invalid `baselines.max_branches` ({}): \
+                     expected a value between 1 and {}",
+                    list_key, max_branches, MAX_BASELINE_PATTERN_BRANCHES
+                ));
+            }
+        }
+
+        if self.subject_prefixes.iter().any(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "Mailing list {:?} has an empty entry in `baselines.subject_prefixes`",
+                list_key
+            ));
+        }
+
+        if self.paths.iter().any(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "Mailing list {:?} has an empty entry in `baselines.paths`",
+                list_key
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -187,6 +481,7 @@ pub struct MailingListPolicy {
     pub nntp_group: Option<String>,
     pub reply_to: Option<Vec<ReplyTarget>>,
     pub positive_review: Option<PositiveReviewPolicy>,
+    pub failed_review: Option<FailedReviewPolicy>,
     pub mute_all: Option<bool>,
     #[serde(default)]
     pub cc: Vec<String>,
@@ -197,8 +492,12 @@ pub struct MailingListPolicy {
     #[serde(default)]
     pub patchwork: PatchworkPolicy,
     pub embargo_hours: Option<u32>,
+    #[serde(default, alias = "related_preexisting")]
+    pub report_preexisting_bugs: RelatedPreexistingOverride,
     #[serde(default)]
-    pub related_preexisting: RelatedPreexistingOverride,
+    pub ingest_filter: IngestFilterPolicy,
+    #[serde(default)]
+    pub baselines: Vec<BaselineRule>,
 }
 
 pub type SubsystemPolicy = MailingListPolicy;
@@ -319,8 +618,28 @@ impl EmailPolicyConfig {
                     ));
                 }
             }
+            policy.ingest_filter.validate(key)?;
+            for rule in &policy.baselines {
+                rule.validate(key)?;
+            }
         }
         Ok(())
+    }
+
+    /// Returns the NNTP ingestion filter configured for `nntp_group`, when the
+    /// group maps to a list with a non-empty `ingest_filter`.
+    pub fn ingest_filter_for_nntp_group(&self, nntp_group: &str) -> Option<&IngestFilterPolicy> {
+        self.lists.iter().find_map(|(email, policy)| {
+            if policy.ingest_filter.is_empty() {
+                return None;
+            }
+            let effective_group = policy
+                .nntp_group
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_nntp_group(email));
+            (effective_group == nntp_group).then_some(&policy.ingest_filter)
+        })
     }
 
     /// Returns `(short_name, nntp_group)` pairs for all lists in this config
@@ -354,7 +673,7 @@ impl EmailPolicyConfig {
         &self,
         addresses: impl IntoIterator<Item = &'a str>,
     ) -> RelatedPreexistingPolicy {
-        let defaults = self.defaults.related_preexisting;
+        let defaults = self.defaults.report_preexisting_bugs;
         let addresses: Vec<String> = addresses.into_iter().map(extract_bare_email).collect();
         let mut resolved: Option<RelatedPreexistingPolicy> = None;
         for (list_key, list_policy) in &self.lists {
@@ -362,7 +681,7 @@ impl EmailPolicyConfig {
             if !addresses.contains(&list_bare) {
                 continue;
             }
-            let over = list_policy.related_preexisting;
+            let over = list_policy.report_preexisting_bugs;
             let enabled = over.enabled.unwrap_or(defaults.enabled);
             let min_severity = over.min_severity.unwrap_or(defaults.min_severity);
             resolved = Some(match resolved {
@@ -539,7 +858,7 @@ mod tests {
         let resolved = config.related_preexisting_for(["Dev <dev@example.org>"]);
         assert_eq!(resolved, RelatedPreexistingPolicy::default());
         assert!(resolved.enabled);
-        assert_eq!(resolved.min_severity, SeverityFloor::Medium);
+        assert_eq!(resolved.min_severity, SeverityFloor::High);
     }
 
     #[test]
@@ -584,6 +903,72 @@ mod tests {
     }
 
     #[test]
+    fn test_report_preexisting_bugs_flat_key() {
+        let config = EmailPolicyConfig::parse_content(
+            r#"
+            [defaults]
+            report_preexisting_bugs = "medium"
+
+            ["linux-mm@kvack.org"]
+            report_preexisting_bugs = false
+
+            ["netdev@vger.kernel.org"]
+            report_preexisting_bugs = "none"
+
+            ["bpf@vger.kernel.org"]
+            report_preexisting_bugs = "critical"
+
+            ["damon@lists.linux.dev"]
+            report_preexisting_bugs = true
+            "#,
+        )
+        .unwrap();
+
+        let other = config.related_preexisting_for(["other@example.org"]);
+        assert!(other.enabled);
+        assert_eq!(other.min_severity, SeverityFloor::Medium);
+
+        let mm = config.related_preexisting_for(["linux-mm@kvack.org"]);
+        assert!(!mm.enabled);
+
+        let net = config.related_preexisting_for(["netdev@vger.kernel.org"]);
+        assert!(!net.enabled);
+
+        // `true` enables reporting while preserving the configured default floor.
+        let damon = config.related_preexisting_for(["damon@lists.linux.dev"]);
+        assert!(damon.enabled);
+        assert_eq!(damon.min_severity, SeverityFloor::Medium);
+
+        let bpf_damon =
+            config.related_preexisting_for(["bpf@vger.kernel.org", "damon@lists.linux.dev"]);
+        assert!(bpf_damon.enabled);
+        assert_eq!(bpf_damon.min_severity, SeverityFloor::Critical);
+
+        let mm_bpf = config.related_preexisting_for(["linux-mm@kvack.org", "bpf@vger.kernel.org"]);
+        assert!(!mm_bpf.enabled);
+
+        // Opt-in list when defaults disable reporting.
+        let opt_in = EmailPolicyConfig::parse_content(
+            r#"
+            [defaults]
+            report_preexisting_bugs = false
+
+            ["bpf@vger.kernel.org"]
+            report_preexisting_bugs = true
+            "#,
+        )
+        .unwrap();
+        assert!(
+            !opt_in
+                .related_preexisting_for(["other@example.org"])
+                .enabled
+        );
+        let bpf_opt_in = opt_in.related_preexisting_for(["bpf@vger.kernel.org"]);
+        assert!(bpf_opt_in.enabled);
+        assert_eq!(bpf_opt_in.min_severity, SeverityFloor::High);
+    }
+
+    #[test]
     fn test_related_preexisting_rejects_invalid_config() {
         let err = EmailPolicyConfig::parse_content(
             r#"
@@ -594,6 +979,38 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("invalid severity"), "{err}");
+
+        let err = EmailPolicyConfig::parse_content(
+            r#"
+            ["bpf@vger.kernel.org"]
+            report_preexisting_bugs = "no"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid severity"), "{err}");
+
+        let err = EmailPolicyConfig::parse_content(
+            r#"
+            ["bpf@vger.kernel.org"]
+            report_preexisting_bugs = 42
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("boolean"), "{err}");
+
+        let err = EmailPolicyConfig::parse_content(
+            r#"
+            ["bpf@vger.kernel.org"]
+            report_preexisting_bugs = false
+            ["bpf@vger.kernel.org".related_preexisting]
+            enabled = true
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("duplicate field"), "{err}");
 
         let err = EmailPolicyConfig::parse_content(
             r#"
@@ -815,6 +1232,11 @@ mod tests {
                 .lists
                 .contains_key("devicetree@vger.kernel.org")
         );
+        let nvme_baselines = &linux_config.lists["linux-nvme@lists.infradead.org"].baselines;
+        assert_eq!(nvme_baselines.len(), 1);
+        assert_eq!(nvme_baselines[0].url, "git://git.infradead.org/nvme.git");
+        assert_eq!(nvme_baselines[0].branch_patterns, vec!["nvme-*"]);
+        assert_eq!(nvme_baselines[0].max_branches, Some(2));
         assert!(crate::email_router::EmailRouter::is_ignored_author(
             &linux_config,
             "\"tip-bot2 for Peter Zijlstra\" <tip-bot2@linutronix.de>"
@@ -823,6 +1245,109 @@ mod tests {
         let sashiko_config = EmailPolicyConfig::load("projects/sashiko/mailing_lists.toml")
             .expect("Production projects/sashiko/mailing_lists.toml failed to parse");
         assert!(sashiko_config.tracked_nntp_groups().is_empty());
+
+        let e2fsprogs_config = EmailPolicyConfig::load("projects/e2fsprogs/mailing_lists.toml")
+            .expect("projects/e2fsprogs/mailing_lists.toml failed to parse");
+        assert_eq!(
+            e2fsprogs_config.tracked_nntp_groups(),
+            vec![(
+                "linux-ext4".to_string(),
+                "org.kernel.vger.linux-ext4".to_string(),
+            )]
+        );
+        assert!(
+            e2fsprogs_config
+                .ingest_filter_for_nntp_group("org.kernel.vger.linux-ext4")
+                .is_some()
+        );
+
+        let llvm_config = EmailPolicyConfig::load("projects/llvm/mailing_lists.toml")
+            .expect("projects/llvm/mailing_lists.toml failed to parse");
+        assert!(llvm_config.tracked_nntp_groups().is_empty());
+
+        let binutils_gdb_config =
+            EmailPolicyConfig::load("projects/binutils-gdb/mailing_lists.toml")
+                .expect("projects/binutils-gdb/mailing_lists.toml failed to parse");
+        assert!(binutils_gdb_config.tracked_nntp_groups().is_empty());
+    }
+
+    /// Other projects' patches on lists the linux project shares are
+    /// filtered out, and these sample kernel patches are not.
+    #[test]
+    fn test_production_linux_ingest_filters() {
+        let config = EmailPolicyConfig::load("projects/linux/mailing_lists.toml")
+            .expect("Production projects/linux/mailing_lists.toml failed to parse");
+        let (kvm, kvmarm) = ("kvm@vger.kernel.org", "kvmarm@lists.linux.dev");
+        let netdev = "netdev@vger.kernel.org";
+        let nvme = "linux-nvme@lists.infradead.org";
+        let ovpn = "openvpn-devel@lists.sourceforge.net";
+        // (list, subject, touched path or "" for none, allowed)
+        let cases = [
+            (kvm, "[PATCH kvmtool] x", "Makefile", false),
+            (kvmarm, "[PATCH kvmtool] arm64: x", "arm64/kvm.c", false),
+            (kvm, "[kvm-unit-tests PATCH v2 1/3] x", "arm/pmu.c", false),
+            (kvmarm, "[kvm-unit-tests PATCH] x", "arm/pmu.c", false),
+            (kvm, "[PATCH v2 1/3] KVM: x", "virt/kvm/kvm_main.c", true),
+            (kvmarm, "[PATCH] KVM: x", "arch/arm64/kvm/arm.c", true),
+            (netdev, "[PATCH iproute2-next] x", "bridge/vni.c", false),
+            (netdev, "[PATCH iproute2] x", "ip/ip.c", false),
+            (netdev, "[PATCH net-next] x", "net/bridge/br.c", true),
+            (
+                nvme,
+                "[PATCH blktests v2 0/9] nvme: test",
+                "tests/nvme/077",
+                false,
+            ),
+            (nvme, "[blktests] nvme/077: test", "tests/nvme/077", false),
+            (nvme, "[PATCH nvme-cli] nvme: fix", "nvme.c", false),
+            (
+                nvme,
+                "[PATCH libnvme] fabrics: fix",
+                "src/nvme/fabrics.c",
+                false,
+            ),
+            (
+                nvme,
+                "[PATCH] nvme: fix race",
+                "drivers/nvme/host/core.c",
+                true,
+            ),
+            (ovpn, "[Openvpn-devel] [PATCH v2] x", "src/ssl.c", false),
+            (
+                ovpn,
+                "[Openvpn-devel] [PATCH ovpn net-next 0/3] x",
+                "",
+                true,
+            ),
+            (
+                ovpn,
+                "[Openvpn-devel] [PATCH ovpn net] x",
+                "drivers/net/ovpn/io.c",
+                true,
+            ),
+            (
+                ovpn,
+                "[Openvpn-devel] [PATCH net] x",
+                "drivers/net/ovpn/io.c",
+                true,
+            ),
+        ];
+        for (list, subject, path, allowed) in cases {
+            let filter = config
+                .ingest_filter_for_nntp_group(&derive_nntp_group(list))
+                .expect("list has an ingest filter");
+            let prefixes = crate::patch::get_subject_prefixes(subject);
+            let paths: Vec<String> = Some(path)
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .into_iter()
+                .collect();
+            assert_eq!(
+                filter.allows_submission(&prefixes, &paths),
+                allowed,
+                "{list}: {subject}"
+            );
+        }
     }
 
     /// The documented example parses, and so does every commented-out
@@ -851,5 +1376,283 @@ mod tests {
             .await
             .expect("Async load of missing policy file should return default");
         assert!(missing.lists.is_empty());
+    }
+
+    #[test]
+    fn test_ingest_filter_allows_and_rejects_shared_list_traffic() {
+        let toml_content = r#"
+            [defaults]
+            track = true
+
+            ["linux-ext4@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            positive_review = "all"
+
+            ["linux-ext4@vger.kernel.org".ingest_filter]
+            allowed_subject_prefixes = ["e2fsprogs"]
+            ignored_subject_prefixes = ["fstests", "xfstests", "kernel", "linux"]
+            allowed_paths = [
+                "lib/ext2fs/",
+                "lib/e2p/",
+                "lib/Makefile*",
+                "e2fsck/",
+                "misc/",
+                "tests/",
+                "configure.ac",
+            ]
+            ignored_paths = [
+                "fs/",
+                "include/",
+                "tests/ext4/",
+                "tests/generic/",
+                "common/",
+            ]
+        "#;
+
+        let config = EmailPolicyConfig::parse_content(toml_content).unwrap();
+        let filter = config
+            .ingest_filter_for_nntp_group("org.kernel.vger.linux-ext4")
+            .expect("filter resolved for linux-ext4 NNTP group");
+        let bpf_filter = config.ingest_filter_for_nntp_group("org.kernel.vger.bpf");
+        assert!(bpf_filter.is_none());
+
+        let allows = |prefs: &[&str], paths: &[&str]| {
+            let pref_vec: Vec<String> = prefs.iter().map(|s| (*s).to_string()).collect();
+            let path_vec: Vec<String> = paths.iter().map(|s| (*s).to_string()).collect();
+            filter.allows_submission(&pref_vec, &path_vec)
+        };
+
+        // e2fsprogs patch touching e2fsck/ and e2fsprogs test dir is accepted.
+        assert!(allows(
+            &[],
+            &["e2fsck/pass1.c", "tests/f_bad_extent/expect.1"],
+        ));
+        // Glob pattern lib/Makefile* matches e2fsprogs shared-lib makefiles
+        // without matching Linux kernel lib/crc32.c.
+        assert!(allows(&[], &["lib/Makefile.elf-lib"]));
+        assert!(!allows(&[], &["lib/crc32.c"]));
+
+        // Linux kernel ext4 patch is rejected.
+        assert!(!allows(&[], &["fs/ext4/mballoc.c"]));
+
+        // xfstests patches (tagged [PATCH fstests] or touching tests/ext4/) are rejected.
+        assert!(!allows(&["fstests"], &["tests/f_something"]));
+        assert!(!allows(&[], &["tests/ext4/059"]));
+
+        // Cover letter with [PATCH e2fsprogs 0/3] and no diffstat is accepted,
+        // whereas an untagged cover letter with no diffstat is rejected.
+        assert!(allows(&["e2fsprogs"], &[]));
+        assert!(!allows(&[], &[]));
+
+        // Empty filter entry fails validation.
+        let invalid = r#"
+            ["linux-ext4@vger.kernel.org".ingest_filter]
+            allowed_paths = [""]
+        "#;
+        assert!(EmailPolicyConfig::parse_content(invalid).is_err());
+    }
+    #[test]
+    fn test_failed_review_policy_defaults_and_overrides() {
+        let default_cfg = EmailPolicyConfig::parse_content("").unwrap();
+        assert_eq!(default_cfg.defaults.failed_review, FailedReviewPolicy::None);
+
+        let cfg = EmailPolicyConfig::parse_content(
+            r#"
+            [defaults]
+            failed_review = "author"
+
+            ["bpf@vger.kernel.org"]
+            failed_review = "all"
+
+            ["netdev@vger.kernel.org"]
+            failed_review = "none"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.defaults.failed_review, FailedReviewPolicy::Author);
+        assert_eq!(
+            cfg.lists["bpf@vger.kernel.org"].failed_review,
+            Some(FailedReviewPolicy::All)
+        );
+        assert_eq!(
+            cfg.lists["netdev@vger.kernel.org"].failed_review,
+            Some(FailedReviewPolicy::None)
+        );
+    }
+
+    #[test]
+    fn test_baseline_rule_parsing_and_validation() {
+        let valid = r#"
+            ["bpf@vger.kernel.org"]
+            reply_to = ["author", "list"]
+
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git"
+            subject_prefixes = ["bpf-next"]
+
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git"
+            branches = ["master"]
+            subject_prefixes = ["bpf"]
+            paths = ["kernel/bpf/", "net/core/filter.c"]
+        "#;
+        let cfg = EmailPolicyConfig::parse_content(valid).expect("valid baselines parse");
+        let rules = &cfg.lists["bpf@vger.kernel.org"].baselines;
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].branches.is_empty());
+        assert_eq!(rules[1].branches, vec!["master"]);
+
+        for bad in [
+            // Invalid URL scheme
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "/etc/passwd"
+            "#,
+            // URL with whitespace
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git --upload-pack=sh"
+            "#,
+            // Invalid branch name
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            branches = ["-bad"]
+            "#,
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            branches = ["net-*"]
+            "#,
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            branches = ["a..b"]
+            "#,
+            // Empty subject_prefixes or paths
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            subject_prefixes = ["  "]
+            "#,
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            paths = [""]
+            "#,
+            // Unknown field rejected
+            r#"
+            [["bpf@vger.kernel.org".baselines]]
+            url = "https://example.org/repo.git"
+            branch = "master"
+            "#,
+        ] {
+            assert!(
+                EmailPolicyConfig::parse_content(bad).is_err(),
+                "expected validation error for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_baseline_rule_branch_patterns_validation() {
+        let valid = r#"
+            ["linux-nvme@lists.infradead.org"]
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 2
+
+            ["linux-block@vger.kernel.org"]
+            [["linux-block@vger.kernel.org".baselines]]
+            url = "https://git.kernel.org/pub/scm/linux/kernel/git/axboe/linux.git"
+            branches = ["for-next"]
+            branch_patterns = ["for-*/block"]
+        "#;
+        let cfg = EmailPolicyConfig::parse_content(valid).expect("valid branch_patterns parse");
+        let nvme_rule = &cfg.lists["linux-nvme@lists.infradead.org"].baselines[0];
+        assert_eq!(nvme_rule.branch_patterns, vec!["nvme-*"]);
+        assert_eq!(nvme_rule.max_branches, Some(2));
+        assert_eq!(nvme_rule.effective_max_branches(), 2);
+
+        let block_rule = &cfg.lists["linux-block@vger.kernel.org"].baselines[0];
+        assert_eq!(block_rule.branches, vec!["for-next"]);
+        assert_eq!(block_rule.branch_patterns, vec!["for-*/block"]);
+        assert_eq!(block_rule.max_branches, None);
+        assert_eq!(
+            block_rule.effective_max_branches(),
+            DEFAULT_BASELINE_PATTERN_MAX_BRANCHES
+        );
+
+        for bad in [
+            // Empty pattern
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = [""]
+            "#,
+            // Literal branch without wildcard belongs in `branches`
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-7.4"]
+            "#,
+            // Multiple '*' wildcards rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*-*"]
+            "#,
+            // '?' wildcard rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-7.?"]
+            "#,
+            // Leading dash rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["-nvme-*"]
+            "#,
+            // Range syntax rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-..*"]
+            "#,
+            // Whitespace rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme *"]
+            "#,
+            // max_branches without branch_patterns rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branches = ["master"]
+            max_branches = 2
+            "#,
+            // max_branches = 0 rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 0
+            "#,
+            // max_branches above hard cap rejected
+            r#"
+            [["linux-nvme@lists.infradead.org".baselines]]
+            url = "git://git.infradead.org/nvme.git"
+            branch_patterns = ["nvme-*"]
+            max_branches = 17
+            "#,
+        ] {
+            assert!(
+                EmailPolicyConfig::parse_content(bad).is_err(),
+                "expected validation error for:\n{bad}"
+            );
+        }
     }
 }

@@ -71,7 +71,7 @@ port = 119
 
 [ai]
 provider = "gemini"
-model = "gemini-4-argon"
+model = "gemini-4-neon"
 max_input_tokens = 900000
 max_interactions = 100
 temperature = 1.0
@@ -89,6 +89,19 @@ port = 8080
 # Signs sign-in links and sessions; sign-in is unavailable without it.
 # Prefer SASHIKO__SERVER__JWT_SECRET to writing it here.
 # jwt_secret = ""
+# Optional bearer token required to scrape GET /metrics (prefer
+# SASHIKO__SERVER__METRICS_TOKEN). When unset, GET /metrics is open.
+# metrics_token = ""
+# Optional Google Analytics measurement ID (e.g. "G-..."). Disabled by default
+# and never loaded on /auth/verify.
+# analytics_id = ""
+# Optional trusted reverse-proxy header carrying the caller's email on
+# POST /api/submit (e.g. "X-Sashiko-Caller"). When unset, verified JWT
+# sessions (Authorization: Bearer) are attributed automatically.
+# caller_identity_header = "X-Sashiko-Caller"
+# Allow caller_identity_header on non-loopback server.host bind addresses
+# when isolated behind an external firewall or perimeter proxy.
+# allow_non_loopback_proxy_header = false
 
 # Capabilities of signed-in (JWT) identities. Empty lists grant nothing
 # (fail-closed). Do NOT list arbitrary users here. Each list also accepts
@@ -132,6 +145,22 @@ ignore_files = ["MAINTAINERS", ".mailmap", ".gitignore", "LICENSES/"]
 # Reasoning effort on Gemini models: "low", "mid" (default on Gemini 4+),
 # "high", or "dynamic". Ignored on non-Gemini providers.
 # effort = "mid"
+# Experimental (sashiko review only; ignored by the daemon): run the series
+# design assessment alongside bug review.
+# design = false
+# Run an allowlisted build/compile command in the review worktree through a
+# restricted local_exec tool. This is an allowlist, not a sandbox: it runs the
+# command as the operator. It is only honoured for local `sashiko review` runs
+# against the operator's own checkout, never for the daemon or untrusted
+# patches. The allowlist must be non-empty and commands must match exactly.
+# local_exec = false
+# local_exec_commands = ["./configure && make -j8"]
+# local_exec_timeout_seconds = 600   # clamped to 1..=600; 4 builds per review
+# NOTE: local_exec is only honoured for a single-commit `sashiko review HEAD`,
+# never for a range or a named branch. It is an allowlist, not a sandbox: the
+# build runs the reviewed tree's own build recipes as the operator (with a
+# reduced environment), so reviewing an untrusted patch means running its
+# code. Whether the tree is trusted is the operator's responsibility.
 # Skip the model run for a patch whose diff matches, modulo rebase noise,
 # a patch already reviewed with no findings. The patch gets a Skipped
 # review that names the review it inherits from.

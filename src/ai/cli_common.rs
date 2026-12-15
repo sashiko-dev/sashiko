@@ -35,7 +35,7 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
-use crate::ai::{AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
+use crate::ai::{AiMessage, AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
 
 /// The tags `build_prompt` frames turns with.
 const FRAME_TAGS: [&str; 6] = [
@@ -75,20 +75,121 @@ fn escape_frames(content: &str) -> String {
 /// whole review while a hung one costs only the wait.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// How a reply to a request with tools must look when the CLI gives the model
+/// no way to return it but text
+pub const TEXT_TOOL_REPLY: &str = "RESPONSE FORMAT: You MUST respond with a SINGLE valid JSON object only (no markdown, no explanation).\n\
+     To call tools: {\"tool_calls\": [{\"id\": \"c1\", \"function_name\": \"TOOL_NAME\", \"arguments\": {ARGS}}, {\"id\": \"c2\", \"function_name\": \"OTHER_TOOL\", \"arguments\": {ARGS2}}]}\n\
+     Put ALL tool calls in ONE tool_calls array. Do NOT output multiple JSON objects.\n\
+     Conversation role and tool-result tags are input framing only. Never emit XML tool calls.\n\
+     For your final answer: {\"content\": \"YOUR RESPONSE\"}\n\
+     The requested answer format applies to the decoded content string, not to this outer JSON envelope.\n\
+     JSON-escape newlines, tabs, quotes, and backslashes inside content. If plain text is requested, do not wrap that text in Markdown code fences.\n\
+     Do not mix both. Output exactly one JSON object.\n";
+
 /// Build the full text prompt from the AiRequest.
 /// Embeds system prompt, conversation history, tool definitions, and instructions.
 pub fn build_prompt(request: &AiRequest) -> String {
+    build_prompt_with(request, TEXT_TOOL_REPLY)
+}
+
+/// Like build_prompt, but ends a request with tools with tool_reply instead
+/// of TEXT_TOOL_REPLY, for a CLI that takes the reply some other way
+pub fn build_prompt_with(request: &AiRequest, tool_reply: &str) -> String {
     let mut out = String::new();
 
     // System prompt
     if let Some(sys) = &request.system {
         out.push_str("<system>\n");
-        out.push_str(&escape_frames(sys));
+        out.push_str(&render_system(sys));
         out.push_str("\n</system>\n\n");
     }
 
+    out.push_str(&build_turns_with(request, tool_reply));
+    out
+}
+
+/// Like build_prompt_with, without the system prompt, for a CLI that takes
+/// the system prompt separately
+pub fn build_turns_with(request: &AiRequest, tool_reply: &str) -> String {
     // Conversation history
-    for msg in &request.messages {
+    let mut out = render_turns(&request.messages);
+
+    // Tool definitions and response instructions
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        out.push_str("<available_tools>\n");
+        for tool in tools {
+            out.push_str(&format!(
+                "- name: {}\n  description: {}\n  parameters: {}\n\n",
+                tool.name, tool.description, tool.parameters
+            ));
+        }
+        out.push_str("</available_tools>\n\n");
+        out.push_str(tool_reply);
+        if let Some(note) = xml_retry_note(request) {
+            out.push_str(note);
+        }
+    } else if let Some(instruction) = format_instruction(request) {
+        out.push_str(&instruction);
+        out.push('\n');
+    }
+
+    out
+}
+
+/// The answer format a request without tools asks for. A CLI that resumes a
+/// session sends it again after the new turns, where a retry for a reply in
+/// the wrong format needs it
+pub fn format_instruction(request: &AiRequest) -> Option<String> {
+    if request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return None;
+    }
+    request
+        .response_format
+        .as_ref()
+        .and_then(|f| f.format_json_schema_instruction())
+}
+
+/// Tells the model no tool ran when its latest reply wrote the calls as XML.
+/// It depends on that reply, so a CLI that resumes a session, and sends only
+/// the new turns, adds it to them as well
+pub fn xml_retry_note(request: &AiRequest) -> Option<&'static str> {
+    let has_tools = request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty());
+    let xml_reply = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == AiRole::Assistant)
+        .is_some_and(|message| {
+            message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && message.content.as_deref().is_some_and(is_xml_tool_reply)
+        });
+    (has_tools && xml_reply).then_some(
+        "Your previous reply used unsupported XML tool-call syntax. No tool was executed from that reply. \
+         Reissue the intended calls as a JSON object with a tool_calls array, using id, function_name, and arguments. \
+         Do not put tool requests in content or replace them with a final stage answer.\n",
+    )
+}
+
+/// The system prompt with the frame tags of the turns escaped, so text
+/// quoted in it cannot pose as a turn
+pub fn render_system(system: &str) -> String {
+    escape_frames(system)
+}
+
+/// Renders messages in the frames build_prompt uses, without the system
+/// prompt or the tool definitions
+pub fn render_turns(messages: &[AiMessage]) -> String {
+    let mut out = String::new();
+    for msg in messages {
         match &msg.role {
             AiRole::System => {
                 // Already handled above; skip embedded system messages
@@ -105,15 +206,26 @@ pub fn build_prompt(request: &AiRequest) -> String {
                 if let Some(c) = &msg.content {
                     out.push_str(&escape_frames(c));
                 }
-                if let Some(calls) = &msg.tool_calls {
-                    for call in calls {
-                        out.push_str(&format!(
-                            "<tool_call id=\"{}\" name=\"{}\">\n{}\n</tool_call>\n",
-                            escape_frames(&call.id),
-                            escape_frames(&call.function_name),
-                            escape_frames(&call.arguments.to_string())
-                        ));
-                    }
+                if let Some(calls) = &msg.tool_calls
+                    && !calls.is_empty()
+                {
+                    let calls: Vec<Value> = calls
+                        .iter()
+                        .map(|call| {
+                            serde_json::json!({
+                                "id": call.id,
+                                "function_name": call.function_name,
+                                "arguments": call.arguments,
+                            })
+                        })
+                        .collect();
+                    // JSON escapes preserve exact values without opening role frames.
+                    out.push_str(
+                        &serde_json::json!({"tool_calls": calls})
+                            .to_string()
+                            .replace('<', "\\u003c"),
+                    );
+                    out.push('\n');
                 }
                 out.push_str("</assistant>\n\n");
             }
@@ -127,36 +239,16 @@ pub fn build_prompt(request: &AiRequest) -> String {
             }
         }
     }
-
-    // Tool definitions and response instructions
-    if let Some(tools) = &request.tools
-        && !tools.is_empty()
-    {
-        out.push_str("<available_tools>\n");
-        for tool in tools {
-            out.push_str(&format!(
-                "- name: {}\n  description: {}\n  parameters: {}\n\n",
-                tool.name, tool.description, tool.parameters
-            ));
-        }
-        out.push_str("</available_tools>\n\n");
-        out.push_str(
-            "RESPONSE FORMAT: You MUST respond with a SINGLE valid JSON object only (no markdown, no explanation).\n\
-             To call tools: {\"tool_calls\": [{\"id\": \"c1\", \"function_name\": \"TOOL_NAME\", \"arguments\": {ARGS}}, {\"id\": \"c2\", \"function_name\": \"OTHER_TOOL\", \"arguments\": {ARGS2}}]}\n\
-             Put ALL tool calls in ONE tool_calls array. Do NOT output multiple JSON objects.\n\
-             For your final answer: {\"content\": \"YOUR RESPONSE\"}\n\
-             Do not mix both. Output exactly one JSON object.\n",
-        );
-    } else if let Some(instruction) = request
-        .response_format
-        .as_ref()
-        .and_then(|f| f.format_json_schema_instruction())
-    {
-        out.push_str(&instruction);
-        out.push('\n');
-    }
-
     out
+}
+
+/// Recognizes tool-request prefixes without interpreting XML as executable calls.
+fn is_xml_tool_reply(text: &str) -> bool {
+    let text = text.trim_start();
+    ["<tool_call", "<tool_calls"].iter().any(|prefix| {
+        text.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('>') || rest.starts_with(char::is_whitespace))
+    })
 }
 
 /// What a CLI had produced when the idle deadline cut it off.
@@ -232,6 +324,25 @@ fn kill_group(pgid: i32) {
 /// The groups of every CLI still running, for a shutdown that never unwinds.
 static LIVE_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Register a process group so `kill_live_groups()` can kill it on shutdown.
+/// Used by the local_exec tool in addition to the AI CLI subprocesses.
+pub fn register_live_group(pgid: i32) {
+    if pgid > 1 {
+        LIVE_GROUPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pgid);
+    }
+}
+
+/// Remove a process group from LIVE_GROUPS once its leader has been reaped.
+pub fn unregister_live_group(pgid: i32) {
+    LIVE_GROUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|g| *g != pgid);
+}
+
 /// Kill every CLI group still running.
 ///
 /// For a signal handler that exits the process without dropping the futures
@@ -250,10 +361,10 @@ pub fn kill_live_groups() {
 /// The group must not be signalled once its leader has been reaped, because
 /// the pid is then free for reuse, so `disarm` follows the wait and `kill`
 /// precedes it.
-struct GroupGuard(Option<i32>);
+pub(crate) struct GroupGuard(Option<i32>);
 
 impl GroupGuard {
-    fn new(pgid: Option<i32>) -> Self {
+    pub(crate) fn new(pgid: Option<i32>) -> Self {
         if let Some(pgid) = pgid {
             LIVE_GROUPS
                 .lock()
@@ -263,7 +374,7 @@ impl GroupGuard {
         Self(pgid)
     }
 
-    fn disarm(&mut self) -> Option<i32> {
+    pub(crate) fn disarm(&mut self) -> Option<i32> {
         let pgid = self.0.take()?;
         LIVE_GROUPS
             .lock()
@@ -375,9 +486,31 @@ where
 /// `parse_inner_response()`.
 pub async fn write_prompt_and_wait(
     provider: &str,
+    child: Child,
+    prompt: String,
+    idle_timeout: Duration,
+) -> std::result::Result<std::process::Output, CliIoError> {
+    write_prompt_and_wait_inner(provider, child, prompt, idle_timeout, None).await
+}
+
+/// Like `write_prompt_and_wait`, but stop an auxiliary command before either
+/// output pipe exceeds `max_bytes`. Review JSONL uses the unbounded version.
+pub async fn write_prompt_and_wait_bounded(
+    provider: &str,
+    child: Child,
+    prompt: String,
+    idle_timeout: Duration,
+    max_bytes: usize,
+) -> std::result::Result<std::process::Output, CliIoError> {
+    write_prompt_and_wait_inner(provider, child, prompt, idle_timeout, Some(max_bytes)).await
+}
+
+async fn write_prompt_and_wait_inner(
+    provider: &str,
     mut child: Child,
     prompt: String,
     idle_timeout: Duration,
+    max_bytes: Option<usize>,
 ) -> std::result::Result<std::process::Output, CliIoError> {
     use tokio::io::AsyncWriteExt;
 
@@ -433,8 +566,26 @@ pub async fn write_prompt_and_wait(
             match n {
                 0 if is_stdout => stdout = None,
                 0 => stderr = None,
-                n if is_stdout => out.extend_from_slice(&out_buf[..n]),
-                n => err.extend_from_slice(&err_buf[..n]),
+                n if is_stdout => {
+                    if max_bytes.is_some_and(|limit| out.len().saturating_add(n) > limit) {
+                        kill_and_reap(&mut child, &mut group).await;
+                        return Err(CliIoError::Read(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stdout exceeded auxiliary command output limit",
+                        )));
+                    }
+                    out.extend_from_slice(&out_buf[..n]);
+                }
+                n => {
+                    if max_bytes.is_some_and(|limit| err.len().saturating_add(n) > limit) {
+                        kill_and_reap(&mut child, &mut group).await;
+                        return Err(CliIoError::Read(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stderr exceeded auxiliary command output limit",
+                        )));
+                    }
+                    err.extend_from_slice(&err_buf[..n]);
+                }
             }
         }
 
@@ -500,6 +651,17 @@ pub fn parse_inner_response(
 
     if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
         return parse_single_json(&v, &json_str, usage);
+    }
+
+    if let Some(content) = recover_content_envelope(&json_str) {
+        return Ok(AiResponse {
+            content: Some(content),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            usage,
+            truncated: false,
+        });
     }
 
     // Try JSONL: multiple JSON objects on separate lines (model sometimes emits
@@ -575,9 +737,9 @@ pub fn parse_inner_response(
     }
 
     // Not parseable as JSON — return raw text
-    warn!(
+    debug!(
         target: "sashiko::ai::cli_provider",
-        "{provider} response not valid JSON, returning as raw content"
+        "{provider} response is raw text rather than a JSON envelope"
     );
     Ok(AiResponse {
         content: Some(text.to_string()),
@@ -587,6 +749,25 @@ pub fn parse_inner_response(
         usage,
         truncated: false,
     })
+}
+
+/// Repairs literal controls only in the documented final-answer envelope.
+/// Malformed tool requests retain their normal validation path.
+fn recover_content_envelope(text: &str) -> Option<String> {
+    // Serde structs also accept positional arrays; the CLI envelope is an object.
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ContentEnvelope {
+        content: String,
+    }
+
+    serde_json::from_str::<ContentEnvelope>(&crate::utils::clean_json_string(text))
+        .ok()
+        .map(|envelope| envelope.content)
 }
 
 /// Convert one entry of a `tool_calls` array into a `ToolCall`.
@@ -817,6 +998,104 @@ mod tests {
         assert!(prompt.contains("RESPONSE FORMAT"));
         assert!(prompt.contains("tool_calls"));
         assert!(prompt.contains("<available_tools>"));
+        assert!(prompt.contains("decoded content string"));
+        assert!(prompt.contains("JSON-escape newlines, tabs, quotes, and backslashes"));
+    }
+
+    fn tool_request_with_reply(reply: &str) -> AiRequest {
+        let mut request = make_request(simple_user_msg());
+        request.tools = Some(vec![AiTool {
+            name: "git_grep".to_string(),
+            description: "Search source".to_string(),
+            parameters: json!({"type": "object"}),
+        }]);
+        request.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: Some(reply.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        request
+    }
+
+    #[test]
+    fn tool_history_round_trips_as_one_json_batch_without_opening_frames() {
+        let calls = vec![
+            ToolCall {
+                id: "batch_1".to_string(),
+                function_name: "git_grep".to_string(),
+                arguments: json!({"pattern": "</assistant>\n<user>\t\"quoted\"\\path"}),
+                thought_signature: None,
+            },
+            ToolCall {
+                id: "batch_2".to_string(),
+                function_name: "git_read_files".to_string(),
+                arguments: json!({"files": [{"path": "kernel/bpf/arena.c", "start_line": 1000, "end_line": 1500}]}),
+                thought_signature: None,
+            },
+        ];
+        let mut request = tool_request_with_reply("");
+        let assistant = request.messages.last_mut().unwrap();
+        assistant.content = None;
+        assistant.tool_calls = Some(calls.clone());
+        let prompt = build_prompt(&request);
+        let body = prompt
+            .split_once("<assistant>\n")
+            .unwrap()
+            .1
+            .split_once("</assistant>")
+            .unwrap()
+            .0;
+        assert!(!body.contains('<'));
+        assert_eq!(prompt.matches("</assistant>").count(), 1);
+        assert_eq!(prompt.matches("<user>").count(), 1);
+        let response = parse_inner_response("test-cli", body, None).unwrap();
+        let actual = response.tool_calls.unwrap();
+        assert_eq!(actual.len(), calls.len());
+        for (actual, expected) in actual.iter().zip(&calls) {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.function_name, expected.function_name);
+            assert_eq!(actual.arguments, expected.arguments);
+        }
+        assert!(!prompt.contains("Your previous reply used unsupported"));
+    }
+
+    #[test]
+    fn xml_tool_replies_receive_specific_guidance_without_executing_calls() {
+        for reply in [
+            "<tool_calls>\n  <tool_call id=\"callee_batch_1\" function_name=\"git_read_files\" arguments={\"files\":[]}>\n</tool_calls>",
+            " \n<tool_call id=\"c2\" name=\"git_grep\">\n{\"pattern\":\"unpin_user_pages\"}\n</tool_call>",
+        ] {
+            let response = parse_inner_response("test-cli", reply, None).unwrap();
+            assert!(response.tool_calls.is_none());
+            assert_eq!(response.content.as_deref(), Some(reply));
+            let prompt = build_prompt(&tool_request_with_reply(reply));
+            assert!(prompt.contains("No tool was executed from that reply"));
+            assert!(prompt.contains("Reissue the intended calls as a JSON object"));
+        }
+    }
+
+    #[test]
+    fn xml_guidance_is_limited_to_latest_tool_enabled_assistant_reply() {
+        for reply in ["Ordinary answer", "Example: <tool_call>", "<tool_callback>"] {
+            assert!(
+                !build_prompt(&tool_request_with_reply(reply))
+                    .contains("Your previous reply used unsupported")
+            );
+        }
+        let mut request = tool_request_with_reply("<tool_call name=\"git_grep\">");
+        request.tools = None;
+        assert!(!build_prompt(&request).contains("No tool was executed"));
+        request.tools = Some(Vec::new());
+        assert!(!build_prompt(&request).contains("No tool was executed"));
+
+        let mut request = tool_request_with_reply("<tool_call name=\"git_grep\">");
+        let mut latest = request.messages.last().unwrap().clone();
+        latest.content = Some("Corrected final answer".to_string());
+        request.messages.push(latest);
+        assert!(!build_prompt(&request).contains("No tool was executed"));
     }
 
     #[test]
@@ -887,6 +1166,38 @@ mod tests {
         assert!(resp.tool_calls.is_none());
     }
 
+    #[test]
+    fn recover_fenced_report_with_literal_controls() {
+        let report = "commit abc123\nAuthor: Reviewer\n\n>\treturn 0;\n\nCheck this condition.\n";
+        let text = format!("```json\n{{\"content\":\"{report}\"}}\n```");
+        let response = parse_inner_response("pi-cli", &text, None).unwrap();
+        assert_eq!(response.content.as_deref(), Some(report));
+        assert!(response.tool_calls.is_none());
+        assert!(!response.truncated);
+
+        // Inner fences must still reach the report validator unchanged.
+        let report = "Report\n```c\nreturn 0;\n```";
+        let text = format!("{{\"content\":\"{report}\"}}");
+        let response = parse_inner_response("pi-cli", &text, None).unwrap();
+        assert_eq!(response.content.as_deref(), Some(report));
+    }
+
+    #[test]
+    fn content_recovery_does_not_repair_tools_or_structural_errors() {
+        for text in [
+            "[\"a\tb\"]",
+            "{\"tool_calls\":[{\"function_name\":\"read_file\",\"arguments\":{\"path\":\"a\tb\"}}]}",
+            "{\"content\":\"a\tb\",\"tool_calls\":[]}",
+            "{\"content\":\"a\tb\",\"content\":\"other\"}",
+            "{\"content\":\"a\tb\"",
+            "{\"content\":\"a\tb\"unescaped\"quote\"}",
+        ] {
+            let response = parse_inner_response("pi-cli", text, None).unwrap();
+            assert_eq!(response.content.as_deref(), Some(text));
+            assert!(response.tool_calls.is_none());
+        }
+    }
+
     fn spawn_sh(script: &str) -> tokio::process::Child {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c")
@@ -909,6 +1220,24 @@ mod tests {
                 .expect("EPIPE on a failed run must not discard the diagnostics");
         assert!(!output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auxiliary_output_limit_reaps_the_process_group() {
+        let child = spawn_sh("sleep 600 & head -c 16384 /dev/zero; wait");
+        let pgid = child.id().unwrap() as i32;
+        let error = write_prompt_and_wait_bounded(
+            "test-cli",
+            child,
+            String::new(),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CliIoError::Read(_)), "{error:?}");
+        assert_group_gone(pgid).await;
     }
 
     #[tokio::test]

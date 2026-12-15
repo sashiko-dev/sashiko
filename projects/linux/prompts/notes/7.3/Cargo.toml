@@ -1,0 +1,12 @@
+[package]
+name = "sashiko-linux-notes-7-3"
+version = "0.1.0"
+edition = "2024"
+description = "Bundled Linux 7.3 code notes for Sashiko"
+license = "Apache-2.0"
+repository = "https://github.com/sashiko-dev/sashiko"
+homepage = "https://sashiko.dev"
+exclude = ["**/*.facts.json"]
+
+[build-dependencies]
+sashiko-notes-pack = { version = "0.1.0", path = "../../../../../crates/sashiko-notes-pack" }

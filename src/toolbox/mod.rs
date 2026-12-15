@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod command;
+pub mod design_tools;
 pub mod framework;
+pub mod swarm_board;
 pub mod utils;
 
 pub mod git_blame;
@@ -31,6 +33,15 @@ pub mod git_log;
 pub mod git_ls;
 pub mod git_read_files;
 pub mod git_show;
+pub mod local_exec;
+
+/// A process-wide lock so local_exec builds never run concurrently, even across
+/// the per-patch ToolBox instances that share a worktree. local_exec is an
+/// opt-in, rare operation, so global serialization is fine.
+fn local_exec_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 /// The Sashiko-specific context passed to LLM tools.
 ///
@@ -97,6 +108,65 @@ impl ToolBox {
         }
     }
 
+    /// Creates a `ToolBox` for the given worktree plus a restricted
+    /// `local_exec` tool that may run only the listed commands.
+    ///
+    /// Intended for trusted local reviews that opted in via
+    /// `[review] local_exec = true`; the daemon and shared deployments must
+    /// not call this.
+    pub fn new_with_local_exec(
+        worktree_path: PathBuf,
+        commands: Vec<String>,
+        timeout_seconds: u64,
+        budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let commands: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            commands
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .filter(|c| seen.insert(c.clone()))
+                .collect()
+        };
+        if commands.is_empty() {
+            return Self::new(worktree_path);
+        }
+        let mut toolbox = Self::new(worktree_path);
+        toolbox.registry.register(local_exec::LocalExecTool::new(
+            commands,
+            timeout_seconds,
+            budget,
+        ));
+        toolbox
+    }
+
+    /// Creates `(full_toolbox, blind_toolbox)` for a series design assessment,
+    /// sharing read-only baseline tool cache entries while omitting
+    /// `read_series` from `blind_toolbox` so Stage 2 cannot inspect the patch.
+    pub fn new_design_pair(state: Arc<design_tools::DesignToolState>) -> Result<(Self, Self)> {
+        state.validate()?;
+        let shared_cache = Arc::new(RwLock::new(std::collections::HashMap::new()));
+
+        let make_one = |allow_series: bool| {
+            let context = SashikoToolContext {
+                worktree_path: state.repo_path.clone(),
+                active_patch_files: RwLock::new(Vec::new()),
+                virtual_head: RwLock::new(Some(state.baseline_sha.clone())),
+                cache: Arc::clone(&shared_cache),
+            };
+            let mut registry = ToolRegistry::new();
+            design_tools::register_design_tools(&mut registry, Arc::clone(&state), allow_series);
+            Self {
+                context,
+                registry,
+                cache: Arc::clone(&shared_cache),
+            }
+        };
+
+        Ok((make_one(true), make_one(false)))
+    }
+
     /// Registers an extra tool. Test-only: the review toolbox is fixed, and
     /// this exists so a test can drive the tool loop with a tool of its own.
     #[cfg(test)]
@@ -153,6 +223,9 @@ impl ToolBox {
     /// the execution to the corresponding tool struct.
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let name_normalized = name.trim().to_lowercase();
+        if !self.registry.contains(&name_normalized) {
+            anyhow::bail!("Tool not found in registry: {}", name_normalized);
+        }
         let args = utils::normalize_json_numbers(args);
 
         let normalized_args = self.registry.normalize_tool_args(&name_normalized, &args);
@@ -162,6 +235,15 @@ impl ToolBox {
             name_normalized,
             serde_json::to_string(&normalized_args)?
         );
+        if name_normalized == "local_exec" {
+            // Serialize builds, but never cache: an earlier allowlisted command
+            // may have changed the tree, so any cached result would be stale.
+            let _guard = local_exec_lock().lock().await;
+            return self
+                .registry
+                .call(&name_normalized, args, &self.context)
+                .await;
+        }
         {
             let cache = self.cache.read().unwrap();
             if let Some(val) = cache.get(&key) {

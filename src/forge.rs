@@ -34,46 +34,203 @@ pub fn is_valid_repo_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://") || url.starts_with("git@")
 }
 
-/// Check that a repository URL does not target known internal or metadata
-/// endpoints. Parses the URL and checks the host component only, avoiding
-/// false positives from blocklist patterns appearing in usernames or paths.
+/// Returns `true` if `ip` is not globally routable (loopback, private RFC 1918,
+/// CGNAT `100.64.0.0/10`, link-local, unspecified, broadcast, multicast,
+/// reserved, IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10`, or IPv4-mapped /
+/// IPv4-compatible IPv6 wrapping any non-global IPv4 address).
+fn is_non_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        // 0.0.0.0/8 ("this network")
+        || o[0] == 0
+        // 100.64.0.0/10 (RFC 6598 CGNAT)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 (benchmarking) and 240.0.0.0/4 (reserved)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240
+}
+
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_non_global_ipv4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 (ULA)
+                || (seg0 & 0xfe00) == 0xfc00
+                // fe80::/10 (link-local)
+                || (seg0 & 0xffc0) == 0xfe80
+                // fec0::/10 (deprecated site-local)
+                || (seg0 & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+/// Parses alternate numeric IPv4 notations (decimal/octal/hex u32 or dotted
+/// quads with octal/hex components) that `url::Url` does not normalize for
+/// `git@` hosts.
+fn parse_numeric_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip);
+    }
+    if let Some(hex) = host.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .map(std::net::Ipv4Addr::from);
+    }
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        if host.len() > 1 && host.starts_with('0') {
+            return u32::from_str_radix(host, 8)
+                .ok()
+                .map(std::net::Ipv4Addr::from);
+        }
+        return host.parse::<u32>().ok().map(std::net::Ipv4Addr::from);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if (2..=4).contains(&parts.len()) {
+        let mut parsed = Vec::with_capacity(parts.len());
+        for part in parts {
+            let val = if let Some(hex) = part.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).ok()?
+            } else if part.len() > 1 && part.starts_with('0') {
+                u32::from_str_radix(part, 8).ok()?
+            } else {
+                part.parse::<u32>().ok()?
+            };
+            parsed.push(val);
+        }
+        let ip_u32 = match parsed.as_slice() {
+            [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+            [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+            [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+                (a << 24) | (b << 16) | (c << 8) | d
+            }
+            _ => return None,
+        };
+        return Some(std::net::Ipv4Addr::from(ip_u32));
+    }
+    None
+}
+
+/// Extracts the host portion of an SCP-style `git@<host>:<path>` URL, keeping
+/// bracketed IPv6 literals intact before splitting on the path separator `:`
+/// and honoring SSH's last-`@` user/host separation.
+fn extract_git_scp_host(rest: &str) -> Option<&str> {
+    let mut in_brackets = false;
+    let mut colon_idx = None;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => in_brackets = true,
+            b']' => in_brackets = false,
+            b':' if !in_brackets => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if in_brackets {
+        return None;
+    }
+    let before_colon = &rest[..colon_idx?];
+    Some(before_colon.rsplit('@').next().unwrap_or(before_colon))
+}
+
+fn is_safe_repo_host(raw_host: &str) -> bool {
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return !is_non_global_ip(ip);
+    }
+    if let Some(v4) = parse_numeric_ipv4_host(unbracketed) {
+        return !is_non_global_ipv4(v4);
+    }
+
+    // Valid DNS hostnames never contain brackets, colons, or percent signs
+    // (e.g. malformed IPv6 literals or link-local zone identifiers), nor
+    // dotless numeric-only/hex-only labels that overflowed integer IP parsing.
+    if host.bytes().any(|b| matches!(b, b'[' | b']' | b':' | b'%'))
+        || host.bytes().all(|b| b.is_ascii_digit())
+        || host
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+
+    host != "localhost"
+        && !host.starts_with("localhost.")
+        && !host.ends_with(".localhost")
+        && host != "metadata.google.internal"
+        && host != "metadata.goog"
+}
+
+/// Check that a repository URL does not target known internal, private, or
+/// metadata endpoints. Parses the URL and checks the host component via
+/// `std::net::IpAddr` (unwrapping IPv4-mapped IPv6) plus hostname blocklists,
+/// avoiding false positives from patterns appearing in usernames or paths.
 ///
 /// This is a best-effort blocklist, not a complete SSRF mitigation. DNS
 /// rebinding can bypass host-based checks. The primary access control
-/// is webhook signature verification.
+/// is webhook signature verification / ingest auth.
 pub fn is_safe_repo_url(url: &str) -> bool {
-    if !is_valid_repo_url(url) {
+    if !is_valid_repo_url(url)
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
-    // For git@ URLs, extract the host portion. SSH interprets the LAST
-    // '@' as the user/host separator, so we must do the same to prevent
-    // injection via URLs like "git@github.com@127.0.0.1:repo.git".
     let host = if let Some(rest) = url.strip_prefix("git@") {
-        let before_colon = rest.split(':').next().unwrap_or("");
-        // Use the portion after the last '@' — this is what SSH resolves
-        let ssh_host = before_colon.rsplit('@').next().unwrap_or(before_colon);
-        ssh_host.to_ascii_lowercase()
+        let Some(ssh_host) = extract_git_scp_host(rest) else {
+            return false;
+        };
+        ssh_host.to_string()
     } else if let Ok(parsed) = url::Url::parse(url) {
-        parsed.host_str().unwrap_or("").to_ascii_lowercase()
+        parsed.host_str().unwrap_or("").to_string()
     } else {
         return false;
     };
 
-    // Blocklist applied to the host component only
-    !host.starts_with("169.254.")
-        && host != "metadata.google.internal"
-        && !host.starts_with("localhost")
-        && !host.starts_with("127.")
-        && host != "[::1]"
-        && host != "0.0.0.0"
-        // Decimal representations of loopback (127.0.0.0/8)
-        && !(2130706432..=2130706687).contains(&host.parse::<u64>().unwrap_or(0))
-        // Decimal representation of 169.254.169.254
-        && host != "2852039166"
-        // Hex and octal IP representations
-        && !host.starts_with("0x7f")
-        && !host.starts_with("0xa9fe")
-        && !host.starts_with("0177")
+    is_safe_repo_host(&host)
+}
+
+/// Strict URL validator for `POST /api/submit` remote fetches: allows only
+/// `https://`, `http://`, and `git://` (never `file://`, `ssh://`, `git@`, or
+/// bare filesystem paths) and requires a safe, non-internal host.
+pub fn is_safe_submit_repo_url(url: &str) -> bool {
+    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "http" | "git") {
+        return false;
+    }
+    parsed.host_str().is_some_and(is_safe_repo_host)
 }
 
 /// Decode a webhook secret. If prefixed with "whsec_", strip the prefix
@@ -223,10 +380,55 @@ pub enum ReviewIntent {
     Skip,
 }
 
+mod github;
+
+pub enum DeliveryFailure {
+    Retryable(String),
+    Permanent(String),
+}
+
+#[async_trait::async_trait]
+pub trait ForgeClient: Send + Sync {
+    fn name(&self) -> &str;
+    async fn repositories(&self, checkout: Option<&std::path::Path>) -> Vec<String>;
+    async fn open_requests(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<ForgeRequestsPage, String>;
+    async fn feedback(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+    ) -> Result<Vec<ForgeFetchedComment>, String>;
+    async fn post_summary(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+        body: &str,
+    ) -> Result<u16, DeliveryFailure>;
+}
+
 /// Trait for forge provider implementations
 pub trait ForgeProvider: Send + Sync {
     /// Provider name (e.g., "GitHub", "GitLab")
     fn name(&self) -> &str;
+
+    fn accepts_unconfigured_host(&self, host: &str) -> bool;
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String>;
+
+    fn client(
+        &self,
+        _settings: &crate::settings::ForgeSettings,
+        _base: Option<&str>,
+    ) -> Option<Box<dyn ForgeClient>> {
+        None
+    }
 
     /// Validate webhook event type and verify signature when a secret is
     /// configured. When `secret` is `None`, only event-type validation is
@@ -254,6 +456,39 @@ pub trait ForgeProvider: Send + Sync {
 pub struct GitHubForge;
 
 impl ForgeProvider for GitHubForge {
+    fn accepts_unconfigured_host(&self, host: &str) -> bool {
+        matches!(host, "github.com" | "www.github.com")
+    }
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String> {
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url
+                .host_str()
+                .is_some_and(|host| self.accepts_unconfigured_host(host))
+        {
+            return None;
+        }
+        let mut path = url.path_segments()?;
+        let owner = path.next()?;
+        let repo = path.next()?;
+        if !is_valid_github_repo_segment(owner)
+            || !is_valid_github_repo_segment(repo)
+            || path.next()? != "pull"
+            || path.next()?.parse::<i64>().ok()? != number
+        {
+            return None;
+        }
+        Some(format!("{owner}/{repo}"))
+    }
+
+    fn client(
+        &self,
+        settings: &crate::settings::ForgeSettings,
+        base: Option<&str>,
+    ) -> Option<Box<dyn ForgeClient>> {
+        Some(Box::new(github::GitHubClient::new(settings.clone(), base)))
+    }
     fn name(&self) -> &str {
         "GitHub"
     }
@@ -371,6 +606,28 @@ impl ForgeProvider for GitHubForge {
 pub struct GitLabForge;
 
 impl ForgeProvider for GitLabForge {
+    fn accepts_unconfigured_host(&self, host: &str) -> bool {
+        matches!(host, "gitlab.com" | "www.gitlab.com")
+    }
+
+    fn repository_for_request(&self, url: &url::Url, number: i64) -> Option<String> {
+        let (repo, request) = url
+            .path()
+            .strip_prefix('/')?
+            .split_once("/-/merge_requests/")?;
+        let id = request.split('/').next()?.parse::<i64>().ok()?;
+        (id == number
+            && repo.contains('/')
+            && repo.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && segment.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            }))
+        .then(|| repo.to_owned())
+    }
     fn name(&self) -> &str {
         "GitLab"
     }
@@ -626,15 +883,15 @@ pub async fn detect_github_repo_from_git_dir(repo_path: &std::path::Path) -> Opt
 
 /// Open pull request metadata returned by the GitHub Pulls REST API.
 #[derive(Debug, Clone)]
-pub struct GitHubPolledPullRequest {
+pub struct PolledRequest {
     pub metadata: ForgeMetadata,
     pub updated_at: i64,
 }
 
 /// One page of open pull requests returned by the GitHub Pulls REST API.
 #[derive(Debug, Clone)]
-pub struct GitHubPullsPage {
-    pub items: Vec<GitHubPolledPullRequest>,
+pub struct ForgeRequestsPage {
+    pub items: Vec<PolledRequest>,
     pub raw_count: usize,
     pub skipped_count: usize,
 }
@@ -649,7 +906,7 @@ pub async fn list_github_open_pull_requests(
     token: Option<&str>,
     page: u32,
     per_page: u32,
-) -> Result<GitHubPullsPage, String> {
+) -> Result<ForgeRequestsPage, GitHubRequestError> {
     let repo = normalize_github_repo_slug(repo)
         .ok_or_else(|| format!("invalid GitHub repository slug: {}", loggable(repo)))?;
     let per_page = per_page.clamp(1, 100);
@@ -679,10 +936,10 @@ pub async fn list_github_open_pull_requests(
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         let redacted = crate::utils::redact_secret(&text);
-        return Err(format!(
-            "GitHub pulls API returned {} for {}: {}",
-            status, repo, redacted
-        ));
+        return Err(GitHubRequestError {
+            status: Some(status),
+            message: format!("GitHub pulls API returned {status} for {repo}: {redacted}"),
+        });
     }
 
     let items: Vec<serde_json::Value> = resp.json().await.map_err(|e| {
@@ -764,7 +1021,7 @@ pub async fn list_github_open_pull_requests(
             .or_else(|| Some(format!("https://github.com/{}/pull/{}", repo, pr_number)));
         let author = pr["user"]["login"].as_str().map(str::to_string);
 
-        out.push(GitHubPolledPullRequest {
+        out.push(PolledRequest {
             metadata: ForgeMetadata {
                 repo_url: Some(clone_url),
                 base_sha,
@@ -778,7 +1035,7 @@ pub async fn list_github_open_pull_requests(
         });
     }
 
-    Ok(GitHubPullsPage {
+    Ok(ForgeRequestsPage {
         items: out,
         raw_count,
         skipped_count,
@@ -953,13 +1210,29 @@ pub fn mint_github_app_jwt(app_id: u64, pem: &str) -> Result<String, String> {
         .map_err(|e| format!("failed to sign GitHub App JWT: {}", e))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct GitHubRequestError {
+    status: Option<reqwest::StatusCode>,
+    message: String,
+}
+
+impl From<String> for GitHubRequestError {
+    fn from(message: String) -> Self {
+        Self {
+            status: None,
+            message,
+        }
+    }
+}
+
 /// Exchange a GitHub App JWT for an installation access token.
 pub async fn exchange_github_installation_token(
     client: &reqwest::Client,
     api_base: &str,
     installation_id: u64,
     jwt: &str,
-) -> Result<String, String> {
+) -> Result<String, GitHubRequestError> {
     let url = format!(
         "{}/app/installations/{}/access_tokens",
         api_base.trim_end_matches('/'),
@@ -976,25 +1249,27 @@ pub async fn exchange_github_installation_token(
         .map_err(|e| format!("GitHub token request failed: {}", e))?;
 
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        format!(
+    let body: serde_json::Value = resp.json().await.map_err(|e| GitHubRequestError {
+        status: Some(status),
+        message: format!(
             "invalid JSON from GitHub token endpoint ({}): {}",
             status, e
-        )
+        ),
     })?;
 
     if !status.is_success() {
         let msg = body["message"].as_str().unwrap_or("unknown error");
-        return Err(format!(
-            "GitHub token exchange returned {}: {}",
-            status, msg
-        ));
+        return Err(GitHubRequestError {
+            status: Some(status),
+            message: format!("GitHub token exchange returned {status}: {msg}"),
+        });
     }
 
-    body["token"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| "GitHub token response missing 'token' field".to_string())
+    body["token"].as_str().map(str::to_string).ok_or_else(|| {
+        "GitHub token response missing 'token' field"
+            .to_string()
+            .into()
+    })
 }
 
 /// Post a comment to a GitHub pull request (via the issue comments endpoint).
@@ -1005,7 +1280,7 @@ pub async fn post_github_pr_comment(
     pr_number: i64,
     token: &str,
     body: &str,
-) -> Result<u16, String> {
+) -> Result<u16, GitHubRequestError> {
     let url = format!(
         "{}/repos/{}/issues/{}/comments",
         api_base.trim_end_matches('/'),
@@ -1028,7 +1303,14 @@ pub async fn post_github_pr_comment(
         Ok(status.as_u16())
     } else {
         let text = resp.text().await.unwrap_or_default();
-        Err(format!("GitHub returned {}: {}", status, text))
+        Err(GitHubRequestError {
+            status: Some(status),
+            message: format!(
+                "GitHub returned {}: {}",
+                status,
+                crate::utils::redact_secret(&text)
+            ),
+        })
     }
 }
 
@@ -1320,6 +1602,51 @@ pub struct ForgeRegistry {
 }
 
 impl ForgeRegistry {
+    pub fn builtins() -> &'static Self {
+        static REGISTRY: std::sync::LazyLock<ForgeRegistry> =
+            std::sync::LazyLock::new(ForgeRegistry::new);
+        &REGISTRY
+    }
+
+    pub fn request_target(&self, request: &str, number: i64) -> Option<(&str, String)> {
+        let location = request.split(['?', '#']).next()?;
+        let (_, authority_and_path) = location.split_once("://")?;
+        let (_, path) = authority_and_path.split_once('/')?;
+        if location.contains('\\')
+            || location.chars().any(char::is_control)
+            || path.split('/').any(|segment| {
+                matches!(
+                    segment.to_ascii_lowercase().as_str(),
+                    "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+                )
+            })
+        {
+            return None;
+        }
+        let url = url::Url::parse(request).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || number <= 0
+        {
+            return None;
+        }
+        let host = url.host_str()?;
+        let mut matches = self.providers.iter().filter_map(|(id, provider)| {
+            Some((id.as_str(), provider.repository_for_request(&url, number)?))
+        });
+        let target = matches.next()?;
+        if matches.next().is_some()
+            || self
+                .providers
+                .iter()
+                .any(|(id, provider)| id != target.0 && provider.accepts_unconfigured_host(host))
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     pub fn new() -> Self {
         let mut registry = Self {
             providers: HashMap::new(),
@@ -1353,8 +1680,9 @@ impl Default for ForgeRegistry {
 /// Format a pull request / merge request subject line with `#` (or `!` for GitLab)
 /// and an optional `[vN]` revision tag when `version >= 2`.
 pub fn format_mr_subject(mr_url: Option<&str>, number: i64, version: u32, title: &str) -> String {
-    let prefix = match mr_url {
-        Some(url) if url.contains("gitlab") => "!",
+    let prefix = match mr_url.and_then(|url| ForgeRegistry::builtins().request_target(url, number))
+    {
+        Some(("gitlab", _)) => "!",
         _ => "#",
     };
     let clean_title = strip_existing_mr_prefix(title, number);
@@ -1449,6 +1777,24 @@ mod tests {
             ),
             "!42 [v3]: fix race condition"
         );
+        assert_eq!(
+            format_mr_subject(
+                Some("https://github.com/org/gitlab-tools/pull/42"),
+                42,
+                1,
+                "fix"
+            ),
+            "#42: fix"
+        );
+        assert_eq!(
+            format_mr_subject(
+                Some("https://code.example/org/tool/-/merge_requests/42"),
+                42,
+                1,
+                "fix"
+            ),
+            "!42: fix"
+        );
     }
 
     #[test]
@@ -1520,6 +1866,40 @@ mod tests {
         assert!(!is_safe_repo_url("http://0xa9fea9fe/latest/"));
         // Decimal for 127.0.0.2 (other loopback addresses in 127.0.0.0/8)
         assert!(!is_safe_repo_url("http://2130706434/repo"));
+        // RFC 1918, CGNAT, IPv4-mapped IPv6, unspecified, ULA, and link-local IPv6
+        assert!(!is_safe_repo_url("http://10.0.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://172.16.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://192.168.1.1/repo.git"));
+        assert!(!is_safe_repo_url("http://100.64.0.1/repo.git"));
+        assert!(!is_safe_repo_url("http://[::ffff:127.0.0.1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[::ffff:169.254.169.254]/latest/"));
+        assert!(!is_safe_repo_url("http://[::ffff:10.0.0.1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[::]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fc00::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fd12:3456::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://[fe80::1]/repo.git"));
+        assert!(!is_safe_repo_url("http://metadata.goog/"));
+    }
+
+    #[test]
+    fn test_is_safe_submit_repo_url_enforces_scheme_and_host() {
+        assert!(is_safe_submit_repo_url(
+            "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+        ));
+        assert!(is_safe_submit_repo_url(
+            "git://git.kernel.org/pub/scm/linux/kernel/git/netdev/net.git"
+        ));
+        assert!(!is_safe_submit_repo_url("file:///etc/passwd"));
+        assert!(!is_safe_submit_repo_url("/etc/passwd"));
+        assert!(!is_safe_submit_repo_url(
+            "ssh://git@github.com/org/repo.git"
+        ));
+        assert!(!is_safe_submit_repo_url("git@github.com:org/repo.git"));
+        assert!(!is_safe_submit_repo_url("--upload-pack=id"));
+        assert!(!is_safe_submit_repo_url("http://10.0.0.1/repo.git"));
+        assert!(!is_safe_submit_repo_url(
+            "http://[::ffff:169.254.169.254]/x"
+        ));
     }
 
     #[test]
@@ -1528,6 +1908,17 @@ mod tests {
         assert!(!is_safe_repo_url("git@github.com@127.0.0.1:repo.git"));
         assert!(!is_safe_repo_url("git@github.com@localhost:repo.git"));
         assert!(!is_safe_repo_url("git@legit.com@169.254.169.254:repo.git"));
+        // Bracketed IPv6 and zone-ID literals in git@ SCP-style URLs
+        assert!(!is_safe_repo_url("git@[::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fc00::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fe80::1]:repo.git"));
+        assert!(!is_safe_repo_url("git@[fe80::1%eth0]:repo.git"));
+        assert!(!is_safe_repo_url("git@[::ffff:169.254.169.254]:repo.git"));
+        assert!(!is_safe_repo_url("git@user@[::1]:repo.git"));
+        // Single-integer octal IPv4 hosts in git@ URLs
+        assert!(!is_safe_repo_url("git@017700000001:repo.git"));
+        assert!(!is_safe_repo_url("git@01200000001:repo.git"));
+        assert!(!is_safe_repo_url("http://[fe80::1%25eth0]/repo.git"));
     }
 
     #[test]
@@ -2014,6 +2405,59 @@ mod tests {
     }
 
     #[test]
+    fn request_targets_use_provider_request_urls() {
+        let registry = ForgeRegistry::builtins();
+        let repo = "org/gitlab-tools";
+        assert_eq!(
+            registry.request_target("https://github.com/org/gitlab-tools/pull/42", 42),
+            Some(("github", repo.into()))
+        );
+        assert_eq!(
+            registry.request_target("https://github.com/org/pull/pull/42/files", 42),
+            Some(("github", "org/pull".into()))
+        );
+        assert_eq!(
+            registry.request_target(
+                "https://code.example.org/org/team/tools/-/merge_requests/42",
+                42
+            ),
+            Some(("gitlab", "org/team/tools".into()))
+        );
+        for number in [0, -1] {
+            assert!(
+                registry
+                    .request_target(
+                        &format!("https://github.com/org/repo/pull/{number}"),
+                        number
+                    )
+                    .is_none()
+            );
+        }
+        for url in [
+            "http://github.com/org/repo/pull/42",
+            "https://user:pass@github.com/org/repo/pull/42",
+            "https://gitlab.example/org//repo/-/merge_requests/42",
+            "https://gitlab.example/org/%/-/merge_requests/42",
+            "https://gitlab.example/org/%2e%2e/group/repo/-/merge_requests/42",
+            "https://github.com/org/repo/-/merge_requests/42",
+            "https://github.com/org/repo/pull/42/-/merge_requests/42",
+            "https://code.example.org/org/team/tools/-/merge_requests/420/diffs",
+            "https://code.example.org/org/gitlab-tools/pull/42",
+            "https://github.com:8443/org/gitlab-tools/pull/42",
+            "https://github.com/org/gitlab-tools/pull/41",
+        ] {
+            assert!(registry.request_target(url, 42).is_none());
+        }
+        assert_eq!(
+            registry.request_target(
+                "https://code.example.org/org/team/tools/-/merge_requests/42/diffs",
+                42
+            ),
+            Some(("gitlab", "org/team/tools".into()))
+        );
+    }
+
+    #[test]
     fn test_github_review_intent_accepts_commit_changing_actions() {
         let forge = GitHubForge;
         for action in ["opened", "reopened", "synchronize", "ready_for_review"] {
@@ -2331,34 +2775,7 @@ mod tests {
 
     #[test]
     fn test_mint_github_app_jwt_valid_rsa_key() {
-        let test_pem = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDpmekVGfs9pOaJ\n\
-Fwiha1czG7AKrJOV3vMY5TOTpUdS78e9K0x5aq7GiVesTQE+SWpL6Z+YJ34kfP7F\n\
-IMYJdyWe2i8nZIunMsZixNr9ljiGC19FZZeUelgWf5YyocJ3JfJfuqYnif0gZuUL\n\
-HevyBwEItFXMmj6ZGVCTvHHeo8g4eSqvwCcD7c1TfcRgHc/hy82+nALsuifyvxjo\n\
-vkXNKsJCm+W/FEhsXNxQ0Ros4H8BcDpJw1HI2XHJHcX+ouonEjTzMX7lzxdvbNp6\n\
-XbPf1ANJJPtq/KVjNFTUrrMeLdph0J0KDJtDK3bK/Uls+2VS12YKQHJs0ylq05l8\n\
-Bavic5wZAgMBAAECggEAGDKYkaur+h9iFK1NeDsVlfZg7pogfOkn/ATcqjH4CL/3\n\
-IWyiHVRPCm3LpnjLj4Isqp8RUxeJhN9rHKG1IeHfrxbMGk6F+38noa+L57IZ5M4P\n\
-blwvBB2wO5Ride2KUVadnAufjn+dYtqFu028KnP4nXLguF2kl638ShwTx4uQ/+21\n\
-M3SYoKl+FQCUs4kts1pYgzGa3NpV0LCJnfGz1eGwajO2saYLCBaimrX/hprexzmm\n\
-Th2ITsZab75tDaMKbpyVZIfN3wOCxthV9byXOIFndVaDmzrghzPBL1iGKWcMCnMT\n\
-onlB27jVXnrGlTGkVLH9qKQ7Z6Lyj9GV6xddx9oQSQKBgQD2ayKONlQGwzLUB8s5\n\
-eKRT6d/uhTl9WeNX0KXAsiYjDH8vXZqDR2YUPs3hSqABpQuH+EEeF8h/5BMmq/da\n\
-M9+sZyqsH/B27N5JbnhseOnYccd+4PsfRISEwkLa9DkKS2tQZy2A1lnLWo6TAe37\n\
-8bq2LXAPZiOeEEc7GCt0yVDpfwKBgQDyrzEDrQPJr/6MvHWi4qDumSYK2+fXNP1B\n\
-FqnP3L09C0TTvj1Ia5HLHJ/CeiHq6suC8D+QrDbiu01DbyACBeNq9y2fzv5cixZx\n\
-V58aNZd7w45SqmSieYgnCi+z/YN6VDkTNVp6Pyn4ZK/I8oxWAkWm1q8ZjAoxBaua\n\
-OQQKVAtWZwKBgQCSB8+Eo6GMGGWoza2bs2j+6ZxxR7ZYGMrnoZh455o+Lwu4UCpf\n\
-HhLacJWlq4nDL8HzpCVC5ilF0S2gP0zowdEN5F2ff5YLhDf/IF5xOf6q7FKjWES5\n\
-tOsrmcvw4cZj2WoRTfPjZCP2pQXVDNGx+wEBMVA1b/wvkcoEtUAbh6pRlQKBgQDe\n\
-uK2xA+4AAYcJvkPv0zGDCAaD3MHvHfB29ceuvpTmGxt1gJhZiG9rCsAMCW5rXESd\n\
-zMNpkMNmXiNQigHEGYdXObYjfiKu5+8W4iVgNmLp8NUDROHKwuKTgaO5+iXZ9MXU\n\
-vRhmLOXl0vII56CnpropnclhFsabquqMRVtR50PobQKBgBhRj6Wi9QDQ/6/kk5VG\n\
-2evCz2SRP0Mua25y3+gNDNcjfIVaiQdCd5lJMG3G9esdc3SJ2lbz+QQUbk1U5Jcz\n\
-NS77VgBQLugIAhcS11DAtF4vd29/Jc1kDsQQ30Or5ONNGjMe0x0WN+uGRzrmLI6U\n\
-bfBnKqGjJguuHd5ta5Vh5B51\n\
------END PRIVATE KEY-----";
+        let test_pem = include_str!("../tests/fixtures/github-app-test.pem");
 
         let jwt = mint_github_app_jwt(4982337, test_pem).expect("should sign JWT");
         assert_eq!(jwt.split('.').count(), 3);

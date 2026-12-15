@@ -15,7 +15,7 @@
 use crate::ReviewStatus;
 use crate::ai::quota::QuotaManager;
 use crate::ai::{
-    AiProvider, AiRequest, RemoteAiErrorPayload, classify_ai_error, create_provider_cached,
+    AiProvider, AiRequest, AiUsage, RemoteAiErrorPayload, classify_ai_error, create_provider_cached,
 };
 use crate::baseline::{BaselineRegistry, BaselineResolution, CommitId, extract_files_from_diff};
 use crate::db::{AiInteractionParams, Database, Finding, PatchsetRow, Severity};
@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -69,6 +69,19 @@ enum PatchResult {
     Success,
     ReviewFailed,
     Cancelled,
+}
+
+fn review_model_label(output: &Value, configured_model: &str) -> String {
+    let Some(models) = output["model_usage"].as_object() else {
+        return configured_model.to_string();
+    };
+    let mut names = models.keys().cloned().collect::<Vec<_>>();
+    names.sort();
+    match names.len() {
+        0 => configured_model.to_string(),
+        1 => names.remove(0),
+        _ => format!("mixed:{}", names.join("+")),
+    }
 }
 
 /// A patch waiting in a patchset's review queue.
@@ -347,6 +360,18 @@ impl Reviewer {
             };
             patchset.status = Some(ReviewStatus::InReview.as_str().to_string());
 
+            // Each claimed series shares one fresh Codex catalog across its
+            // stages. Keep the daemon's cache connection and statistics.
+            let provider = if self.settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+                let codex = crate::ai::codex_cli::CodexCliProvider::new(
+                    self.settings.ai.model.clone(),
+                    self.settings.ai.codex_cli.as_ref(),
+                );
+                crate::ai::decorate_uncached(self.provider.clone(), move |_| Arc::new(codex))
+            } else {
+                self.provider.clone()
+            };
+
             let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
             let context = ReviewContext {
                 semaphore: self.semaphore.clone(),
@@ -356,7 +381,7 @@ impl Reviewer {
                 baseline_registry: self.baseline_registry.clone(),
                 quota_manager: self.quota_manager.clone(),
                 target_review_count,
-                provider: self.provider.clone(),
+                provider,
                 worker_overrides: self.worker_overrides.clone(),
             };
 
@@ -693,6 +718,8 @@ impl Reviewer {
         patchset: &PatchsetRow,
     ) -> Result<()> {
         if patchset.status.as_deref() == Some("Reviewed") {
+            let diffs = ctx.db.get_patch_diffs(patchset.id).await?;
+            let is_multi_patch = diffs.len() > 1;
             let reviews = Self::latest_completed_reviews_by_part(
                 ctx.db
                     .get_completed_reviews_for_release(patchset.id)
@@ -700,11 +727,18 @@ impl Reviewer {
             );
 
             for review in reviews {
+                if ctx
+                    .db
+                    .has_active_email_outbox_for_patch(review.patch_id)
+                    .await?
+                {
+                    continue;
+                }
                 let ps_msg_id = patchset
                     .message_id
                     .as_deref()
                     .unwrap_or(&review.patch_message_id);
-                Self::queue_notifications(
+                Self::queue_notifications_for_patch(
                     ctx,
                     patchset.id,
                     Some(review.id),
@@ -715,6 +749,7 @@ impl Reviewer {
                     &review.inline_review,
                     Some(&review.findings),
                     &review.summary,
+                    is_multi_patch,
                 )
                 .await?;
             }
@@ -724,6 +759,10 @@ impl Reviewer {
             for (patch_msg_id, index) in ctx.db.get_inherited_clean_patches(patchset.id).await? {
                 let ps_msg_id = patchset.message_id.as_deref().unwrap_or(&patch_msg_id);
                 Self::queue_inherited_patchwork_check(ctx, &patch_msg_id, ps_msg_id, index).await?;
+            }
+
+            if is_multi_patch {
+                Self::queue_patchset_summary_email(ctx, patchset).await?;
             }
         }
 
@@ -741,17 +780,13 @@ impl Reviewer {
         let Some(mr_url) = patchset.mr_url.as_deref() else {
             return Ok(());
         };
-        let Some(repo) = crate::forge::extract_owner_repo_from_mr_url(mr_url) else {
-            return Ok(());
-        };
         let Some(pr_number) = patchset.mr_number else {
             return Ok(());
         };
 
-        let provider = if mr_url.contains("gitlab") {
-            "gitlab"
-        } else {
-            "github"
+        let registry = crate::forge::ForgeRegistry::builtins();
+        let Some((provider, repo)) = registry.request_target(mr_url, pr_number) else {
+            return Ok(());
         };
 
         let reviews = Self::latest_completed_reviews_by_part(
@@ -1027,13 +1062,60 @@ impl Reviewer {
             );
             vec![BaselineResolution::Commit(commit)]
         } else {
+            let policy = match EmailPolicyConfig::load_async(&ctx.settings.review.email_policy_path)
+                .await
+            {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warn!(
+                        "Failed to load mailing list policy for baseline resolution of patchset {}: {}",
+                        patchset_id, e
+                    );
+                    None
+                }
+            };
+            let mut recipients: Vec<String> = match ctx.db.get_patchset_gate_info(patchset_id).await
+            {
+                Ok(Some(info)) => [&info.to_recipients, &info.cc_recipients]
+                    .into_iter()
+                    .flat_map(|list| {
+                        crate::patch::split_address_list(list.as_deref().unwrap_or_default())
+                    })
+                    .collect(),
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    warn!(
+                        "Failed to load patchset {} recipients for baseline resolution: {}",
+                        patchset_id, e
+                    );
+                    Vec::new()
+                }
+            };
+            if recipients.is_empty()
+                && let Some(mid) = body_msg_id
+                && let Ok(Some(msg)) = ctx.db.get_message_details_by_msgid(mid).await
+            {
+                recipients.extend(crate::patch::split_address_list(
+                    msg.to.as_deref().unwrap_or_default(),
+                ));
+                recipients.extend(crate::patch::split_address_list(
+                    msg.cc.as_deref().unwrap_or_default(),
+                ));
+            }
             ctx.baseline_registry
-                .resolve_candidates(&all_files, &subject, body.as_deref())
+                .resolve_candidates_with_policy(
+                    &all_files,
+                    &subject,
+                    body.as_deref(),
+                    policy.as_ref(),
+                    &recipients,
+                )
                 .await
         };
 
         // 1. Find a working baseline (apply series)
-        let (found_baseline, patch_commits, logs) = Self::prepare_baseline_worktree(
+        let baseline_started = std::time::Instant::now();
+        let baseline_outcome = Self::prepare_baseline_worktree_with_failures(
             &ctx,
             patchset_id,
             &candidates,
@@ -1042,6 +1124,14 @@ impl Reviewer {
             body.as_deref(),
         )
         .await;
+        crate::metrics::observe_git_op(
+            crate::metrics::GitOpKind::Baseline,
+            baseline_started.elapsed(),
+        );
+        let found_baseline = baseline_outcome.found;
+        let patch_commits = baseline_outcome.patch_commits;
+        let logs = baseline_outcome.logs_json;
+        let apply_failure_summaries = baseline_outcome.failure_summaries;
 
         let prompts_hash = Some(env!("GIT_HASH"));
 
@@ -1113,26 +1203,30 @@ impl Reviewer {
             let mut prior_feedback_known = previous_patchset.is_ok();
             let has_ancestor = previous_patchset.ok().flatten().is_some();
             let prior_contexts = if has_ancestor {
+                let registry = crate::forge::ForgeRegistry::builtins();
                 if ctx.settings.forge.enabled
                     && let Some(mr_url) = patchset.mr_url.as_deref()
-                    && mr_url.starts_with("https://github.com/")
-                    && let Some(repo) = crate::forge::extract_owner_repo_from_mr_url(mr_url)
                     && let Some(pr_number) = patchset.mr_number
+                    && let Some((provider, repo)) = registry.request_target(mr_url, pr_number)
                 {
                     let fw = crate::worker::forge::ForgeWorker::new(
                         ctx.db.clone(),
                         ctx.settings.forge.clone(),
                         1,
                     );
-                    if let Err(e) = fw.sync_pr_feedback(&repo, pr_number).await {
+                    if let Err(e) = fw.sync_pr_feedback(provider, &repo, pr_number).await {
                         warn!(
-                            "Best-effort GitHub PR feedback sync failed for {}#{}: {}",
+                            "Best-effort forge feedback sync failed for {}#{}: {}",
                             repo, pr_number, e
                         );
                         // The context below is then built without the
                         // comments this sync would have stored.
                         prior_feedback_known = false;
                     }
+                } else if ctx.settings.forge.enabled
+                    && (patchset.mr_url.is_some() || patchset.mr_number.is_some())
+                {
+                    prior_feedback_known = false;
                 }
 
                 let forge = &ctx.settings.forge;
@@ -1258,6 +1352,7 @@ impl Reviewer {
             // 2. Run Reviews
             let mut review_success = true; // Optimistic
             let mut patch_failures: Vec<String> = Vec::new();
+            let mut failed_patch_indices: Vec<i64> = Vec::new();
 
             let mut valid_jobs = Vec::new();
 
@@ -1390,25 +1485,36 @@ impl Reviewer {
             }
 
             // Main worker loop uses the existing worktree
-            patch_failures.extend(
-                Self::drain_review_queue(
-                    &ctx,
-                    &valid_jobs_queue,
-                    &aborted,
-                    patchset_id,
-                    &baseline_ref_str,
-                    Some(baseline_id),
-                    &input_payload,
-                    prompts_hash,
-                    &worktree.path,
-                    patchset.embargo_until,
-                )
-                .await,
-            );
+            for (idx_opt, msg) in Self::drain_review_queue(
+                &ctx,
+                &valid_jobs_queue,
+                &aborted,
+                patchset_id,
+                &baseline_ref_str,
+                Some(baseline_id),
+                &input_payload,
+                prompts_hash,
+                &worktree.path,
+                patchset.embargo_until,
+            )
+            .await
+            {
+                if let Some(idx) = idx_opt {
+                    failed_patch_indices.push(idx);
+                }
+                patch_failures.push(msg);
+            }
 
             for handle in handles {
                 match handle.await {
-                    Ok(failures) => patch_failures.extend(failures),
+                    Ok(failures) => {
+                        for (idx_opt, msg) in failures {
+                            if let Some(idx) = idx_opt {
+                                failed_patch_indices.push(idx);
+                            }
+                            patch_failures.push(msg);
+                        }
+                    }
                     Err(e) => {
                         error!("Review worker tokio task crashed/panicked: {}", e);
                         patch_failures.push(format!("review worker crashed: {e}"));
@@ -1470,6 +1576,22 @@ impl Reviewer {
                             "Completed review for patchset {} (status: {})",
                             patchset_id, final_status
                         );
+                        let now_ts = chrono::Utc::now().timestamp();
+                        if let Some(ps_date) = patchset.date.filter(|&d| d > 0) {
+                            let turnaround = now_ts.saturating_sub(ps_date).max(0) as u64;
+                            crate::metrics::observe_patchset_turnaround(
+                                std::time::Duration::from_secs(turnaround),
+                            );
+                        }
+                        if patchset.embargo_until.is_none_or(|u| u <= now_ts)
+                            && let Err(e) =
+                                ctx.db.record_patchset_release_rollups(patchset_id).await
+                        {
+                            warn!(
+                                "Failed to record release rollups for patchset {}: {}",
+                                patchset_id, e
+                            );
+                        }
                         if let Err(e) = Self::queue_forge_pr_comment(&ctx, &patchset, &diffs).await
                         {
                             error!(
@@ -1486,12 +1608,37 @@ impl Reviewer {
                             status: Some(final_status.to_string()),
                             ..patchset.clone()
                         };
-                        if review_success
-                            && completed.embargo_until.is_some()
-                            && let Err(e) = Self::release_patchset_results(&ctx, &completed).await
+                        if review_success {
+                            if completed.embargo_until.is_some() {
+                                if let Err(e) =
+                                    Self::release_patchset_results(&ctx, &completed).await
+                                {
+                                    error!(
+                                        "Failed to release clean patchset {} immediately: {}",
+                                        patchset_id, e
+                                    );
+                                }
+                            } else if diffs.len() > 1
+                                && let Err(e) =
+                                    Self::queue_patchset_summary_email(&ctx, &completed).await
+                            {
+                                error!(
+                                    "Failed to queue series summary email for patchset {}: {}",
+                                    patchset_id, e
+                                );
+                            }
+                        } else if let Err(e) = Self::queue_patchset_failure_email(
+                            &ctx,
+                            &completed,
+                            PatchsetFailureNotice::ReviewFailed {
+                                total_patches: diffs.len(),
+                                failed_patch_indices: &failed_patch_indices,
+                            },
+                        )
+                        .await
                         {
                             error!(
-                                "Failed to release clean patchset {} immediately: {}",
+                                "Failed to queue failure notification email for patchset {}: {}",
                                 patchset_id, e
                             );
                         }
@@ -1531,16 +1678,61 @@ impl Reviewer {
                 );
             }
 
-            match Self::complete_patchset_review_status_with_retry(
+            match Self::complete_failed_to_apply_or_requeue_with_retry(
                 &ctx.db,
                 patchset_id,
-                ReviewStatus::FailedToApply.as_str(),
-                None,
+                patchset.message_id.as_deref(),
+                &subject,
+                body.is_some(),
             )
             .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(crate::db::FailedToApplyOutcome::MarkedFailedToApply) => {
+                    let failed_ps = PatchsetRow {
+                        status: Some(ReviewStatus::FailedToApply.as_str().to_string()),
+                        ..patchset.clone()
+                    };
+                    if let Err(e) = Self::queue_patchset_failure_email(
+                        &ctx,
+                        &failed_ps,
+                        PatchsetFailureNotice::ApplyFailed {
+                            total_patches: diffs.len(),
+                            attempts: &apply_failure_summaries,
+                        },
+                    )
+                    .await
+                    {
+                        error!(
+                            "Failed to queue apply-failure notification email for patchset {}: {}",
+                            patchset_id, e
+                        );
+                    }
+                    crate::metrics::inc_review_completed(
+                        crate::metrics::ReviewOutcomeMetric::FailedToApply,
+                    );
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if let Some(ps_date) = patchset.date.filter(|&d| d > 0) {
+                        let turnaround = now_ts.saturating_sub(ps_date).max(0) as u64;
+                        crate::metrics::observe_patchset_turnaround(
+                            std::time::Duration::from_secs(turnaround),
+                        );
+                    }
+                    if patchset.embargo_until.is_none_or(|u| u <= now_ts)
+                        && let Err(e) = ctx.db.record_patchset_release_rollups(patchset_id).await
+                    {
+                        warn!(
+                            "Failed to record FailedToApply rollups for patchset {}: {}",
+                            patchset_id, e
+                        );
+                    }
+                }
+                Ok(crate::db::FailedToApplyOutcome::RequeuedForLateCover) => {
+                    info!(
+                        "Patchset {} received a late cover letter with baseline/prerequisite metadata during apply; requeued to Pending",
+                        patchset_id
+                    );
+                }
+                Ok(crate::db::FailedToApplyOutcome::Superseded) => {
                     info!(
                         "Patchset {} was cancelled or superseded during baseline search, preserving status",
                         patchset_id
@@ -1741,6 +1933,7 @@ impl Reviewer {
         .await;
     }
 
+    #[cfg(test)]
     async fn prepare_baseline_worktree(
         ctx: &ReviewContext,
         patchset_id: i64,
@@ -1753,7 +1946,29 @@ impl Reviewer {
         HashMap<i64, String>,
         String,
     ) {
+        let out = Self::prepare_baseline_worktree_with_failures(
+            ctx,
+            patchset_id,
+            candidates,
+            diffs,
+            target_message_id,
+            prerequisite_metadata,
+        )
+        .await;
+        (out.found, out.patch_commits, out.logs_json)
+    }
+
+    async fn prepare_baseline_worktree_with_failures(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+        candidates: &[BaselineResolution],
+        diffs: &[(i64, i64, String, String, String, i64, String)],
+        target_message_id: Option<&str>,
+        prerequisite_metadata: Option<&str>,
+    ) -> BaselineWorktreeOutcome {
         let mut attempts: Vec<BaselineAttempt> = Vec::new();
+        let mut failure_summaries: Vec<crate::email_text::ApplyFailureSummary> = Vec::new();
+        let total_parts = diffs.len();
         let prerequisites = match resolve_prerequisites_from_lore(
             &ctx.db,
             patchset_id,
@@ -1806,6 +2021,10 @@ impl Reviewer {
                     status: current_status,
                     log: current_log,
                 });
+                failure_summaries.push(crate::email_text::ApplyFailureSummary {
+                    baseline: baseline_ref,
+                    outcome: crate::email_text::ApplyAttemptOutcome::BaselineUnavailable,
+                });
                 continue;
             }
 
@@ -1829,6 +2048,10 @@ impl Reviewer {
                         baseline: baseline_ref.clone(),
                         status: current_status,
                         log: current_log,
+                    });
+                    failure_summaries.push(crate::email_text::ApplyFailureSummary {
+                        baseline: baseline_ref,
+                        outcome: crate::email_text::ApplyAttemptOutcome::BaselineUnavailable,
                     });
                     continue;
                 }
@@ -1889,6 +2112,7 @@ impl Reviewer {
             let mut application_failed = false;
             let mut apply_logs = String::new();
             let mut review_baseline_sha = baseline_sha.clone();
+            let mut attempt_outcome: Option<crate::email_text::ApplyAttemptOutcome> = None;
 
             match Self::apply_prerequisites(
                 &worktree,
@@ -1901,6 +2125,8 @@ impl Reviewer {
                 Ok(sha) => review_baseline_sha = sha,
                 Err(e) => {
                     apply_logs.push_str(&format!("{e}\n"));
+                    attempt_outcome =
+                        Some(crate::email_text::ApplyAttemptOutcome::PrerequisitesFailed);
                     application_failed = true;
                 }
             }
@@ -1956,6 +2182,11 @@ impl Reviewer {
                                 "Patch {}/{} (ID: {}) has an invalid date: {}\n",
                                 patchset_id, index, patch_id, e
                             ));
+                            attempt_outcome =
+                                Some(crate::email_text::ApplyAttemptOutcome::InvalidPatchDate {
+                                    part_index: *index,
+                                    total_parts,
+                                });
                             application_failed = true;
                             break;
                         }
@@ -1965,10 +2196,14 @@ impl Reviewer {
                     match worktree.apply_patch(&mbox).await {
                         Ok(()) => applied = true,
                         Err(e) => {
-                            apply_logs.push_str(&format!(
-                                "Patch application error: {}\n",
-                                PatchApplyFailure::from_error(&e).public_message()
-                            ));
+                            let reason = PatchApplyFailure::from_error(&e).public_message();
+                            apply_logs.push_str(&format!("Patch application error: {}\n", reason));
+                            attempt_outcome =
+                                Some(crate::email_text::ApplyAttemptOutcome::PatchFailed {
+                                    part_index: *index,
+                                    total_parts,
+                                    reason,
+                                });
                         }
                     }
                 }
@@ -2025,11 +2260,12 @@ impl Reviewer {
                         candidate.as_str(),
                         attempts.len()
                     );
-                    return (
-                        Some((bid, worktree, review_baseline_sha)),
+                    return BaselineWorktreeOutcome {
+                        found: Some((bid, worktree, review_baseline_sha)),
                         patch_commits,
                         logs_json,
-                    );
+                        failure_summaries,
+                    };
                 }
                 // Fallback if DB insert fails, though unlikely
                 // We still return success but maybe log error.
@@ -2056,6 +2292,11 @@ impl Reviewer {
                     status: current_status,
                     log: current_log,
                 });
+                failure_summaries.push(crate::email_text::ApplyFailureSummary {
+                    baseline: baseline_ref,
+                    outcome: attempt_outcome
+                        .unwrap_or(crate::email_text::ApplyAttemptOutcome::BaselineUnavailable),
+                });
             }
 
             // Clean up failed worktree
@@ -2063,7 +2304,12 @@ impl Reviewer {
         }
 
         let logs_json = serde_json::to_string(&attempts).unwrap_or_default();
-        (None, HashMap::new(), logs_json)
+        BaselineWorktreeOutcome {
+            found: None,
+            patch_commits: HashMap::new(),
+            logs_json,
+            failure_summaries,
+        }
     }
 
     /// How many times a review completion or notification write is attempted
@@ -2140,6 +2386,45 @@ impl Reviewer {
         }))
     }
 
+    async fn complete_failed_to_apply_or_requeue_with_retry(
+        db: &Database,
+        patchset_id: i64,
+        started_cover_id: Option<&str>,
+        started_subject: &str,
+        started_had_body: bool,
+    ) -> Result<crate::db::FailedToApplyOutcome> {
+        let mut last_err = None;
+        for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
+            match db
+                .complete_failed_to_apply_or_requeue(
+                    patchset_id,
+                    started_cover_id,
+                    started_subject,
+                    started_had_body,
+                )
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(e) => {
+                    warn!(
+                        "Failed to finalize Failed To Apply for patchset {} (attempt {}/{}): {}",
+                        patchset_id,
+                        attempt,
+                        Self::DB_WRITE_ATTEMPTS,
+                        e
+                    );
+                    last_err = Some(e);
+                    if attempt < Self::DB_WRITE_ATTEMPTS {
+                        tokio::time::sleep(Self::DB_WRITE_RETRY_PAUSE * attempt).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            anyhow!("patchset {} Failed To Apply completion failed", patchset_id)
+        }))
+    }
+
     async fn complete_patchset_review_status_with_retry(
         db: &Database,
         patchset_id: i64,
@@ -2191,12 +2476,13 @@ impl Reviewer {
         interaction_id: Option<&str>,
         inline_review: Option<&str>,
         logs: Option<&str>,
+        model: Option<&str>,
     ) -> Result<()> {
         let mut last_err = None;
         for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
             match ctx
                 .db
-                .complete_review(
+                .complete_review_with_model(
                     review_id,
                     status,
                     result,
@@ -2204,6 +2490,7 @@ impl Reviewer {
                     interaction_id,
                     inline_review,
                     logs,
+                    model,
                 )
                 .await
             {
@@ -2242,10 +2529,11 @@ impl Reviewer {
         inline_review: &str,
         findings: Option<&Vec<Value>>,
         summary: &str,
+        defer_positive_to_series: bool,
     ) -> Result<()> {
         let mut last_err = None;
         for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
-            match Self::queue_notifications(
+            match Self::queue_notifications_for_patch(
                 ctx,
                 patchset_id,
                 review_id,
@@ -2256,6 +2544,7 @@ impl Reviewer {
                 inline_review,
                 findings,
                 summary,
+                defer_positive_to_series,
             )
             .await
             {
@@ -2512,7 +2801,7 @@ impl Reviewer {
         prompts_hash: Option<&str>,
         worktree_path: &Path,
         embargo_until: Option<i64>,
-    ) -> Vec<String> {
+    ) -> Vec<(Option<i64>, String)> {
         let mut failures = Vec::new();
         loop {
             let Some(job) = queue.lock().await.pop() else {
@@ -2530,10 +2819,16 @@ impl Reviewer {
                         "Failed to verify active claim before reviewing patch {}/{}: {}",
                         patchset_id, job.index, e
                     );
-                    failures.push(format!("patch {}: claim check failed: {e:#}", job.index));
+                    failures.push((
+                        Some(job.index),
+                        format!("patch {}: claim check failed: {e:#}", job.index),
+                    ));
                     let skipped: Vec<ValidJob> = queue.lock().await.drain(..).collect();
                     failures.extend(skipped.iter().rev().map(|j| {
-                        format!("patch {}: not reviewed after a failed claim check", j.index)
+                        (
+                            Some(j.index),
+                            format!("patch {}: not reviewed after a failed claim check", j.index),
+                        )
                     }));
                     break;
                 }
@@ -2560,16 +2855,16 @@ impl Reviewer {
                     queue.lock().await.clear();
                     break;
                 }
-                Ok(PatchResult::ReviewFailed) => failures.push(format!(
-                    "patch {}: review failed, see its review log",
-                    job.index
+                Ok(PatchResult::ReviewFailed) => failures.push((
+                    Some(job.index),
+                    format!("patch {}: review failed, see its review log", job.index),
                 )),
                 Err(e) => {
                     error!(
                         "Failed to process review for patch {}/{}: {}",
                         patchset_id, job.index, e
                     );
-                    failures.push(format!("patch {}: {e:#}", job.index));
+                    failures.push((Some(job.index), format!("patch {}: {e:#}", job.index)));
                 }
             }
         }
@@ -2598,7 +2893,7 @@ impl Reviewer {
         diff: &str,
         embargo_until: Option<i64>,
     ) -> Result<PatchResult> {
-        let review = Self::process_patch_review(
+        let review = Self::process_patch_review_inner(
             ctx,
             patchset_id,
             patch_id,
@@ -2673,8 +2968,41 @@ impl Reviewer {
         ))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn process_patch_review(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+        patch_id: i64,
+        index: i64,
+        baseline_ref: &str,
+        baseline_id: Option<i64>,
+        input_payload: &Value,
+        commit_sha: Option<String>,
+        prompts_hash: Option<&str>,
+        worktree_path: Option<&Path>,
+        diff: &str,
+        embargo_until: Option<i64>,
+    ) -> Result<PatchResult> {
+        Self::process_patch_review_inner(
+            ctx,
+            patchset_id,
+            patch_id,
+            index,
+            baseline_ref,
+            baseline_id,
+            input_payload,
+            commit_sha,
+            prompts_hash,
+            worktree_path,
+            diff,
+            embargo_until,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_patch_review_inner(
         ctx: &ReviewContext,
         patchset_id: i64,
         patch_id: i64,
@@ -2712,17 +3040,19 @@ impl Reviewer {
             // while queueing notifications or recording the patch status;
             // finish both idempotently so the outbox entries and patch status
             // cannot stay missing behind a finished review.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
             let completed = ctx
                 .db
                 .get_latest_completed_review_for_patch(patchset_id, patch_id)
                 .await?;
-            if embargo_until.filter(|&u| u > now).is_none()
+            // Embargoed patchsets always queue notifications once on release
+            // (even if embargo_until already elapsed during review), and a
+            // patch that already recorded an email_outbox row on an earlier
+            // attempt must not re-run queueing after unstamped preexisting
+            // reservations were released.
+            if embargo_until.is_none()
                 && let Some(review) = completed.as_ref()
                 && review.has_inline_review
+                && !ctx.db.has_active_email_outbox_for_patch(patch_id).await?
             {
                 let patch_msg_id = input_payload["patches"]
                     .as_array()
@@ -2734,6 +3064,9 @@ impl Reviewer {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(patch_msg_id);
+                let is_multi_patch = input_payload["patches"]
+                    .as_array()
+                    .is_some_and(|arr| arr.len() > 1);
                 Self::queue_notifications_with_retry(
                     ctx,
                     patchset_id,
@@ -2745,6 +3078,7 @@ impl Reviewer {
                     &review.inline_review,
                     Some(&review.findings),
                     &review.summary,
+                    is_multi_patch,
                 )
                 .await?;
             }
@@ -2819,6 +3153,7 @@ impl Reviewer {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -2835,6 +3170,7 @@ impl Reviewer {
                 return Err(e);
             }
             ctx.db.update_patch_status(patch_id, "Skipped").await?;
+            crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::SkippedOther);
 
             return Ok(PatchResult::Success);
         }
@@ -2899,6 +3235,7 @@ impl Reviewer {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -2918,6 +3255,21 @@ impl Reviewer {
                 .await?;
             ctx.db.update_patch_status(patch_id, "Skipped").await?;
             crate::metrics::inc_reviews_skipped_unchanged();
+            let _ = ctx
+                .db
+                .record_completed_review_telemetry(
+                    review_id,
+                    patchset_id,
+                    &ctx.settings.ai.provider,
+                    &ctx.settings.ai.model,
+                    ReviewStatus::Skipped.as_str(),
+                    true,
+                    0,
+                    0,
+                    0,
+                    None,
+                )
+                .await;
 
             return Ok(PatchResult::Success);
         }
@@ -3183,8 +3535,23 @@ impl Reviewer {
                         None
                     };
 
+                    if let Some(fv) = json_output["format_violations"].as_u64() {
+                        crate::metrics::add_ai_errors(
+                            crate::metrics::AiErrorKind::FormatViolation,
+                            fv,
+                        );
+                    }
+                    let model_label = review_model_label(&json_output, &ctx.settings.ai.model);
                     let interaction_id = if let Some(tokens_in) = json_output["tokens_in"].as_u64()
                     {
+                        let t_out = json_output["tokens_out"].as_u64().unwrap_or(0);
+                        let t_cached = json_output["tokens_cached"].as_u64().unwrap_or(0);
+                        crate::metrics::add_ai_tokens(
+                            crate::metrics::AiWorkload::Review,
+                            tokens_in.saturating_sub(t_cached),
+                            t_cached,
+                            t_out,
+                        );
                         let i_id = generate_interaction_id();
                         let input_ctx = json_output["input_context"].as_str().unwrap_or("");
                         let output_raw = if let Some(r) = json_output.get("review") {
@@ -3202,7 +3569,7 @@ impl Reviewer {
                                 parent_id: None,
                                 workflow_id: None,
                                 provider: &ctx.settings.ai.provider,
-                                model: &ctx.settings.ai.model,
+                                model: &model_label,
                                 input: input_ctx,
                                 output: &output_raw,
                                 tokens_in: tokens_in as u32,
@@ -3245,6 +3612,7 @@ impl Reviewer {
                                 interaction_id.as_deref(),
                                 None,
                                 logs_str.as_deref(),
+                                Some(&model_label),
                             )
                             .await
                             {
@@ -3262,6 +3630,13 @@ impl Reviewer {
                                 return Err(e);
                             }
                             ctx.db.update_patch_status(patch_id, "Failed").await?;
+                            Self::record_failed_review_metrics(
+                                ctx,
+                                review_id,
+                                patchset_id,
+                                Some(&json_output),
+                            )
+                            .await;
                             return Ok(PatchResult::ReviewFailed);
                         } else if let Some(review_content) = json_output.get("review") {
                             if !review_content.is_null() {
@@ -3389,6 +3764,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     inline_review,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -3403,6 +3779,32 @@ impl Reviewer {
                                         "Failed to save review completion for patch {}/{} (ID: {})",
                                         patchset_id, index, patch_id
                                     )));
+                                }
+                                crate::metrics::inc_review_completed(
+                                    crate::metrics::ReviewOutcomeMetric::Reviewed,
+                                );
+                                let t_in = json_output["tokens_in"].as_u64().unwrap_or(0);
+                                let t_out = json_output["tokens_out"].as_u64().unwrap_or(0);
+                                let t_cached = json_output["tokens_cached"].as_u64().unwrap_or(0);
+                                if let Ok(dur_secs) = ctx
+                                    .db
+                                    .record_completed_review_telemetry(
+                                        review_id,
+                                        patchset_id,
+                                        &ctx.settings.ai.provider,
+                                        &model_label,
+                                        ReviewStatus::Reviewed.as_str(),
+                                        false,
+                                        t_in as i64,
+                                        t_out as i64,
+                                        t_cached as i64,
+                                        Some(review_content),
+                                    )
+                                    .await
+                                {
+                                    crate::metrics::observe_review_duration(
+                                        std::time::Duration::from_secs(dur_secs),
+                                    );
                                 }
 
                                 if ctx.settings.linux_bug.enabled
@@ -3526,11 +3928,20 @@ impl Reviewer {
                                             crate::project::ProjectId::Zephyr => {
                                                 "sashiko:zephyr_patch_review"
                                             }
+                                            crate::project::ProjectId::E2fsprogs => {
+                                                "sashiko:e2fsprogs_patch_review"
+                                            }
+                                            crate::project::ProjectId::Llvm => {
+                                                "sashiko:llvm_patch_review"
+                                            }
+                                            crate::project::ProjectId::BinutilsGdb => {
+                                                "sashiko:binutils_gdb_patch_review"
+                                            }
                                         };
                                         let discovery_db = ctx.db.with_bug_actor(
                                             ctx.settings.project.attribution(),
                                             review_tool,
-                                            Some(ctx.provider.get_capabilities().model_name),
+                                            Some(model_label.clone()),
                                         );
                                         if let Err(e) =
                                             crate::workflows::linux_bug::process_issue_for_project(
@@ -3551,15 +3962,13 @@ impl Reviewer {
                                     }
                                 }
 
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs() as i64;
-
                                 if let Some(inline) = inline_review {
-                                    if let Some(until) = embargo_until.filter(|&u| u > now) {
+                                    // Any patchset carrying embargo_until defers notifications to
+                                    // release_patchset_results / queue_patchset_notifications so
+                                    // an embargo that elapses mid-review never queues twice.
+                                    if let Some(until) = embargo_until {
                                         debug!(
-                                            "Review completed but embargoed until {} for patch {}/{}",
+                                            "Review completed under embargo (until {}) for patch {}/{}",
                                             until, patchset_id, index
                                         );
                                     } else {
@@ -3574,6 +3983,9 @@ impl Reviewer {
                                         let patchset_msg_id = input_payload["message_id"]
                                             .as_str()
                                             .unwrap_or(patch_msg_id);
+                                        let is_multi_patch = input_payload["patches"]
+                                            .as_array()
+                                            .is_some_and(|arr| arr.len() > 1);
 
                                         Self::queue_notifications_with_retry(
                                             ctx,
@@ -3586,6 +3998,7 @@ impl Reviewer {
                                             inline,
                                             review_content["findings"].as_array(),
                                             &summary,
+                                            is_multi_patch,
                                         )
                                         .await?;
                                     }
@@ -3606,6 +4019,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     None,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -3623,6 +4037,9 @@ impl Reviewer {
                                     return Err(e);
                                 }
                                 ctx.db.update_patch_status(patch_id, "Skipped").await?;
+                                crate::metrics::inc_review_completed(
+                                    crate::metrics::ReviewOutcomeMetric::SkippedOther,
+                                );
                                 return Ok(PatchResult::Success);
                             } else {
                                 if retries < max_retries {
@@ -3642,6 +4059,7 @@ impl Reviewer {
                                     interaction_id.as_deref(),
                                     None,
                                     logs_str.as_deref(),
+                                    Some(&model_label),
                                 )
                                 .await
                                 {
@@ -3659,6 +4077,13 @@ impl Reviewer {
                                     return Err(e);
                                 }
                                 ctx.db.update_patch_status(patch_id, "Failed").await?;
+                                Self::record_failed_review_metrics(
+                                    ctx,
+                                    review_id,
+                                    patchset_id,
+                                    Some(&json_output),
+                                )
+                                .await;
                                 return Ok(PatchResult::ReviewFailed);
                             }
                         } else {
@@ -3682,6 +4107,7 @@ impl Reviewer {
                                 interaction_id.as_deref(),
                                 None,
                                 logs_str.as_deref(),
+                                Some(&model_label),
                             )
                             .await
                             {
@@ -3699,6 +4125,13 @@ impl Reviewer {
                                 return Err(e);
                             }
                             ctx.db.update_patch_status(patch_id, "Failed").await?;
+                            Self::record_failed_review_metrics(
+                                ctx,
+                                review_id,
+                                patchset_id,
+                                Some(&json_output),
+                            )
+                            .await;
                             return Ok(PatchResult::ReviewFailed);
                         }
                     } else {
@@ -3723,6 +4156,7 @@ impl Reviewer {
                             interaction_id.as_deref(),
                             None,
                             logs_str.as_deref(),
+                            Some(&model_label),
                         )
                         .await
                         {
@@ -3740,6 +4174,13 @@ impl Reviewer {
                             return Err(e);
                         }
                         ctx.db.update_patch_status(patch_id, "Failed").await?;
+                        Self::record_failed_review_metrics(
+                            ctx,
+                            review_id,
+                            patchset_id,
+                            Some(&json_output),
+                        )
+                        .await;
                         return Ok(PatchResult::ReviewFailed);
                     }
                 }
@@ -3797,6 +4238,7 @@ impl Reviewer {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await
                     {
@@ -3814,10 +4256,45 @@ impl Reviewer {
                         return Err(err);
                     }
                     ctx.db.update_patch_status(patch_id, "Failed").await?;
+                    Self::record_failed_review_metrics(ctx, review_id, patchset_id, None).await;
                     return Ok(PatchResult::ReviewFailed);
                 }
             }
         }
+    }
+
+    async fn record_failed_review_metrics(
+        ctx: &ReviewContext,
+        review_id: i64,
+        patchset_id: i64,
+        json_output: Option<&serde_json::Value>,
+    ) {
+        crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::Failed);
+        let (t_in, t_out, t_cached) = json_output.map_or((0, 0, 0), |v| {
+            (
+                v["tokens_in"].as_u64().unwrap_or(0),
+                v["tokens_out"].as_u64().unwrap_or(0),
+                v["tokens_cached"].as_u64().unwrap_or(0),
+            )
+        });
+        let model_label = json_output
+            .map(|output| review_model_label(output, &ctx.settings.ai.model))
+            .unwrap_or_else(|| ctx.settings.ai.model.clone());
+        let _ = ctx
+            .db
+            .record_completed_review_telemetry(
+                review_id,
+                patchset_id,
+                &ctx.settings.ai.provider,
+                &model_label,
+                ReviewStatus::Failed.as_str(),
+                false,
+                t_in as i64,
+                t_out as i64,
+                t_cached as i64,
+                None,
+            )
+            .await;
     }
 }
 
@@ -4108,10 +4585,17 @@ async fn run_review_tool_with_cmd_and_overrides(
             .with_budget(Some(deadline_budget.clone()))
             .with_quota(Some(quota_manager.clone())),
         );
-        Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
-            limited,
-            quota_manager.clone(),
-            Some(deadline_budget.clone()),
+        let backoff: Arc<dyn AiProvider> =
+            Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
+                limited,
+                quota_manager.clone(),
+                Some(deadline_budget.clone()),
+            ));
+        // Gate Turn-1 KV-cache warming here (inside any parent CachingAiProvider
+        // and outside BackoffProvider) so stdio-* worker subprocesses never place
+        // WarmTurnGateProvider outside the parent SQLite response cache.
+        Arc::new(crate::workflow::warm_gate::WarmTurnGateProvider::new(
+            backoff,
         ))
     });
 
@@ -4133,6 +4617,7 @@ async fn run_review_tool_with_cmd_and_overrides(
 
             let total_tokens_used = Arc::new(AtomicUsize::new(0));
             let total_output_tokens_used = Arc::new(AtomicUsize::new(0));
+            let model_usage = Arc::new(Mutex::new(HashMap::<String, AiUsage>::new()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
@@ -4222,6 +4707,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let stdin_clone = stdin_writer.clone();
                                         let total_tokens_used_clone = total_tokens_used.clone();
                                         let total_output_tokens_used_clone = total_output_tokens_used.clone();
+                                        let model_usage_clone = model_usage.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = tokio::spawn(async move {
@@ -4269,6 +4755,20 @@ async fn run_review_tool_with_cmd_and_overrides(
 
                                             let reply = match resp_payload {
                                                 Ok(p) => {
+                                                    let provenance = provider_clone.response_provenance(&req);
+                                                    let answer_model = provenance
+                                                        .as_ref()
+                                                        .map(|p| p.answer_model.clone())
+                                                        .unwrap_or_else(|| provider_clone.response_model(&req));
+                                                    let usage_by_model = provenance
+                                                        .map(|p| p.usage_by_model)
+                                                        .unwrap_or_else(|| vec![(answer_model.clone(), p.usage.clone().unwrap_or_default())]);
+                                                    {
+                                                        let mut totals = model_usage_clone.lock().unwrap_or_else(|poison| poison.into_inner());
+                                                        for (model, usage) in usage_by_model {
+                                                            totals.entry(model).or_default().accumulate(&usage);
+                                                        }
+                                                    }
                                                     if let Some(usage) = &p.usage {
                                                         let cached = usage.cached_tokens.unwrap_or(0);
                                                         let uncached_input = usage.prompt_tokens.saturating_sub(cached);
@@ -4295,7 +4795,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                                 .create_tool_usage(crate::db::ToolUsage {
                                                                     review_id,
                                                                     provider: settings_clone.ai.provider.clone(),
-                                                                    model: settings_clone.ai.model.clone(),
+                                                                    model: answer_model.clone(),
                                                                     tool_name: call.function_name.clone(),
                                                                     arguments: Some(
                                                                         call.arguments.to_string(),
@@ -4314,7 +4814,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                                 Err(e) => {
                                                     let class = classify_ai_error(&e);
-                                                    let message = e.to_string();
+                                                    let message = format!("{e:#}");
                                                     let payload = RemoteAiErrorPayload::new(message, class);
                                                     let reply = json!({
                                                         "type": "error",
@@ -4393,7 +4893,9 @@ async fn run_review_tool_with_cmd_and_overrides(
             }
 
             // Return result
-            if let Some(res) = final_result {
+            if let Some(mut res) = final_result {
+                let usage = model_usage.lock().unwrap_or_else(|poison| poison.into_inner());
+                res["model_usage"] = serde_json::to_value(&*usage)?;
                 Ok(res)
             } else {
                 Err(anyhow::anyhow!("Review tool finished without valid result"))
@@ -4673,11 +5175,7 @@ impl Reviewer {
         index: i64,
         embargo_until: Option<i64>,
     ) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        if embargo_until.is_some_and(|until| until > now) {
+        if embargo_until.is_some() {
             return Ok(());
         }
         let Some(patch_msg_id) = input_payload["patches"]
@@ -4695,8 +5193,38 @@ impl Reviewer {
         Self::queue_inherited_patchwork_check(ctx, patch_msg_id, patchset_msg_id, index).await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn queue_notifications(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+        review_id: Option<i64>,
+        patch_id: i64,
+        patch_message_id: &str,
+        patchset_message_id: &str,
+        index: i64,
+        inline_review: &str,
+        findings: Option<&Vec<Value>>,
+        summary: &str,
+    ) -> Result<()> {
+        Self::queue_notifications_for_patch(
+            ctx,
+            patchset_id,
+            review_id,
+            patch_id,
+            patch_message_id,
+            patchset_message_id,
+            index,
+            inline_review,
+            findings,
+            summary,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_notifications_for_patch(
         ctx: &ReviewContext,
         patchset_id: i64,
         _review_id: Option<i64>,
@@ -4707,6 +5235,7 @@ impl Reviewer {
         inline_review: &str,
         findings: Option<&Vec<Value>>,
         _summary: &str,
+        defer_positive_to_series: bool,
     ) -> Result<()> {
         let sender_address = match &ctx.settings.smtp {
             Some(s) => s.sender_address.clone(),
@@ -4824,6 +5353,26 @@ impl Reviewer {
         );
 
         if total_issues_count == 0 && related.is_empty() {
+            if defer_positive_to_series {
+                debug!(
+                    "No issues found for patch {}/{} (ID: {}), deferring positive notification to series summary.",
+                    patchset_id, index, patch_id
+                );
+                ctx.db
+                    .insert_email_outbox(
+                        patch_id,
+                        "Skipped",
+                        "[]",
+                        "[]",
+                        "Skipped",
+                        msg_id_clean,
+                        &references_hdr,
+                        "Covered by series summary email",
+                    )
+                    .await?;
+                return Ok(());
+            }
+
             let mut sent_positive_review = false;
             if let Some((pos_to, pos_cc)) = EmailRouter::resolve_positive_recipients(
                 &policy,
@@ -4945,7 +5494,7 @@ impl Reviewer {
                     patchset_id, index, patch_id
                 );
                 ctx.db
-                    .insert_email_outbox(
+                    .insert_review_email_outbox(
                         patch_id,
                         "Muted",
                         "[]",
@@ -4954,6 +5503,8 @@ impl Reviewer {
                         msg_id_clean,
                         &references_hdr,
                         "Muted by policy",
+                        None,
+                        related.len(),
                     )
                     .await?;
                 ctx.db.release_preexisting_reservations(msg_id).await?;
@@ -5051,6 +5602,7 @@ impl Reviewer {
                         &references_hdr,
                         &final_body,
                         (!related.is_empty()).then_some(msg_id),
+                        related.len(),
                     )
                     .await?;
 
@@ -5073,6 +5625,351 @@ impl Reviewer {
         }
         Ok(())
     }
+
+    async fn resolve_patchset_reply_context(
+        ctx: &ReviewContext,
+        patchset: &PatchsetRow,
+    ) -> Result<Option<PatchsetReplyContext>> {
+        if patchset.mr_url.is_some() {
+            return Ok(None);
+        }
+
+        let Some(target_msg) = ctx
+            .db
+            .get_patchset_reply_target_message(patchset.id, patchset.message_id.as_deref())
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let policy = EmailPolicyConfig::load_async(&ctx.settings.review.email_policy_path)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to parse email policy: {}", e))?;
+
+        let sender_address = match &ctx.settings.smtp {
+            Some(s) => s.sender_address.clone(),
+            None => "sashiko-bot@localhost".to_string(),
+        };
+
+        let mut to_list =
+            crate::patch::split_address_list(target_msg.to.as_deref().unwrap_or_default());
+        let mut cc_list =
+            crate::patch::split_address_list(target_msg.cc.as_deref().unwrap_or_default());
+        if to_list.is_empty()
+            && cc_list.is_empty()
+            && let Some(info) = ctx.db.get_patchset_gate_info(patchset.id).await?
+        {
+            to_list = crate::patch::split_address_list(info.to_recipients.as_deref().unwrap_or(""));
+            cc_list = crate::patch::split_address_list(info.cc_recipients.as_deref().unwrap_or(""));
+        }
+
+        let author = target_msg
+            .author
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| patchset.author.clone())
+            .unwrap_or_default();
+        let raw_subject = target_msg
+            .subject
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| patchset.subject.clone())
+            .unwrap_or_default();
+
+        let msg_id_clean = target_msg
+            .message_id
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string();
+        let references_hdr = match &target_msg.references_hdr {
+            Some(refs) if !refs.trim().is_empty() => {
+                format!("{} {}", refs.trim(), msg_id_clean)
+            }
+            _ => msg_id_clean.clone(),
+        };
+        let reply_subject = if raw_subject.to_ascii_lowercase().starts_with("re:") {
+            raw_subject
+        } else {
+            format!("Re: {raw_subject}")
+        };
+
+        let domain = if ctx.settings.project.domain.is_empty() {
+            "sashiko.dev"
+        } else {
+            ctx.settings.project.domain.as_str()
+        };
+        let patchset_msg_id_clean = patchset
+            .message_id
+            .as_deref()
+            .unwrap_or(&target_msg.message_id)
+            .trim_matches(|c| c == '<' || c == '>');
+        let target_url = format!("https://{domain}/#/patchset/{patchset_msg_id_clean}");
+
+        let outbox_status = match &ctx.settings.smtp {
+            None => "Disabled",
+            Some(s) if s.dry_run => "Dry-Run",
+            _ => "Pending",
+        };
+
+        Ok(Some(PatchsetReplyContext {
+            policy,
+            sender_address,
+            to_list,
+            cc_list,
+            author,
+            reply_subject,
+            in_reply_to: msg_id_clean,
+            references_hdr,
+            target_url,
+            outbox_status,
+        }))
+    }
+
+    async fn queue_patchset_summary_email(
+        ctx: &ReviewContext,
+        patchset: &PatchsetRow,
+    ) -> Result<()> {
+        let Some(reply_ctx) = Self::resolve_patchset_reply_context(ctx, patchset).await? else {
+            return Ok(());
+        };
+        if Self::is_bot_loop_author(
+            &reply_ctx.policy,
+            &reply_ctx.author,
+            &reply_ctx.sender_address,
+        ) {
+            return Ok(());
+        }
+
+        let Some((pos_to, pos_cc)) = EmailRouter::resolve_positive_recipients(
+            &reply_ctx.policy,
+            &reply_ctx.to_list,
+            &reply_ctx.cc_list,
+            &reply_ctx.author,
+            &reply_ctx.sender_address,
+        ) else {
+            return Ok(());
+        };
+
+        let diffs = ctx.db.get_patch_diffs(patchset.id).await?;
+        if diffs.len() <= 1 {
+            return Ok(());
+        }
+
+        let completed_reviews = Self::latest_completed_reviews_by_part(
+            ctx.db
+                .get_completed_reviews_for_release(patchset.id)
+                .await?,
+        );
+        let reviews_by_patch: HashMap<i64, crate::db::ReleaseReview> = completed_reviews
+            .into_iter()
+            .map(|r| (r.patch_id, r))
+            .collect();
+        let inherited_indices: std::collections::HashSet<i64> = ctx
+            .db
+            .get_inherited_clean_patches(patchset.id)
+            .await?
+            .into_iter()
+            .map(|(_, idx)| idx)
+            .collect();
+
+        let outbox_related = ctx
+            .db
+            .get_patch_related_preexisting_counts(patchset.id)
+            .await?;
+
+        let mut outcomes = Vec::with_capacity(diffs.len());
+        for (patch_id, part_index, _diff, subject, _auth, _date, patch_msg_id) in &diffs {
+            let kind = if let Some(review) = reviews_by_patch.get(patch_id) {
+                let mut critical = 0usize;
+                let mut high = 0usize;
+                let mut medium = 0usize;
+                let mut low = 0usize;
+                for f in &review.findings {
+                    let preexisting = f
+                        .get("preexisting")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if preexisting {
+                        continue;
+                    }
+                    match Severity::from_str(
+                        f.get("severity").and_then(Value::as_str).unwrap_or("Low"),
+                    ) {
+                        Severity::Critical => critical += 1,
+                        Severity::High => high += 1,
+                        Severity::Medium => medium += 1,
+                        Severity::Low | Severity::Unknown => low += 1,
+                    }
+                }
+                let related_preexisting = match outbox_related.get(patch_id).copied() {
+                    Some(count) if count > 0 => count,
+                    _ => ctx
+                        .db
+                        .preexisting_disclosures_for_patch(patch_msg_id)
+                        .await?
+                        .len(),
+                };
+                if critical + high + medium + low > 0 || related_preexisting > 0 {
+                    crate::email_text::SeriesPatchOutcomeKind::WithIssues {
+                        critical,
+                        high,
+                        medium,
+                        low,
+                        related_preexisting,
+                    }
+                } else {
+                    crate::email_text::SeriesPatchOutcomeKind::Clean
+                }
+            } else if inherited_indices.contains(part_index) {
+                crate::email_text::SeriesPatchOutcomeKind::Clean
+            } else {
+                crate::email_text::SeriesPatchOutcomeKind::Skipped
+            };
+
+            outcomes.push(crate::email_text::SeriesPatchOutcome {
+                part_index: *part_index,
+                subject: subject.clone(),
+                kind,
+            });
+        }
+
+        let separate_replies_sent = matches!(
+            EmailRouter::resolve_recipients(
+                &reply_ctx.policy,
+                &reply_ctx.to_list,
+                &reply_ctx.cc_list,
+                &reply_ctx.author,
+                &reply_ctx.sender_address,
+            ),
+            EmailAction::Send { .. }
+        );
+
+        let Some(body) = crate::email_text::compose_patchset_summary_email(
+            &outcomes,
+            separate_replies_sent,
+            &reply_ctx.target_url,
+        ) else {
+            return Ok(());
+        };
+
+        let to_json = serde_json::to_string(&pos_to)?;
+        let cc_json = serde_json::to_string(&pos_cc)?;
+        ctx.db
+            .insert_patchset_email_outbox(
+                patchset.id,
+                crate::db::EmailKind::PatchsetSummary,
+                reply_ctx.outbox_status,
+                &to_json,
+                &cc_json,
+                &reply_ctx.reply_subject,
+                &reply_ctx.in_reply_to,
+                &reply_ctx.references_hdr,
+                &body,
+            )
+            .await?;
+
+        debug!(
+            "Queued consolidated series summary email for patchset {}",
+            patchset.id
+        );
+        Ok(())
+    }
+
+    async fn queue_patchset_failure_email(
+        ctx: &ReviewContext,
+        patchset: &PatchsetRow,
+        notice: PatchsetFailureNotice<'_>,
+    ) -> Result<()> {
+        let Some(reply_ctx) = Self::resolve_patchset_reply_context(ctx, patchset).await? else {
+            return Ok(());
+        };
+        if Self::is_bot_loop_author(
+            &reply_ctx.policy,
+            &reply_ctx.author,
+            &reply_ctx.sender_address,
+        ) {
+            return Ok(());
+        }
+
+        let Some((fail_to, fail_cc)) = EmailRouter::resolve_failure_recipients(
+            &reply_ctx.policy,
+            &reply_ctx.to_list,
+            &reply_ctx.cc_list,
+            &reply_ctx.author,
+            &reply_ctx.sender_address,
+        ) else {
+            return Ok(());
+        };
+
+        let body = match notice {
+            PatchsetFailureNotice::ApplyFailed {
+                total_patches,
+                attempts,
+            } => crate::email_text::compose_apply_failure_email(
+                total_patches,
+                attempts,
+                &reply_ctx.target_url,
+            ),
+            PatchsetFailureNotice::ReviewFailed {
+                total_patches,
+                failed_patch_indices,
+            } => crate::email_text::compose_review_failure_email(
+                total_patches,
+                failed_patch_indices,
+                &reply_ctx.target_url,
+            ),
+        };
+
+        let to_json = serde_json::to_string(&fail_to)?;
+        let cc_json = serde_json::to_string(&fail_cc)?;
+        ctx.db
+            .insert_patchset_email_outbox(
+                patchset.id,
+                crate::db::EmailKind::PatchsetFailure,
+                reply_ctx.outbox_status,
+                &to_json,
+                &cc_json,
+                &reply_ctx.reply_subject,
+                &reply_ctx.in_reply_to,
+                &reply_ctx.references_hdr,
+                &body,
+            )
+            .await?;
+
+        debug!(
+            "Queued opt-in failure notification email for patchset {}",
+            patchset.id
+        );
+        Ok(())
+    }
+}
+
+struct BaselineWorktreeOutcome {
+    found: Option<(i64, GitWorktree, String)>,
+    patch_commits: HashMap<i64, String>,
+    logs_json: String,
+    failure_summaries: Vec<crate::email_text::ApplyFailureSummary>,
+}
+
+enum PatchsetFailureNotice<'a> {
+    ApplyFailed {
+        total_patches: usize,
+        attempts: &'a [crate::email_text::ApplyFailureSummary],
+    },
+    ReviewFailed {
+        total_patches: usize,
+        failed_patch_indices: &'a [i64],
+    },
+}
+
+struct PatchsetReplyContext {
+    policy: EmailPolicyConfig,
+    sender_address: String,
+    to_list: Vec<String>,
+    cc_list: Vec<String>,
+    author: String,
+    reply_subject: String,
+    in_reply_to: String,
+    references_hdr: String,
+    target_url: String,
+    outbox_status: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5124,6 +6021,22 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn review_label_reflects_the_models_that_answered_or_were_refused() {
+        assert_eq!(review_model_label(&json!({}), "primary"), "primary");
+        assert_eq!(
+            review_model_label(&json!({"model_usage": {"fallback": {}}}), "primary"),
+            "fallback"
+        );
+        assert_eq!(
+            review_model_label(
+                &json!({"model_usage": {"primary": {}, "fallback": {}}}),
+                "primary"
+            ),
+            "mixed:fallback+primary"
+        );
+    }
 
     #[test]
     fn interaction_ids_are_unique_with_the_same_timestamp() {
@@ -6886,7 +7799,7 @@ fi
         let candidates = Reviewer::candidate_related_bugs(&ctx, &diffs).await;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["bug_id"], json!(101));
-        assert_eq!(candidates[0]["bugid"], json!("linux-bug-101"));
+        assert!(candidates[0].get("bugid").is_none());
         Ok(())
     }
 
@@ -7132,7 +8045,9 @@ read -r ai_response || exit 1
 case "$ai_response" in *'"type":"error"'*) while read -r _; do :; done; exit 1 ;; esac
 echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
 "#;
-        run_mock_child(settings, provider, mock_script).await
+        run_mock_child(settings, provider, mock_script)
+            .await
+            .map(|_| ())
     }
 
     /// Runs the parent side of a review against a scripted child.
@@ -7140,7 +8055,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         settings: Settings,
         provider: Arc<dyn AiProvider>,
         mock_script: &str,
-    ) -> Result<()> {
+    ) -> Result<(Value, Arc<Database>)> {
         let temp_dir = tempdir()?;
         let bin_path = temp_dir.path().join("mock_review");
         crate::test_support::write_executable_script(&bin_path, mock_script);
@@ -7178,12 +8093,12 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             .create_review(ps_id, Some(p_id), "mock", "mock", None, None)
             .await?;
 
-        run_review_tool_with_cmd(
+        let output = run_review_tool_with_cmd(
             Command::new(&bin_path),
             ps_id,
             &json!({}),
             &settings,
-            db,
+            db.clone(),
             "HEAD",
             Some(1),
             None,
@@ -7193,8 +8108,98 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             provider,
             Arc::new(Semaphore::new(56)),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok((output, db))
+    }
+
+    #[tokio::test]
+    async fn parent_preserves_per_model_usage_tool_attribution_and_error_chains() -> Result<()> {
+        use crate::ai::{AiResponseProvenance, ToolCall};
+
+        fn usage(tokens: usize) -> AiUsage {
+            AiUsage {
+                prompt_tokens: tokens,
+                total_tokens: tokens,
+                ..Default::default()
+            }
+        }
+
+        struct RoutedProvider;
+        #[async_trait]
+        impl AiProvider for RoutedProvider {
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                if request.context_tag.as_deref() == Some("error") {
+                    return Err(anyhow::anyhow!("inner").context("middle").context("outer"));
+                }
+                Ok(AiResponse {
+                    content: None,
+                    thought: None,
+                    thought_signature: None,
+                    truncated: false,
+                    usage: Some(usage(8)),
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call".into(),
+                        function_name: "read".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    }]),
+                })
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "configured".into(),
+                    context_window_size: 1000,
+                }
+            }
+
+            fn response_model(&self, _: &AiRequest) -> String {
+                "primary".into()
+            }
+
+            fn response_provenance(&self, request: &AiRequest) -> Option<AiResponseProvenance> {
+                (request.context_tag.as_deref() == Some("routed")).then(|| AiResponseProvenance {
+                    answer_model: "fallback".into(),
+                    usage_by_model: vec![
+                        ("primary".into(), usage(3)),
+                        ("fallback".into(), usage(5)),
+                    ],
+                })
+            }
+        }
+
+        let script = r#"#!/bin/bash
+read -r input || exit 1
+echo '{"type":"ai_request","tx_id":1,"payload":{"messages":[],"context_tag":"routed"}}'
+read -r first || exit 1
+echo '{"type":"ai_request","tx_id":2,"payload":{"messages":[],"context_tag":"direct"}}'
+read -r second || exit 1
+echo '{"type":"ai_request","tx_id":3,"payload":{"messages":[],"context_tag":"error"}}'
+read -r last || exit 1
+printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
+"#;
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".into();
+        let (output, db) = run_mock_child(settings, Arc::new(RoutedProvider), script).await?;
+        assert_eq!(output["last_reply"]["type"], "error");
+        assert_eq!(output["last_reply"]["tx_id"], 3);
+        assert_eq!(
+            output["last_reply"]["payload"]["message"],
+            "outer: middle: inner"
+        );
+        assert_eq!(
+            output["model_usage"],
+            json!({"primary": usage(11), "fallback": usage(5)})
+        );
+        let mut rows = db
+            .conn
+            .query("SELECT model FROM tool_usages ORDER BY id", ())
+            .await?;
+        for expected in ["fallback", "primary"] {
+            assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, expected);
+        }
+        assert!(rows.next().await?.is_none());
+        Ok(())
     }
 
     /// Records the conversation ID of every request the parent forwards.
@@ -9361,5 +10366,1446 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 "thread 'main' panicked at src/main.rs:10"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_consolidated_patchset_summary_email_and_per_patch_suppression() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let policy_path = temp_dir.path().join("mailing_lists.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+            [defaults]
+            reply_to = []
+            positive_review = "none"
+
+            ["linux-usb@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            positive_review = "all"
+            "#,
+        )?;
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.review.email_policy_path = policy_path.to_str().unwrap().to_string();
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@sashiko.dev".to_string(),
+            reply_to: None,
+            dry_run: false,
+        });
+
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings: settings.clone(),
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+
+        // Scenario 1: 6-patch series with cover letter: patches 1-4 and 6 clean, patch 5 has 2 findings.
+        let thread_id = db
+            .create_thread("cover-mixed@example.org", "[PATCH 0/6] usb: refactor", 1000)
+            .await?;
+        db.create_message(
+            "cover-mixed@example.org",
+            thread_id,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/6] usb: refactor",
+            1000,
+            "Cover letter body.\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                Some("cover-mixed@example.org"),
+                "cover-mixed@example.org",
+                "[PATCH 0/6] usb: refactor",
+                "Dev <dev@example.org>",
+                1000,
+                6,
+                0,
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.update_patchset_status(ps_id, "Reviewed").await?;
+
+        let mut patch_ids = Vec::new();
+        for idx in 1..=6u32 {
+            let mid = format!("p{idx}-mixed@example.org");
+            db.create_message(
+                &mid,
+                thread_id,
+                Some("cover-mixed@example.org"),
+                "Dev <dev@example.org>",
+                &format!("[PATCH {idx}/6] usb: part {idx}"),
+                1000 + i64::from(idx),
+                &format!("Commit {idx}\n\nSigned-off-by: Dev <dev@example.org>\n"),
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                None,
+            )
+            .await?;
+            let pid = db
+                .create_patch(ps_id, &mid, idx, "diff --git a/a b/a\n")
+                .await?;
+            patch_ids.push(pid);
+
+            let rev_id = db
+                .create_review(ps_id, Some(pid), "mock", "model", None, None)
+                .await?;
+            let inline = if idx == 5 {
+                "Inline review for patch 5"
+            } else {
+                "Looks good"
+            };
+            db.complete_review(
+                rev_id,
+                "Reviewed",
+                "done",
+                Some("done"),
+                None,
+                Some(inline),
+                None,
+            )
+            .await?;
+            if idx == 5 {
+                db.create_finding(crate::db::Finding {
+                    review_id: rev_id,
+                    severity: Severity::High,
+                    severity_explanation: None,
+                    problem: "Null deref".to_string(),
+                    preexisting: Some(false),
+                    locations: None,
+                })
+                .await?;
+                db.create_finding(crate::db::Finding {
+                    review_id: rev_id,
+                    severity: Severity::Medium,
+                    severity_explanation: None,
+                    problem: "Leak on error".to_string(),
+                    preexisting: Some(false),
+                    locations: None,
+                })
+                .await?;
+            }
+        }
+
+        let ps_row = PatchsetRow {
+            id: ps_id,
+            subject: Some("[PATCH 0/6] usb: refactor".to_string()),
+            status: Some("Reviewed".to_string()),
+            thread_id: Some(thread_id),
+            author: Some("Dev <dev@example.org>".to_string()),
+            date: Some(1000),
+            message_id: Some("cover-mixed@example.org".to_string()),
+            total_parts: Some(6),
+            received_parts: Some(6),
+            mailing_lists: vec![],
+            subsystems: vec![],
+            findings_low: None,
+            findings_medium: None,
+            findings_high: None,
+            findings_critical: None,
+            baseline_id: None,
+            slug: None,
+            failed_reason: None,
+            skip_filters: None,
+            only_filters: None,
+            target_review_count: Some(1),
+            model_name: None,
+            prompts_git_hash: None,
+            baseline_logs: None,
+            provider: None,
+            embargo_until: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            priority: None,
+        };
+
+        Reviewer::queue_patchset_notifications(&ctx, &ps_row).await?;
+
+        // Clean patches (1-4, 6) must be Skipped (not Pending), while patch 5 is Pending.
+        for (i, pid) in patch_ids.iter().enumerate() {
+            let idx = i + 1;
+            let status: String = db
+                .conn
+                .query(
+                    "SELECT status FROM email_outbox WHERE patch_id = ?",
+                    libsql::params![*pid],
+                )
+                .await?
+                .next()
+                .await?
+                .expect("patch outbox row")
+                .get(0)?;
+            if idx == 5 {
+                assert_eq!(status, "Pending", "patch 5 with findings must be Pending");
+            } else {
+                assert_eq!(
+                    status, "Skipped",
+                    "clean patch {idx} must be deferred to series summary"
+                );
+            }
+        }
+
+        // Exactly ONE consolidated PatchsetSummary email replying to the cover letter.
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT status, in_reply_to, subject, body, to_addresses, cc_addresses
+                   FROM email_outbox
+                  WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps_id],
+            )
+            .await?;
+        let row = rows.next().await?.expect("consolidated summary email");
+        assert_eq!(row.get::<String>(0)?, "Pending");
+        assert_eq!(row.get::<String>(1)?, "cover-mixed@example.org");
+        assert_eq!(row.get::<String>(2)?, "Re: [PATCH 0/6] usb: refactor");
+        let body: String = row.get(3)?;
+        assert!(
+            body.contains("- Patches 1-4 and 6: no issues found."),
+            "{body}"
+        );
+        assert!(
+            body.contains("- Patch 5 (\"usb: part 5\"): 2 potential issues (1 High, 1 Medium)"),
+            "{body}"
+        );
+        assert!(body.contains("separate reply to patch 5."), "{body}");
+        assert!(
+            rows.next().await?.is_none(),
+            "expected only 1 summary email"
+        );
+
+        // Scenario 2: 2-patch series where EVERY patch has issues -> NO summary email.
+        let thread2 = db
+            .create_thread("cover-allbad@example.org", "[PATCH 0/2] usb: bad", 2000)
+            .await?;
+        db.create_message(
+            "cover-allbad@example.org",
+            thread2,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/2] usb: bad",
+            2000,
+            "Cover\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps2 = db
+            .create_patchset(
+                thread2,
+                Some("cover-allbad@example.org"),
+                "cover-allbad@example.org",
+                "[PATCH 0/2] usb: bad",
+                "Dev <dev@example.org>",
+                2000,
+                2,
+                0,
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.update_patchset_status(ps2, "Reviewed").await?;
+        for idx in 1..=2u32 {
+            let mid = format!("p{idx}-bad@example.org");
+            db.create_message(
+                &mid,
+                thread2,
+                Some("cover-allbad@example.org"),
+                "Dev <dev@example.org>",
+                &format!("[PATCH {idx}/2] usb: bad {idx}"),
+                2000 + i64::from(idx),
+                "Commit\n",
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                None,
+            )
+            .await?;
+            let pid = db.create_patch(ps2, &mid, idx, "diff\n").await?;
+            let rev = db
+                .create_review(ps2, Some(pid), "mock", "model", None, None)
+                .await?;
+            db.complete_review(
+                rev,
+                "Reviewed",
+                "done",
+                Some("done"),
+                None,
+                Some("Inline"),
+                None,
+            )
+            .await?;
+            db.create_finding(crate::db::Finding {
+                review_id: rev,
+                severity: Severity::High,
+                severity_explanation: None,
+                problem: "Bug".to_string(),
+                preexisting: Some(false),
+                locations: None,
+            })
+            .await?;
+        }
+        let ps2_row = PatchsetRow {
+            id: ps2,
+            message_id: Some("cover-allbad@example.org".to_string()),
+            subject: Some("[PATCH 0/2] usb: bad".to_string()),
+            total_parts: Some(2),
+            received_parts: Some(2),
+            ..ps_row
+        };
+        Reviewer::queue_patchset_notifications(&ctx, &ps2_row).await?;
+        let summary_count: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps2],
+            )
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get(0)?;
+        assert_eq!(
+            summary_count, 0,
+            "all-issues series must not queue summary email"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opt_in_patchset_failure_notification_emails() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let policy_path = temp_dir.path().join("mailing_lists.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+            [defaults]
+            reply_to = []
+            failed_review = "none"
+
+            ["opt-in-author@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            failed_review = "author"
+
+            ["opt-in-all@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            cc = ["maint@example.org"]
+            failed_review = "all"
+
+            ["opt-out@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            "#,
+        )?;
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.review.email_policy_path = policy_path.to_str().unwrap().to_string();
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@sashiko.dev".to_string(),
+            reply_to: None,
+            dry_run: false,
+        });
+
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings: settings.clone(),
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+
+        let make_ps = |id: i64, mid: &str, subj: &str, mr_url: Option<&str>| PatchsetRow {
+            id,
+            subject: Some(subj.to_string()),
+            status: Some("Failed To Apply".to_string()),
+            thread_id: None,
+            author: Some("Dev <dev@example.org>".to_string()),
+            date: Some(1000),
+            message_id: Some(mid.to_string()),
+            total_parts: Some(3),
+            received_parts: Some(3),
+            mailing_lists: vec![],
+            subsystems: vec![],
+            findings_low: None,
+            findings_medium: None,
+            findings_high: None,
+            findings_critical: None,
+            baseline_id: None,
+            slug: None,
+            failed_reason: None,
+            skip_filters: None,
+            only_filters: None,
+            target_review_count: Some(1),
+            model_name: None,
+            prompts_git_hash: None,
+            baseline_logs: None,
+            provider: None,
+            embargo_until: None,
+            mr_url: mr_url.map(str::to_string),
+            mr_title: None,
+            mr_number: None,
+            priority: None,
+        };
+
+        // 1. FailedToApply on opt-in-author list -> 1 PatchsetFailure email to author only.
+        let t1 = db
+            .create_thread("cover-f1@example.org", "[PATCH 0/3] fail1", 100)
+            .await?;
+        db.create_message(
+            "cover-f1@example.org",
+            t1,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/3] fail1",
+            100,
+            "Cover\n",
+            "opt-in-author@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps1 = db
+            .create_patchset(
+                t1,
+                Some("cover-f1@example.org"),
+                "cover-f1@example.org",
+                "[PATCH 0/3] fail1",
+                "Dev <dev@example.org>",
+                100,
+                3,
+                0,
+                "opt-in-author@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        let attempts = vec![crate::email_text::ApplyFailureSummary {
+            baseline: "bpf-next/master".to_string(),
+            outcome: crate::email_text::ApplyAttemptOutcome::PatchFailed {
+                part_index: 2,
+                total_parts: 3,
+                reason: "context does not match",
+            },
+        }];
+        Reviewer::queue_patchset_failure_email(
+            &ctx,
+            &make_ps(ps1, "cover-f1@example.org", "[PATCH 0/3] fail1", None),
+            PatchsetFailureNotice::ApplyFailed {
+                total_patches: 3,
+                attempts: &attempts,
+            },
+        )
+        .await?;
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT status, to_addresses, cc_addresses, in_reply_to, body
+                   FROM email_outbox
+                  WHERE patchset_id = ? AND kind = 'patchset_failure'",
+                libsql::params![ps1],
+            )
+            .await?;
+        let row = rows.next().await?.expect("apply failure email queued");
+        assert_eq!(row.get::<String>(0)?, "Pending");
+        assert_eq!(row.get::<String>(1)?, "[\"Dev <dev@example.org>\"]");
+        assert_eq!(row.get::<String>(2)?, "[]");
+        assert_eq!(row.get::<String>(3)?, "cover-f1@example.org");
+        let body: String = row.get(4)?;
+        assert!(
+            body.contains("bpf-next/master: patch 2/3 failed to apply (context does not match)"),
+            "{body}"
+        );
+
+        // 2. FailedToApply on opt-out list -> 0 emails.
+        let t2 = db
+            .create_thread("cover-f2@example.org", "[PATCH 0/3] fail2", 200)
+            .await?;
+        db.create_message(
+            "cover-f2@example.org",
+            t2,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/3] fail2",
+            200,
+            "Cover\n",
+            "opt-out@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps2 = db
+            .create_patchset(
+                t2,
+                Some("cover-f2@example.org"),
+                "cover-f2@example.org",
+                "[PATCH 0/3] fail2",
+                "Dev <dev@example.org>",
+                200,
+                3,
+                0,
+                "opt-out@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        Reviewer::queue_patchset_failure_email(
+            &ctx,
+            &make_ps(ps2, "cover-f2@example.org", "[PATCH 0/3] fail2", None),
+            PatchsetFailureNotice::ApplyFailed {
+                total_patches: 3,
+                attempts: &attempts,
+            },
+        )
+        .await?;
+        let count2: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ?",
+                libsql::params![ps2],
+            )
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get(0)?;
+        assert_eq!(count2, 0, "opt-out list must not receive failure email");
+
+        // 3. ReviewFailed on opt-in-all list -> 1 PatchsetFailure email to author + list + cc.
+        let t3 = db
+            .create_thread("cover-f3@example.org", "[PATCH 0/4] fail3", 300)
+            .await?;
+        db.create_message(
+            "cover-f3@example.org",
+            t3,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/4] fail3",
+            300,
+            "Cover\n",
+            "opt-in-all@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps3 = db
+            .create_patchset(
+                t3,
+                Some("cover-f3@example.org"),
+                "cover-f3@example.org",
+                "[PATCH 0/4] fail3",
+                "Dev <dev@example.org>",
+                300,
+                4,
+                0,
+                "opt-in-all@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        Reviewer::queue_patchset_failure_email(
+            &ctx,
+            &make_ps(ps3, "cover-f3@example.org", "[PATCH 0/4] fail3", None),
+            PatchsetFailureNotice::ReviewFailed {
+                total_patches: 4,
+                failed_patch_indices: &[2, 4],
+            },
+        )
+        .await?;
+        let mut rows3 = db
+            .conn
+            .query(
+                "SELECT to_addresses, cc_addresses, body FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_failure'",
+                libsql::params![ps3],
+            )
+            .await?;
+        let row3 = rows3.next().await?.expect("review failure email queued");
+        let to3: Vec<String> = serde_json::from_str(&row3.get::<String>(0)?)?;
+        let cc3: Vec<String> = serde_json::from_str(&row3.get::<String>(1)?)?;
+        let body3: String = row3.get(2)?;
+        assert!(to3.contains(&"Dev <dev@example.org>".to_string()));
+        assert!(to3.contains(&"opt-in-all@vger.kernel.org".to_string()));
+        assert_eq!(cc3, vec!["maint@example.org".to_string()]);
+        assert!(
+            body3.contains("Patches that could not be reviewed: 2 and 4."),
+            "{body3}"
+        );
+
+        // 4. Forge PR never queues mailing-list failure email.
+        Reviewer::queue_patchset_failure_email(
+            &ctx,
+            &make_ps(
+                ps2,
+                "cover-f2@example.org",
+                "[PATCH 0/3] pr",
+                Some("https://github.com/org/repo/pull/1"),
+            ),
+            PatchsetFailureNotice::ReviewFailed {
+                total_patches: 3,
+                failed_patch_indices: &[1],
+            },
+        )
+        .await?;
+        let count_pr: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ?",
+                libsql::params![ps2],
+            )
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get(0)?;
+        assert_eq!(count_pr, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_summary_email_skips_placeholder_cover_and_preserves_dry_run_related_notes()
+    -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let policy_path = temp_dir.path().join("mailing_lists.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+            [defaults]
+            reply_to = []
+            positive_review = "none"
+
+            ["linux-usb@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            positive_review = "all"
+            "#,
+        )?;
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.review.email_policy_path = policy_path.to_str().unwrap().to_string();
+        // Dry-run releases unstamped preexisting_disclosures after queueing the per-patch email.
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@sashiko.dev".to_string(),
+            reply_to: None,
+            dry_run: true,
+        });
+
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings: settings.clone(),
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+
+        // Placeholder root message created by ensure_thread_for_message.
+        let thread_id = db
+            .ensure_thread_for_message("missing-root@example.org", 1000)
+            .await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                Some("missing-root@example.org"),
+                "missing-root@example.org",
+                "[PATCH 1/3] usb: clean part",
+                "Dev <dev@example.org>",
+                1000,
+                3,
+                0,
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        db.update_patchset_status(ps_id, "Reviewed").await?;
+
+        db.create_message(
+            "p1-ph@example.org",
+            thread_id,
+            Some("missing-root@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 1/3] usb: clean part",
+            1001,
+            "Clean patch\n\nSigned-off-by: Dev <dev@example.org>\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let p1 = db
+            .create_patch(ps_id, "p1-ph@example.org", 1, "diff\n")
+            .await?;
+        let r1 = db
+            .create_review(ps_id, Some(p1), "mock", "model", None, None)
+            .await?;
+        db.complete_review(r1, "Reviewed", "ok", Some("ok"), None, Some("Clean"), None)
+            .await?;
+
+        db.create_message(
+            "p2-ph@example.org",
+            thread_id,
+            Some("missing-root@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 2/3] usb: related bug part",
+            1002,
+            "Patch 2\n\nSigned-off-by: Dev <dev@example.org>\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let p2 = db
+            .create_patch(ps_id, "p2-ph@example.org", 2, "diff\n")
+            .await?;
+        let r2 = db
+            .create_review(ps_id, Some(p2), "mock", "model", None, None)
+            .await?;
+        db.complete_review(r2, "Reviewed", "ok", Some("ok"), None, Some("Inline"), None)
+            .await?;
+
+        // Reserve a related pre-existing bug on patch 2.
+        db.reserve_preexisting_disclosures(
+            "p2-ph@example.org",
+            &[crate::db::NewPreexistingDisclosure {
+                fingerprint: "fp-usb-leak".to_string(),
+                problem: "usb: pre-existing leak in same function".to_string(),
+                severity: Severity::High,
+                relation: crate::db::DisclosureRelation::SameCode,
+                locations_json: "[]".to_string(),
+                bug_key_json: "{}".to_string(),
+                report_text: "> err = usb_alloc();\n\nPre-existing leak.".to_string(),
+                files: vec!["drivers/usb/core.c".to_string()],
+                bug_id: None,
+                bugid: None,
+            }],
+            |_, _| false,
+        )
+        .await?;
+
+        db.create_message(
+            "p3-ph@example.org",
+            thread_id,
+            Some("missing-root@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 3/3] usb: mixed findings part",
+            1003,
+            "Patch 3\n\nSigned-off-by: Dev <dev@example.org>\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let p3 = db
+            .create_patch(ps_id, "p3-ph@example.org", 3, "diff\n")
+            .await?;
+        let r3 = db
+            .create_review(ps_id, Some(p3), "mock", "model", None, None)
+            .await?;
+        db.complete_review(r3, "Reviewed", "ok", Some("ok"), None, Some("Inline"), None)
+            .await?;
+        db.create_finding(Finding {
+            review_id: r3,
+            severity: Severity::High,
+            severity_explanation: None,
+            problem: "usb: null deref on error path".to_string(),
+            preexisting: Some(false),
+            locations: None,
+        })
+        .await?;
+        db.reserve_preexisting_disclosures(
+            "p3-ph@example.org",
+            &[crate::db::NewPreexistingDisclosure {
+                fingerprint: "fp-usb-uaf".to_string(),
+                problem: "usb: pre-existing uaf in caller".to_string(),
+                severity: Severity::High,
+                relation: crate::db::DisclosureRelation::SameCode,
+                locations_json: "[]".to_string(),
+                bug_key_json: "{}".to_string(),
+                report_text: "> kfree(dev);\n\nPre-existing UAF.".to_string(),
+                files: vec!["drivers/usb/core.c".to_string()],
+                bug_id: None,
+                bugid: None,
+            }],
+            |_, _| false,
+        )
+        .await?;
+
+        let ps_row = PatchsetRow {
+            id: ps_id,
+            subject: Some("[PATCH 1/3] usb: clean part".to_string()),
+            status: Some("Reviewed".to_string()),
+            thread_id: Some(thread_id),
+            author: Some("Dev <dev@example.org>".to_string()),
+            date: Some(1000),
+            message_id: Some("missing-root@example.org".to_string()),
+            total_parts: Some(3),
+            received_parts: Some(3),
+            mailing_lists: vec![],
+            subsystems: vec![],
+            findings_low: None,
+            findings_medium: None,
+            findings_high: None,
+            findings_critical: None,
+            baseline_id: None,
+            slug: None,
+            failed_reason: None,
+            skip_filters: None,
+            only_filters: None,
+            target_review_count: Some(1),
+            model_name: None,
+            prompts_git_hash: None,
+            baseline_logs: None,
+            provider: None,
+            embargo_until: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            priority: None,
+        };
+
+        Reviewer::queue_patchset_notifications(&ctx, &ps_row).await?;
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT status, in_reply_to, subject, to_addresses, body
+                   FROM email_outbox
+                  WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps_id],
+            )
+            .await?;
+        let row = rows.next().await?.expect("summary email queued");
+        assert_eq!(row.get::<String>(0)?, "Dry-Run");
+        assert_eq!(
+            row.get::<String>(1)?,
+            "p1-ph@example.org",
+            "placeholder cover must fall back to patch 1"
+        );
+        assert_eq!(row.get::<String>(2)?, "Re: [PATCH 1/3] usb: clean part");
+        assert!(row.get::<String>(3)?.contains("dev@example.org"));
+        let body: String = row.get(4)?;
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(body.contains("- Patch 1: no issues found."), "{body}");
+        assert!(
+            flat.contains("Patch 2 (\"usb: related bug part\"): 1 related pre-existing bug noted"),
+            "{body}"
+        );
+        assert!(
+            flat.contains(
+                "Patch 3 (\"usb: mixed findings part\"): 1 potential issue (1 High) and 1 related pre-existing bug"
+            ),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_related_bugs_preserved_on_retry_and_elapsed_embargo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("email_policy.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+            [defaults]
+            reply_to = []
+            positive_review = "none"
+
+            ["linux-usb@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            positive_review = "all"
+            "#,
+        )?;
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.review.email_policy_path = policy_path.to_str().unwrap().to_string();
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@sashiko.dev".to_string(),
+            reply_to: None,
+            dry_run: true,
+        });
+
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings: settings.clone(),
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+
+        // Scenario A: Partial-series retry in Dry-Run mode.
+        let thread_id = db
+            .create_thread("cover-retry@example.org", "usb", 1000)
+            .await?;
+        db.create_message(
+            "cover-retry@example.org",
+            thread_id,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/3] usb: retry series",
+            1000,
+            "Cover\n\nSigned-off-by: Dev <dev@example.org>\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                Some("cover-retry@example.org"),
+                "cover-retry@example.org",
+                "[PATCH 0/3] usb: retry series",
+                "Dev <dev@example.org>",
+                1000,
+                3,
+                0,
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        let baseline_id = db.create_baseline(None, None, None).await?;
+
+        let mut patch_ids = Vec::new();
+        for (idx, (msg_id, subj)) in [
+            ("p1-retry@example.org", "[PATCH 1/3] usb: clean part"),
+            ("p2-retry@example.org", "[PATCH 2/3] usb: related only"),
+            ("p3-retry@example.org", "[PATCH 3/3] usb: mixed findings"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part_index = (idx + 1) as i64;
+            db.create_message(
+                msg_id,
+                thread_id,
+                Some("cover-retry@example.org"),
+                "Dev <dev@example.org>",
+                subj,
+                1000 + part_index,
+                "Patch body\n\nSigned-off-by: Dev <dev@example.org>\n",
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                None,
+            )
+            .await?;
+            let pid = db
+                .create_patch(ps_id, msg_id, part_index as u32, "diff\n")
+                .await?;
+            let rid = db
+                .create_review(ps_id, Some(pid), "mock", "model", Some(baseline_id), None)
+                .await?;
+            db.complete_review(
+                rid,
+                "Reviewed",
+                "ok",
+                Some("ok"),
+                None,
+                Some("Inline"),
+                None,
+            )
+            .await?;
+            if part_index == 3 {
+                db.create_finding(Finding {
+                    review_id: rid,
+                    severity: Severity::High,
+                    severity_explanation: None,
+                    problem: "usb: null deref".to_string(),
+                    preexisting: Some(false),
+                    locations: None,
+                })
+                .await?;
+            }
+            if part_index >= 2 {
+                db.reserve_preexisting_disclosures(
+                    msg_id,
+                    &[crate::db::NewPreexistingDisclosure {
+                        fingerprint: format!("fp-retry-{part_index}"),
+                        problem: format!("usb: pre-existing bug {part_index}"),
+                        severity: Severity::High,
+                        relation: crate::db::DisclosureRelation::SameCode,
+                        locations_json: "[]".to_string(),
+                        bug_key_json: "{}".to_string(),
+                        report_text: format!("> bug_{part_index}();\n\nPre-existing bug."),
+                        files: vec!["drivers/usb/core.c".to_string()],
+                        bug_id: None,
+                        bugid: None,
+                    }],
+                    |_, _| false,
+                )
+                .await?;
+            }
+            patch_ids.push((pid, rid, msg_id));
+        }
+
+        let input_payload = serde_json::json!({
+            "message_id": "cover-retry@example.org",
+            "patches": [
+                { "index": 1, "message_id": "p1-retry@example.org" },
+                { "index": 2, "message_id": "p2-retry@example.org" },
+                { "index": 3, "message_id": "p3-retry@example.org" },
+            ]
+        });
+
+        // Attempt 1 finishes patches 2 and 3 and queues their Dry-Run emails,
+        // releasing their unstamped preexisting_disclosures rows.
+        for (idx, (pid, rid, msg_id)) in patch_ids.iter().enumerate().skip(1) {
+            let findings = if idx == 2 {
+                vec![serde_json::json!({
+                    "severity": "High",
+                    "problem": "usb: null deref",
+                    "preexisting": false,
+                })]
+            } else {
+                Vec::new()
+            };
+            Reviewer::queue_notifications_for_patch(
+                &ctx,
+                ps_id,
+                Some(*rid),
+                *pid,
+                msg_id,
+                "cover-retry@example.org",
+                (idx + 1) as i64,
+                "Inline",
+                Some(&findings),
+                "ok",
+                true,
+            )
+            .await?;
+            assert!(
+                db.preexisting_disclosures_for_patch(msg_id)
+                    .await?
+                    .is_empty(),
+                "Dry-Run releases unstamped reservations on attempt 1"
+            );
+        }
+
+        // Attempt 2 retries the series: patches 2 and 3 hit the
+        // successful_count >= target_review_count path and must NOT overwrite
+        // their Dry-Run outbox rows or drop their related pre-existing counts.
+        for (idx, (pid, _, _)) in patch_ids.iter().enumerate() {
+            let res = Reviewer::process_patch_review(
+                &ctx,
+                ps_id,
+                *pid,
+                (idx + 1) as i64,
+                "HEAD",
+                Some(baseline_id),
+                &input_payload,
+                None,
+                None,
+                None,
+                "diff\n",
+                None,
+            )
+            .await?;
+            assert!(matches!(res, PatchResult::Success));
+        }
+
+        // Verify patch 2 was NOT overwritten to Skipped and patch 3 kept its related section.
+        for (pid, expected_text) in [
+            (patch_ids[1].0, "usb: pre-existing bug 2"),
+            (patch_ids[2].0, "usb: pre-existing bug 3"),
+        ] {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT status, body, related_preexisting_count
+                       FROM email_outbox
+                      WHERE patch_id = ?
+                      ORDER BY id DESC LIMIT 1",
+                    libsql::params![pid],
+                )
+                .await?;
+            let row = rows.next().await?.expect("patch email outbox row");
+            assert_eq!(row.get::<String>(0)?, "Dry-Run");
+            let body: String = row.get(1)?;
+            assert!(body.contains(expected_text), "{body}");
+            assert_eq!(row.get::<i64>(2)?, 1);
+        }
+
+        db.update_patchset_status(ps_id, "Reviewed").await?;
+        let ps_row = PatchsetRow {
+            id: ps_id,
+            subject: Some("[PATCH 0/3] usb: retry series".to_string()),
+            status: Some("Reviewed".to_string()),
+            thread_id: Some(thread_id),
+            author: Some("Dev <dev@example.org>".to_string()),
+            date: Some(1000),
+            message_id: Some("cover-retry@example.org".to_string()),
+            total_parts: Some(3),
+            received_parts: Some(3),
+            mailing_lists: vec![],
+            subsystems: vec![],
+            findings_low: None,
+            findings_medium: None,
+            findings_high: None,
+            findings_critical: None,
+            baseline_id: Some(baseline_id),
+            slug: None,
+            failed_reason: None,
+            skip_filters: None,
+            only_filters: None,
+            target_review_count: Some(1),
+            model_name: None,
+            prompts_git_hash: None,
+            baseline_logs: None,
+            provider: None,
+            embargo_until: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            priority: None,
+        };
+        Reviewer::queue_patchset_summary_email(&ctx, &ps_row).await?;
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT body FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps_id],
+            )
+            .await?;
+        let summary_body: String = rows.next().await?.expect("summary row").get(0)?;
+        let flat = summary_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            summary_body.contains("- Patch 1: no issues found."),
+            "{summary_body}"
+        );
+        assert!(
+            flat.contains("Patch 2 (\"usb: related only\"): 1 related pre-existing bug noted"),
+            "{summary_body}"
+        );
+        assert!(
+            flat.contains(
+                "Patch 3 (\"usb: mixed findings\"): 1 potential issue (1 High) and 1 related pre-existing bug"
+            ),
+            "{summary_body}"
+        );
+
+        // Scenario B: Elapsed embargo (embargo_until <= now) in Dry-Run mode.
+        let tid_emb = db
+            .create_thread("cover-emb@example.org", "usb", 2000)
+            .await?;
+        db.create_message(
+            "cover-emb@example.org",
+            tid_emb,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/2] usb: elapsed embargo series",
+            2000,
+            "Cover\n\nSigned-off-by: Dev <dev@example.org>\n",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_emb = db
+            .create_patchset(
+                tid_emb,
+                Some("cover-emb@example.org"),
+                "cover-emb@example.org",
+                "[PATCH 0/2] usb: elapsed embargo series",
+                "Dev <dev@example.org>",
+                2000,
+                2,
+                0,
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        // Set an embargo timestamp that has already elapsed in the past.
+        db.set_patchset_embargo_until(ps_emb, 1).await?;
+        let mut emb_patches = Vec::new();
+        for (idx, (msg_id, subj)) in [
+            ("p1-emb@example.org", "[PATCH 1/2] usb: emb clean"),
+            ("p2-emb@example.org", "[PATCH 2/2] usb: emb related"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part_index = (idx + 1) as i64;
+            db.create_message(
+                msg_id,
+                tid_emb,
+                Some("cover-emb@example.org"),
+                "Dev <dev@example.org>",
+                subj,
+                2000 + part_index,
+                "Patch body\n\nSigned-off-by: Dev <dev@example.org>\n",
+                "linux-usb@vger.kernel.org",
+                "",
+                None,
+                None,
+            )
+            .await?;
+            let pid = db
+                .create_patch(ps_emb, msg_id, part_index as u32, "diff\n")
+                .await?;
+            let rid = db
+                .create_review(ps_emb, Some(pid), "mock", "model", Some(baseline_id), None)
+                .await?;
+            db.complete_review(
+                rid,
+                "Reviewed",
+                "ok",
+                Some("ok"),
+                None,
+                Some("Inline"),
+                None,
+            )
+            .await?;
+            if part_index == 2 {
+                db.reserve_preexisting_disclosures(
+                    msg_id,
+                    &[crate::db::NewPreexistingDisclosure {
+                        fingerprint: "fp-emb-2".to_string(),
+                        problem: "usb: embargoed related bug".to_string(),
+                        severity: Severity::High,
+                        relation: crate::db::DisclosureRelation::SameCode,
+                        locations_json: "[]".to_string(),
+                        bug_key_json: "{}".to_string(),
+                        report_text: "> emb_bug();\n\nPre-existing bug.".to_string(),
+                        files: vec!["drivers/usb/core.c".to_string()],
+                        bug_id: None,
+                        bugid: None,
+                    }],
+                    |_, _| false,
+                )
+                .await?;
+            }
+            emb_patches.push(pid);
+        }
+
+        let emb_payload = serde_json::json!({
+            "message_id": "cover-emb@example.org",
+            "patches": [
+                { "index": 1, "message_id": "p1-emb@example.org" },
+                { "index": 2, "message_id": "p2-emb@example.org" },
+            ]
+        });
+
+        // Even though embargo_until == 1 is already <= now, process_patch_review
+        // must defer queueing to release_patchset_results so notifications only
+        // run once.
+        for (idx, pid) in emb_patches.iter().enumerate() {
+            let res = Reviewer::process_patch_review(
+                &ctx,
+                ps_emb,
+                *pid,
+                (idx + 1) as i64,
+                "HEAD",
+                Some(baseline_id),
+                &emb_payload,
+                None,
+                None,
+                None,
+                "diff\n",
+                Some(1),
+            )
+            .await?;
+            assert!(matches!(res, PatchResult::Success));
+        }
+        assert!(
+            !db.has_active_email_outbox_for_patch(emb_patches[1]).await?,
+            "elapsed embargo must defer per-patch queueing until release"
+        );
+        assert_eq!(
+            db.preexisting_disclosures_for_patch("p2-emb@example.org")
+                .await?
+                .len(),
+            1,
+            "reservations must remain intact until release_patchset_results"
+        );
+
+        db.update_patchset_status(ps_emb, "Reviewed").await?;
+        let emb_ps_row = PatchsetRow {
+            id: ps_emb,
+            subject: Some("[PATCH 0/2] usb: elapsed embargo series".to_string()),
+            message_id: Some("cover-emb@example.org".to_string()),
+            thread_id: Some(tid_emb),
+            total_parts: Some(2),
+            received_parts: Some(2),
+            embargo_until: Some(1),
+            ..ps_row
+        };
+        Reviewer::release_patchset_results(&ctx, &emb_ps_row).await?;
+
+        let mut p2_rows = db
+            .conn
+            .query(
+                "SELECT status, body, related_preexisting_count
+                   FROM email_outbox
+                  WHERE patch_id = ?
+                  ORDER BY id DESC LIMIT 1",
+                libsql::params![emb_patches[1]],
+            )
+            .await?;
+        let p2_row = p2_rows.next().await?.expect("patch 2 outbox row");
+        assert_eq!(p2_row.get::<String>(0)?, "Dry-Run");
+        assert!(
+            p2_row
+                .get::<String>(1)?
+                .contains("usb: embargoed related bug")
+        );
+        assert_eq!(p2_row.get::<i64>(2)?, 1);
+
+        let mut emb_sum_rows = db
+            .conn
+            .query(
+                "SELECT body FROM email_outbox WHERE patchset_id = ? AND kind = 'patchset_summary'",
+                libsql::params![ps_emb],
+            )
+            .await?;
+        let emb_sum_body: String = emb_sum_rows
+            .next()
+            .await?
+            .expect("emb summary row")
+            .get(0)?;
+        let emb_flat = emb_sum_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            emb_sum_body.contains("- Patch 1: no issues found."),
+            "{emb_sum_body}"
+        );
+        assert!(
+            emb_flat.contains("Patch 2 (\"usb: emb related\"): 1 related pre-existing bug noted"),
+            "{emb_sum_body}"
+        );
+        Ok(())
     }
 }

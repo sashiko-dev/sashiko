@@ -76,10 +76,7 @@ impl HistoryProfile {
     /// The profile of a project whose review workflow has a `history` stage.
     /// Projects without one return `None`, and nothing is collected for them.
     pub fn for_project(project: ProjectId) -> Option<Self> {
-        match project {
-            ProjectId::Qemu => Some(QEMU_PROFILE),
-            ProjectId::Linux | ProjectId::Sashiko | ProjectId::Gcc | ProjectId::Zephyr => None,
-        }
+        (project == ProjectId::Qemu).then_some(QEMU_PROFILE)
     }
 
     /// Whether the history of `path` can constrain the code under review.
@@ -1561,14 +1558,13 @@ mod tests {
     }
 
     #[test]
-    fn projects_without_history_stage_have_no_profile() {
-        for project in [
-            ProjectId::Linux,
-            ProjectId::Sashiko,
-            ProjectId::Gcc,
-            ProjectId::Zephyr,
-        ] {
-            assert!(HistoryProfile::for_project(project).is_none());
+    fn only_qemu_has_a_history_profile() {
+        for &project in ProjectId::ALL {
+            assert_eq!(
+                HistoryProfile::for_project(project).is_some(),
+                project == ProjectId::Qemu,
+                "{project:?}"
+            );
         }
     }
 

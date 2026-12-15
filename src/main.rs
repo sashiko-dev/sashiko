@@ -23,7 +23,8 @@ use sashiko::events::{Event, MessageSource, ParsedArticle};
 use sashiko::ingestor::Ingestor;
 use sashiko::local_review::{
     ProgressEvent, ReviewOptions, WorkerOptions, format_agent_review_output, print_worker_json,
-    result_has_error, result_has_high_or_critical_findings, run_git_review, run_worker_from_stdin,
+    result_failed_stages, result_has_high_or_critical_findings, result_is_incomplete,
+    run_git_review, run_worker_from_stdin,
 };
 use sashiko::project::ProjectId;
 use sashiko::prompt_bundle;
@@ -44,12 +45,16 @@ use tokio::sync::{Semaphore, mpsc};
 #[cfg(feature = "server")]
 use tracing::error;
 use tracing::{debug, info, warn};
-use tracing_subscriber::fmt;
 
 const DEFAULT_SETTINGS: &str = include_str!("../docs/examples/Settings.example.toml");
 
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(
+    author,
+    about,
+    long_about = None,
+    version = env!("SASHIKO_VERSION_STRING")
+)]
 struct Cli {
     /// Number of last messages to ingest
     #[arg(long)]
@@ -157,6 +162,15 @@ enum Commands {
         #[arg(long)]
         cheap: bool,
 
+        /// Run an experimental series-level design assessment alongside bug review
+        #[arg(long)]
+        design: bool,
+
+        /// Allow the model to run build/compile commands in the review worktree
+        /// (off by default; only for trusted local reviews)
+        #[arg(long)]
+        allow_local_exec: bool,
+
         /// Verify and report pre-existing bugs in the touched code
         #[arg(long)]
         report_preexisting: bool,
@@ -171,7 +185,7 @@ enum Commands {
         #[arg(
             long,
             value_name = "SEVERITY",
-            default_value = "medium",
+            default_value = "high",
             requires = "report_related_preexisting"
         )]
         related_preexisting_min_severity: sashiko::db::SeverityFloor,
@@ -535,6 +549,8 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             no_ai,
             resume,
             cheap,
+            design,
+            allow_local_exec,
             ai_provider,
             model,
             effort,
@@ -544,6 +560,8 @@ fn cli_overrides(cli: &Cli) -> Overrides {
             no_ai: *no_ai,
             resume: *resume,
             cheap: *cheap,
+            design: *design,
+            allow_local_exec: *allow_local_exec,
             ai_provider: ai_provider.clone(),
             ai_model: model.clone(),
             effort: effort.or(cli.effort),
@@ -636,7 +654,7 @@ fn exit_worker_with_error(error: String) -> ! {
         "patchset_id": 0,
         "error": error
     }));
-    std::process::exit(1);
+    exit_dropping_sessions(1);
 }
 
 /// Formats a top-level CLI error chain using `Display` instead of `Debug`,
@@ -691,8 +709,60 @@ fn format_daemon_startup_error(settings_path: &Path, reason: &str) -> String {
 async fn main() {
     if let Err(err) = try_main().await {
         eprintln!("Error: {}", format_cli_error(err.as_ref()));
-        std::process::exit(1);
+        exit_dropping_sessions(1);
     }
+    // A provider dropped on the way out leaves its removals queued on the
+    // blocking pool, which the runtime may shut down before running them
+    sashiko::ai::claude_cli::remove_session_files();
+}
+
+fn configured_repository(settings: &Settings) -> Option<PathBuf> {
+    (!settings.git.repository_path.trim().is_empty())
+        .then(|| PathBuf::from(&settings.git.repository_path))
+}
+
+/// Check every checkout that can supply settings to a direct Codex run.
+/// A daemon's stdio worker leaves provider configuration to its parent.
+fn uses_checkout_codex_settings(
+    command: &Commands,
+    path: &Path,
+    settings: &Settings,
+    cwd: &Path,
+) -> bool {
+    if !settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+        return false;
+    }
+    let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
+    let in_worktree = |dir: &Path| Settings::config_in_worktree(path, dir);
+    let in_target = match command {
+        Commands::Init { .. } | Commands::Repo { .. } => return false,
+        Commands::Review { .. } | Commands::Notes { .. } => return in_repository(cwd),
+        Commands::Scan { repo, .. } => scan_repository(repo.as_deref(), settings)
+            .as_deref()
+            .is_some_and(in_repository),
+        Commands::Worker { reuse_worktree, .. } => {
+            // The worker resolves the baseline in the repository but may
+            // run the review in a separate, already populated worktree.
+            reuse_worktree.as_deref().is_some_and(in_repository)
+                || configured_repository(settings)
+                    .as_deref()
+                    .is_some_and(in_repository)
+        }
+        // Match configure_benchmark_settings: analysis ignores --repo, and
+        // a remote URL does not override the local repository path.
+        Commands::Benchmark {
+            repo: Some(repo),
+            analyze_only: false,
+            ..
+        } if Path::new(repo).exists() => in_worktree(Path::new(repo)),
+        // Database-only commands do not require a local repository.
+        Commands::Benchmark { .. } | Commands::Bugs { .. } => configured_repository(settings)
+            .as_deref()
+            .is_some_and(in_worktree),
+    };
+    // Settings.toml is discovered in the invocation directory regardless
+    // of which target the file or --repo selects.
+    in_target || in_worktree(cwd)
 }
 
 async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
@@ -740,22 +810,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let level_only_logs = std::env::var("SASHIKO_LOG_LEVEL_ONLY").is_ok();
     let use_ansi = std::env::var("NO_COLOR").is_err() && std::io::stderr().is_terminal();
 
-    let builder = fmt()
-        .with_env_filter(env_filter)
-        .with_writer(sashiko::logging::IgnoreBrokenPipe(std::io::stderr))
-        .with_ansi(use_ansi);
-
-    if plain_logs {
-        builder
-            .with_level(false)
-            .with_target(false)
-            .without_time()
-            .init();
-    } else if level_only_logs {
-        builder.with_target(false).without_time().init();
-    } else {
-        builder.init();
-    }
+    sashiko::logging::init_subscriber(env_filter, plain_logs, level_only_logs, use_ansi);
 
     if let Some(warning) = filter_warning {
         warn!("{warning}");
@@ -769,6 +824,27 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // known: the flags were parsed a few lines up and the file has just been
     // read. Nothing dispatched below sees two sources. Only the daemon reports
     // what changed, as it always has.
+    // A Settings.toml auto-discovered from the reviewed repository is not a
+    // trustworthy source for local_exec: an untrusted checkout could enable it
+    // and set a malicious allowlist, so `sashiko review` would run attacker
+    // chosen commands. Honour local_exec only from --settings, SASHIKO_CONFIG,
+    // or the user config. Strip the repo-local fields before layering CLI
+    // overrides, and only when the file actually set them.
+    if matches!(cli.command, Some(Commands::Review { .. }))
+        && Settings::resolved_repo_local(Some(&settings_path))
+        && let Ok(settings) = settings_result.as_mut()
+    {
+        let had_local_exec = settings.review.local_exec;
+        let had_commands = !settings.review.local_exec_commands.is_empty();
+        let env_local_exec = std::env::var("SASHIKO__REVIEW__LOCAL_EXEC").is_ok();
+        settings.strip_untrusted_local_exec(env_local_exec);
+        if (had_local_exec && !env_local_exec) || had_commands {
+            tracing::warn!(
+                "ignoring [review] local_exec from a settings file inside the checkout; pass --settings <abs-path-outside-checkout> or set SASHIKO_CONFIG to one to enable it"
+            );
+        }
+    }
+
     let overridden = match settings_result.as_mut() {
         Ok(settings) => {
             if !matches!(
@@ -779,7 +855,18 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!("{} (in {})", warning, settings_path.display());
                 }
             }
-            settings.apply_overrides(cli_overrides(&cli))
+            let overridden = settings.apply_overrides(cli_overrides(&cli));
+            if let Some(command) = &cli.command
+                && uses_checkout_codex_settings(command, &settings_path, settings, Path::new("."))
+            {
+                let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
+                if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
+                    warn!(
+                        "ignoring checkout-supplied Codex fallbacks; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS"
+                    );
+                }
+            }
+            overridden
         }
         Err(_) => Vec::new(),
     };
@@ -937,6 +1024,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         custom_prompt: custom_prompt.clone(),
                         scratch_clone: false,
                         current_tree: false,
+                        reviewing_head: false,
                         agent: *agent,
                         report_preexisting: *report_preexisting,
                         related_preexisting: RelatedPreexistingMode::from_min_severity(
@@ -948,7 +1036,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
 
                 match result {
-                    Ok(val) => {
+                    Ok(mut val) => {
+                        let fv = sashiko::metrics::get_ai_errors(
+                            sashiko::metrics::AiErrorKind::FormatViolation,
+                        );
+                        if fv > 0
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert("format_violations".to_string(), serde_json::json!(fv));
+                        }
                         print_worker_json(&val).map_err(Box::<dyn std::error::Error>::from)?;
                         return Ok(());
                     }
@@ -1181,9 +1277,12 @@ async fn run_daemon(
         warn!("Patchset MAINTAINERS attribution backfill failed: {e}");
     }
 
-    // Brings stored upstream grant rows in line with the grants loaded now.
-    // A failure leaves the rows from the last complete walk in place, and the
-    // walk is retried on the next boot.
+    // Brings stored MAINTAINERS bug sections and upstream grant rows in line
+    // with the index loaded now. A failure leaves the rows from the last
+    // complete walk in place, and the walk is retried on the next boot or sync.
+    if let Err(e) = sashiko::backfill::reconcile_bug_maintainer_sections(&db).await {
+        error!("MAINTAINERS bug section reconciliation failed: {e:#}");
+    }
     if let Err(e) = sashiko::backfill::reconcile_upstream_grant_sections(&db).await {
         error!("Upstream grant reconciliation failed: {e:#}");
     }
@@ -1273,6 +1372,7 @@ async fn run_daemon(
                             mr_url: None,
                             mr_title: None,
                             mr_number: None,
+                            submitter_email: None,
                             receipt: None,
                         })
                         .await
@@ -1355,6 +1455,7 @@ async fn run_daemon(
                             mr_url,
                             mr_title,
                             mr_number,
+                            submitter_email: None,
                             receipt: None,
                         })
                         .await
@@ -1390,6 +1491,7 @@ async fn run_daemon(
                         skip_subjects,
                         only_subjects,
                         submitted_at,
+                        submitter_email,
                     } => {
                         let submission = RawMboxSubmission {
                             raw,
@@ -1400,6 +1502,7 @@ async fn run_daemon(
                             skip_subjects,
                             only_subjects,
                             submitted_at,
+                            submitter_email,
                         };
                         // Offload parsing
                         let articles =
@@ -1464,6 +1567,7 @@ async fn run_daemon(
                                         mr_url: None,
                                         mr_title: None,
                                         mr_number: None,
+                                        submitter_email: None,
                                         receipt,
                                     })
                                     .await
@@ -1556,6 +1660,20 @@ async fn run_daemon(
                     }
                 };
                 let mut receipt = article.receipt.take();
+                let ingest_src = if article.mr_url.is_some() {
+                    sashiko::metrics::IngestSource::Forge
+                } else {
+                    match article.source {
+                        MessageSource::Nntp => sashiko::metrics::IngestSource::Nntp,
+                        MessageSource::ApiInject | MessageSource::ApiFetchThread => {
+                            sashiko::metrics::IngestSource::Api
+                        }
+                        MessageSource::GitFetch
+                        | MessageSource::GitImport
+                        | MessageSource::GitArchive => sashiko::metrics::IngestSource::Git,
+                    }
+                };
+                let was_failed_event = article.failed_error.is_some();
                 match process_parsed_article(
                     &worker_db,
                     article,
@@ -1572,11 +1690,19 @@ async fn run_daemon(
                         if let Some(receipt) = receipt.as_mut() {
                             receipt.settle();
                         }
+                        if was_failed_event {
+                            sashiko::metrics::inc_ingest_error(ingest_src);
+                        } else {
+                            sashiko::metrics::inc_messages_ingested(ingest_src, 1);
+                        }
                         total_ingested += 1;
                     }
                     // The receipt is dropped unsettled, which reports the
                     // article as lost and keeps the mark below it.
-                    ProcessStatus::Error => total_errors += 1,
+                    ProcessStatus::Error => {
+                        sashiko::metrics::inc_ingest_error(ingest_src);
+                        total_errors += 1;
+                    }
                 }
                 total_processed += 1;
 
@@ -1696,8 +1822,8 @@ async fn run_daemon(
             smtp_settings,
             settings.server.log_sign_in_links,
         );
-        if let Some(hb) = email_worker_heartbeat {
-            email_worker = email_worker.with_heartbeat(hb);
+        if let Some(ref hb) = email_worker_heartbeat {
+            email_worker = email_worker.with_heartbeat(Arc::clone(hb));
         }
         let email_worker = Arc::new(email_worker);
 
@@ -1857,7 +1983,10 @@ async fn run_daemon(
 
     // Start Git Sync Worker
     let sync_handle = {
-        let sync_worker = Arc::new(sashiko::worker::sync::GitSyncWorker::new(repo_path.clone()));
+        let sync_worker = Arc::new(
+            sashiko::worker::sync::GitSyncWorker::new(repo_path.clone())
+                .with_maintainers_sync(project, db.clone()),
+        );
         spawn_supervised_worker("GitSyncWorker", move || {
             let worker = Arc::clone(&sync_worker);
             async move {
@@ -1888,12 +2017,23 @@ async fn run_daemon(
         }
     });
 
+    let stats_backfill_db = db.clone();
+    let stats_backfill_handle = tokio::spawn(async move {
+        sashiko::worker::stats_backfill::run_stats_backfill_loop(stats_backfill_db).await;
+    });
+
     let metrics_db = db.clone();
     let metrics_repo_path = repo_path.clone();
+    let metrics_email_hb = email_worker_heartbeat.clone();
+    let metrics_flush_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let worker_flush_lock = Arc::clone(&metrics_flush_lock);
     let metrics_handle = spawn_supervised_worker("MetricsWorker", move || {
         let metrics_db = Arc::clone(&metrics_db);
         let metrics_repo_path = metrics_repo_path.clone();
+        let metrics_email_hb = metrics_email_hb.clone();
+        let worker_flush_lock = Arc::clone(&worker_flush_lock);
         async move {
+            let mut tick: u64 = 0;
             loop {
                 if let Ok(pending) = metrics_db.count_pending_patches().await {
                     sashiko::metrics::set_pending_patches(pending);
@@ -1901,16 +2041,47 @@ async fn run_daemon(
                 if let Ok(reviewing) = metrics_db.count_reviewing_patches().await {
                     sashiko::metrics::set_reviewing_patches(reviewing);
                 }
-                if let Ok(messages) = metrics_db.count_messages(None, None).await {
+                if let Ok(messages) = metrics_db.count_messages_stored_o1().await {
                     sashiko::metrics::set_messages(messages);
                 }
-                if let Ok(patchsets) = metrics_db.count_patchsets(None, None).await {
+                if let Ok(patchsets) = metrics_db.count_patchsets_stored_o1().await {
                     sashiko::metrics::set_patchsets(patchsets);
                 }
                 match sashiko::git_ops::pack_stats(&metrics_repo_path).await {
                     Ok((packs, bytes)) => sashiko::metrics::set_repo_packs(packs, bytes),
                     Err(e) => warn!("Failed to count packs in the review repository: {}", e),
                 }
+                sashiko::git_ops::refresh_remote_freshness_metrics(&metrics_repo_path).await;
+                let now_ts = chrono::Utc::now().timestamp();
+                if let Some(ref hb) = metrics_email_hb {
+                    let last = hb.load(std::sync::atomic::Ordering::Relaxed);
+                    sashiko::metrics::set_email_worker_heartbeat_age_secs(
+                        now_ts.saturating_sub(last).max(0),
+                    );
+                } else {
+                    sashiko::metrics::set_email_worker_heartbeat_age_secs(-1);
+                }
+
+                {
+                    let _flush_guard = worker_flush_lock.lock().await;
+                    let pending = sashiko::metrics::prepare_runtime_flush();
+                    if !pending.is_empty() {
+                        match metrics_db
+                            .flush_rollup_samples(now_ts, pending.samples())
+                            .await
+                        {
+                            Ok(()) => sashiko::metrics::commit_runtime_flush(&pending),
+                            Err(e) => warn!("Failed to flush runtime metrics rollups: {}", e),
+                        }
+                    }
+                }
+
+                if tick.is_multiple_of(60)
+                    && let Err(e) = metrics_db.reap_expired_rollups(now_ts, 5_000).await
+                {
+                    warn!("Failed to reap expired stats rollups: {}", e);
+                }
+                tick = tick.wrapping_add(1);
                 tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
             }
         }
@@ -1952,10 +2123,25 @@ async fn run_daemon(
         h.abort();
     }
     commit_graph_handle.abort();
+    stats_backfill_handle.abort();
     sync_handle.abort();
     repack_handle.abort();
     reviewer_handle.abort();
+    // Serialize with any in-flight MetricsWorker flush before aborting it so
+    // an already-committed DB write always updates FLUSH_WATERMARK before the
+    // final shutdown flush reads it.
+    let _metrics_flush_guard = metrics_flush_lock.lock().await;
     metrics_handle.abort();
+    let _ = metrics_handle.await;
+
+    let final_flush = sashiko::metrics::prepare_runtime_flush();
+    if !final_flush.is_empty()
+        && let Ok(()) = db
+            .flush_rollup_samples(chrono::Utc::now().timestamp(), final_flush.samples())
+            .await
+    {
+        sashiko::metrics::commit_runtime_flush(&final_flush);
+    }
 
     // A token from a dead server authenticates nothing, since the next one
     // draws a new secret, but leaving the file behind invites a local tool to
@@ -1973,6 +2159,7 @@ async fn run_daemon(
     // Each CLI runs in a process group of its own, so the terminal's signal
     // never reached it, and exit() runs no destructor that would.
     sashiko::ai::cli_common::kill_live_groups();
+    sashiko::ai::claude_cli::remove_session_files();
     info!("Shutdown complete.");
     std::process::exit(0);
 }
@@ -2012,6 +2199,10 @@ where
             let _abort_guard = AbortOnDrop(handle.abort_handle());
             match handle.await {
                 Ok(()) => {
+                    sashiko::metrics::inc_worker_restart(
+                        sashiko::metrics::WorkerKind::from_name(name),
+                        false,
+                    );
                     warn!(
                         "{name} exited unexpectedly; restarting in {}ms...",
                         backoff.as_millis()
@@ -2021,6 +2212,10 @@ where
                     break;
                 }
                 Err(join_err) => {
+                    sashiko::metrics::inc_worker_restart(
+                        sashiko::metrics::WorkerKind::from_name(name),
+                        true,
+                    );
                     error!(
                         "{name} panicked ({join_err}); restarting in {}ms...",
                         backoff.as_millis()
@@ -2244,9 +2439,11 @@ fn watch_for_resize(
 struct ProgressState {
     project: ProjectId,
     patches: std::collections::BTreeMap<i64, PatchState>,
+    design: Option<PatchState>,
     /// The status each patch was last reported with, so the appending display
     /// speaks only when one of them changes.
     last_status: std::collections::BTreeMap<i64, String>,
+    last_design_status: Option<String>,
     total_turns: usize,
     terminal_width: usize,
     terminal_rows: usize,
@@ -2271,7 +2468,9 @@ struct ProgressState {
 /// Display label for a stage. Held in the stage tables so that adding a stage
 /// needs no edit here.
 fn stage_short_name(project: ProjectId, stage: &str) -> &'static str {
-    sashiko::workflows::stage_short_label(project, stage).unwrap_or("Unknown")
+    sashiko::workflows::design_assessment::design_stage_short_label(stage)
+        .or_else(|| sashiko::workflows::stage_short_label(project, stage))
+        .unwrap_or("Unknown")
 }
 
 struct TruncatingWriter {
@@ -2452,6 +2651,14 @@ fn release_region_on_panic() {
     }));
 }
 
+/// Exits with code once the work is done. std::process::exit drops nothing,
+/// so the claude-cli sessions the providers still hold would leave their
+/// transcripts behind
+fn exit_dropping_sessions(code: i32) -> ! {
+    sashiko::ai::claude_cli::remove_session_files();
+    std::process::exit(code);
+}
+
 /// Stops the CLIs a review spawned, and gives the screen back, when the review
 /// is interrupted.
 ///
@@ -2485,6 +2692,7 @@ fn exit_on_interrupt(release_region: bool) {
         tokio::spawn(async move {
             if signalled.recv().await.is_some() {
                 sashiko::ai::cli_common::kill_live_groups();
+                sashiko::ai::claude_cli::remove_session_files();
                 if release_region {
                     // Scrolling back to the whole screen, leaving the cursor
                     // where the output had reached, and a line to report from.
@@ -2580,6 +2788,13 @@ fn paint_progress_plain(
         }
         state.last_status.insert(idx, label.clone());
         writeln!(out, "      [Patch {}] {} | {}", idx, p.subject, label)?;
+    }
+    if let Some(ref d) = state.design {
+        let label = status_label(state.project, d, false);
+        if state.last_design_status.as_ref() != Some(&label) {
+            state.last_design_status = Some(label.clone());
+            writeln!(out, "      [Design] {} | {}", d.subject, label)?;
+        }
     }
 
     out.flush()
@@ -2730,9 +2945,9 @@ fn paint_progress(state: &mut ProgressState, out: &mut impl WriteColor) -> std::
         return Ok(());
     }
 
-    // One line per patch and one for the overall bar. Reserving happens once, and
-    // again when that count changes, which it does as the patches become known.
-    let wanted = state.patches.len() + 1;
+    // One line per patch, an optional series design row, and one for the
+    // overall bar. Reserving happens once, and again when that count changes.
+    let wanted = state.patches.len() + usize::from(state.design.is_some()) + 1;
     if !state.reservation_capable || !worth_reserving(wanted, state.terminal_rows) {
         // A display that has outgrown the screen was holding a region until now,
         // and hands it back on the way to saying its piece a line at a time.
@@ -2755,60 +2970,42 @@ fn paint_progress(state: &mut ProgressState, out: &mut impl WriteColor) -> std::
     let top = state.terminal_rows.saturating_sub(state.reserved) + 1;
 
     for (&idx, p) in &state.patches {
-        write!(out, "\x1b[{};1H\x1b[2K", top + lines_printed)?;
-        let status_str = status_label(state.project, p, true);
-
-        // Calculate available width for subject to guarantee status is never truncated
-        let fixed_overhead = 16 + 3; // "      [Patch X] " + " | "
-        let status_len = status_str.chars().count();
-        let available_for_subject = limit
-            .saturating_sub(fixed_overhead)
-            .saturating_sub(status_len);
-
-        let target_subject_width = 30;
-        let subject_width = std::cmp::min(target_subject_width, available_for_subject);
-
-        let mut subject_padded = if p.subject.chars().count() > subject_width {
-            if subject_width > 3 {
-                let taken: String = p.subject.chars().take(subject_width - 3).collect();
-                format!("{}...", taken.trim_end())
-            } else {
-                "...".to_string()
-            }
-        } else {
-            p.subject.clone()
-        };
-
-        let padding_chars = subject_width.saturating_sub(subject_padded.chars().count());
-        if padding_chars > 0 {
-            subject_padded.push_str(&" ".repeat(padding_chars));
-        }
-
-        let mut tw = TruncatingWriter::new(limit);
-        let _ = tw.write_segment(out, &format!("      [Patch {}] ", idx), None, false);
-        let _ = tw.write_segment(out, &subject_padded, None, false);
-        let _ = tw.write_segment(out, " | ", None, false);
-
-        let (status_color, status_bold) = match &p.status {
-            PatchStatus::Queued => (None, false),
-            PatchStatus::PreScreening | PatchStatus::Planning => (Some(Color::Cyan), false),
-            PatchStatus::Reviewing => (Some(Color::Cyan), true),
-            PatchStatus::Finished => (Some(Color::Green), true),
-            PatchStatus::Failed => (Some(Color::Red), true),
-        };
-        let _ = tw.write_segment(out, &status_str, status_color, status_bold);
-
+        paint_progress_row(
+            state.project,
+            &format!("      [Patch {}] ", idx),
+            p,
+            top + lines_printed,
+            limit,
+            out,
+        )?;
+        lines_printed += 1;
+    }
+    if let Some(ref d) = state.design {
+        paint_progress_row(
+            state.project,
+            "      [Design]  ",
+            d,
+            top + lines_printed,
+            limit,
+            out,
+        )?;
         lines_printed += 1;
     }
 
-    let total_patches = state.patches.len();
+    let total_patches = state.patches.len() + usize::from(state.design.is_some());
     if total_patches > 0 {
         let total_stages: usize = state
             .patches
             .values()
+            .chain(state.design.iter())
             .map(|p| patch_stage_total(state.project, p))
             .sum();
-        let completed_stages: usize = state.patches.values().map(|p| p.completed_stages).sum();
+        let completed_stages: usize = state
+            .patches
+            .values()
+            .chain(state.design.iter())
+            .map(|p| p.completed_stages)
+            .sum();
         let width = 20;
         let (display_completed_stages, percent, filled) =
             calculate_progress_metrics(total_stages, completed_stages, width);
@@ -2848,6 +3045,58 @@ fn paint_progress(state: &mut ProgressState, out: &mut impl WriteColor) -> std::
         split = state.terminal_rows - state.reserved
     )?;
     out.flush()
+}
+
+fn paint_progress_row(
+    project: ProjectId,
+    prefix: &str,
+    p: &PatchState,
+    row: usize,
+    limit: usize,
+    out: &mut impl WriteColor,
+) -> std::io::Result<()> {
+    write!(out, "\x1b[{row};1H\x1b[2K")?;
+    let status_str = status_label(project, p, true);
+
+    let fixed_overhead = prefix.chars().count() + 3; // prefix + " | "
+    let status_len = status_str.chars().count();
+    let available_for_subject = limit
+        .saturating_sub(fixed_overhead)
+        .saturating_sub(status_len);
+
+    let target_subject_width = 30;
+    let subject_width = std::cmp::min(target_subject_width, available_for_subject);
+
+    let mut subject_padded = if p.subject.chars().count() > subject_width {
+        if subject_width > 3 {
+            let taken: String = p.subject.chars().take(subject_width - 3).collect();
+            format!("{}...", taken.trim_end())
+        } else {
+            "...".to_string()
+        }
+    } else {
+        p.subject.clone()
+    };
+
+    let padding_chars = subject_width.saturating_sub(subject_padded.chars().count());
+    if padding_chars > 0 {
+        subject_padded.push_str(&" ".repeat(padding_chars));
+    }
+
+    let mut tw = TruncatingWriter::new(limit);
+    let _ = tw.write_segment(out, prefix, None, false);
+    let _ = tw.write_segment(out, &subject_padded, None, false);
+    let _ = tw.write_segment(out, " | ", None, false);
+
+    let (status_color, status_bold) = match &p.status {
+        PatchStatus::Queued => (None, false),
+        PatchStatus::PreScreening | PatchStatus::Planning => (Some(Color::Cyan), false),
+        PatchStatus::Reviewing => (Some(Color::Cyan), true),
+        PatchStatus::Finished => (Some(Color::Green), true),
+        PatchStatus::Failed => (Some(Color::Red), true),
+    };
+    let _ = tw.write_segment(out, &status_str, status_color, status_bold);
+    Ok(())
 }
 
 /// Stages this patch will have run by the time it is finished.
@@ -2936,7 +3185,7 @@ async fn handle_review_command(
     {
         eprint_colored(display.color, Color::Yellow, "WARNING:")?;
         eprintln!(
-            " Working directory is dirty. The review reads commits only, so uncommitted changes are not reviewed."
+            " Working directory is dirty. The review reads commits only, so uncommitted changes are not reviewed; local_exec (if enabled) builds the working tree and does see them."
         );
         if !agent && std::io::stdin().is_terminal() {
             eprint!("Do you want to proceed? [y/N]: ");
@@ -2954,8 +3203,10 @@ async fn handle_review_command(
     let progress_state = std::sync::Arc::new(std::sync::Mutex::new(ProgressState {
         project,
         patches: std::collections::BTreeMap::new(),
+        design: None,
         total_turns: 0,
         last_status: std::collections::BTreeMap::new(),
+        last_design_status: None,
         terminal_width: display.size.1,
         terminal_rows: display.size.0,
         color_choice: display.color,
@@ -3096,6 +3347,75 @@ async fn handle_review_command(
                     render_progress(&mut s);
                 }
             }
+            ProgressEvent::DesignReviewQueued { subject } => {
+                s.design = Some(PatchState {
+                    index: 0,
+                    subject,
+                    status: PatchStatus::Queued,
+                    planned_stages: sashiko::workflows::design_assessment::DESIGN_STAGE_NAMES
+                        .iter()
+                        .map(|n| (*n).to_string())
+                        .collect(),
+                    active_stages: std::collections::BTreeSet::new(),
+                    completed_stages: 0,
+                    active_stage_turns: std::collections::HashMap::new(),
+                    preliminary_stages: 0,
+                });
+            }
+            ProgressEvent::DesignReviewAttempt {
+                attempt,
+                max_attempts,
+            } => {
+                if attempt > 1 {
+                    info!(
+                        "Series design assessment retry (attempt {}/{})",
+                        attempt, max_attempts
+                    );
+                    if let Some(ref mut d) = s.design {
+                        d.status = PatchStatus::Queued;
+                        d.active_stages.clear();
+                        d.active_stage_turns.clear();
+                        d.completed_stages = 0;
+                    }
+                    render_progress(&mut s);
+                }
+            }
+            ProgressEvent::DesignReviewStageStarted { stage } => {
+                if let Some(ref mut d) = s.design {
+                    d.status = PatchStatus::Reviewing;
+                    d.active_stages.insert(stage);
+                    render_progress(&mut s);
+                }
+            }
+            ProgressEvent::DesignReviewStageTurn { stage, turn, .. } => {
+                if let Some(ref mut d) = s.design {
+                    d.active_stage_turns.insert(stage, turn);
+                }
+                s.total_turns += 1;
+                render_progress(&mut s);
+            }
+            ProgressEvent::DesignReviewStageFinished { stage } => {
+                if let Some(ref mut d) = s.design {
+                    d.active_stages.remove(&stage);
+                    d.active_stage_turns.remove(&stage);
+                    d.completed_stages += 1;
+                    render_progress(&mut s);
+                }
+            }
+            ProgressEvent::DesignReviewFinished => {
+                if let Some(ref mut d) = s.design {
+                    d.status = PatchStatus::Finished;
+                    render_progress(&mut s);
+                }
+            }
+            ProgressEvent::DesignReviewFailed => {
+                if let Some(ref mut d) = s.design {
+                    d.status = PatchStatus::Failed;
+                    d.active_stages.clear();
+                    d.active_stage_turns.clear();
+                    render_progress(&mut s);
+                }
+            }
             ProgressEvent::ReviewComplete { partial } => {
                 // The region goes back before this prints, and the frame it was
                 // holding stays: it is the review's final state, a hundred per
@@ -3103,7 +3423,8 @@ async fn handle_review_command(
                 // it, start below the frame instead of inside it or over it.
                 finish_progress(&mut s);
                 eprintln!("Review {}", if partial { "incomplete" } else { "complete" });
-                let any_stage_completed = s.patches.values().any(|p| p.completed_stages > 0);
+                let any_stage_completed = s.patches.values().any(|p| p.completed_stages > 0)
+                    || s.design.as_ref().is_some_and(|d| d.completed_stages > 0);
                 if partial && cfg!(feature = "cache") && any_stage_completed {
                     eprintln!(
                         "Run it again with --resume to continue from the answers it recorded"
@@ -3174,11 +3495,11 @@ async fn handle_review_command(
         }
     }
 
-    if result_has_error(&result) {
-        std::process::exit(3);
+    if result_is_incomplete(&result) {
+        exit_dropping_sessions(3);
     }
     if result_has_high_or_critical_findings(&result) {
-        std::process::exit(1);
+        exit_dropping_sessions(1);
     }
 
     Ok(())
@@ -3469,6 +3790,12 @@ fn write_benchmark_report(
     Ok(())
 }
 
+fn scan_repository(repo: Option<&Path>, settings: &Settings) -> Option<PathBuf> {
+    repo.map(Path::to_path_buf)
+        .or_else(|| current_git_toplevel().ok())
+        .or_else(|| configured_repository(settings))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_scan_command(
     project: ProjectId,
@@ -3504,13 +3831,7 @@ async fn handle_scan_command(
         );
     }
 
-    let repo_path = if let Some(repo) = repo_override {
-        repo
-    } else if let Ok(top) = current_git_toplevel() {
-        top
-    } else if !settings.git.repository_path.trim().is_empty() {
-        PathBuf::from(&settings.git.repository_path)
-    } else {
+    let Some(repo_path) = scan_repository(repo_override.as_deref(), &settings) else {
         return Err(
             "could not determine git repository path; pass --repo <PATH> or run inside a git checkout"
                 .into(),
@@ -3640,7 +3961,7 @@ async fn handle_scan_command(
 
     let code = scan_exit_code(&summary);
     if code != 0 {
-        std::process::exit(code);
+        exit_dropping_sessions(code);
     }
 
     Ok(())
@@ -3689,6 +4010,7 @@ async fn handle_bugs_evaluate_security_command(
     if let Some(bug_ref) = bug {
         let res = worker.evaluate_single_bug_security(&bug_ref).await;
         sashiko::ai::cli_common::kill_live_groups();
+        sashiko::ai::claude_cli::remove_session_files();
         let (updated_bug, evaluation) = res?;
         match format {
             OutputFormat::Json => {
@@ -3739,6 +4061,7 @@ async fn handle_bugs_evaluate_security_command(
         .evaluate_bugs_security_batch(limit, concurrency)
         .await;
     sashiko::ai::cli_common::kill_live_groups();
+    sashiko::ai::claude_cli::remove_session_files();
     match format {
         OutputFormat::Json => {
             println!(
@@ -3961,6 +4284,102 @@ fn write_related_preexisting(out: &mut impl WriteColor, review: &Value) -> std::
     Ok(())
 }
 
+/// Prints the experimental series-level design assessment when `[review] design`
+/// or `--design` was enabled. Like pre-existing findings, design concerns are
+/// advisory and do not set a non-zero exit code.
+fn write_design_assessment(out: &mut impl WriteColor, review: &Value) -> std::io::Result<()> {
+    let Some(da) = review.get("design_assessment") else {
+        return Ok(());
+    };
+    let verdict = da
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let verdict_color = match verdict {
+        "sound" => Color::Green,
+        "much_better_alternative" => Color::Red,
+        "concerns" => Color::Yellow,
+        _ => Color::Cyan,
+    };
+
+    write!(out, "\nDesign Assessment (experimental): ")?;
+    write_colored(out, verdict_color, verdict)?;
+    writeln!(out)?;
+
+    if let Some(problem) = da
+        .get("problem_statement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        write_indented_field(out, "Problem", problem)?;
+    }
+
+    let concerns = da
+        .get("concerns")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if concerns.is_empty() {
+        if let Some(reason) = da
+            .get("verdict_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            write_indented_field(out, "Note", reason)?;
+        }
+        return Ok(());
+    }
+
+    for item in concerns {
+        let sig = item
+            .get("significance")
+            .and_then(Value::as_str)
+            .unwrap_or("important")
+            .to_ascii_uppercase();
+        let cat = item
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("other");
+        let summary = item
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let patch_prefix = item
+            .get("patch_index")
+            .and_then(Value::as_u64)
+            .map(|idx| format!("Patch {idx}: "))
+            .unwrap_or_default();
+
+        writeln!(out, "- [{sig} | {cat}] {patch_prefix}{summary}")?;
+        if let Some(req) = item
+            .get("request")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            write_indented_field(out, "Request", req)?;
+        }
+        if let Some(anchors) = item.get("anchors").and_then(Value::as_array) {
+            for anchor in anchors.iter().take(2) {
+                let kind = anchor.get("kind").and_then(Value::as_str).unwrap_or("");
+                let reference = anchor.get("ref").and_then(Value::as_str).unwrap_or("");
+                let quote = anchor
+                    .get("quote")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !reference.is_empty() && !quote.is_empty() {
+                    writeln!(out, "    Anchor ({kind} {reference}): {quote}")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_review_result(
     out: &mut impl WriteColor,
     result: &Value,
@@ -3973,6 +4392,17 @@ fn write_review_result(
         writeln!(out)?;
         write_colored(out, Color::Red, "Error: ")?;
         writeln!(out, "{}", error)?;
+    }
+    for lost in result_failed_stages(result) {
+        let field = |key: &str| lost.get(key).and_then(Value::as_str).unwrap_or("?");
+        write_colored(out, Color::Red, "\nIncomplete: ")?;
+        writeln!(
+            out,
+            "patch {} lost stage '{}': {}",
+            lost.get("patch_index").and_then(Value::as_i64).unwrap_or(0),
+            field("stage"),
+            field("error")
+        )?;
     }
 
     let Some(review) = result.get("review") else {
@@ -3992,13 +4422,21 @@ fn write_review_result(
         .and_then(Value::as_array)
         .is_some_and(|items| !items.is_empty());
     let has_preexisting = (report_preexisting && !preexisting_findings.is_empty()) || has_related;
+    let has_design_concerns = review
+        .get("design_assessment")
+        .and_then(|da| da.get("concerns"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
 
-    if total == 0 && !result_has_error(result) {
-        write_colored(
-            out,
-            Color::Green,
-            no_patch_findings_message(has_preexisting),
-        )?;
+    if total == 0 && !result_is_incomplete(result) {
+        let msg = if has_preexisting {
+            no_patch_findings_message(true)
+        } else if has_design_concerns {
+            "\nNo bug findings.\n"
+        } else {
+            no_patch_findings_message(false)
+        };
+        write_colored(out, Color::Green, msg)?;
     } else if total > 0 {
         writeln!(out, "\nFindings:")?;
         write_finding_counts(out, &counts)?;
@@ -4013,6 +4451,7 @@ fn write_review_result(
     }
 
     write_related_preexisting(out, review)?;
+    write_design_assessment(out, review)?;
 
     if let Some(inline) = result.get("inline_review").and_then(|v| v.as_str())
         && !inline.trim().is_empty()
@@ -4321,6 +4760,7 @@ async fn process_parsed_article(
         mr_url,
         mr_title,
         mr_number,
+        submitter_email,
         // The caller settles the receipt, because only it knows whether the
         // whole batch made it through.
         receipt: _,
@@ -4363,6 +4803,30 @@ async fn process_parsed_article(
         }
         metadata.is_patch_or_cover = false;
         patch_opt = None;
+    }
+
+    if source == MessageSource::Nntp
+        && (metadata.is_patch_or_cover || patch_opt.is_some())
+        && let Some(ingest_filter) = policy.ingest_filter_for_nntp_group(&group)
+    {
+        let subject_prefixes = sashiko::patch::get_subject_prefixes(&metadata.subject);
+        let touched_paths = match patch_opt.as_ref() {
+            Some(p) => sashiko::baseline::extract_files_from_diff(&p.diff),
+            None if metadata.index == 0 => {
+                sashiko::patch::extract_files_from_diffstat(&metadata.body)
+            }
+            None => Vec::new(),
+        };
+        if !ingest_filter.allows_submission(&subject_prefixes, &touched_paths) {
+            tracing::debug!(
+                "Skipping non-matching NNTP patch/cover {} in {} (subject: {:?})",
+                metadata.message_id,
+                group,
+                metadata.subject
+            );
+            metadata.is_patch_or_cover = false;
+            patch_opt = None;
+        }
     }
 
     // Resolve baseline ID if provided.  A baseline that does not name an
@@ -4754,7 +5218,7 @@ async fn process_parsed_article(
         };
 
         match worker_db
-            .create_patchset_with_default_priority(
+            .create_patchset_with_default_priority_and_submitter(
                 thread_id,
                 cover_letter_id.as_deref(),
                 metadata.message_id.as_str(),
@@ -4775,6 +5239,7 @@ async fn process_parsed_article(
                 skip_filters.as_ref(),
                 only_filters.as_ref(),
                 review_settings.default_priority,
+                submitter_email.as_deref(),
             )
             .await
         {
@@ -4909,6 +5374,9 @@ async fn process_parsed_article(
                         patchset_id, e
                     );
                 }
+                if let Ok(true) = worker_db.record_patchset_ingested_rollup(patchset_id).await {
+                    sashiko::metrics::inc_patchsets_ingested(1);
+                }
 
                 if let Some(patch) = patch_opt {
                     match worker_db
@@ -4928,6 +5396,10 @@ async fn process_parsed_article(
                                 {
                                     error!("Failed to link patch to subsystem: {}", e);
                                 }
+                            }
+                            if let Ok(true) = worker_db.record_patch_ingested_rollup(patch_id).await
+                            {
+                                sashiko::metrics::inc_patches_ingested(1);
                             }
                         }
                         Err(e) => {
@@ -5143,6 +5615,7 @@ struct RawMboxSubmission {
     skip_subjects: Option<Vec<String>>,
     only_subjects: Option<Vec<String>>,
     submitted_at: Option<i64>,
+    submitter_email: Option<String>,
 }
 
 #[cfg(feature = "server")]
@@ -5183,6 +5656,7 @@ impl RawMboxSubmission {
                         mr_url: None,
                         mr_title: None,
                         mr_number: None,
+                        submitter_email: self.submitter_email.clone(),
                         receipt: None,
                     });
                 }
@@ -5393,7 +5867,9 @@ mod tests {
         ProgressState {
             project: ProjectId::Linux,
             patches: std::collections::BTreeMap::new(),
+            design: None,
             last_status: std::collections::BTreeMap::new(),
+            last_design_status: None,
             total_turns: 0,
             terminal_width: display.size.1,
             terminal_rows: display.size.0,
@@ -6194,7 +6670,7 @@ mod tests {
         assert!(report_related_preexisting);
         assert_eq!(
             related_preexisting_min_severity,
-            sashiko::db::SeverityFloor::Medium
+            sashiko::db::SeverityFloor::High
         );
 
         let Some(Commands::Review {
@@ -6203,7 +6679,7 @@ mod tests {
         }) = parse(&[
             "--report-related-preexisting",
             "--related-preexisting-min-severity",
-            "high",
+            "medium",
         ])
         .unwrap()
         .command
@@ -6212,7 +6688,7 @@ mod tests {
         };
         assert_eq!(
             related_preexisting_min_severity,
-            sashiko::db::SeverityFloor::High
+            sashiko::db::SeverityFloor::Medium
         );
 
         assert!(parse(&["--report-preexisting", "--report-related-preexisting"]).is_err());
@@ -6258,6 +6734,31 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("    > return -EINVAL;"), "{text}");
+    }
+
+    #[test]
+    fn test_write_review_result_names_a_lost_stage() {
+        let result = serde_json::json!({
+            "review": {
+                "findings": [],
+                "failed_stages": [{
+                    "stage": "execution-flow",
+                    "error": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "patch_index": 1,
+                }],
+            },
+        });
+        let mut out = termcolor::NoColor::new(Vec::new());
+        write_review_result(&mut out, &result, "HEAD", false).unwrap();
+        let text = String::from_utf8(out.into_inner()).unwrap();
+        assert!(
+            text.contains(
+                "Incomplete: patch 1 lost stage 'execution-flow': LLM output was truncated"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("No issues found"), "{text}");
+        assert!(!text.contains("No patch-introduced issues found"), "{text}");
     }
 
     #[test]
@@ -6394,11 +6895,13 @@ mod tests {
                 input,
                 report_preexisting,
                 agent,
+                allow_local_exec,
                 ..
             }) => {
                 assert_eq!(input, "HEAD");
                 assert!(!report_preexisting);
                 assert!(!agent);
+                assert!(!allow_local_exec);
             }
             _ => panic!("expected review command"),
         }
@@ -6415,6 +6918,7 @@ mod tests {
             "--format",
             "json",
             "--agent",
+            "--allow-local-exec",
             "--color",
             "never",
         ];
@@ -6429,6 +6933,7 @@ mod tests {
                 report_preexisting,
                 format,
                 agent,
+                allow_local_exec,
                 color,
                 ..
             }) => {
@@ -6440,6 +6945,7 @@ mod tests {
                 assert!(report_preexisting);
                 assert!(matches!(format, OutputFormat::Json));
                 assert!(agent);
+                assert!(allow_local_exec);
                 assert!(matches!(color, ColorMode::Never));
             }
             _ => panic!("expected review command"),
@@ -6454,6 +6960,60 @@ mod tests {
 
         let cheap = Cli::parse_from(["sashiko", "review", "--cheap"]);
         assert!(cli_overrides(&cheap).cheap);
+        assert!(!cli_overrides(&cheap).design);
+
+        let design = Cli::parse_from(["sashiko", "review", "--design"]);
+        assert!(cli_overrides(&design).design);
+    }
+
+    #[test]
+    fn test_write_review_result_renders_design_assessment_section() {
+        let result = serde_json::json!({
+            "review": {
+                "findings": [],
+                "design_assessment": {
+                    "verdict": "concerns",
+                    "verdict_reason": "Module parameter adds driver-specific uAPI.",
+                    "problem_statement": "Device resets under heavy polling need configurable rx copybreak thresholds.",
+                    "comparison_summary": "Ethtool netlink already exposes rx-copybreak.",
+                    "concerns": [
+                        {
+                            "category": "interface",
+                            "patch_index": 1,
+                            "disposition": "stands",
+                            "significance": "important",
+                            "confidence": "high",
+                            "summary": "Exposes rx_copybreak via module_param instead of ethtool.",
+                            "request": "Implement tunable RX_COPYBREAK via ethtool_ops.",
+                            "quote": "module_param(rx_copybreak, uint, 0644);",
+                            "anchors": [
+                                {
+                                    "kind": "maintainer_note",
+                                    "ref": "netdev.md",
+                                    "quote": "Do not add new module parameters in network drivers."
+                                }
+                            ],
+                            "reasoning": "Violates netdev uAPI policy."
+                        }
+                    ],
+                    "all_candidates": [],
+                    "dismissed_concerns": []
+                }
+            },
+            "tokens_in": 100,
+            "tokens_out": 20,
+            "tokens_cached": 50
+        });
+
+        let mut buf = termcolor::Buffer::no_color();
+        write_review_result(&mut buf, &result, "HEAD", false).unwrap();
+        let text = String::from_utf8(buf.into_inner()).unwrap();
+        assert!(text.contains("\nNo bug findings.\n"));
+        assert!(text.contains("Design Assessment (experimental): concerns"));
+        assert!(text.contains("[IMPORTANT | interface] Patch 1: Exposes rx_copybreak"));
+        assert!(text.contains("Request: Implement tunable RX_COPYBREAK via ethtool_ops."));
+        assert!(text.contains("Anchor (maintainer_note netdev.md): Do not add new module"));
+        assert!(!result_has_high_or_critical_findings(&result));
     }
 
     #[test]
@@ -6521,6 +7081,184 @@ mod tests {
                 assert!(matches!(format, OutputFormat::Json));
             }
             _ => panic!("expected benchmark command"),
+        }
+    }
+
+    fn codex_test_checkout(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn codex_routes_restricted(args: &[&str], cwd: &Path, path: &Path, repo: &str) -> bool {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "ai": {"provider": "codex-cli", "model": "test"},
+            "git": {"repository_path": repo},
+            "review": {"concurrency": 1}
+        }))
+        .unwrap();
+        settings.apply_overrides(cli_overrides(&cli));
+        uses_checkout_codex_settings(cli.command.as_ref().unwrap(), path, &settings, cwd)
+    }
+
+    #[test]
+    fn codex_routes_follow_the_review_target_and_effective_provider() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let cwd = tmp.path().join("invocation");
+        let repo = tmp.path().join("target");
+        codex_test_checkout(&cwd);
+        codex_test_checkout(&repo);
+        let operator = tmp.path().join("Settings.toml");
+        let invocation = cwd.join("Settings.toml");
+        let local = repo.join("Settings.toml");
+        let restricted = |args: &[&str], path: &Path| {
+            let mut args = args.to_vec();
+            args.extend(["--repo", repo.to_str().unwrap()]);
+            codex_routes_restricted(&args, &cwd, path, cwd.to_str().unwrap())
+        };
+        for args in [
+            &["sashiko", "worker"][..],
+            &["sashiko", "scan", "drivers"],
+            &["sashiko", "bugs", "evaluate-security", "--all"],
+            &["sashiko", "benchmark", "suite.json"],
+        ] {
+            assert!(!restricted(args, &operator), "{args:?}");
+            assert!(restricted(args, &invocation), "{args:?}");
+            assert!(restricted(args, &local), "{args:?}");
+        }
+        for provider in ["stdio-claude", "stdio-gemini"] {
+            assert!(!restricted(
+                &["sashiko", "worker", "--ai-provider", provider],
+                &local
+            ));
+        }
+        // Analysis ignores --repo, so it does not read the target checkout.
+        assert!(!restricted(
+            &["sashiko", "benchmark", "suite.json", "--analyze-only"],
+            &local
+        ));
+    }
+
+    #[test]
+    fn codex_routes_worker_checks_the_reused_worktree() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let cwd = tmp.path().join("invocation");
+        let repo = tmp.path().join("repository");
+        let reused = tmp.path().join("reused");
+        for dir in [&cwd, &repo, &reused] {
+            codex_test_checkout(dir);
+        }
+        let args = [
+            "sashiko",
+            "worker",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--reuse-worktree",
+            reused.to_str().unwrap(),
+        ];
+        for dir in [&reused, &repo, &cwd] {
+            assert!(
+                codex_routes_restricted(&args, &cwd, &dir.join("Settings.toml"), ""),
+                "{dir:?}"
+            );
+        }
+        assert!(!codex_routes_restricted(
+            &args,
+            &cwd,
+            &tmp.path().join("operator.toml"),
+            ""
+        ));
+    }
+
+    const DATABASE_COMMANDS: &[&[&str]] = &[
+        &["sashiko", "benchmark", "suite.json", "--analyze-only"],
+        &["sashiko", "bugs", "evaluate-security", "--all"],
+    ];
+
+    #[test]
+    fn codex_routes_check_the_invocation_checkout_independently_of_the_target() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let checkout = tmp.path().join("invocation");
+        let cwd = checkout.join("subdir");
+        let target = tmp.path().join("target");
+        codex_test_checkout(&checkout);
+        codex_test_checkout(&target);
+        std::fs::create_dir(&cwd).unwrap();
+        let missing = tmp.path().join("third_party/linux");
+        let operator = tmp.path().join("operator.toml");
+        // A worker reads settings from the invocation checkout even if
+        // the file leaves the repository blank or names a different one.
+        for repo in ["", target.to_str().unwrap()] {
+            assert!(codex_routes_restricted(
+                &["sashiko", "worker"],
+                &cwd,
+                &checkout.join("Settings.toml"),
+                repo
+            ));
+        }
+        for args in DATABASE_COMMANDS {
+            for repo in ["", missing.to_str().unwrap(), target.to_str().unwrap()] {
+                for local in [cwd.join("Settings.toml"), checkout.join("Settings.toml")] {
+                    assert!(
+                        codex_routes_restricted(args, &cwd, &local, repo),
+                        "{args:?} {repo}"
+                    );
+                }
+                assert!(
+                    !codex_routes_restricted(args, &cwd, &operator, repo),
+                    "{args:?} {repo}"
+                );
+            }
+            assert!(codex_routes_restricted(
+                args,
+                &cwd,
+                &target.join("Settings.toml"),
+                target.to_str().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_routes_allow_operator_settings_outside_a_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        // TMPDIR can itself be in a checkout. Only test the paths, never
+        // read or write the operator file outside the temporary directory.
+        let home = dir
+            .ancestors()
+            .filter(|dir| dir.join(".git").exists())
+            .last()
+            .and_then(Path::parent)
+            .unwrap_or(&dir);
+        let operator = home.join(".config/sashiko.toml");
+        let checkout = tmp.path().join("invocation");
+        codex_test_checkout(&checkout);
+        let missing = tmp.path().join("third_party/linux");
+        for args in [&["sashiko", "worker"][..], &["sashiko", "scan", "drivers"]] {
+            let mut args = args.to_vec();
+            args.extend(["--repo", checkout.to_str().unwrap()]);
+            assert!(!codex_routes_restricted(&args, home, &operator, ""));
+        }
+        for args in DATABASE_COMMANDS {
+            // A checkout cannot grant itself trust by naming a plain directory.
+            assert!(codex_routes_restricted(
+                args,
+                &checkout,
+                &checkout.join("Settings.toml"),
+                home.to_str().unwrap()
+            ));
+            for repo in ["", missing.to_str().unwrap(), home.to_str().unwrap()] {
+                assert!(
+                    !codex_routes_restricted(args, home, &operator, repo),
+                    "{args:?} {repo}"
+                );
+            }
         }
     }
 
@@ -6945,6 +7683,7 @@ mod tests {
                 mr_url: None,
                 mr_title: None,
                 mr_number: None,
+                submitter_email: None,
                 receipt: None,
             };
             assert_eq!(
@@ -7087,6 +7826,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
 
@@ -7123,6 +7863,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            submitter_email: None,
             receipt: None,
         };
 
@@ -7400,5 +8141,257 @@ mod tests {
             assert!(daemon_msg.contains(&user_cfg.display().to_string()));
             assert!(daemon_msg.contains("sashiko review"));
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_nntp_ingest_filter_skips_non_project_traffic_on_shared_list() {
+        let db = Database::new(&sashiko::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        })
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        db.ensure_mailing_list("linux-ext4", "org.kernel.vger.linux-ext4")
+            .await
+            .unwrap();
+
+        let policy = sashiko::email_policy::EmailPolicyConfig::parse_content(
+            r#"
+            ["linux-ext4@vger.kernel.org"]
+            reply_to = ["author", "list"]
+
+            ["linux-ext4@vger.kernel.org".ingest_filter]
+            allowed_subject_prefixes = ["e2fsprogs"]
+            ignored_subject_prefixes = ["fstests", "xfstests"]
+            allowed_paths = ["e2fsck/", "lib/ext2fs/"]
+            ignored_paths = ["fs/", "tests/ext4/"]
+            "#,
+        )
+        .unwrap();
+
+        let review_settings = Settings::new().unwrap().review;
+
+        let cover_body = concat!(
+            "Cover letter\n\n",
+            " fs/ext4/inode.c | 10 +++++-----\n",
+            " 1 file changed, 5 insertions(+), 5 deletions(-)\n",
+        );
+        let kernel_diff = concat!(
+            "diff --git a/fs/ext4/inode.c b/fs/ext4/inode.c\n",
+            "--- a/fs/ext4/inode.c\n",
+            "+++ b/fs/ext4/inode.c\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let e2fs_diff = concat!(
+            "diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c\n",
+            "--- a/e2fsck/pass1.c\n",
+            "+++ b/e2fsck/pass1.c\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+
+        let kernel_cover = ParsedArticle {
+            group: "org.kernel.vger.linux-ext4".to_string(),
+            article_id: "1".to_string(),
+            source: MessageSource::Nntp,
+            metadata: Some(sashiko::patch::PatchsetMetadata {
+                message_id: "kern-cover@example.com".to_string(),
+                subject: "[PATCH 0/2] ext4: fix delayed alloc".to_string(),
+                author: "Dev <dev@example.com>".to_string(),
+                date: 1000,
+                received_date: Some(1000),
+                in_reply_to: None,
+                references: vec![],
+                index: 0,
+                total: 2,
+                to: "linux-ext4@vger.kernel.org".to_string(),
+                cc: String::new(),
+                is_patch_or_cover: true,
+                version: None,
+                body: cover_body.to_string(),
+            }),
+            patch: None,
+            baseline: None,
+            failed_error: None,
+            skip_filters: None,
+            only_filters: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            submitter_email: None,
+            receipt: None,
+        };
+        let kernel_patch = ParsedArticle {
+            group: "org.kernel.vger.linux-ext4".to_string(),
+            article_id: "2".to_string(),
+            source: MessageSource::Nntp,
+            metadata: Some(sashiko::patch::PatchsetMetadata {
+                message_id: "kern-p1@example.com".to_string(),
+                subject: "[PATCH 1/2] ext4: fix inode".to_string(),
+                author: "Dev <dev@example.com>".to_string(),
+                date: 1001,
+                received_date: Some(1001),
+                in_reply_to: Some("kern-cover@example.com".to_string()),
+                references: vec!["kern-cover@example.com".to_string()],
+                index: 1,
+                total: 2,
+                to: "linux-ext4@vger.kernel.org".to_string(),
+                cc: String::new(),
+                is_patch_or_cover: true,
+                version: None,
+                body: "commit msg".to_string(),
+            }),
+            patch: Some(sashiko::patch::Patch {
+                message_id: "kern-p1@example.com".to_string(),
+                body: "commit msg".to_string(),
+                diff: kernel_diff.to_string(),
+                part_index: 1,
+            }),
+            baseline: None,
+            failed_error: None,
+            skip_filters: None,
+            only_filters: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            submitter_email: None,
+            receipt: None,
+        };
+        let e2fs_patch = ParsedArticle {
+            group: "org.kernel.vger.linux-ext4".to_string(),
+            article_id: "3".to_string(),
+            source: MessageSource::Nntp,
+            metadata: Some(sashiko::patch::PatchsetMetadata {
+                message_id: "e2fs-p1@example.com".to_string(),
+                subject: "[PATCH] e2fsck: fix extent check".to_string(),
+                author: "Dev <dev@example.com>".to_string(),
+                date: 1002,
+                received_date: Some(1002),
+                in_reply_to: None,
+                references: vec![],
+                index: 1,
+                total: 1,
+                to: "linux-ext4@vger.kernel.org".to_string(),
+                cc: String::new(),
+                is_patch_or_cover: true,
+                version: None,
+                body: "commit msg".to_string(),
+            }),
+            patch: Some(sashiko::patch::Patch {
+                message_id: "e2fs-p1@example.com".to_string(),
+                body: "commit msg".to_string(),
+                diff: e2fs_diff.to_string(),
+                part_index: 1,
+            }),
+            baseline: None,
+            failed_error: None,
+            skip_filters: None,
+            only_filters: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            submitter_email: None,
+            receipt: None,
+        };
+
+        for article in [kernel_cover, kernel_patch, e2fs_patch] {
+            let status =
+                process_parsed_article(&db, article, None, &policy, &[], &review_settings).await;
+            assert_eq!(status, ProcessStatus::Ingested);
+        }
+
+        let pending = db.get_pending_patchsets(10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].subject.as_deref(),
+            Some("[PATCH] e2fsck: fix extent check")
+        );
+        let skipped = db
+            .get_patchset_summary_by_msgid("kern-cover@example.com", None, None)
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+        let stored_msg = db
+            .get_message_id_by_msg_id("kern-cover@example.com")
+            .await
+            .unwrap();
+        assert!(
+            stored_msg.is_some(),
+            "filtered NNTP messages remain stored in messages for thread continuity"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_raw_mbox_submission_persists_submitter_email() {
+        let db = sashiko::db::Database::new(&sashiko::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        })
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+
+        let raw = "\
+From author@example.org Mon Jan 01 00:00:00 2026
+Message-ID: <submitter-test-1@example.org>
+From: Author <author@example.org>
+Subject: [PATCH] mm: test submitter_email plumbing
+Date: Mon, 01 Jan 2026 00:00:00 +0000
+
+Body text.
+
+---
+ mm/test.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/mm/test.c b/mm/test.c
+--- a/mm/test.c
++++ b/mm/test.c
+@@ -1 +1,2 @@
+ int a;
++int b;
+";
+        let submission = RawMboxSubmission {
+            raw: raw.to_string(),
+            submission_id: "inject-submitter-test".to_string(),
+            source: MessageSource::ApiInject,
+            group: "api-submit".to_string(),
+            baseline: None,
+            skip_subjects: None,
+            only_subjects: None,
+            submitted_at: Some(1_700_000_100),
+            submitter_email: Some("Caller <Caller+ci@Example.COM>".to_string()),
+        };
+        let articles = submission.into_articles().expect("parsed articles");
+        assert_eq!(articles.len(), 1);
+        assert_eq!(
+            articles[0].submitter_email.as_deref(),
+            Some("Caller <Caller+ci@Example.COM>")
+        );
+
+        let policy = sashiko::email_policy::EmailPolicyConfig::default();
+        let review_settings = sashiko::settings::Settings::new().unwrap().review;
+        let status = process_parsed_article(
+            &db,
+            articles.into_iter().next().unwrap(),
+            None,
+            &policy,
+            &[],
+            &review_settings,
+        )
+        .await;
+        assert_eq!(status, ProcessStatus::Ingested);
+
+        let pending = db.get_pending_patchsets(10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            db.get_patchset_submitter_email(pending[0].id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("caller@example.com")
+        );
     }
 }

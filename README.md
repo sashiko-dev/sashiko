@@ -21,8 +21,10 @@ The Linux kernel is Sashiko's primary focus and most mature target (`--project l
 | **Linux Kernel** | `linux` | **Production** | [sashiko.dev](https://sashiko.dev) | Local review, `lore.kernel.org` mailing lists, bug tracking, codebase scanning |
 | **GCC** | `gcc` | **Official pilot** | [gcc.sashiko.dev](https://gcc.sashiko.dev) | Local review, `gcc-patches@gcc.gnu.org` mailing list, bug tracking |
 | **Sashiko** | `sashiko` | **Production** | [sashiko.sashiko.dev](https://sashiko.sashiko.dev) | Local review, GitHub pull requests, bug tracking |
-| **QEMU** | `qemu` | **Pilot** | None | Local review, mailing lists (self-hosted) |
+| **QEMU** | `qemu` | **Pilot** | None | Local review |
 | **Zephyr RTOS** | `zephyr` | **Pilot** | None | Local review |
+| **LLVM** | `llvm` | **Pilot** | None | Local review |
+| **binutils-gdb** | `binutils-gdb` | **Pilot** | None | Local review |
 
 Compute infrastructure and LLM tokens for the public Sashiko instances are generously provided and funded by **Google**.
 
@@ -50,11 +52,11 @@ sashiko init
 export LLM_API_KEY="your-api-key-here"
 ```
 
-Gemini is used by default. For Claude, OpenAI-compatible endpoints, AWS Bedrock, Vertex AI, Claude Code CLI, GitHub Copilot CLI, Kiro CLI, Devin CLI, or goose, see the [LLM Provider Configuration Guide](docs/llm-providers.md).
+Gemini is used by default. For Claude, OpenAI-compatible endpoints, AWS Bedrock, Vertex AI, Antigravity CLI (`agy`), Claude Code CLI, GitHub Copilot CLI, Kiro CLI, Devin CLI, or goose, see the [LLM Provider Configuration Guide](docs/llm-providers.md).
 
 ### 3. Review Your Patches
 
-Run `sashiko review` from inside your Linux kernel checkout (or pass `--project <gcc|qemu|zephyr|sashiko>` in another supported repository):
+Run `sashiko review` from inside your Linux kernel checkout (or pass `--project <gcc|qemu|zephyr|llvm|binutils-gdb|sashiko>` in another supported repository):
 
 ```bash
 # Review the latest Linux kernel commit
@@ -65,9 +67,9 @@ sashiko review HEAD~3..HEAD
 sashiko review --report-preexisting
 
 # Report only the one or two pre-existing bugs closely related to the change
-sashiko review --report-related-preexisting [--related-preexisting-min-severity high]
+sashiko review --report-related-preexisting [--related-preexisting-min-severity medium]
 
-# Review commits in another supported project (gcc, qemu, zephyr, sashiko)
+# Review commits in another supported project (gcc, qemu, zephyr, llvm, binutils-gdb, sashiko)
 sashiko review --project gcc
 
 # Continue a review cut short by a quota stop, a timeout or Ctrl-C
@@ -92,8 +94,8 @@ Evaluated against historical commits whose bugs had originally passed human revi
 
 | Project | Benchmark Suite | Sashiko | Model | Effort | Bugs Detected |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Linux Kernel** | [`projects/linux/benchmarks/benchmark.json`](projects/linux/benchmarks/benchmark.json) | `v0.9.3` | Gemini 4 Carbon | `high` | **75.8%** |
-| **GCC** | [`projects/gcc/benchmarks/benchmark.json`](projects/gcc/benchmarks/benchmark.json) | `v0.7.0` | Gemini 4 Argon | `high` | **58.5%** |
+| **Linux Kernel** | [`projects/linux/benchmarks/benchmark.json`](projects/linux/benchmarks/benchmark.json) | `v0.9.5` | Gemini 4 Neon | `high` | **76.6%** |
+| **GCC** | [`projects/gcc/benchmarks/benchmark.json`](projects/gcc/benchmarks/benchmark.json) | `v0.9.5` | Gemini 4 Neon | `high` | **71.1%** |
 
 Based on manual sampling of Linux kernel reviews, the false-positive rate is under **20%** (mostly gray-area concerns). As with any LLM-based tool, Sashiko's output is probabilistic and may vary across runs on the same input.
 
@@ -109,6 +111,7 @@ Sashiko evaluates patches through specialized parallel analysis stages followed 
 - **`resources`:** Memory leaks, use-after-free (UAF), double frees, and object lifecycles across queues, timers, and workqueues.
 - **`locking`:** Concurrency issues, deadlocks, RCU rule violations, and thread-safety.
 - **`security`:** Buffer overflows, OOB reads/writes, TOCTOU races, and uninitialized memory leaks.
+- **`performance`:** Unintended latency/throughput regressions, $O(N)$/$O(N^2)$ scaling, cacheline false sharing, unbatched flushes/IPIs, and defeated optimizations.
 - **`hardware`:** Register accesses, DMA mapping, memory barriers, and state machine constraints.
 
 **Consolidation stages** (run in sequence):

@@ -62,7 +62,7 @@ Do not confuse **mandatory kernel API error-handling** with "defensive programmi
   - An actual calling path exists in the patch series or kernel tree that triggers the issue
   - The function naming/documentation doesn't clearly indicate usage constraints
   - Similar kernel APIs validate the same preconditions
-- **No speculative driver/caller footguns**: Do not report that a new or refactored internal helper could fail if a hypothetical or out-of-tree caller passes an invalid argument (e.g., a stack-allocated array where a persistent array is required, a tail page where an order-0 page or head page is required, `nr_pages = 0` or an overflowing `nr_pages`, or a current-EL syndrome to a lower-EL trap helper) unless a caller in the patch series actually violates the contract.
+- **No speculative driver/caller footguns (new, modified, pre-existing, or `EXPORT_SYMBOL*` functions)**: For any internal kernel function — new, modified, pre-existing, or exported via `EXPORT_SYMBOL` / `EXPORT_SYMBOL_GPL` — never report that the function malfunctions when passed hypothetical invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments (for example, a stack-allocated array where a persistent array is required, a tail page where an order-0 or head page is required, `nr_pages = 0` or an overflowing `nr_pages`, a current-EL syndrome passed to a lower-EL trap helper, or `migrate_vma_setup()` computing `(end - start) >> PAGE_SHIFT` before `PAGE_MASK` under hypothetical unaligned `start`/`end`) unless **either** (a) untrusted external input (userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem image) can reach that argument without validation/alignment, **or** (b) you cite at least one concrete in-tree caller (`file:function:line`) in the patch series or repository that actually violates the contract. Never invoke hypothetical future callers or out-of-tree modules (`EXPORT_SYMBOL*`) to justify a caller-argument bug.
 - **Internal API contract `WARN_ON_ONCE` / `VM_WARN_ON_ONCE`**: Do not report `WARN_ON_ONCE()` or `VM_WARN_ON_ONCE()` checks that enforce kernel driver API contracts as user-triggerable `panic_on_warn` Denial-of-Service bugs unless you can prove an actual in-tree driver violates the contract on a user-reachable path.
 
 ### 3. Unverifiable Assumptions
@@ -220,10 +220,9 @@ already produced one, check it against the code again rather than copying it.
 
 ### 9. Performance Tradeoffs
 **Not a regression if**:
-- Lower performance was an intentional tradeoff explicitly documented in the commit message or code comments
-- Commit message explains the performance impact
-- Simplicity/maintainability was explicitly prioritized by the author in the commit message or comments (never invent an unstated "simplicity tradeoff" to excuse operating on unmodified ranges/entries when the code tracks modified sub-ranges, or to excuse narrowing an existing Kconfig/UAPI feature)
-- It's optimizing for a different use case
+- The commit message or code comments explicitly acknowledge and accept the specific workload performance degradation as a deliberate tradeoff (IMPORTANT: merely describing the correctness mechanism added by the patch—such as adding `vfs_fsync()`, `tlb_remove_table_sync_one()` broadcast IPIs, a hot-path `spin_lock_irqsave`, delegating a high-IOPS completion ISR to a threaded IRQ, clamping `filemap_fault` readahead to VMA boundaries, or flushing all global slab caches on a single `kmem_cache_destroy()`—is **NOT** an accepted performance tradeoff when the author did not recognize the severe throughput, latency, or IPI cliff on real workloads; report such regressions!)
+- Simplicity/maintainability was explicitly prioritized by the author in the commit message or comments for a genuinely cold path (never invent an unstated "simplicity", "short critical section", "benign extra workqueue wakeup", or "cold teardown" rationalization to excuse operating on unmodified ranges/all global caches, shifting hot embedding-struct cachelines such as `struct mem_cgroup` or `struct netns_*`, reducing block `wake_batch`/async depth, or narrowing large-folio/readahead/offload support)
+- **No speculative micro-optimizations or zero-delta lock nitpicks**: Never report `likely()`/`unlikely()`, manual `inline`, extra function parameters, static-key plumbing, small fixed-bound loops ($\le 16$ entries), converting an existing lock to `guard(mutex)` / `scoped_guard`, or taking a local `mutex` on a one-shot control, `probe`, `resume`, `open`, or sensor mode-switch path that has no hot runtime caller, no $O(N)$ multi-instance fan-out, and no `synchronize_rcu*` / `fsync` / broadcast-IPI stall. Confirming a performance finding requires concrete code proof of hot-path execution frequency, $O(N)$/$O(N^2)$ scaling, hot-struct cacheline false sharing, asymmetric unbatched high-order page teardown, or silent fast-path/offload/readahead/priority demotion.
 
 ### 9.1 Documented API Guarantees
 **Never report** that an API fails to provide something its own documentation
@@ -351,7 +350,7 @@ NOTHING else. Do NOT apply sections 1-14. Do NOT apply TASK POSITIVE.1.**
    fabricated or misquoted the rule, eliminate the issue.
 
 2. **Does the cited code exist?** Confirm the function, variable, or code
-   pattern the agent cited is real. Use `find_function` or read the file. If
+   pattern the agent cited is real. Use `git_grep` or `git_read_files`. If
    the agent hallucinated the code (wrong function name, nonexistent variable,
    fabricated code path), eliminate the issue.
 
@@ -504,6 +503,10 @@ Before reporting ANY regression, verify:
 - Suggesting `Fixes:` when no single introducing commit in repository history can be proven by inspecting its diff with `git_show` → Do NOT report
 - Genuine bug fix missing `Fixes:` where `<fixes_context>`, `git_blame`, or `git_show` proves the exact introducing commit, or an existing `Fixes:` trailer with a malformed format, unresolvable SHA, wrong quoted subject, or wrong commit → Report at `Low` severity
 
+### Commit Messages and Editorial Style
+- Subjective editorial, stylistic, phrasing, naming or subject-prefix taste, conciseness, or "could explain more / add more context" preferences in commit messages, comments, or code when there is no factual contradiction with the diff, no undisclosed functional/behavioral/ABI change, and no explicit rule in `<maintainer_notes>` → Do NOT report
+- Objective, material commit-message defects (factual contradictions with the diff, undisclosed functional/behavioral/ABI changes, missing or broken `Signed-off-by:`/`Fixes:` trailers, or violations of an explicit subsystem maintainer note) → Report
+
 ### Test Code
 - Memory leaks in one-shot test programs at process exit → Usually OK
 - File descriptor leaks in one-shot test programs at process exit → Usually OK (do report unclosed descriptors/sockets inside per-case helpers or loops that run multiple test cases in one process)
@@ -526,6 +529,10 @@ Before reporting ANY regression, verify:
 - When reviewing reverts, focus on new issues
 - Assume the original bug is known/handled
 - Don't re-report the original problem
+
+### Stable Backports (-stable)
+- When reviewing a stable backport patch (for example `[PATCH 5.10 / 6.1.y / 6.6.y / 6.12.y / 6.18.y]` or a commit carrying `commit <sha> upstream`, `[ Upstream commit <sha> ]`, or `(cherry picked from commit <sha>)`), report only backport adaptation defects: missing prerequisite commits, broken surrounding context, API/locking/struct differences in the target stable tree, or bugs newly introduced while adapting the patch
+- Do NOT flag pre-existing limitations, minor stats inaccuracies, or edge cases that behave identically in the upstream mainline commit, because `-stable` backports intentionally preserve upstream commit semantics
 
 ### Subsystem Exclusions
 - fs/bcachefs → Skip all issues

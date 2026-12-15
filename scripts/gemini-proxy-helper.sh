@@ -93,10 +93,11 @@ PARENT_PID="${PPID}"
 PROXY_PID=$!
 
 # Independent watchdog subshell ensures the proxy daemon is reaped even if the
-# parent process or wrapper script receives SIGKILL.
+# parent process or wrapper script receives SIGKILL. In the subshell, $$ is
+# still this script's pid.
 (
     while kill -0 "${PROXY_PID}" 2>/dev/null; do
-        if ! kill -0 "${PARENT_PID}" 2>/dev/null; then
+        if ! kill -0 "${PARENT_PID}" 2>/dev/null || ! kill -0 "$$" 2>/dev/null; then
             kill -TERM "${PROXY_PID}" 2>/dev/null || true
             sleep 1
             kill -KILL "${PROXY_PID}" 2>/dev/null || true

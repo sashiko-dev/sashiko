@@ -352,9 +352,17 @@ pub struct ClaudeSettings {
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
     pub thinking: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Ask for each reply as an event stream and rebuild the message from
+    /// its events. Bytes then keep flowing while the model works, which
+    /// keeps gateways that close idle requests from cutting off long
+    /// generations. Off by default.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 /// Also the default when the `[ai.claude]` table is absent. Thinking counts
@@ -588,6 +596,12 @@ pub struct OpenAiCompatSettings {
     /// it with `provider = "openai-compatible"` is a configuration error.
     #[serde(default)]
     pub service_tier: Option<ServiceTier>,
+    /// Ask for each reply as an event stream, on either endpoint, and
+    /// rebuild the document from its events. Bytes then keep flowing while
+    /// the model works, which keeps gateways that close idle requests from
+    /// cutting off long generations. Off by default.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 /// OpenAI processing tier. The set is fixed by the API rather than by the
@@ -740,6 +754,87 @@ pub struct CodexCliSettings {
     /// whose effort that layer substitutes fails.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Cyber access requested for the primary model. `auto` selects the
+    /// highest tier advertised for this account and model by Codex's local
+    /// model catalog; if it cannot be determined, leave the CLI account
+    /// default in effect.
+    #[serde(default)]
+    pub cyber_access_program: CodexCyberAccess,
+    /// Ordered alternatives used only after a cybersecurity-policy rejection.
+    /// Each alternative has its own reasoning effort and cyber access tier.
+    #[serde(default, deserialize_with = "deserialize_codex_fallbacks")]
+    pub fallbacks: Vec<CodexCliFallback>,
+}
+
+// Environment overrides arrive as strings, whereas TOML supplies tables.
+fn deserialize_codex_fallbacks<'de, D>(deserializer: D) -> Result<Vec<CodexCliFallback>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Routes {
+        Tables(Vec<CodexCliFallback>),
+        Json(String),
+    }
+
+    match Routes::deserialize(deserializer)? {
+        Routes::Tables(routes) => Ok(routes),
+        Routes::Json(json) => serde_json::from_str(&json).map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexCyberAccess {
+    #[default]
+    Auto,
+    Standard,
+    DaybreakBlue,
+    DaybreakRed,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCliFallback {
+    pub model: String,
+    /// Leave unset to use this model's account default.
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub cyber_access_program: CodexCyberAccess,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+#[allow(unused)]
+pub struct AgyCliSettings {
+    /// Path to the Antigravity CLI binary (`agy`).
+    #[serde(default = "default_agy_cli_binary")]
+    pub binary: String,
+    /// Reasoning effort passed via `--effort`: `"low"`, `"medium"`, `"high"`,
+    /// `"xhigh"`, or `"max"`. Leave unset on base model names (such as
+    /// `"gemini-4-carbon"`) to let Sashiko supply per-stage reasoning effort.
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default = "default_agy_cli_context_window")]
+    pub context_window_size: usize,
+    /// Delete each temporary CLI conversation from `~/.gemini/antigravity-cli`
+    /// after completion so headless reviews do not accumulate SQLite databases.
+    #[serde(default = "default_agy_cli_cleanup")]
+    pub cleanup_conversations: bool,
+}
+
+fn default_agy_cli_binary() -> String {
+    "agy".to_string()
+}
+
+fn default_agy_cli_context_window() -> usize {
+    150_000
+}
+
+fn default_agy_cli_cleanup() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -809,6 +904,7 @@ pub struct AiSettings {
     pub claude_cli: Option<ClaudeCliSettings>,
     pub codex_cli: Option<CodexCliSettings>,
     pub devin_cli: Option<DevinCliSettings>,
+    pub agy_cli: Option<AgyCliSettings>,
 }
 
 impl AiSettings {
@@ -819,6 +915,16 @@ impl AiSettings {
             return Err(format!(
                 "invalid ai.max_rps: {r} (must be a non-negative finite number, or 0 to disable)"
             ));
+        }
+        if let Some(cfg) = &self.codex_cli {
+            for (index, fallback) in cfg.fallbacks.iter().enumerate() {
+                if fallback.model.trim().is_empty() {
+                    return Err(format!(
+                        "ai.codex_cli.fallbacks[{}].model must not be empty",
+                        index
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -970,7 +1076,7 @@ impl AclSettings {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
 pub struct ServerSettings {
@@ -990,6 +1096,9 @@ pub struct ServerSettings {
     #[serde(default)]
     pub testing_mode: bool,
     pub jwt_secret: Option<String>,
+    /// Optional bearer token required to scrape `GET /metrics`.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
     /// Prints sign-in links in full to the log.
     ///
     /// A sign-in link is a bearer credential, and the log is the one place it
@@ -999,9 +1108,52 @@ pub struct ServerSettings {
     /// developer machine with no real users.
     #[serde(default)]
     pub log_sign_in_links: bool,
+    /// Optional Google Analytics measurement ID (for example `"G-..."`) loaded
+    /// on non-auth web UI pages when configured. Disabled by default so
+    /// self-hosted deployments never contact third-party analytics endpoints.
+    #[serde(default)]
+    pub analytics_id: Option<String>,
 
     #[serde(default)]
     pub acl: AclSettings,
+
+    /// Optional trusted reverse-proxy header carrying the caller's email on
+    /// HTTP submission endpoints (for example `"X-Sashiko-Caller"`).
+    ///
+    /// When set, requires a loopback `server.host` unless
+    /// `allow_non_loopback_proxy_header = true`, and takes caller identity
+    /// exclusively from that single header. When unset, verified `AuthUser`
+    /// JWT sessions are attributed automatically.
+    #[serde(default)]
+    pub caller_identity_header: Option<String>,
+
+    /// Explicit opt-in to permit `caller_identity_header` on a non-loopback
+    /// `server.host` bind address when isolated by an external firewall or
+    /// perimeter proxy.
+    #[serde(default)]
+    pub allow_non_loopback_proxy_header: bool,
+}
+
+impl std::fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerSettings")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("public_base_url", &self.public_base_url)
+            .field("read_only", &self.read_only)
+            .field("testing_mode", &self.testing_mode)
+            .field("jwt_secret", &self.jwt_secret.as_ref().map(|_| "***"))
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "***"))
+            .field("log_sign_in_links", &self.log_sign_in_links)
+            .field("analytics_id", &self.analytics_id)
+            .field("acl", &self.acl)
+            .field("caller_identity_header", &self.caller_identity_header)
+            .field(
+                "allow_non_loopback_proxy_header",
+                &self.allow_non_loopback_proxy_header,
+            )
+            .finish()
+    }
 }
 
 fn default_server_host() -> String {
@@ -1010,6 +1162,45 @@ fn default_server_host() -> String {
 
 fn default_server_port() -> u16 {
     8080
+}
+
+fn is_valid_http_header_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    let stripped = host.trim();
+    let unbracketed = stripped
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(stripped);
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The host and port the shipped Settings.toml names, so a file that omits the
@@ -1023,8 +1214,12 @@ impl Default for ServerSettings {
             read_only: false,
             testing_mode: false,
             jwt_secret: None,
+            metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
+            caller_identity_header: None,
+            allow_non_loopback_proxy_header: false,
         }
     }
 }
@@ -1174,6 +1369,10 @@ fn default_batch_window_secs() -> u64 {
     30
 }
 
+fn default_local_exec_timeout_seconds() -> u64 {
+    600
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
@@ -1249,6 +1448,22 @@ pub struct ReviewSettings {
     /// Combine exploratory analysis stages into a single stage to reduce cost and latency.
     #[serde(default)]
     pub cheap: bool,
+    /// Run an experimental series-level design assessment alongside bug review
+    /// in local `sashiko review` runs. Ignored by the daemon.
+    #[serde(default)]
+    pub design: bool,
+    /// Allow the model to run build/compile commands in the review worktree
+    /// through a restricted local_exec tool. Off by default and only for
+    /// trusted local reviews; the daemon and shared deployments must keep it off.
+    #[serde(default)]
+    pub local_exec: bool,
+    /// Exact commands the local_exec tool may run, each executed in the review
+    /// worktree. An empty list means no command can run even with local_exec on.
+    #[serde(default)]
+    pub local_exec_commands: Vec<String>,
+    /// Seconds one local_exec command may run before it is killed.
+    #[serde(default = "default_local_exec_timeout_seconds")]
+    pub local_exec_timeout_seconds: u64,
     /// Skip the model run for a patch whose diff matches, modulo rebase
     /// noise, a patch already reviewed to completion with no findings.
     /// The patch gets a Skipped review that names the review it inherits
@@ -1324,7 +1539,7 @@ fn default_max_total_tokens() -> usize {
 }
 
 fn default_max_total_output_tokens() -> usize {
-    1_000_000
+    2_000_000
 }
 
 fn default_max_lines_changed() -> usize {
@@ -1494,6 +1709,8 @@ pub struct Overrides {
     pub no_ai: bool,
     pub resume: bool,
     pub cheap: bool,
+    pub design: bool,
+    pub allow_local_exec: bool,
     pub ai_provider: Option<String>,
     pub ai_model: Option<String>,
     pub effort: Option<EffortMode>,
@@ -1524,6 +1741,8 @@ impl Settings {
         }
         self.ai.resume |= overrides.resume;
         self.review.cheap |= overrides.cheap;
+        self.review.design |= overrides.design;
+        self.review.local_exec |= overrides.allow_local_exec;
         let is_stdio_worker = overrides.ai_provider.as_deref().is_some_and(|p| {
             p.eq_ignore_ascii_case("stdio-gemini") || p.eq_ignore_ascii_case("stdio-claude")
         });
@@ -1633,6 +1852,29 @@ impl Settings {
         warnings
     }
 
+    /// Validates configuration invariants applicable to both local and daemon runs.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref header) = self.server.caller_identity_header {
+            if !is_valid_http_header_name(header) {
+                return Err(format!(
+                    "[server] invalid caller_identity_header '{}': expected a non-empty HTTP header token",
+                    header
+                ));
+            }
+            if !self.server.allow_non_loopback_proxy_header
+                && !is_loopback_bind_host(&self.server.host)
+            {
+                return Err(format!(
+                    "[server] caller_identity_header requires a loopback server.host \
+                     (127.0.0.0/8, ::1, or localhost) unless allow_non_loopback_proxy_header = true; \
+                     got host = '{}'",
+                    self.server.host
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a configuration that names no database, no repository, or no
     /// worktree directory.
     ///
@@ -1641,6 +1883,7 @@ impl Settings {
     /// and an empty one reaching a connection attempt or a git command produces
     /// an error far from its cause.
     pub fn validate_for_daemon(&self) -> Result<(), String> {
+        self.validate()?;
         if self.database.url.trim().is_empty() {
             return Err(
                 "[database] url must be set: the daemon keeps every patchset, review and \
@@ -1670,6 +1913,14 @@ impl Settings {
         }
         if self.nntp.concurrency == 0 {
             return Err("[nntp] concurrency must be at least 1".to_string());
+        }
+        if self.review.local_exec {
+            // The daemon never sets current_tree or reviewing_head, so local_exec
+            // can never be reached there. Warn only; this method takes &self, and
+            // the flag is harmless for the daemon's whole lifetime.
+            tracing::warn!(
+                "ignoring [review] local_exec for the daemon; it only applies to local sashiko review HEAD"
+            );
         }
         #[cfg(feature = "server")]
         if let Err(e) = crate::email_policy::EmailPolicyConfig::load(&self.review.email_policy_path)
@@ -1856,6 +2107,144 @@ impl Settings {
         Self::user_config_path()
     }
 
+    /// Drop local_exec values that came from a settings file inside the
+    /// reviewed checkout. Commands can only come from a file, so they are
+    /// always cleared; the boolean is kept when the operator set it through
+    /// SASHIKO__REVIEW__LOCAL_EXEC (`env_local_exec`).
+    pub fn strip_untrusted_local_exec(&mut self, env_local_exec: bool) {
+        if !env_local_exec {
+            self.review.local_exec = false;
+        }
+        self.review.local_exec_commands.clear();
+    }
+
+    /// Only the operator can route review context to another model. The
+    /// primary model's tier follows ordinary settings precedence.
+    pub fn strip_untrusted_codex_fallbacks(&mut self, env_fallbacks: bool) -> bool {
+        if !env_fallbacks
+            && let Some(cfg) = self.ai.codex_cli.as_mut()
+            && !cfg.fallbacks.is_empty()
+        {
+            cfg.fallbacks.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Whether the settings path resolved for this process lives inside the
+    /// checkout toplevel. Such a file is attacker-controlled on an untrusted
+    /// checkout and must not be trusted for `local_exec`. A tracked link to an
+    /// out-of-tree target is still repo-local, and an outside path that links
+    /// into the tree is repo-local too.
+    pub fn resolved_repo_local(named: Option<&Path>) -> bool {
+        // Decide trust from WHERE the settings path lives, not what a symlink
+        // points at: a tracked `Settings.toml -> ../../evil.toml` is still a
+        // file the checkout supplied.
+        let path = match named {
+            Some(path) => path.to_path_buf(),
+            None => Self::resolve_path(None),
+        };
+        Self::config_in_repository(&path, Path::new("."))
+    }
+
+    /// Resolve a relative settings path at the invocation site, but test
+    /// ownership against the target checkout, not its parent directory.
+    pub fn config_in_repository(path: &Path, repo: &Path) -> bool {
+        let (Ok(path), Ok(dir)) = (std::path::absolute(path), repo.canonicalize()) else {
+            return true;
+        };
+        Self::resolved_repo_local_with(&path, &dir, Self::checkout_toplevel_in(&dir).as_deref())
+    }
+
+    /// Check an optional worktree without treating a plain directory (such
+    /// as the operator's home) as a checkout. The .git directory or linked
+    /// worktree file marks the boundary even if Git refuses to open it.
+    pub fn config_in_worktree(path: &Path, dir: &Path) -> bool {
+        let dir = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(err) => return err.kind() != std::io::ErrorKind::NotFound,
+        };
+        let Ok(path) = std::path::absolute(path) else {
+            return true;
+        };
+        for root in dir.ancestors() {
+            match root.join(".git").try_exists() {
+                Ok(true) => return Self::config_path_is_repo_local(&path, &dir, root),
+                Ok(false) => continue,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Decides trust from an explicit checkout directory and root, so the fallback
+    /// used when git cannot name a root is testable without touching the
+    /// process environment.
+    fn resolved_repo_local_with(path: &Path, cwd: &Path, toplevel: Option<&Path>) -> bool {
+        match toplevel {
+            Some(toplevel) => Self::config_path_is_repo_local(path, cwd, toplevel),
+            // Without a checkout root the path cannot be shown to be outside
+            // it, so keep the fail-closed answer: treat it as repo-local.
+            None => true,
+        }
+    }
+
+    /// Whether `path` names a file inside the reviewed checkout.
+    ///
+    /// Checks the path as given and the `.toml` spelling `config::File::from`
+    /// opens for an extensionless path, both lexically (no symlink following) and
+    /// through symlinks: a leaf link can point into the tree just as a tracked
+    /// link can point out of it, and either spelling makes the file repo-local.
+    fn config_path_is_repo_local(path: &Path, cwd: &Path, toplevel: &Path) -> bool {
+        let mut candidates = vec![path.to_path_buf()];
+        if path.extension().is_none() {
+            candidates.push(PathBuf::from(format!("{}.toml", path.display())));
+        }
+        for candidate in &candidates {
+            // A file discovered from this directory is inside the reviewed tree no
+            // matter what git reports (a core.worktree can point elsewhere).
+            let lexical = lexical_absolute(candidate, cwd);
+            if lexical.starts_with(cwd) || lexical.starts_with(toplevel) {
+                return true;
+            }
+            // Canonicalize the parent and re-append the file name: a symlinked
+            // parent is resolved, but a leaf symlink is not followed past it.
+            let parent_inside = candidate
+                .parent()
+                .and_then(|d| d.canonicalize().ok())
+                .zip(candidate.file_name())
+                .map(|(dir, name)| dir.join(name))
+                .is_some_and(|resolved| {
+                    resolved.starts_with(toplevel) || resolved.starts_with(cwd)
+                });
+            if parent_inside {
+                return true;
+            }
+            // A leaf symlink can point into the checkout as well: an
+            // outside-looking `~/.config/sashiko.toml -> checkout/Settings.toml`
+            // must still count as repo-local.
+            if candidate
+                .canonicalize()
+                .ok()
+                .is_some_and(|resolved| resolved.starts_with(toplevel) || resolved.starts_with(cwd))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The checkout root containing `cwd`, resolved by running git there.
+    fn checkout_toplevel_in(cwd: &Path) -> Option<PathBuf> {
+        let out = crate::git_cmd::in_dir(cwd)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .ok()?;
+        toplevel_from_git(cwd, out.status.success(), &out.stdout)
+            .canonicalize()
+            .ok()
+    }
+
     pub fn user_config_path() -> PathBuf {
         if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(config_home).join("sashiko.toml");
@@ -1911,6 +2300,40 @@ pub(crate) fn uncomment_examples(text: &str) -> String {
         });
         out.push_str(if is_key_or_table { &line[2..] } else { line });
         out.push('\n');
+    }
+    out
+}
+
+/// The checkout root named by `git rev-parse --show-toplevel`, or `cwd` when
+/// git failed or printed nothing usable.
+fn toplevel_from_git(cwd: &Path, success: bool, stdout: &[u8]) -> PathBuf {
+    if success
+        && let Ok(text) = std::str::from_utf8(stdout)
+        && !text.trim().is_empty()
+    {
+        return PathBuf::from(text.trim());
+    }
+    cwd.to_path_buf()
+}
+
+/// Absolute form of `path` with `.`/`..` resolved lexically, without following
+/// symlinks, so a link inside the tree cannot look like a path outside it.
+fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
     out
 }
@@ -2112,6 +2535,8 @@ mod tests {
         assert!(!settings.ai.resume);
         assert!(settings.review.stages.is_none());
         assert!(!settings.review.cheap);
+        assert!(!settings.review.design);
+        assert!(!settings.review.local_exec);
 
         let changed = settings.apply_overrides(Overrides {
             repository_path: Some("from_flag".to_string()),
@@ -2123,6 +2548,8 @@ mod tests {
             effort: Some(EffortMode::Dynamic),
             stages: Some(vec!["pre-screen".to_string()]),
             cheap: true,
+            design: true,
+            allow_local_exec: true,
             read_only: true,
             port: Some(9090),
         });
@@ -2149,6 +2576,7 @@ mod tests {
             Some(&["pre-screen".to_string()][..])
         );
         assert!(settings.review.cheap);
+        assert!(settings.review.local_exec);
         assert!(settings.server.read_only);
         assert_eq!(settings.server.port, 9090);
     }
@@ -2510,8 +2938,11 @@ mod tests {
             read_only: false,
             testing_mode: false,
             jwt_secret: None,
+            metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
+            ..Default::default()
         };
         assert_eq!(server.sign_in_base_url(), "https://sashiko.example.org");
 
@@ -2530,8 +2961,11 @@ mod tests {
             read_only: false,
             testing_mode: false,
             jwt_secret: None,
+            metrics_token: None,
             log_sign_in_links: false,
+            analytics_id: None,
             acl: AclSettings::default(),
+            ..Default::default()
         };
         assert_eq!(
             server.mailed_link_base_url().as_deref(),
@@ -2557,6 +2991,17 @@ mod tests {
         let opted_in: ServerSettings =
             toml::from_str("host = \"::\"\nport = 8080\nlog_sign_in_links = true").unwrap();
         assert!(opted_in.log_sign_in_links);
+        assert!(opted_in.metrics_token.is_none());
+
+        let with_secrets = ServerSettings {
+            jwt_secret: Some("super-secret-jwt".to_string()),
+            metrics_token: Some("super-secret-metrics".to_string()),
+            ..ServerSettings::default()
+        };
+        let dbg = format!("{with_secrets:?}");
+        assert!(!dbg.contains("super-secret-jwt"));
+        assert!(!dbg.contains("super-secret-metrics"));
+        assert!(dbg.contains("***"));
     }
 
     #[test]
@@ -3181,5 +3626,382 @@ concurrency = 4
         let settings = Settings::load(Some(&path)).unwrap();
         let err = settings.validate_for_daemon().unwrap_err();
         assert!(err.contains("[git.custom_remotes] invalid only_branches entry"));
+    }
+
+    #[test]
+    fn test_review_design_setting_defaults_false_and_accepts_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        let toml = r#"
+            [ai]
+            provider = "gemini"
+            model = "gemini-4-argon"
+            [review]
+            concurrency = 2
+        "#;
+        std::fs::write(&path, toml).unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(!settings.review.design);
+
+        settings.apply_overrides(Overrides {
+            design: true,
+            ..Default::default()
+        });
+        assert!(settings.review.design);
+
+        let toml_enabled = r#"
+            [ai]
+            provider = "gemini"
+            model = "gemini-4-argon"
+            [review]
+            concurrency = 2
+            design = true
+        "#;
+        std::fs::write(&path, toml_enabled).unwrap();
+        let loaded = Settings::load(Some(&path)).unwrap();
+        assert!(loaded.review.design);
+    }
+
+    #[test]
+    fn test_default_max_total_output_tokens_accommodates_large_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        let toml = r#"
+            [ai]
+            provider = "gemini"
+            model = "gemini-4-carbon"
+            [review]
+            concurrency = 2
+        "#;
+        std::fs::write(&path, toml).unwrap();
+        let settings = Settings::load(Some(&path)).unwrap();
+        assert_eq!(settings.review.max_total_output_tokens, 2_000_000);
+    }
+
+    #[test]
+    fn test_daemon_ignores_local_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-4-argon\"\n[review]\nconcurrency = 2\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        // load(None) resolves the user/repo settings; force a daemon-shaped
+        // config so validate_for_daemon reaches the local_exec check.
+        settings.database.url = "postgres://localhost/sashiko".to_string();
+        settings.git.repository_path = "/srv/git/linux".to_string();
+        settings.review.worktree_dir = Some("/srv/worktrees".to_string());
+        settings.review.local_exec = true;
+        // The daemon cannot reach local_exec (it never sets current_tree or
+        // reviewing_head), so it warns rather than refusing to start.
+        assert!(settings.validate_for_daemon().is_ok());
+    }
+
+    #[test]
+    fn test_config_path_is_repo_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("Settings.toml"), "").unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+
+        // A file inside the checkout, however it is spelled.
+        assert!(Settings::config_path_is_repo_local(
+            &cwd.join("Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("./sub/../Settings.toml"),
+            &cwd,
+            &toplevel
+        ));
+        // config::File::from appends `.toml` to an extensionless path.
+        assert!(Settings::config_path_is_repo_local(
+            Path::new("Settings"),
+            &cwd,
+            &toplevel
+        ));
+
+        // A settings file OUTSIDE the checkout is not repo-local, whether it
+        // exists or not.
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("cfg.toml");
+        std::fs::write(&outside, "").unwrap();
+        assert!(!Settings::config_path_is_repo_local(
+            &outside, &cwd, &toplevel
+        ));
+        assert!(!Settings::config_path_is_repo_local(
+            Path::new("/nonexistent/x.toml"),
+            &cwd,
+            &toplevel
+        ));
+    }
+
+    #[test]
+    fn test_resolved_repo_local_with_an_explicit_toplevel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+        let inside = cwd.join("Settings.toml");
+        std::fs::write(&inside, "").unwrap();
+        assert!(Settings::resolved_repo_local_with(
+            &inside,
+            &cwd,
+            Some(&toplevel)
+        ));
+        // When git cannot name a checkout root, the file stays distrusted.
+        assert!(Settings::resolved_repo_local_with(&inside, &cwd, None));
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("cfg.toml");
+        std::fs::write(&outside, "").unwrap();
+        assert!(!Settings::resolved_repo_local_with(
+            &outside,
+            &cwd,
+            Some(&toplevel)
+        ));
+    }
+
+    #[test]
+    fn test_toplevel_from_git_output_falls_back_to_cwd() {
+        let cwd = Path::new("/tmp/example-checkout");
+        assert_eq!(
+            toplevel_from_git(cwd, true, b"/src/linux\n"),
+            PathBuf::from("/src/linux")
+        );
+        // git failed, printed only whitespace, or printed unusable bytes.
+        assert_eq!(toplevel_from_git(cwd, false, b"/src/linux\n"), cwd);
+        assert_eq!(toplevel_from_git(cwd, true, b"   \n"), cwd);
+        assert_eq!(toplevel_from_git(cwd, true, b"\xff\xfe"), cwd);
+    }
+
+    #[test]
+    fn test_checkout_toplevel_in_finds_a_fresh_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = crate::git_cmd::in_dir(tmp.path())
+            .args(["init", "-q"])
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            // git is not installed here; the fallback path is covered above.
+            return;
+        }
+        let top =
+            Settings::checkout_toplevel_in(tmp.path()).expect("a git repository has a toplevel");
+        assert_eq!(top, tmp.path().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_config_path_is_repo_local_follows_links_into_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("checkout");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        // Keep the sibling operator file outside the checkout even when TMPDIR is in a repo.
+        assert!(
+            crate::git_cmd::in_dir(&cwd)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(cwd.join("Settings.toml"), "").unwrap();
+        let toplevel = cwd.canonicalize().unwrap();
+
+        // An external-looking path that is a leaf symlink to an in-tree file.
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let leaf = outside_dir.join("mine.toml");
+        std::os::unix::fs::symlink(cwd.join("Settings.toml"), &leaf).unwrap();
+        assert!(Settings::config_path_is_repo_local(&leaf, &cwd, &toplevel));
+        assert!(Settings::config_in_repository(&leaf, &cwd));
+        assert!(Settings::config_in_worktree(&leaf, &cwd));
+
+        let operator = outside_dir.join("operator.toml");
+        std::fs::write(&operator, "").unwrap();
+        let tracked = cwd.join("link.toml");
+        std::os::unix::fs::symlink(&operator, &tracked).unwrap();
+        assert!(!Settings::config_in_repository(&operator, &cwd));
+        assert!(Settings::config_in_repository(&tracked, &cwd));
+        assert!(!Settings::config_in_worktree(&operator, &cwd));
+        assert!(Settings::config_in_worktree(&tracked, &cwd));
+
+        // A symlinked parent directory that resolves into the tree.
+        let parent_link = tmp.path().join("checkout-link");
+        std::os::unix::fs::symlink(cwd.join("sub"), &parent_link).unwrap();
+        assert!(Settings::config_path_is_repo_local(
+            &parent_link.join("cfg.toml"),
+            &cwd,
+            &toplevel
+        ));
+    }
+
+    #[test]
+    fn test_strip_untrusted_local_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            "[ai]\nprovider = \"gemini\"\nmodel = \"gemini-4-argon\"\n[review]\nconcurrency = 2\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        settings.review.local_exec = true;
+        settings.review.local_exec_commands = vec!["make".to_string()];
+        settings.strip_untrusted_local_exec(false);
+        assert!(!settings.review.local_exec);
+        assert!(settings.review.local_exec_commands.is_empty());
+
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        settings.review.local_exec = true;
+        settings.review.local_exec_commands = vec!["make".to_string()];
+        // An env-provided boolean survives; commands never do.
+        settings.strip_untrusted_local_exec(true);
+        assert!(settings.review.local_exec);
+        assert!(settings.review.local_exec_commands.is_empty());
+    }
+
+    #[test]
+    fn test_caller_identity_header_settings_and_loopback_validation() {
+        let mut settings = Settings::new().unwrap();
+        assert_eq!(settings.server.caller_identity_header, None);
+        assert!(!settings.server.allow_non_loopback_proxy_header);
+        assert!(settings.validate().is_ok());
+
+        // Setting caller_identity_header refuses non-loopback bind addresses unless explicitly opted in.
+        settings.server.caller_identity_header = Some("X-Sashiko-Caller".to_string());
+        for bad_host in ["::", "0.0.0.0", "192.168.1.5"] {
+            settings.server.host = bad_host.to_string();
+            let err = settings.validate().unwrap_err();
+            assert!(
+                err.contains("loopback"),
+                "expected loopback rejection for {bad_host}: {err}"
+            );
+        }
+
+        // Loopback hosts pass validation.
+        for ok_host in ["127.0.0.1", "127.0.1.5", "::1", "[::1]", "localhost"] {
+            settings.server.host = ok_host.to_string();
+            assert!(
+                settings.validate().is_ok(),
+                "loopback host {ok_host} should pass validation"
+            );
+        }
+
+        // Explicit opt-in permits non-loopback bind host behind firewall.
+        settings.server.host = "0.0.0.0".to_string();
+        settings.server.allow_non_loopback_proxy_header = true;
+        assert!(settings.validate().is_ok());
+
+        // Invalid HTTP header names are rejected when caller_identity_header is set.
+        settings.server.caller_identity_header = Some("Bad Header:Name".to_string());
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("caller_identity_header")
+        );
+        settings.server.caller_identity_header = Some("   ".to_string());
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("caller_identity_header")
+        );
+
+        // Unset caller_identity_header (JWT-only default) does not require loopback bind host.
+        settings.server.caller_identity_header = None;
+        settings.server.allow_non_loopback_proxy_header = false;
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn codex_fallbacks_env_replaces_the_entire_route_list() {
+        let load = |json: &str| {
+            Config::builder()
+                .add_source(File::from_str(
+                    r#"[ai.codex_cli]
+cyber_access_program = "daybreak_red"
+[[ai.codex_cli.fallbacks]]
+model = "from-checkout"
+cyber_access_program = "daybreak_red"
+"#,
+                    config::FileFormat::Toml,
+                ))
+                .add_source(
+                    Environment::with_prefix("SASHIKO")
+                        .separator("__")
+                        .source(Some(
+                            [
+                                ("SASHIKO__AI__CODEX_CLI__FALLBACKS".into(), json.to_string()),
+                                (
+                                    "SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM".into(),
+                                    "standard".into(),
+                                ),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )),
+                )
+                .build()
+                .unwrap()
+                .get::<CodexCliSettings>("ai.codex_cli")
+        };
+        let config = load(r#"[{"model":"first","effort":"high"},{"model":"second"}]"#).unwrap();
+        assert_eq!(config.cyber_access_program, CodexCyberAccess::Standard);
+        assert_eq!(config.fallbacks.len(), 2);
+        assert_eq!(config.fallbacks[0].model, "first");
+        assert_eq!(config.fallbacks[0].effort.as_deref(), Some("high"));
+        assert_eq!(
+            config.fallbacks[0].cyber_access_program,
+            CodexCyberAccess::Auto
+        );
+        assert_eq!(config.fallbacks[1].model, "second");
+        assert!(load("[]").unwrap().fallbacks.is_empty());
+        assert!(load(r#"[{"model":"test","typo":true}]"#).is_err());
+        assert!(load("invalid").is_err());
+    }
+
+    #[test]
+    fn checkout_codex_fallback_filter_preserves_the_primary_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            r#"[ai]
+provider = "codex-cli"
+model = "primary"
+[ai.codex_cli]
+cyber_access_program = "daybreak_red"
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+[review]
+concurrency = 2
+"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(!settings.strip_untrusted_codex_fallbacks(true));
+        assert_eq!(
+            settings.ai.codex_cli.as_ref().unwrap().fallbacks[0].model,
+            "gpt-6-sol"
+        );
+        assert!(settings.strip_untrusted_codex_fallbacks(false));
+        let codex = settings.ai.codex_cli.as_ref().unwrap();
+        assert_eq!(codex.cyber_access_program, CodexCyberAccess::DaybreakRed);
+        assert!(codex.fallbacks.is_empty());
+        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+
+        settings.ai.codex_cli = None;
+        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+        assert!(settings.ai.codex_cli.is_none());
     }
 }

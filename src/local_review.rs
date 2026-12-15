@@ -50,6 +50,10 @@ pub struct WorkerOptions {
     pub custom_prompt: Option<String>,
     pub scratch_clone: bool,
     pub current_tree: bool,
+    /// Whether this local review is exactly `sashiko review HEAD` (a single
+    /// commit at the checked-out tip). local_exec is only offered here, never
+    /// for a range or a named branch.
+    pub reviewing_head: bool,
     pub agent: bool,
     pub report_preexisting: bool,
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
@@ -67,6 +71,7 @@ impl Default for WorkerOptions {
             custom_prompt: None,
             scratch_clone: false,
             current_tree: false,
+            reviewing_head: false,
             agent: false,
             report_preexisting: false,
             related_preexisting: Default::default(),
@@ -169,6 +174,26 @@ pub enum ProgressEvent {
     AiReviewFailed {
         patch_index: i64,
     },
+    DesignReviewQueued {
+        subject: String,
+    },
+    DesignReviewStageStarted {
+        stage: String,
+    },
+    DesignReviewStageTurn {
+        stage: String,
+        turn: usize,
+        max_turns: usize,
+    },
+    DesignReviewStageFinished {
+        stage: String,
+    },
+    DesignReviewAttempt {
+        attempt: usize,
+        max_attempts: usize,
+    },
+    DesignReviewFinished,
+    DesignReviewFailed,
     ReviewComplete {
         partial: bool,
     },
@@ -290,6 +315,7 @@ pub async fn run_git_review(
             prompts: options.prompts,
             custom_prompt: options.custom_prompt,
             current_tree: true,
+            reviewing_head: input.trim() == "HEAD",
             agent: options.agent,
             report_preexisting: options.report_preexisting,
             related_preexisting: options.related_preexisting,
@@ -421,7 +447,7 @@ pub async fn run_worker(
     emit(
         progress,
         ProgressEvent::ReviewComplete {
-            partial: result.as_ref().map_or(true, result_has_error),
+            partial: result.as_ref().map_or(true, result_is_incomplete),
         },
     );
 
@@ -533,6 +559,18 @@ fn is_safe_git_rev(rev: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
+/// Whether this review may offer `local_exec`: the operator opted in, the
+/// review runs against their own checkout, it reviews a single HEAD commit,
+/// and there is at least one non-empty allowlisted command.
+fn local_exec_enabled(
+    local_exec: bool,
+    commands: &[String],
+    current_tree: bool,
+    reviewing_head: bool,
+) -> bool {
+    local_exec && current_tree && reviewing_head && commands.iter().any(|c| !c.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn review_single_patch(
     worktree: &GitWorktree,
@@ -550,6 +588,8 @@ async fn review_single_patch(
     llm_semaphore: &Arc<Semaphore>,
     quota: &Arc<crate::ai::quota::QuotaManager>,
     timeout_seconds: u64,
+    local_exec_budget: &Arc<std::sync::atomic::AtomicUsize>,
+    run_provider: Option<&Arc<dyn crate::ai::AiProvider>>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
     // The AI section and the stage list as this process resolved them, command
@@ -584,9 +624,10 @@ async fn review_single_patch(
         }
 
         // No database, so the cache goes where the prompt bundle already lives.
-        let provider = crate::ai::create_provider_cached(ai, None)
-            .await
-            .context("Failed to create AI provider")?;
+        let provider =
+            crate::ai::create_provider_cached_with_inner(ai, None, run_provider.cloned())
+                .await
+                .context("Failed to create AI provider")?;
         let provider = decorate_provider(provider, ai, llm_semaphore, quota, &retry_budget);
         let mut patch_files = Vec::new();
         if let Some(sha) = patch_shas.get(&p.index).filter(|s| is_safe_git_rev(s)) {
@@ -618,7 +659,21 @@ async fn review_single_patch(
             p.index, patch_files
         );
 
-        let mut tools = ToolBox::new(worktree.path.clone());
+        let mut tools = if local_exec_enabled(
+            settings.review.local_exec,
+            &settings.review.local_exec_commands,
+            options.current_tree,
+            options.reviewing_head,
+        ) {
+            ToolBox::new_with_local_exec(
+                worktree.path.clone(),
+                settings.review.local_exec_commands.clone(),
+                settings.review.local_exec_timeout_seconds,
+                Arc::clone(local_exec_budget),
+            )
+        } else {
+            ToolBox::new(worktree.path.clone())
+        };
         tools.set_active_patch_files(patch_files);
 
         if let Some(sha) = patch_shas.get(&p.index) {
@@ -795,14 +850,271 @@ fn format_error_chain(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// Lists the failed patches in series order.
+/// Lists the failed patches (and any failed series design assessment) in order.
 fn combined_review_error(mut errors: Vec<(i64, String)>) -> String {
     errors.sort_by_key(|(patch_index, _)| *patch_index);
     errors
         .iter()
-        .map(|(patch_index, err)| format!("patch {patch_index}: {err}"))
+        .map(|(patch_index, err)| {
+            if *patch_index == i64::MAX {
+                format!("design assessment: {err}")
+            } else {
+                format!("patch {patch_index}: {err}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+fn collect_touched_files_from_patches(patches: &[PatchInput]) -> Vec<String> {
+    let mut touched = std::collections::BTreeSet::new();
+    for p in patches {
+        for path in crate::prior_context::extract_patch_touched_files(&p.diff) {
+            touched.insert(path);
+        }
+    }
+    touched.into_iter().collect()
+}
+
+fn format_series_text_for_design(
+    patches: &[PatchInput],
+    patch_messages: &HashMap<i64, String>,
+) -> String {
+    let total = patches.len();
+    let mut out = String::new();
+    for p in patches {
+        let subj = p.subject.as_deref().unwrap_or("(no subject)");
+        let author = p.author.as_deref().unwrap_or("(unknown)");
+        let body = patch_messages
+            .get(&p.index)
+            .map(String::as_str)
+            .unwrap_or(subj);
+        out.push_str(&format!(
+            "=== Patch {}/{}: {} ===\nAuthor: {}\n\n{}\n\n{}\n\n",
+            p.index,
+            total,
+            subj,
+            author,
+            body.trim(),
+            p.diff.trim_end()
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_design_assessment(
+    worktree: &GitWorktree,
+    settings: &Settings,
+    subject: &str,
+    patches: &[PatchInput],
+    patch_shas: &HashMap<i64, String>,
+    patch_messages: &HashMap<i64, String>,
+    options: &WorkerOptions,
+    baseline_sha: &str,
+    llm_semaphore: &Arc<Semaphore>,
+    quota: &Arc<crate::ai::quota::QuotaManager>,
+    timeout_seconds: u64,
+    run_provider: Option<&Arc<dyn crate::ai::AiProvider>>,
+    progress: Option<&ProgressCallback<'_>>,
+) -> Result<crate::workflows::design_assessment::DesignAssessmentExecution> {
+    use crate::toolbox::design_tools::DesignToolState;
+    use crate::workflow::WorkflowEvent;
+    use crate::workflows::design_assessment::{
+        DesignAssessmentRunInput, run_design_assessment_pipeline,
+    };
+
+    let resolved_baseline_sha = get_commit_hash(&worktree.path, baseline_sha)
+        .await
+        .with_context(|| {
+            format!("design assessment requires a resolvable baseline commit ({baseline_sha})")
+        })?;
+
+    let mut series_shas = Vec::with_capacity(patches.len());
+    for p in patches {
+        if let Some(sha) = patch_shas.get(&p.index).or(p.commit_id.as_ref()) {
+            series_shas.push(sha.clone());
+        }
+    }
+    let excluded_commits =
+        DesignToolState::collect_excluded_descendants(&worktree.path, &series_shas).await;
+    let series_roots: Vec<String> = series_shas.first().cloned().into_iter().collect();
+
+    let cutoff_ts = patches
+        .iter()
+        .filter_map(|p| p.date)
+        .filter(|&d| d > 0)
+        .min()
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let posted_date_ymd = chrono::DateTime::<chrono::Utc>::from_timestamp(cutoff_ts, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| cutoff_ts.to_string());
+
+    let touched_files = collect_touched_files_from_patches(patches);
+    let sections = if options.project.uses_maintainers()
+        && let Some(maint) = crate::maintainers::get_global_maintainers()
+    {
+        maint.match_files(&touched_files)
+    } else {
+        Vec::new()
+    };
+
+    let notes_candidate = options.prompts.join("maintainers");
+    let maintainer_notes_dir = tokio::fs::metadata(&notes_candidate)
+        .await
+        .is_ok_and(|m| m.is_dir())
+        .then_some(notes_candidate);
+
+    let series_text = Arc::new(format_series_text_for_design(patches, patch_messages));
+    let prior_parts: Vec<String> = patches
+        .iter()
+        .filter_map(|p| {
+            p.prior_version_context
+                .as_ref()
+                .filter(|ctx| !ctx.is_empty_for_audit())
+                .and_then(|ctx| serde_json::to_string_pretty(ctx).ok())
+        })
+        .collect();
+    let prior_context_markdown = if prior_parts.is_empty() {
+        "(none)".to_string()
+    } else {
+        prior_parts.join("\n\n")
+    };
+
+    let tool_state = Arc::new(DesignToolState {
+        repo_path: worktree.path.clone(),
+        baseline_sha: resolved_baseline_sha,
+        cutoff_ts,
+        excluded_commits,
+        series_roots,
+        maintainer_notes_dir,
+        series_text,
+    });
+
+    let ai = &settings.ai;
+    let deadline_budget = (timeout_seconds > 0).then(|| {
+        let deadline = Arc::new(std::sync::Mutex::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds),
+        ));
+        Arc::new(crate::ai::backoff_provider::DeadlineBudget::new(deadline))
+    });
+    let retry_budget: Option<Arc<dyn crate::ai::backoff_provider::RetryBudget>> = deadline_budget
+        .as_ref()
+        .map(|b| Arc::clone(b) as Arc<dyn crate::ai::backoff_provider::RetryBudget>);
+
+    let reasoning_effort = settings
+        .effective_effort()
+        .map(crate::ai::EffortMode::verification_stage_effort);
+    let max_attempts = worker_max_attempts(ai);
+    let mut last_error = None;
+
+    for attempt in 1..=max_attempts {
+        emit(
+            progress,
+            ProgressEvent::DesignReviewAttempt {
+                attempt,
+                max_attempts,
+            },
+        );
+        if attempt > 1 {
+            info!(
+                "Restarting series design assessment (attempt {}/{})...",
+                attempt, max_attempts
+            );
+        }
+
+        let provider =
+            crate::ai::create_provider_cached_with_inner(ai, None, run_provider.cloned())
+                .await
+                .context("Failed to create AI provider")?;
+        let provider = decorate_provider(provider, ai, llm_semaphore, quota, &retry_budget);
+
+        let wf_cb = progress.map(|cb| {
+            move |ev: WorkflowEvent| match ev {
+                WorkflowEvent::StageStarted { stage_name } => {
+                    cb(ProgressEvent::DesignReviewStageStarted {
+                        stage: stage_name.to_string(),
+                    });
+                }
+                WorkflowEvent::StageTurn {
+                    stage_name,
+                    turn,
+                    max_turns,
+                } => {
+                    cb(ProgressEvent::DesignReviewStageTurn {
+                        stage: stage_name.to_string(),
+                        turn,
+                        max_turns,
+                    });
+                }
+                WorkflowEvent::StageFinished { stage_name, .. }
+                | WorkflowEvent::StageSkipped { stage_name } => {
+                    cb(ProgressEvent::DesignReviewStageFinished {
+                        stage: stage_name.to_string(),
+                    });
+                }
+                _ => {}
+            }
+        });
+
+        let run_input = DesignAssessmentRunInput {
+            subject: subject.to_string(),
+            posted_date_ymd: posted_date_ymd.clone(),
+            sections: sections.clone(),
+            num_patches: patches.len(),
+            prior_context_markdown: prior_context_markdown.clone(),
+            custom_prompt: options.custom_prompt.clone(),
+            tool_state: Arc::clone(&tool_state),
+            reasoning_effort,
+        };
+
+        let fut = run_design_assessment_pipeline(
+            provider,
+            run_input,
+            wf_cb
+                .as_ref()
+                .map(|f| f as &(dyn Fn(WorkflowEvent) + Send + Sync)),
+        );
+        let outcome = if let Some(ref budget) = deadline_budget {
+            // Poll via `DeadlineBudget::current_deadline_at` with a 100ms
+            // minimum sleep floor so ongoing idle waits on `llm_semaphore` or
+            // `quota` always exceed the 1ms credit threshold without spinning.
+            tokio::pin!(fut);
+            let min_poll = std::time::Duration::from_millis(100);
+            loop {
+                let now = tokio::time::Instant::now();
+                let target = budget.current_deadline_at(now).max(now + min_poll);
+                tokio::select! {
+                    res = &mut fut => break res,
+                    () = tokio::time::sleep_until(target) => {
+                        let check_now = tokio::time::Instant::now();
+                        if budget.current_deadline_at(check_now) <= check_now {
+                            break Err(anyhow!("Design assessment timed out after {}s", timeout_seconds));
+                        }
+                    }
+                }
+            }
+        } else {
+            fut.await
+        };
+
+        match outcome {
+            Ok(exec) => {
+                info!("Series design assessment completed.");
+                return Ok(exec);
+            }
+            Err(e) => {
+                error!("Series design assessment failed: {}", e);
+                let stop_retrying = crate::ai::is_non_retryable_review_error(&e);
+                last_error = Some(e);
+                if stop_retrying {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow!("Design assessment failed")))
 }
 
 /// Records a patch whose review failed, so the report does not present it as
@@ -1201,10 +1513,33 @@ async fn run_worker_in_worktree(
         }));
     }
 
+    // One patch-series review shares a single Codex capability refresh across
+    // its patches, stages, retries, and optional series design assessment.
+    // Each attempt still gets its own response-cache wrapper below.
+    let run_provider = if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+        Some(crate::ai::create_provider_from_ai(&settings.ai)?)
+    } else {
+        None
+    };
+    let run_design = options.current_tree && settings.review.design;
+
     info!(
-        "Patches applied. Starting AI reviews for {} patches...",
-        patches_to_review.len()
+        "Patches applied. Starting AI reviews for {} patches{}...",
+        patches_to_review.len(),
+        if run_design {
+            " + series design assessment"
+        } else {
+            ""
+        }
     );
+    if run_design {
+        emit(
+            progress,
+            ProgressEvent::DesignReviewQueued {
+                subject: subject.clone(),
+            },
+        );
+    }
     emit(
         progress,
         ProgressEvent::AiReviewStarted {
@@ -1250,6 +1585,29 @@ async fn run_worker_in_worktree(
         settings.ai.max_rps,
         settings.ai.max_tpm,
     ));
+    // One build budget for the whole review, shared by every patch and retry.
+    let local_exec_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // These warnings depend only on the run, so emit them once rather than
+    // once per patch and retry. Daemon workers never set `current_tree` and
+    // Settings::validate_for_daemon already warned at startup.
+    if settings.review.local_exec && options.current_tree {
+        let has_allowlist = settings
+            .review
+            .local_exec_commands
+            .iter()
+            .any(|c| !c.trim().is_empty());
+        if !has_allowlist {
+            tracing::warn!(
+                "local_exec is enabled but local_exec_commands has no non-empty command; build/compile verification is disabled"
+            );
+        } else if !options.reviewing_head {
+            tracing::warn!(
+                "local_exec is enabled but not offered for this review: it requires a single-commit sashiko review HEAD against the operator's own checkout"
+            );
+        }
+    }
+
     // Execute patch reviews concurrently with a limit
     let review_futures: Vec<_> = patches_to_review
         .iter()
@@ -1261,6 +1619,8 @@ async fn run_worker_in_worktree(
             let all_patches = &patches;
             let llm_semaphore = &llm_semaphore;
             let quota = &quota;
+            let local_exec_budget = &local_exec_budget;
+            let run_provider = run_provider.as_ref();
             async move {
                 let result = review_single_patch(
                     worktree,
@@ -1278,6 +1638,8 @@ async fn run_worker_in_worktree(
                     llm_semaphore,
                     quota,
                     timeout_seconds,
+                    local_exec_budget,
+                    run_provider,
                     progress,
                 )
                 .await;
@@ -1289,23 +1651,71 @@ async fn run_worker_in_worktree(
 
     // A failed patch must not discard the reviews of the other patches, so
     // collect every result and report the failures alongside them.
-    let mut buffered = futures_stream.buffer_unordered(concurrency);
     let mut results = Vec::new();
     let mut review_errors = Vec::new();
     let mut failed_outcomes = Vec::new();
-    while let Some((patch_index, result)) = buffered.next().await {
-        match result {
-            Ok(res) => results.push(res),
+    let mut patch_results_local = std::mem::take(&mut patch_results);
+
+    let patch_reviews_fut = async {
+        let mut buffered = futures_stream.buffer_unordered(concurrency);
+        while let Some((patch_index, result)) = buffered.next().await {
+            match result {
+                Ok(res) => results.push(res),
+                Err(err) => {
+                    if let Some(wf) = err.downcast_ref::<crate::workflow::WorkflowFailure>() {
+                        failed_outcomes.push((patch_index, wf.outcome.clone()));
+                    }
+                    let err = format_error_chain(&err);
+                    mark_patch_review_incomplete(&mut patch_results_local, patch_index, &err);
+                    review_errors.push((patch_index, err));
+                }
+            }
+        }
+    };
+
+    let design_fut = async {
+        if !run_design {
+            return None;
+        }
+        let res = run_local_design_assessment(
+            worktree,
+            settings,
+            &subject,
+            &patches,
+            &patch_shas,
+            &patch_messages,
+            options,
+            baseline_sha,
+            &llm_semaphore,
+            &quota,
+            timeout_seconds,
+            run_provider.as_ref(),
+            progress,
+        )
+        .await;
+        match &res {
+            Ok(_) => emit(progress, ProgressEvent::DesignReviewFinished),
+            Err(_) => emit(progress, ProgressEvent::DesignReviewFailed),
+        }
+        Some(res)
+    };
+
+    let (_, design_outcome) = tokio::join!(patch_reviews_fut, design_fut);
+    let mut patch_results = patch_results_local;
+
+    let mut design_exec = None;
+    if let Some(res) = design_outcome {
+        match res {
+            Ok(exec) => design_exec = Some(exec),
             Err(err) => {
                 if let Some(wf) = err.downcast_ref::<crate::workflow::WorkflowFailure>() {
-                    failed_outcomes.push((patch_index, wf.outcome.clone()));
+                    failed_outcomes.push((i64::MAX, wf.outcome.clone()));
                 }
-                let err = format_error_chain(&err);
-                mark_patch_review_incomplete(&mut patch_results, patch_index, &err);
-                review_errors.push((patch_index, err));
+                review_errors.push((i64::MAX, format_error_chain(&err)));
             }
         }
     }
+
     results.sort_by_key(|res| res["patch_index"].as_i64().unwrap_or(0));
     failed_outcomes.sort_by_key(|(idx, _)| *idx);
 
@@ -1314,6 +1724,7 @@ async fn run_worker_in_worktree(
     let mut combined_findings = Vec::new();
     let mut combined_concerns = Vec::new();
     let mut combined_dismissed_concerns = Vec::new();
+    let mut combined_failed_stages = Vec::new();
     let mut combined_related = Vec::new();
     let mut combined_related_dismissed = Vec::new();
     let mut combined_prior_resolutions = Vec::new();
@@ -1381,6 +1792,14 @@ async fn run_worker_in_worktree(
             }
             if let Some(dismissed) = review.get("dismissed_concerns").and_then(|v| v.as_array()) {
                 combined_dismissed_concerns.extend(dismissed.clone());
+            }
+            if let Some(failed) = review.get("failed_stages").and_then(|v| v.as_array()) {
+                for f in failed {
+                    let mut failed_val = f.clone();
+                    failed_val["patch_index"] = json!(p_idx);
+                    failed_val["patch_subject"] = json!(patch_subject);
+                    combined_failed_stages.push(failed_val);
+                }
             }
             merge_related_preexisting(
                 review,
@@ -1461,6 +1880,16 @@ async fn run_worker_in_worktree(
             "related_preexisting_dismissed".to_string(),
             json!(combined_related_dismissed),
         );
+        obj.insert("failed_stages".to_string(), json!(combined_failed_stages));
+        if let Some(exec) = design_exec {
+            total_tokens_in = total_tokens_in.saturating_add(exec.tokens_in);
+            total_tokens_out = total_tokens_out.saturating_add(exec.tokens_out);
+            total_tokens_cached = total_tokens_cached.saturating_add(exec.tokens_cached);
+            combined_history.extend(exec.history);
+            if let Ok(val) = serde_json::to_value(&exec.result) {
+                obj.insert("design_assessment".to_string(), val);
+            }
+        }
     }
 
     let mut combined_result = json!({
@@ -1553,6 +1982,19 @@ pub fn progress_line(event: ProgressEvent) -> Option<String> {
         } if attempt > 1 => format!("patch {patch_index}: retry {attempt}/{max_attempts}"),
         ProgressEvent::AiReviewFinished { patch_index } => format!("patch {patch_index}: done"),
         ProgressEvent::AiReviewFailed { patch_index } => format!("patch {patch_index}: incomplete"),
+        ProgressEvent::DesignReviewStageStarted { stage } => format!("design: {stage} started"),
+        ProgressEvent::DesignReviewStageTurn {
+            stage,
+            turn,
+            max_turns,
+        } => format!("design: {stage} turn {turn}/{max_turns}"),
+        ProgressEvent::DesignReviewStageFinished { stage } => format!("design: {stage} finished"),
+        ProgressEvent::DesignReviewAttempt {
+            attempt,
+            max_attempts,
+        } if attempt > 1 => format!("design: retry {attempt}/{max_attempts}"),
+        ProgressEvent::DesignReviewFinished => "design: done".to_string(),
+        ProgressEvent::DesignReviewFailed => "design: incomplete".to_string(),
         _ => return None,
     };
     Some(line)
@@ -1564,6 +2006,20 @@ pub fn result_has_error(result: &Value) -> bool {
         .and_then(|e| e.as_str())
         .map(|e| !e.is_empty())
         .unwrap_or(false)
+}
+
+/// The failed stages of every patch review, each stamped with its patch.
+pub fn result_failed_stages(result: &Value) -> &[Value] {
+    result
+        .get("review")
+        .and_then(|review| review.get("failed_stages"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// True when a patch's review failed or had a failed stage.
+pub fn result_is_incomplete(result: &Value) -> bool {
+    result_has_error(result) || !result_failed_stages(result).is_empty()
 }
 
 pub fn result_has_high_or_critical_findings(result: &Value) -> bool {
@@ -1608,6 +2064,8 @@ pub fn format_agent_review_output(result: &Value) -> Value {
 
     let status = if result_has_error(result) {
         "error"
+    } else if result_is_incomplete(result) {
+        "incomplete"
     } else if !findings.is_empty() {
         "issues_found"
     } else {
@@ -1649,8 +2107,23 @@ pub fn format_agent_review_output(result: &Value) -> Value {
         {
             obj.insert("related_preexisting".into(), related.clone());
         }
+        if let Some(design_val) = result
+            .get("review")
+            .and_then(|r| r.get("design_assessment"))
+        {
+            let concise = serde_json::from_value::<
+                crate::workflows::design_assessment::DesignAssessmentResult,
+            >(design_val.clone())
+            .map(|da| da.to_agent_value())
+            .unwrap_or_else(|_| design_val.clone());
+            obj.insert("design_assessment".into(), concise);
+        }
         if let Some(partial) = result.get("partial") {
             obj.insert("partial".into(), partial.clone());
+        }
+        let failed_stages = result_failed_stages(result);
+        if !failed_stages.is_empty() {
+            obj.insert("failed_stages".into(), json!(failed_stages));
         }
         if let Some(err) = result.get("error")
             && !err.is_null()
@@ -1831,6 +2304,17 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::sync::Arc;
+
+    #[test]
+    fn local_exec_is_offered_only_for_a_head_review_of_the_checkout_with_an_allowlist() {
+        let commands = vec!["make".to_string()];
+        assert!(local_exec_enabled(true, &commands, true, true));
+        assert!(!local_exec_enabled(false, &commands, true, true));
+        assert!(!local_exec_enabled(true, &commands, false, true));
+        assert!(!local_exec_enabled(true, &commands, true, false));
+        assert!(!local_exec_enabled(true, &["   ".to_string()], true, true));
+        assert!(!local_exec_enabled(true, &[], true, true));
+    }
 
     /// Callers may run a review on a multi-threaded executor, which needs
     /// the review futures to be Send. The compiler checks that when it
@@ -2706,6 +3190,34 @@ mod tests {
         assert_eq!(formatted_err["error"], "patch 1: timed out");
     }
 
+    #[test]
+    fn test_a_review_that_lost_a_stage_is_incomplete() {
+        let lost = json!({
+            "review": {
+                "findings": [{"problem": "missing bounds check", "severity": "High"}],
+                "concerns": [],
+                "failed_stages": [{
+                    "stage": "execution-flow",
+                    "error": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "patch_index": 1,
+                }],
+            },
+        });
+        assert!(!result_has_error(&lost));
+        assert!(result_is_incomplete(&lost));
+        let formatted = format_agent_review_output(&lost);
+        assert_eq!(formatted["status"], "incomplete");
+        assert_eq!(formatted["failed_stages"][0]["stage"], "execution-flow");
+
+        let whole = json!({"review": {"findings": [], "failed_stages": []}});
+        assert!(!result_is_incomplete(&whole));
+        assert!(
+            format_agent_review_output(&whole)
+                .get("failed_stages")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn test_build_review_input_from_git_filters_b4_tracker_commit() {
         let dir = tempfile::tempdir().unwrap();
@@ -2779,5 +3291,70 @@ mod tests {
         );
         // The edited tracker commit populates `subject`
         assert_eq!(review_input.subject, "net: foo: series cover title");
+    }
+
+    #[test]
+    fn format_agent_review_output_includes_concise_design_assessment_and_preserves_clean_status() {
+        let raw = json!({
+            "baseline": "abc1234",
+            "patches": [{"index": 1, "status": "present", "subject": "net: drv: add knob"}],
+            "review": {
+                "findings": [],
+                "concerns": [],
+                "design_assessment": {
+                    "verdict": "concerns",
+                    "verdict_reason": "Standing interface concern.",
+                    "problem_statement": "When NAPI polling saturates, packets drop without tunable rx copybreak.",
+                    "comparison_summary": "Ethtool tunable already exists.",
+                    "concerns": [
+                        {
+                            "category": "interface",
+                            "patch_index": 1,
+                            "disposition": "stands",
+                            "significance": "blocking",
+                            "confidence": "high",
+                            "summary": "Adds module_param instead of ethtool knob",
+                            "request": "Use ethtool tunable",
+                            "quote": "module_param(rx, uint, 0644);",
+                            "anchors": [{"kind": "maintainer_note", "ref": "netdev.md", "quote": "no module_param"}],
+                            "reasoning": "Violates subsystem interface rule"
+                        }
+                    ],
+                    "all_candidates": [
+                        {
+                            "category": "necessity",
+                            "disposition": "refuted",
+                            "confidence": "high",
+                            "summary": "Refuted candidate",
+                            "request": "None",
+                            "quote": "int x;",
+                            "anchors": [{"kind": "file", "ref": "drv.c:1", "quote": "int x;"}],
+                            "reasoning": "Refuted"
+                        }
+                    ],
+                    "dismissed_concerns": [{"summary": "Non-issue", "reason": "Checked"}]
+                }
+            },
+            "tokens_in": 500,
+            "tokens_out": 120,
+            "tokens_cached": 300
+        });
+
+        assert!(!result_has_high_or_critical_findings(&raw));
+        let agent = format_agent_review_output(&raw);
+        assert_eq!(agent["status"], "clean");
+        let da = &agent["design_assessment"];
+        assert_eq!(da["verdict"], "concerns");
+        assert_eq!(da["concerns"].as_array().unwrap().len(), 1);
+        assert!(da.get("all_candidates").is_none());
+        assert!(da.get("dismissed_concerns").is_none());
+
+        assert_eq!(
+            combined_review_error(vec![
+                (i64::MAX, "timed out".to_string()),
+                (1, "truncated".to_string()),
+            ]),
+            "patch 1: truncated; design assessment: timed out"
+        );
     }
 }
