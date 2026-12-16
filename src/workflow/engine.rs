@@ -315,6 +315,8 @@ impl WorkflowEngine {
                         break;
                     }
                 }
+
+                WorkflowStep::Mutate(mutation) => mutation(state),
             }
         }
         Ok(())
@@ -620,6 +622,8 @@ mod tests {
                 },
                 ParallelPolicy::FailFast,
             )
+            .mutate(|s| s.findings.clone_from(&s.concerns))
+            .early_exit_if(|s| s.findings.len() != 2, "incomplete parallel reduction")
             .build();
 
         let resolved = std::sync::Mutex::new(Vec::new());
@@ -633,6 +637,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.selected_stages, vec![4, 5]);
+        assert_eq!(state.findings, state.concerns);
         assert_eq!(state.concerns.len(), 2);
         assert!(!outcome.early_exit);
         // The plan is reported as resolved, not guessed from the stage list.

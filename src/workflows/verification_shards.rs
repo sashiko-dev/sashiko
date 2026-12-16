@@ -43,6 +43,8 @@ pub struct VerificationShardProfile {
     pub problem_rule: &'static str,
     /// Optional example output appended to the schema (may be empty).
     pub example_output: &'static str,
+    /// Linux author-premise conflicts require shared evidence and deep verification.
+    pub premise_conflicts: bool,
     pub wants_series_context: bool,
     /// Whether commit message and `<fixes_context>` belong in the user prompt
     /// (true for workflows whose system prompt is unified across stages).
@@ -110,6 +112,22 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
     } else {
         LINEAGE_RULES
     };
+    let premise_section = if profile.premise_conflicts {
+        format!(
+            "\n\n{}\n<author_premise_disputes>\n{{{{author_premise_disputes}}}}\n</author_premise_disputes>",
+            super::premise_conflict::VERIFICATION_INSTRUCTION
+        )
+    } else {
+        String::new()
+    };
+    let inconclusive_rule = if profile.premise_conflicts {
+        INCONCLUSIVE_RULE.replace(
+            "\"series_interaction\", or \"other\"",
+            "\"series_interaction\", \"premise_conflict\", or \"other\"",
+        )
+    } else {
+        INCONCLUSIVE_RULE.to_string()
+    };
     format!(
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
@@ -118,7 +136,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
          {lineage_rules}\n\
          - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
-         {INCONCLUSIVE_RULE}{example}",
+         {inconclusive_rule}{example}{premise_section}",
         instruction = profile.instruction,
         problem_rule = profile.problem_rule,
     )
@@ -133,6 +151,27 @@ pub fn verification_shard_stage(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, VerificationOutput> {
+    build_shard(
+        profile,
+        stage_name,
+        shard_clusters,
+        max_turns,
+        temperature,
+        effort,
+        None,
+    )
+}
+
+fn build_shard(
+    profile: &VerificationShardProfile,
+    stage_name: &'static str,
+    shard_clusters: Vec<Value>,
+    max_turns: usize,
+    temperature: f32,
+    effort: Option<crate::ai::EffortMode>,
+    shared: Option<std::sync::Arc<str>>,
+) -> Stage<LinuxPatchReviewState, VerificationOutput> {
+    let premise_conflicts = profile.premise_conflicts;
     let clusters_block = render_clusters_with_untrusted_prior_context(&shard_clusters);
     let clusters_for_prompts = shard_clusters.clone();
     let clusters_for_validate = shard_clusters.clone();
@@ -161,6 +200,13 @@ pub fn verification_shard_stage(
                 "discovered_code_refs_block",
                 LinuxPatchReviewState::discovered_code_refs_block,
             );
+    if premise_conflicts {
+        user_template =
+            user_template.with_var("author_premise_disputes", move |state| match &shared {
+                Some(context) => context.to_string(),
+                None => super::premise_conflict::public_context(state),
+            });
+    }
     if profile.commit_log_in_user_prompt {
         user_template = user_template.with_var(
             "commit_log_and_fixes_block",
@@ -183,13 +229,30 @@ pub fn verification_shard_stage(
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
-                    validate_verification_shard_output_with_direct_dismissal(
-                        out,
-                        &clusters_for_validate,
-                        allow_direct_dismissal,
-                    )
-                })
+                .with_validator(
+                    move |out: &VerificationOutput, state: &LinuxPatchReviewState| {
+                        let mut errors = Vec::new();
+                        errors.extend(
+                            validate_verification_shard_output_with_direct_dismissal(
+                                out,
+                                &clusters_for_validate,
+                                allow_direct_dismissal,
+                            )
+                            .err(),
+                        );
+                        if premise_conflicts {
+                            errors.extend(
+                                super::premise_conflict::validate_verification(
+                                    out,
+                                    &clusters_for_validate,
+                                    state,
+                                )
+                                .err(),
+                            );
+                        }
+                        super::linux_patch_review::finish_validation_errors(errors)
+                    },
+                )
                 .with_feedback_formatter(move |violation: &str| {
                     if allow_direct_dismissal {
                         format_verification_shard_feedback_for_mode(violation, true)
@@ -206,7 +269,10 @@ pub fn verification_shard_stage(
             ..Default::default()
         })
         .skip_if(|s| s.all_concerns.is_empty() && s.all_dismissed_concerns.is_empty())
-        .reduce(move |state, out: VerificationOutput| {
+        .reduce(move |state, mut out: VerificationOutput| {
+            if premise_conflicts {
+                super::premise_conflict::restore_contexts(&mut out, &clusters_for_reduce, state);
+            }
             apply_verification_shard_output(
                 state,
                 stage_name,
@@ -239,17 +305,21 @@ pub fn resolve_verification_stages(
             effort,
         ))];
     }
+    let shared = profile
+        .premise_conflicts
+        .then(|| std::sync::Arc::<str>::from(super::premise_conflict::public_context(state)));
     shards
         .into_iter()
         .zip(VERIFICATION_STAGE_NAMES.iter())
         .map(|(shard, &stage_name)| {
-            Box::new(verification_shard_stage(
+            Box::new(build_shard(
                 profile,
                 stage_name,
                 shard,
                 max_turns,
                 temperature,
                 effort,
+                shared.clone(),
             )) as Box<dyn ExecutableStage<LinuxPatchReviewState>>
         })
         .collect()

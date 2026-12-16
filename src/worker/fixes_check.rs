@@ -1781,6 +1781,8 @@ fn rejected_fixes_finding_to_dismissal_with_reason(finding: &Value, reasoning: &
             "stage",
             "stages",
             "prompts",
+            "premise_context",
+            "premise_source_ids",
         ] {
             if let Some(val) = finding.get(key).cloned() {
                 map.insert(key.to_string(), val);
@@ -2355,6 +2357,8 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         let mut findings = vec![json!({
             "source_ids": ["C1"],
             "raw_source_ids": ["C1"],
+            "premise_context": {"claim":"Private prerequisite","scope":"valid objects"},
+            "premise_source_ids": ["C_PRIVATE"],
             "stage": "goal",
             "stages": ["goal"],
             "prompts": ["maintainers/general.md"],
@@ -2379,6 +2383,11 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         assert_eq!(dismissed[0]["source_ids"], json!(["C1"]));
         assert_eq!(dismissed[0]["raw_source_ids"], json!(["C1"]));
         assert_eq!(dismissed[0]["stages"], json!(["goal"]));
+        assert_eq!(
+            dismissed[0]["premise_context"],
+            json!({"claim":"Private prerequisite","scope":"valid objects"})
+        );
+        assert_eq!(dismissed[0]["premise_source_ids"], json!(["C_PRIVATE"]));
     }
 
     #[test]

@@ -2541,9 +2541,9 @@ struct ReviewOutputRedaction {
     inline_review_removed: bool,
 }
 
-/// Tracks whether review-map redaction removed any report findings. Rendered
-/// reports only need clearing when a finding they may repeat disappeared;
-/// removed metadata, inconclusive candidates, and dismissals are not reports.
+/// Tracks whether review-map redaction removed any report findings. Removed
+/// review-map metadata, inconclusive candidates, and dismissals do not prove
+/// that rendered report text is private.
 #[derive(Default)]
 struct ReviewMapRedaction {
     changed: bool,
@@ -2578,12 +2578,18 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> ReviewOutputReda
         }
     }
 
-    let private_ids = collect_private_preexisting_ids(map);
+    let mut private_ids = collect_private_preexisting_ids(map);
+    let private_premise_removed = collect_private_premise_ids(map, &mut private_ids);
+    let premise_text = strip_permitted_premise_text(map, &private_ids);
+    changed |= premise_text.changed;
 
     let mut top_concerns_removed_count = 0usize;
     if let Some(arr) = map.get_mut("concerns").and_then(|v| v.as_array_mut()) {
         let before = arr.len();
-        changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, &private_ids));
+        changed |= strip_items_and_bugids(arr, |item| {
+            is_private_raw_item(item, &private_ids)
+                || has_private_premise_evidence(item, &private_ids)
+        });
         top_concerns_removed_count = before.saturating_sub(arr.len());
     }
 
@@ -2593,16 +2599,20 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> ReviewOutputReda
         .and_then(|v| v.as_array_mut())
     {
         let before = arr.len();
-        changed |=
-            strip_items_and_bugids(arr, |item| is_private_dismissal(item, true, &private_ids));
+        changed |= strip_items_and_bugids(arr, |item| {
+            is_private_dismissal(item, true, &private_ids)
+                || has_private_premise_evidence(item, &private_ids)
+        });
         top_dismissed_removed = arr.len() != before;
     }
 
     let mut private_findings_removed = false;
     if let Some(arr) = map.get_mut("findings").and_then(|v| v.as_array_mut()) {
         let before = arr.len();
-        changed |=
-            strip_items_and_bugids(arr, |item| is_private_verified_finding(item, &private_ids));
+        changed |= strip_items_and_bugids(arr, |item| {
+            is_private_verified_finding(item, &private_ids)
+                || has_private_premise_evidence(item, &private_ids)
+        });
         private_findings_removed = arr.len() != before;
     }
 
@@ -2657,12 +2667,16 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> ReviewOutputReda
         );
     }
 
-    // Rendered reports only repeat top-level findings. `review_map` also
-    // stores ordinary pre-existing findings that never enter reports, so a
-    // removal there only matters when the top-level findings array is missing
-    // and the report text cannot be proven unrelated.
+    // Rendered reports may repeat top-level findings and their premise text.
+    // `review_map` also stores ordinary pre-existing findings that never enter
+    // reports, so a removal there only matters when the top-level findings
+    // array is missing and the report text cannot be proven unrelated.
     let findings_array_missing = !matches!(map.get("findings"), Some(serde_json::Value::Array(_)));
-    if private_findings_removed || (findings_array_missing && review_map_findings_removed) {
+    if premise_text.findings_stripped
+        || private_findings_removed
+        || (findings_array_missing
+            && (premise_text.changed || private_premise_removed || review_map_findings_removed))
+    {
         // Reports are also stored independently from output_raw in reviews.
         // Sashiko's separate summary stage receives only patch context.
         // Older records without stage provenance may repeat findings.
@@ -2713,6 +2727,12 @@ struct PrivatePreexistingIds {
     inconclusive_ids: std::collections::HashSet<String>,
     raw_ids: std::collections::HashSet<String>,
     cluster_ids: std::collections::HashSet<String>,
+    /// Premise evidence a public post-verification finding may cite because
+    /// it settled the provisional pre-existing verdict depending on that
+    /// evidence. The evidence records stay private; only the resolving
+    /// finding earns the reference. Excluded from `total_len` because it does
+    /// not drive the upstream propagation fixpoint.
+    permitted_premise: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl PrivatePreexistingIds {
@@ -2734,6 +2754,273 @@ const RAW_REF_ARRAY_KEYS: [&str; 5] = [
     "raw_dismissed_ids",
     "concern_ids",
 ];
+
+fn permitted_premise_ids<'a>(
+    item: &serde_json::Value,
+    private: &'a PrivatePreexistingIds,
+) -> Option<&'a std::collections::BTreeSet<String>> {
+    // The workflow assigns the verdict ID and copies it into threads.
+    // Untrusted aliases cannot grant a sibling's reference permission.
+    let id = item
+        .get("id")
+        .or_else(|| item.get("post_verification_id"))?
+        .as_str()?;
+    private.permitted_premise.get(id)
+}
+
+#[derive(Default)]
+struct PremiseTextRedaction {
+    changed: bool,
+    findings_stripped: bool,
+}
+
+// Older outputs copied a private claim and scope onto public findings.
+// A reference permit covers the ID alone, including in thread copies.
+fn strip_permitted_premise_text(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    private: &PrivatePreexistingIds,
+) -> PremiseTextRedaction {
+    if private.permitted_premise.is_empty() {
+        return PremiseTextRedaction::default();
+    }
+    let strip = |items: Option<&mut serde_json::Value>| {
+        let mut changed = false;
+        for item in items
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if permitted_premise_ids(item, private).is_some()
+                && let Some(object) = item.as_object_mut()
+            {
+                changed |= object.remove("premise_context").is_some();
+            }
+        }
+        changed
+    };
+    let findings_stripped = strip(map.get_mut("findings"));
+    let mut changed = findings_stripped;
+    if let Some(rm) = map.get_mut("review_map") {
+        changed |= strip(rm.get_mut("threads"));
+        changed |= strip(rm.get_mut("post_verification_findings"));
+        changed |= strip(rm.pointer_mut("/post_verification/findings"));
+    }
+    PremiseTextRedaction {
+        changed,
+        findings_stripped,
+    }
+}
+
+fn has_private_premise_evidence(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
+    if crate::workflows::premise_conflict::is_false_premise(item) {
+        return has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
+            || has_any_array_key(
+                item,
+                &["source_ids", "verification_ids"],
+                &private.inconclusive_ids,
+            )
+            || has_any_str_key(
+                item,
+                &["inconclusive_id", "verification_id"],
+                &private.inconclusive_ids,
+            )
+            || premise_source_ids(item).any(|id| private.raw_ids.contains(id));
+    }
+    let permitted = permitted_premise_ids(item, private);
+    premise_reference_ids(item)
+        .any(|id| private.raw_ids.contains(id) && !permitted.is_some_and(|ids| ids.contains(id)))
+}
+
+// Raw sources are premise evidence when a verdict carries a premise reference.
+fn premise_reference_ids(item: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let include_raw = premise_source_ids(item).next().is_some()
+        || crate::workflows::premise_conflict::is_false_premise(item);
+    ["premise_source_ids", "raw_source_ids"]
+        .into_iter()
+        .filter(move |key| *key != "raw_source_ids" || include_raw)
+        .flat_map(move |key| {
+            item.get(key)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+fn premise_source_ids(item: &serde_json::Value) -> impl Iterator<Item = &str> {
+    item.get("premise_source_ids")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+#[derive(Clone, Copy)]
+enum PremiseItemKind {
+    Finding,
+    Inconclusive,
+    Raw,
+    Dismissal,
+    Thread,
+}
+
+fn record_private_premise_item(
+    item: &serde_json::Value,
+    kind: PremiseItemKind,
+    private: &mut PrivatePreexistingIds,
+) -> bool {
+    if !has_private_premise_evidence(item, private) {
+        return false;
+    }
+    // Only the data owner becomes private, not its other evidence or sources.
+    match kind {
+        PremiseItemKind::Finding => {
+            insert_str_keys(item, &canonical_id_key(item), &mut private.verdict_ids);
+        }
+        PremiseItemKind::Inconclusive => {
+            insert_str_keys(item, &canonical_id_key(item), &mut private.inconclusive_ids)
+        }
+        PremiseItemKind::Raw => insert_str_keys(item, &OWN_ID_KEYS, &mut private.raw_ids),
+        PremiseItemKind::Dismissal => {
+            insert_str_keys(item, &OWN_ID_KEYS, &mut private.verdict_ids);
+            insert_str_keys(item, &OWN_ID_KEYS, &mut private.raw_ids);
+        }
+        PremiseItemKind::Thread => {
+            if item
+                .get("post_verification_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+            {
+                insert_str_keys(item, &["post_verification_id"], &mut private.verdict_ids);
+            } else if item
+                .get("verification_kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("inconclusive")
+            {
+                insert_str_keys(item, &["verification_id"], &mut private.inconclusive_ids);
+            } else {
+                insert_str_keys(item, &["verification_id"], &mut private.verdict_ids);
+                insert_array_keys(item, &["verification_ids"], &mut private.verdict_ids);
+            }
+        }
+    }
+    true
+}
+
+fn collect_premise_items<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    fields: &[(&str, PremiseItemKind)],
+    items: &mut Vec<(&'a serde_json::Value, PremiseItemKind)>,
+) {
+    for (key, kind) in fields {
+        if let Some(array) = map.get(*key).and_then(serde_json::Value::as_array) {
+            items.extend(array.iter().map(|item| (item, *kind)));
+        }
+    }
+}
+
+fn collect_private_premise_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+    private: &mut PrivatePreexistingIds,
+) -> bool {
+    use PremiseItemKind::{Dismissal, Finding, Inconclusive, Raw, Thread};
+    let mut items = Vec::new();
+    collect_premise_items(
+        map,
+        &[
+            ("findings", Finding),
+            ("concerns", Raw),
+            ("dismissed_concerns", Dismissal),
+        ],
+        &mut items,
+    );
+    if let Some(rm) = map.get("review_map").and_then(serde_json::Value::as_object) {
+        collect_premise_items(
+            rm,
+            &[
+                ("raw_concerns", Raw),
+                ("raw_dismissed_concerns", Raw),
+                ("threads", Thread),
+                ("verification_findings", Finding),
+                ("post_verification_findings", Finding),
+                ("inconclusive_concerns", Inconclusive),
+                ("hard_cases", Inconclusive),
+                ("verification_dismissed", Dismissal),
+                ("post_verification_dismissed", Dismissal),
+            ],
+            &mut items,
+        );
+        for section in ["verification", "post_verification"] {
+            if let Some(section) = rm.get(section).and_then(serde_json::Value::as_object) {
+                collect_premise_items(
+                    section,
+                    &[
+                        ("findings", Finding),
+                        ("inconclusive_concerns", Inconclusive),
+                        ("hard_cases", Inconclusive),
+                        ("dismissed_concerns", Dismissal),
+                    ],
+                    &mut items,
+                );
+            }
+        }
+        if let Some(clusters) = rm
+            .get("deduplicated_clusters")
+            .and_then(serde_json::Value::as_array)
+        {
+            for cluster in clusters.iter().filter_map(serde_json::Value::as_object) {
+                collect_premise_items(
+                    cluster,
+                    &[("concerns", Raw), ("dismissed_concerns", Raw)],
+                    &mut items,
+                );
+            }
+        }
+    }
+    let mut dependents: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, (item, _)) in items.iter().enumerate() {
+        for id in premise_reference_ids(item) {
+            dependents.entry(id).or_default().push(index);
+        }
+    }
+    let mut pending: std::collections::VecDeque<String> = private.raw_ids.iter().cloned().collect();
+    let mut processed = vec![false; items.len()];
+    let mut found = false;
+    // A false premise may inherit private source IDs alongside an unrelated
+    // public premise. Record the owner so copies without metadata disappear.
+    for &(item, kind) in &items {
+        if crate::workflows::premise_conflict::is_false_premise(item) {
+            found |= record_private_premise_item(item, kind, private);
+        }
+    }
+    // Process each owner once, including cycles, without rescanning unrelated items.
+    while let Some(id) = pending.pop_front() {
+        for index in dependents.remove(id.as_str()).into_iter().flatten() {
+            let (item, kind) = items[index];
+            if permitted_premise_ids(item, private).is_some_and(|ids| ids.contains(&id))
+                || std::mem::replace(&mut processed[index], true)
+            {
+                continue;
+            }
+            found |= record_private_premise_item(item, kind, private);
+            if matches!(kind, Raw | Dismissal) {
+                for key in OWN_ID_KEYS {
+                    if let Some(id) = item.get(key).and_then(serde_json::Value::as_str)
+                        && !id.is_empty()
+                    {
+                        pending.push_back(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    found
+}
 
 fn insert_str_keys(
     item: &serde_json::Value,
@@ -2842,10 +3129,24 @@ fn record_private_finding_refs(
     insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
 }
 
+/// Verification assigns the canonical ID. A stale model-provided alias
+/// must not connect an unrelated inconclusive verdict to private evidence.
+fn canonical_id_key(item: &serde_json::Value) -> [&'static str; 1] {
+    if item
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
+        ["id"]
+    } else {
+        ["stage_item_id"]
+    }
+}
+
 fn is_private_inconclusive(item: &serde_json::Value, private: &PrivatePreexistingIds) -> bool {
     if is_private_preexisting_item(item)
-        || has_own_id_in(item, &private.inconclusive_ids)
-        || has_own_id_in(item, &private.verdict_ids)
+        || has_any_str_key(item, &canonical_id_key(item), &private.inconclusive_ids)
+        || has_any_str_key(item, &canonical_id_key(item), &private.verdict_ids)
         || has_any_array_key(item, &RAW_REF_ARRAY_KEYS, &private.raw_ids)
     {
         return true;
@@ -2856,7 +3157,7 @@ fn is_private_inconclusive(item: &serde_json::Value, private: &PrivatePreexistin
 }
 
 fn record_private_inconclusive_refs(item: &serde_json::Value, private: &mut PrivatePreexistingIds) {
-    insert_str_keys(item, &OWN_ID_KEYS, &mut private.inconclusive_ids);
+    insert_str_keys(item, &canonical_id_key(item), &mut private.inconclusive_ids);
     insert_str_keys(item, &CLUSTER_SCALAR_KEYS, &mut private.cluster_ids);
     insert_array_keys(item, &CLUSTER_ARRAY_KEYS, &mut private.cluster_ids);
     insert_array_keys(item, &RAW_REF_ARRAY_KEYS, &mut private.raw_ids);
@@ -3001,9 +3302,11 @@ fn cluster_has_private_nested_item(
 ) -> bool {
     for key in ["concerns", "dismissed_concerns"] {
         if let Some(items) = cluster.get(key).and_then(|v| v.as_array())
-            && items
-                .iter()
-                .any(|c| is_private_preexisting_item(c) || has_own_id_in(c, &private.raw_ids))
+            && items.iter().any(|c| {
+                is_private_preexisting_item(c)
+                    || has_own_id_in(c, &private.raw_ids)
+                    || has_private_premise_evidence(c, private)
+            })
         {
             return true;
         }
@@ -3100,10 +3403,17 @@ fn collect_private_from_clusters(
 /// `preexisting: true` item across top-level outputs and `review_map` subfields
 /// so upstream items reclassified as pre-existing during verification are
 /// stripped without poisoning sibling `preexisting: false` findings.
+///
+/// A public post-verification finding that settled a provisional pre-existing
+/// verdict may cite that verdict's evidence; the evidence stays private and
+/// only the resolving finding earns the reference.
 fn collect_private_preexisting_ids(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> PrivatePreexistingIds {
-    let mut private = PrivatePreexistingIds::default();
+    let mut private = PrivatePreexistingIds {
+        permitted_premise: collect_permitted_premise_ids(map),
+        ..PrivatePreexistingIds::default()
+    };
     // Iterate until fixpoint (bounded at 4 passes) so downstream -> inconclusive
     // -> cluster -> raw_concern chains propagate completely.
     for _ in 0..4 {
@@ -3137,6 +3447,76 @@ fn collect_private_preexisting_ids(
         }
     }
     private
+}
+
+/// Only the finding that resolves an inconclusive verdict may cite its
+/// evidence. Keep the upstream IDs private even when a permit is granted.
+fn collect_permitted_premise_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut permitted = BTreeMap::<String, BTreeSet<String>>::new();
+    let Some(rm) = map.get("review_map").and_then(serde_json::Value::as_object) else {
+        return permitted;
+    };
+    let entries = |section: &str, key: &str, legacy: &str| {
+        [rm.get(section).and_then(|v| v.get(key)), rm.get(legacy)]
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_array)
+            .flatten()
+    };
+    let mut sources = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for key in ["inconclusive_concerns", "hard_cases"] {
+        for verdict in entries("verification", key, key).filter(|v| is_private_preexisting_item(v))
+        {
+            // Legacy aliases must never grant access to another verdict's evidence.
+            if let Some(id) = verdict.get("id").and_then(serde_json::Value::as_str) {
+                sources.entry(id.trim()).or_default().extend(
+                    ["source_ids", "raw_source_ids"]
+                        .iter()
+                        .filter_map(|k| verdict.get(*k)?.as_array())
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::trim),
+                );
+            }
+        }
+    }
+    for finding in entries(
+        "post_verification",
+        "findings",
+        "post_verification_findings",
+    ) {
+        if is_private_preexisting_item(finding)
+            || crate::workflows::premise_conflict::is_false_premise(finding)
+        {
+            continue;
+        }
+        let resolved = finding
+            .get("source_ids")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|id| sources.get(id.trim()))
+            .collect::<Vec<_>>();
+        for raw in premise_reference_ids(finding)
+            .filter(|raw| resolved.iter().any(|ids| ids.contains(raw)))
+        {
+            if let Some(id) = finding
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                permitted
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(raw.to_owned());
+            }
+        }
+    }
+    permitted
 }
 
 fn collect_private_ids_from_review_map(
@@ -3257,11 +3637,16 @@ fn redact_review_map_json(
 
     for key in ["raw_concerns", "raw_dismissed_concerns"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
-            changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, private_ids));
+            changed |= strip_items_and_bugids(arr, |item| {
+                is_private_raw_item(item, private_ids)
+                    || has_private_premise_evidence(item, private_ids)
+            });
         }
     }
     if let Some(arr) = rm.get_mut("threads").and_then(|v| v.as_array_mut()) {
-        changed |= strip_items_and_bugids(arr, |item| is_private_thread(item, private_ids));
+        changed |= strip_items_and_bugids(arr, |item| {
+            is_private_thread(item, private_ids) || has_private_premise_evidence(item, private_ids)
+        });
     }
 
     for (section, is_post_verification) in [("verification", false), ("post_verification", true)] {
@@ -3270,6 +3655,7 @@ fn redact_review_map_json(
                 let before = arr.len();
                 changed |= strip_items_and_bugids(arr, |item| {
                     is_private_verified_finding(item, private_ids)
+                        || has_private_premise_evidence(item, private_ids)
                 });
                 findings_removed |= arr.len() != before;
             }
@@ -3278,6 +3664,7 @@ fn redact_review_map_json(
                     if let Some(arr) = sec.get_mut(ic_key).and_then(|v| v.as_array_mut()) {
                         changed |= strip_items_and_bugids(arr, |item| {
                             is_private_inconclusive(item, private_ids)
+                                || has_private_premise_evidence(item, private_ids)
                         });
                     }
                 }
@@ -3288,6 +3675,7 @@ fn redact_review_map_json(
             {
                 changed |= strip_items_and_bugids(arr, |item| {
                     is_private_dismissal(item, is_post_verification, private_ids)
+                        || has_private_premise_evidence(item, private_ids)
                 });
             }
         }
@@ -3296,15 +3684,19 @@ fn redact_review_map_json(
     for key in ["verification_findings", "post_verification_findings"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
             let before = arr.len();
-            changed |=
-                strip_items_and_bugids(arr, |item| is_private_verified_finding(item, private_ids));
+            changed |= strip_items_and_bugids(arr, |item| {
+                is_private_verified_finding(item, private_ids)
+                    || has_private_premise_evidence(item, private_ids)
+            });
             findings_removed |= arr.len() != before;
         }
     }
     for key in ["inconclusive_concerns", "hard_cases"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
-            changed |=
-                strip_items_and_bugids(arr, |item| is_private_inconclusive(item, private_ids));
+            changed |= strip_items_and_bugids(arr, |item| {
+                is_private_inconclusive(item, private_ids)
+                    || has_private_premise_evidence(item, private_ids)
+            });
         }
     }
     for (key, is_post_verification) in [
@@ -3314,6 +3706,7 @@ fn redact_review_map_json(
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
             changed |= strip_items_and_bugids(arr, |item| {
                 is_private_dismissal(item, is_post_verification, private_ids)
+                    || has_private_premise_evidence(item, private_ids)
             });
         }
     }
@@ -3340,6 +3733,7 @@ fn redact_review_map_json(
                     if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
                         changed |= strip_items_and_bugids(items, |item| {
                             is_private_raw_item(item, private_ids)
+                                || has_private_premise_evidence(item, private_ids)
                         });
                     }
                 }
@@ -9152,7 +9546,8 @@ F:\tdrivers/custom/
         db.migrate().await.unwrap();
 
         let secret_bugid = "linux-00000000-0000-0000-0000-000000000042";
-        let output_raw = serde_json::json!({
+        let secret_premise = "Unpublished nodeinfo lifetime premise";
+        let mut output_raw = serde_json::json!({
             "findings": [
                 {"id": "VF2", "description": "Patch-introduced null deref", "severity": "High", "preexisting": false}
             ],
@@ -9223,8 +9618,84 @@ F:\tdrivers/custom/
                     {"outcome": "finding", "title": "Public thread title", "preexisting": false, "raw_concern_ids": ["C3"], "verification_id": "VF2"}
                 ]
             }
-        })
-        .to_string();
+        });
+        let dependent = serde_json::json!({
+            "id": "PVF_PRIVATE_EVIDENCE", "problem": secret_premise, "severity": "High", "preexisting": false,
+            "source_ids": ["I_PRIVATE_EVIDENCE"], "raw_source_ids": ["C1"], "finding_kind": "false_premise",
+            "post_verification_stage": "post-verification-1",
+            "premise_context": {"claim": secret_premise, "scope": "private allocation path"},
+            "premise_source_ids": [" C1 ", "C3"]
+        });
+        output_raw["dismissed_concerns"] = serde_json::json!([{
+            "id":"PVD_PRIVATE_FIXES", "description":secret_premise,
+            "source_ids":["I_PRIVATE_EVIDENCE"]
+        }]);
+        output_raw["findings"][0]["premise_source_ids"] = serde_json::json!(["C3"]);
+        output_raw["review_map"]["verification"]["findings"][1]["premise_source_ids"] =
+            serde_json::json!(["C3"]);
+        output_raw["review_map"]["threads"][1]["premise_source_ids"] = serde_json::json!(["C3"]);
+        output_raw["findings"]
+            .as_array_mut()
+            .unwrap()
+            .push(dependent.clone());
+        output_raw["summary"] = serde_json::json!(format!("Public finding; {secret_premise}"));
+        output_raw["review_inline"] = serde_json::json!(secret_premise);
+        output_raw["review_map"]["post_verification"]["findings"]
+            .as_array_mut()
+            .unwrap()
+            .push(dependent.clone());
+        output_raw["review_map"]["verification"]["inconclusive_concerns"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "I_PRIVATE_EVIDENCE", "source_ids": ["C1"], "preexisting": true,
+                "premise_context": dependent["premise_context"], "premise_source_ids": ["C1"]
+            }));
+        output_raw["review_map"]["threads"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "outcome": "finding", "title": secret_premise, "preexisting": false,
+                "post_verification_id": "PVF_PRIVATE_EVIDENCE", "raw_concern_ids": ["C1"],
+                "premise_context": dependent["premise_context"], "premise_source_ids": ["C1"]
+            }));
+        let legacy = serde_json::json!({"problem": secret_premise, "description": secret_premise,
+            "preexisting": false, "premise_context": dependent["premise_context"], "premise_source_ids": [" C1 "]});
+        // Legacy members may have no owner ID. Drop the cluster as its
+        // generated title can repeat evidence from the private member.
+        output_raw["review_map"]["deduplicated_clusters"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id":"G3", "title":secret_premise, "source_ids":["C3"],
+                "dismissed_concerns":[legacy]
+            }));
+        for key in [
+            "post_verification_findings",
+            "inconclusive_concerns",
+            "post_verification_dismissed",
+        ] {
+            output_raw["review_map"][key] = serde_json::json!([legacy]);
+        }
+        // Reverse order and a cycle require following private owners to a fixed point.
+        let raw = output_raw["review_map"]["raw_concerns"]
+            .as_array_mut()
+            .unwrap();
+        raw.push(
+            serde_json::json!({"id": "CHAIN2", "description": secret_premise,
+            "premise_source_ids": ["CHAIN1"]}),
+        );
+        raw.push(
+            serde_json::json!({"id": "CHAIN1", "description": secret_premise,
+            "premise_source_ids": [" C1 ", "CHAIN2"]}),
+        );
+        output_raw["findings"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+            "id": "CHAIN_FINDING", "problem": secret_premise, "preexisting": false,
+            "premise_source_ids": [" CHAIN2 "]}));
+        let output_raw = output_raw.to_string();
         let logs_json = serde_json::json!([
             {
                 "role": "user",
@@ -9237,6 +9708,7 @@ F:\tdrivers/custom/
         // production Vec<AiMessage> (no stage key, user message without bugid).
         let output_selection_stage_only = serde_json::json!({
             "findings": [],
+            "review_inline": "Public selection inline report",
             "failed_stages": [
                 {"stage": "related-preexisting-selection", "error": "timeout"}
             ],
@@ -9263,7 +9735,7 @@ F:\tdrivers/custom/
         let tx = db.begin_immediate_transaction().await.unwrap();
         tx.execute(
             "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
-             VALUES (1, 'qa-patch-1', 'Reviewed', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 1, 1),
+             VALUES (1, 'qa-patch-1', 'Reviewed', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 2, 2),
                     (2, 'qa-clean-2', 'Reviewed', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 1, 1),
                     (3, 'qa-sel-3', 'Reviewed', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 1, 1)",
             (),
@@ -9274,7 +9746,8 @@ F:\tdrivers/custom/
             "INSERT INTO messages (message_id, subject, author, date, body)
              VALUES ('<qa-1@example.org>', '[PATCH] mm: test', 'Dev <dev@example.org>', 1000, 'body'),
                     ('<qa-2@example.org>', '[PATCH] mm: clean', 'Dev <dev@example.org>', 1001, 'body'),
-                    ('<qa-3@example.org>', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 'body')",
+                    ('<qa-3@example.org>', '[PATCH] mm: sel', 'Dev <dev@example.org>', 1002, 'body'),
+                    ('<qa-4@example.org>', '[PATCH 2/2] mm: sibling', 'Dev <dev@example.org>', 1003, 'body')",
             (),
         )
         .await
@@ -9283,7 +9756,8 @@ F:\tdrivers/custom/
             "INSERT INTO patches (id, patchset_id, message_id, part_index)
              VALUES (1, 1, '<qa-1@example.org>', 1),
                     (2, 2, '<qa-2@example.org>', 1),
-                    (3, 3, '<qa-3@example.org>', 1)",
+                    (3, 3, '<qa-3@example.org>', 1),
+                    (4, 1, '<qa-4@example.org>', 2)",
             (),
         )
         .await
@@ -9298,14 +9772,18 @@ F:\tdrivers/custom/
         .await
         .unwrap();
         tx.execute(
-            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
-             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
-                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
-                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
-            libsql::params![logs_json, selection_only_logs],
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, inline_review, created_at)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, ?3, 1000),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 'Clean inline report', 1001),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 'Public selection inline report', 1002),
+                    (4, 1, 4, 'Reviewed', 'ai-2', '[]', 'Public sibling inline report', 1003)",
+            libsql::params![logs_json, selection_only_logs, secret_premise],
         )
         .await
         .unwrap();
+        tx.execute("INSERT INTO bugs (bugid, title, reporter, reported_at, discovered_in_patchset_id, discovered_in_patch_id, created_at, updated_at)
+            VALUES (?1, 'Private tracked bug', 'test@example.org', 1000, 1, 1, 1000, 1000)",
+            libsql::params![secret_bugid]).await.unwrap();
         tx.commit().await.unwrap();
 
         let (event_tx, _event_rx) = mpsc::channel(10);
@@ -9341,6 +9819,10 @@ F:\tdrivers/custom/
                 .await
                 .unwrap();
             assert!(!text.contains(secret_bugid), "{path} leaked bugid");
+            assert!(
+                !text.contains(secret_premise),
+                "{path} leaked private premise evidence through a public finding or rendered report"
+            );
             assert!(
                 !text.contains("related_preexisting_dismissed"),
                 "{path} leaked related_preexisting_dismissed"
@@ -9405,6 +9887,10 @@ F:\tdrivers/custom/
                 text.contains("Public thread title"),
                 "{path} must keep non-preexisting review_map threads"
             );
+            assert!(
+                text.contains("Public raw concern"),
+                "{path} must not privatize other evidence or ordinary source IDs"
+            );
         }
 
         // Review 3: failed/aborted related-preexisting-selection with no
@@ -9412,6 +9898,7 @@ F:\tdrivers/custom/
         // still withhold logs and input_context from anonymous callers.
         for path in [
             "/api/patch?id=qa-sel-3",
+            "/api/patchset?id=qa-sel-3",
             "/api/review?id=3",
             "/api/review_log?id=3",
         ] {
@@ -9435,6 +9922,14 @@ F:\tdrivers/custom/
                 !text.contains("related-preexisting-selection"),
                 "{path} leaked failed/stage related-preexisting-selection metadata"
             );
+            assert!(
+                text.contains("Public selection inline report"),
+                "{path} must preserve the public rendered report"
+            );
+            if path == "/api/review?id=3" {
+                let review: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(review["inline_review"], "Public selection inline report");
+            }
         }
 
         // Operators with global bug visibility still receive full output & logs.
@@ -9456,6 +9951,7 @@ F:\tdrivers/custom/
             .unwrap();
         assert!(op_text.contains("related_preexisting_dismissed"));
         assert!(op_text.contains(secret_bugid));
+        assert!(op_text.contains(secret_premise));
 
         // Ordinary public reviews with no private pre-existing bug data keep
         // their public logs readable.
@@ -9472,8 +9968,281 @@ F:\tdrivers/custom/
                 .as_str()
                 .is_some_and(|s| s.contains("clean"))
         );
+        assert_eq!(clean_body["inline_review"], "Clean inline report");
+
+        for path in [
+            "/api/review?id=4",
+            "/api/review_log?id=4",
+            "/api/patchset?id=qa-patch-1",
+        ] {
+            let text = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                text.contains("Public sibling inline report"),
+                "{path} must preserve a public sibling report despite a tracked bug elsewhere in the series"
+            );
+            assert!(!text.contains(secret_bugid));
+        }
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn test_redact_outer_reports_without_inner_duplicates() {
+        for reports in [
+            serde_json::json!({}),
+            serde_json::json!({"summary": null, "review_inline": null, "inline_review": null}),
+            serde_json::json!({"summary": "", "review_inline": "", "inline_review": ""}),
+        ] {
+            let mut output = serde_json::json!({
+                "findings": [{"id": "PVF1", "preexisting": false, "premise_source_ids": ["C1"]}],
+                "review_map": {"raw_concerns": [{"id": "C1", "preexisting": true}]}
+            });
+            output
+                .as_object_mut()
+                .unwrap()
+                .extend(reports.as_object().unwrap().clone());
+            let mut review = serde_json::json!({
+                "output": output.to_string(),
+                "summary": "Private premise summary",
+                "inline_review": "Private premise inline report"
+            });
+            redact_review_private_preexisting(&mut review, false);
+            let redacted: serde_json::Value =
+                serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+            assert_eq!(redacted["findings"], serde_json::json!([]));
+            assert!(review["summary"].is_null());
+            assert!(review["inline_review"].is_null());
+        }
+        let mut sibling = serde_json::json!({
+            "output": "{\"findings\":[]}",
+            "summary": "Public summary", "inline_review": "Public inline report"
+        });
+        redact_review_private_preexisting(&mut sibling, true);
+        assert_eq!(sibling["summary"], "Public summary");
+        assert_eq!(sibling["inline_review"], "Public inline report");
+    }
+
+    fn permitted_premise_review_for_redaction() -> serde_json::Value {
+        let finding = serde_json::json!({
+            "id":"PVF1", "preexisting":false, "finding_kind":"bug",
+            "source_ids":["I1"], "raw_source_ids":["C1"], "premise_source_ids":["C1"],
+            "problem":"Public regression",
+            "premise_context":{"claim":"Private claim", "scope":"Private scope"}
+        });
+        serde_json::json!({
+            "findings":[finding],
+            "review_map":{
+                "raw_concerns":[{"id":"C1", "preexisting":true, "description":"Private raw record"}],
+                "verification":{"inconclusive_concerns":[
+                    {"id":"I1", "preexisting":true, "source_ids":["C1"]}
+                ]},
+                "post_verification":{"findings":[finding]},
+                "threads":[{"post_verification_id":"PVF1", "title":"Public regression",
+                    "premise_context":{"claim":"Private claim", "scope":"Private scope"}}]
+            }
+        })
+    }
+
+    #[test]
+    fn test_redact_permitted_premise_text_clears_rendered_reports() {
+        for reports in [
+            serde_json::json!({}),
+            serde_json::json!({"summary":null, "review_inline":null, "inline_review":null}),
+            serde_json::json!({"summary":"", "review_inline":"", "inline_review":""}),
+            serde_json::json!({"summary":"Private claim", "review_inline":"Private scope",
+                "inline_review":"Private scope"}),
+        ] {
+            let mut output = permitted_premise_review_for_redaction();
+            output
+                .as_object_mut()
+                .unwrap()
+                .extend(reports.as_object().unwrap().clone());
+            let mut review = serde_json::json!({
+                "output":output.to_string(), "summary":"Private claim", "inline_review":"Private scope"
+            });
+            redact_review_private_preexisting(&mut review, false);
+            let output: serde_json::Value =
+                serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+            assert_eq!(output["findings"].as_array().unwrap().len(), 1);
+            assert_eq!(output["findings"][0]["id"], "PVF1");
+            assert_eq!(
+                output["findings"][0]["premise_source_ids"],
+                serde_json::json!(["C1"])
+            );
+            assert!(output["findings"][0].get("premise_context").is_none());
+            assert!(review["summary"].is_null());
+            assert!(review["inline_review"].is_null());
+            assert!(!review.to_string().contains("Private"));
+        }
+    }
+
+    #[test]
+    fn test_redact_permitted_premise_text_without_top_findings_clears_reports() {
+        let mut output = permitted_premise_review_for_redaction();
+        output.as_object_mut().unwrap().remove("findings");
+        output["summary"] = serde_json::json!("Private claim");
+        output["inline_review"] = serde_json::json!("Private scope");
+        let mut review = serde_json::json!({
+            "output":output.to_string(), "summary":"Private claim", "inline_review":"Private scope"
+        });
+        redact_review_private_preexisting(&mut review, false);
+        let output: serde_json::Value =
+            serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+        let findings = output["review_map"]["post_verification"]["findings"]
+            .as_array()
+            .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["id"], "PVF1");
+        assert!(findings[0].get("premise_context").is_none());
+        assert_eq!(output["summary"], "");
+        assert_eq!(output["inline_review"], "");
+        assert!(review["summary"].is_null());
+        assert!(review["inline_review"].is_null());
+        assert!(!review.to_string().contains("Private"));
+    }
+
+    #[test]
+    fn test_redact_permitted_premise_text_preserves_unrelated_reports() {
+        let mut output = permitted_premise_review_for_redaction();
+        output["findings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("premise_context");
+        output["summary"] = serde_json::json!("Public summary");
+        output["review_inline"] = serde_json::json!("Public inline report");
+        output["inline_review"] = serde_json::json!("Public legacy report");
+        let mut review = serde_json::json!({
+            "output":output.to_string(), "summary":"Public outer summary",
+            "inline_review":"Public outer report"
+        });
+        redact_review_private_preexisting(&mut review, false);
+        let output: serde_json::Value =
+            serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(output["summary"], "Public summary");
+        assert_eq!(output["review_inline"], "Public inline report");
+        assert_eq!(output["inline_review"], "Public legacy report");
+        assert_eq!(review["summary"], "Public outer summary");
+        assert_eq!(review["inline_review"], "Public outer report");
+        assert!(!review.to_string().contains("Private"));
+    }
+
+    #[test]
+    fn test_redact_preserves_reports_when_only_premise_metadata_removed() {
+        // Private premise candidates that never became report findings must not
+        // clear unrelated public reports.
+        let mut output = serde_json::json!({
+            "findings": [
+                {"id": "VF1", "preexisting": false, "problem": "Public finding"}
+            ],
+            "summary": "Public summary",
+            "review_inline": "Public inline report",
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "preexisting": true, "description": "Private premise candidate"}
+                ],
+                "inconclusive_concerns": [
+                    {"id": "I1", "preexisting": false, "premise_source_ids": ["C1"]}
+                ],
+                "verification": {
+                    "findings": [
+                        {"id": "VF1", "preexisting": false, "problem": "Public finding"}
+                    ]
+                }
+            }
+        });
+        let redaction = redact_review_output_json(&mut output);
+        assert!(redaction.changed);
+        assert!(!redaction.summary_removed);
+        assert!(!redaction.inline_review_removed);
+        assert_eq!(output["summary"], "Public summary");
+        assert_eq!(output["review_inline"], "Public inline report");
+        assert_eq!(output["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            output["review_map"]["verification"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            output["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output["review_map"]["inconclusive_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Without a findings array the report cannot be proven unrelated, so a
+        // private premise removal still clears it.
+        let mut no_findings = serde_json::json!({
+            "summary": "Report text",
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "preexisting": true, "description": "Private premise candidate"}
+                ],
+                "inconclusive_concerns": [
+                    {"id": "I1", "preexisting": false, "premise_source_ids": ["C1"]}
+                ]
+            }
+        });
+        let redaction = redact_review_output_json(&mut no_findings);
+        assert!(redaction.summary_removed);
+        assert!(redaction.inline_review_removed);
+        assert_eq!(no_findings["summary"], "");
+
+        // A finding removed only from review_map does not clear reports while
+        // the top-level findings array proves the report content.
+        let mut map_finding = serde_json::json!({
+            "findings": [],
+            "summary": "Report text",
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "preexisting": true, "description": "Private premise candidate"}
+                ],
+                "post_verification_findings": [
+                    {"id": "PVF1", "preexisting": false, "premise_source_ids": ["C1"]}
+                ]
+            }
+        });
+        let redaction = redact_review_output_json(&mut map_finding);
+        assert!(!redaction.summary_removed);
+        assert!(!redaction.inline_review_removed);
+        assert_eq!(map_finding["summary"], "Report text");
+        assert!(
+            map_finding["review_map"]["post_verification_findings"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Without a findings array the same review_map removal clears reports.
+        let mut map_finding_without_findings = serde_json::json!({
+            "summary": "Report text",
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "preexisting": true, "description": "Private premise candidate"}
+                ],
+                "post_verification_findings": [
+                    {"id": "PVF1", "preexisting": false, "premise_source_ids": ["C1"]}
+                ]
+            }
+        });
+        let redaction = redact_review_output_json(&mut map_finding_without_findings);
+        assert!(redaction.summary_removed);
+        assert_eq!(map_finding_without_findings["summary"], "");
     }
 
     #[test]
@@ -9929,7 +10698,7 @@ F:\tdrivers/custom/
     }
 
     #[test]
-    fn test_redact_post_verification_splits_reclassifications_and_legacy_aliases() {
+    fn test_redact_post_verification_permits_resolved_evidence_references() {
         let mut payload = serde_json::json!({
             "findings": [
                 {
@@ -9942,17 +10711,27 @@ F:\tdrivers/custom/
                 },
                 {
                     "id": "PVF3",
-                    "problem": "mm: public regression reclassified from preexisting I2",
+                    "problem": "mm: public regression resolved from preexisting I2",
                     "severity": "Medium",
                     "preexisting": false,
                     "source_ids": ["I2"],
-                    "raw_source_ids": ["C2"]
+                    "raw_source_ids": ["C2"],
+                    "premise_source_ids": ["C2"]
+                },
+                {
+                    "id": "PVF4",
+                    "problem": "Sibling citing C2 without resolving I2",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["I3"],
+                    "raw_source_ids": ["C3"],
+                    "premise_source_ids": ["C2"]
                 }
             ],
             "review_map": {
                 "raw_concerns": [
                     {"id": "C1", "description": "Raw C1 feeding split I1"},
-                    {"id": "C2", "description": "Raw C2 feeding preexisting I2"},
+                    {"id": "C2", "preexisting": true, "description": "Raw C2 feeding preexisting I2"},
                     {"id": "C3", "description": "Raw C3 feeding dismissed preexisting I3"}
                 ],
                 "verification": {
@@ -9984,11 +10763,21 @@ F:\tdrivers/custom/
                         },
                         {
                             "id": "PVF3",
-                            "problem": "mm: public regression reclassified from preexisting I2",
+                            "problem": "mm: public regression resolved from preexisting I2",
                             "severity": "Medium",
                             "preexisting": false,
                             "source_ids": ["I2"],
-                            "raw_source_ids": ["C2"]
+                            "raw_source_ids": ["C2"],
+                            "premise_source_ids": ["C2"]
+                        },
+                        {
+                            "id": "PVF4",
+                            "problem": "Sibling citing C2 without resolving I2",
+                            "severity": "Medium",
+                            "preexisting": false,
+                            "source_ids": ["I3"],
+                            "raw_source_ids": ["C3"],
+                            "premise_source_ids": ["C2"]
                         }
                     ],
                     "dismissed_concerns": [
@@ -10031,7 +10820,7 @@ F:\tdrivers/custom/
                     {
                         "thread_id": "T3",
                         "outcome": "finding",
-                        "title": "mm: public regression reclassified from preexisting I2",
+                        "title": "mm: public regression resolved from preexisting I2",
                         "preexisting": false,
                         "verification_kind": "inconclusive",
                         "verification_id": "I2",
@@ -10052,9 +10841,15 @@ F:\tdrivers/custom/
             }
         });
 
+        let secret = serde_json::json!({"claim":"Secret premise","scope":"Secret scope"});
+        payload["findings"][1]["premise_context"] = secret.clone();
+        payload["review_map"]["post_verification"]["findings"][2]["premise_context"] =
+            secret.clone();
+        payload["review_map"]["threads"][2]["premise_context"] = secret;
         assert!(redact_review_output_json(&mut payload).changed);
         let text = payload.to_string();
 
+        assert!(!text.contains("Secret"));
         // Public post-verification findings PVF1 and PVF3 + legacy VF_PUB survive.
         let top_ids: Vec<&str> = payload["findings"]
             .as_array()
@@ -10089,8 +10884,10 @@ F:\tdrivers/custom/
             "VF_PUB"
         );
 
-        // Private PVF2, I1/I2/I3, PVD1, raw concerns C1/C2/C3, and legacy private items are redacted.
+        // Private PVF2/PVF4, I1/I2/I3, PVD1, raw concerns C1/C2/C3, and
+        // legacy private items are redacted.
         assert!(!text.contains("Private preexisting bug split from I1"));
+        assert!(!text.contains("Sibling citing C2 without resolving I2"));
         assert!(!text.contains("Inconclusive I1 split into pub+priv"));
         assert!(!text.contains("Inconclusive I2 thought preexisting"));
         assert!(!text.contains("Inconclusive I3 preexisting later dismissed"));
@@ -10100,6 +10897,149 @@ F:\tdrivers/custom/
         assert!(!text.contains("Raw C3 feeding dismissed preexisting I3"));
         assert!(!text.contains("Legacy private finding"));
         assert!(!text.contains("Legacy private hard case"));
+
+        // PVF3 resolved I2, so it may cite I2's evidence ID. The evidence
+        // record stays private and a sibling citing it without resolving the
+        // verdict stays withheld.
+        assert!(text.contains("mm: public regression resolved from preexisting I2"));
+        assert_eq!(
+            payload["findings"][1]["premise_source_ids"],
+            serde_json::json!(["C2"])
+        );
+    }
+
+    #[test]
+    fn test_redact_withheld_resolution_never_grants_sibling_access() {
+        let resolving = serde_json::json!({
+            "id":"PVF1", "preexisting":false, "finding_kind":"bug",
+            "source_ids":["I1"], "raw_source_ids":["C1","C2"],
+            "premise_source_ids":["C1","C4"], "problem":"Private resolution"
+        });
+        let sibling = serde_json::json!({
+            "id":"PVF2", "preexisting":false, "source_ids":["I2"],
+            "stage_item_id":"PVF3", "post_verification_id":"PVF3",
+            "premise_source_ids":["C1"], "problem":"Private sibling"
+        });
+        let public = serde_json::json!({
+            "id":"PVF3", "preexisting":false, "finding_kind":"bug",
+            "source_ids":["I1"], "raw_source_ids":["C1","C2"],
+            "premise_source_ids":["C1"], "problem":"Public regression"
+        });
+        let mut output = serde_json::json!({
+            "summary":"Private resolution", "review_inline":"Private sibling",
+            "findings":[resolving, sibling, public],
+            "review_map":{
+                "raw_concerns":[
+                    {"id":"C1","description":"Private raw concern","preexisting":true},
+                    {"id":"C2","description":"Private merged evidence"},
+                    {"id":"C5","description":"Unrelated public evidence"},
+                    {"id":"C4","description":"Private last hop","premise_source_ids":["C3"]},
+                    {"id":"C3","description":"Private first hop","premise_source_ids":["C1"]}
+                ],
+                "deduplicated_clusters":[
+                    {"id":"G1","title":"Private cluster","source_ids":["C1","C2"]}
+                ],
+                "verification":{"inconclusive_concerns":[
+                    {"id":"I1","stage_item_id":"I2","description":"Private verdict","preexisting":true,
+                     "source_ids":["C1","C2"],"cluster_ids":["G1"]},
+                    {"id":"I2","preexisting":false,"source_ids":["C5"]}
+                ]},
+                "post_verification":{"findings":[public,resolving,sibling]},
+                "threads":[{"post_verification_id":"PVF1","outcome":"finding","title":"Private copy"}]
+            }
+        });
+        assert!(redact_review_output_json(&mut output).changed);
+        assert_eq!(output["findings"], serde_json::json!([public]));
+        assert_eq!(
+            output["review_map"]["post_verification"]["findings"],
+            output["findings"]
+        );
+        assert_eq!(output["review_map"]["raw_concerns"][0]["id"], "C5");
+        assert_eq!(
+            output["review_map"]["verification"]["inconclusive_concerns"][0]["id"],
+            "I2"
+        );
+        assert!(!output.to_string().contains("Private"));
+    }
+
+    #[test]
+    fn test_redact_withheld_premise_finding_checks_private_raw_sources() {
+        for resolved in [false, true] {
+            let finding = serde_json::json!({
+                "id":"PVF1","preexisting":false,"finding_kind":"bug",
+                "source_ids":["I1","I2"],"raw_source_ids":["C1","C2"],
+                "premise_source_ids":["C1"],"problem":"Premise derivative"
+            });
+            let public = serde_json::json!({
+                "id":"PVF2","preexisting":false,"source_ids":["I1"],
+                "raw_source_ids":["C1"],"problem":"Independent public finding"
+            });
+            let mut output = serde_json::json!({
+                "findings":if resolved { vec![finding.clone(),public.clone()] } else { vec![public.clone()] },
+                "summary":"Public summary","review_inline":"Public report",
+                "review_map":{
+                    "raw_concerns":[{"id":"C1","description":"Public raw candidate"},
+                        {"id":"C2","description":"Private raw candidate"}],
+                    "verification":{
+                        "findings":[{"id":"VF1","preexisting":true,"raw_source_ids":["C2"]}],
+                        "inconclusive_concerns":[
+                            {"id":"I1","preexisting":false,"source_ids":["C1"],"premise_source_ids":["C1"]},
+                            {"id":"I2","preexisting":resolved,"source_ids":["C2"],"premise_source_ids":["C1"]}
+                        ]
+                    },
+                    "post_verification":{"findings":[finding,public]},
+                    "threads":[{"outcome":"finding","post_verification_id":"PVF1","title":"Premise derivative"},
+                        {"outcome":"finding","post_verification_id":"PVF2","title":"Independent public finding"}]
+                }
+            });
+            redact_review_output_json(&mut output);
+            let text = output.to_string();
+            assert!(!text.contains("Private raw candidate"));
+            assert!(text.contains("Independent public finding"));
+            assert_eq!(text.contains("Premise derivative"), resolved);
+            assert_eq!(output["summary"], "Public summary");
+        }
+    }
+
+    #[test]
+    fn test_redact_follows_premise_evidence_chain_to_fixed_point() {
+        let mut output = serde_json::json!({
+            "findings": [
+                {
+                    "id": "PVF_CHAIN", "problem": "Derived from the chain", "preexisting": false,
+                    "premise_source_ids": ["C3"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Private root evidence", "preexisting": true},
+                    {"id": "C2", "description": "Second hop evidence", "premise_source_ids": ["C1"]},
+                    {"id": "C3", "description": "Third hop evidence", "premise_source_ids": ["C2"]}
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF_PRIVATE", "problem": "Private verdict", "preexisting": true,
+                            "source_ids": ["C1"]
+                        }
+                    ],
+                    "inconclusive_concerns": [],
+                    "dismissed_concerns": []
+                },
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": []
+            }
+        });
+        assert!(redact_review_output_json(&mut output).changed);
+        assert!(
+            output["findings"].as_array().unwrap().is_empty(),
+            "a finding citing the end of a private evidence chain must be withheld"
+        );
+        let text = output.to_string();
+        assert!(!text.contains("Private root evidence"));
+        assert!(!text.contains("Second hop evidence"));
+        assert!(!text.contains("Third hop evidence"));
+        assert!(!text.contains("Private verdict"));
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@ pub mod linux_scan;
 pub mod llvm_patch_review;
 pub mod notes_agenda;
 pub mod notes_corpus;
+pub(crate) mod premise_conflict;
 pub mod prior_attribution;
 pub mod prior_feedback;
 pub mod qemu_patch_review;
