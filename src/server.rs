@@ -2492,13 +2492,15 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
     };
 
     let mut touched_private = false;
+    let mut removed_reports = ReviewOutputRedaction::default();
     if let Some(output_str) = obj
         .get("output")
         .and_then(|v| v.as_str())
         .map(str::to_string)
     {
         if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
-            if redact_review_output_json(&mut parsed) {
+            removed_reports = redact_review_output_json(&mut parsed);
+            if removed_reports.changed {
                 touched_private = true;
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     obj.insert("output".to_string(), serde_json::Value::String(serialized));
@@ -2506,6 +2508,8 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
             }
         } else if raw_text_mentions_private_bug_data(&output_str) {
             touched_private = true;
+            removed_reports.summary_removed = true;
+            removed_reports.inline_review_removed = true;
             obj.insert("output".to_string(), serde_json::Value::Null);
         }
     }
@@ -2514,23 +2518,46 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
         .get("logs")
         .is_some_and(logs_value_may_contain_private_bugs);
     if had_bugs || touched_private || logs_sensitive {
-        if obj.contains_key("logs") {
-            obj.insert("logs".to_string(), serde_json::Value::Null);
+        for key in ["logs", "input"] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_string(), serde_json::Value::Null);
+            }
         }
-        if obj.contains_key("input") {
-            obj.insert("input".to_string(), serde_json::Value::Null);
+    }
+    for (key, removed) in [
+        ("summary", removed_reports.summary_removed),
+        ("inline_review", removed_reports.inline_review_removed),
+    ] {
+        if removed && obj.contains_key(key) {
+            obj.insert(key.to_string(), serde_json::Value::Null);
         }
     }
 }
 
+#[derive(Default)]
+struct ReviewOutputRedaction {
+    changed: bool,
+    summary_removed: bool,
+    inline_review_removed: bool,
+}
+
+/// Tracks whether review-map redaction removed any report findings. Rendered
+/// reports only need clearing when a finding they may repeat disappeared;
+/// removed metadata, inconclusive candidates, and dismissals are not reports.
+#[derive(Default)]
+struct ReviewMapRedaction {
+    changed: bool,
+    findings_removed: bool,
+}
+
 /// Removes private pre-existing fields from parsed `ai_interactions.output_raw`.
-/// Returns `true` if any private field, `preexisting: true` item (or upstream
-/// concern/cluster linked to one), or `related-preexisting-*` stage was removed.
-fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
+/// Tracks removed reports separately from private metadata and transcripts.
+fn redact_review_output_json(output: &mut serde_json::Value) -> ReviewOutputRedaction {
     let Some(map) = output.as_object_mut() else {
-        return false;
+        return ReviewOutputRedaction::default();
     };
     let mut changed = false;
+    let mut result = ReviewOutputRedaction::default();
 
     if let Some(removed) = map.remove("related_preexisting_dismissed")
         && !removed.is_null()
@@ -2567,23 +2594,29 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
     {
         let before = arr.len();
         changed |=
-            strip_items_and_bugids(arr, |item| is_private_dismissal(item, false, &private_ids));
+            strip_items_and_bugids(arr, |item| is_private_dismissal(item, true, &private_ids));
         top_dismissed_removed = arr.len() != before;
     }
 
+    let mut private_findings_removed = false;
     if let Some(arr) = map.get_mut("findings").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
         changed |=
             strip_items_and_bugids(arr, |item| is_private_verified_finding(item, &private_ids));
+        private_findings_removed = arr.len() != before;
     }
 
     let mut raw_concerns_after: Option<usize> = None;
     let mut raw_concerns_removed = false;
+    let mut review_map_findings_removed = false;
     if let Some(rm) = map.get_mut("review_map").and_then(|v| v.as_object_mut()) {
         let before_raw = rm
             .get("raw_concerns")
             .and_then(|v| v.as_array())
             .map(Vec::len);
-        changed |= redact_review_map_json(rm, &private_ids);
+        let redaction = redact_review_map_json(rm, &private_ids);
+        changed |= redaction.changed;
+        review_map_findings_removed = redaction.findings_removed;
         let after_raw = rm
             .get("raw_concerns")
             .and_then(|v| v.as_array())
@@ -2624,7 +2657,41 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
         );
     }
 
-    changed
+    // Rendered reports only repeat top-level findings. `review_map` also
+    // stores ordinary pre-existing findings that never enter reports, so a
+    // removal there only matters when the top-level findings array is missing
+    // and the report text cannot be proven unrelated.
+    let findings_array_missing = !matches!(map.get("findings"), Some(serde_json::Value::Array(_)));
+    if private_findings_removed || (findings_array_missing && review_map_findings_removed) {
+        // Reports are also stored independently from output_raw in reviews.
+        // Sashiko's separate summary stage receives only patch context.
+        // Older records without stage provenance may repeat findings.
+        let patch_summary = map.get("review_map").is_some_and(|rm| {
+            rm["project"] == "sashiko"
+                && rm["stages"].as_array().is_some_and(|stages| {
+                    stages.iter().any(|stage| {
+                        stage["name"] == "summary"
+                            && stage["skipped"] == false
+                            && stage["error"].is_null()
+                    })
+                })
+        });
+        result.summary_removed = !patch_summary;
+        result.inline_review_removed = true;
+        for key in ["summary", "review_inline", "inline_review"] {
+            if key == "summary" && patch_summary {
+                continue;
+            }
+            if let Some(serde_json::Value::String(text)) = map.get_mut(key)
+                && !text.is_empty()
+            {
+                text.clear();
+                changed = true;
+            }
+        }
+    }
+    result.changed = changed;
+    result
 }
 
 fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
@@ -3057,8 +3124,8 @@ fn collect_private_preexisting_ids(
         }
         if let Some(arr) = map.get("dismissed_concerns").and_then(|v| v.as_array()) {
             for item in arr {
-                if is_private_dismissal(item, false, &private) {
-                    record_private_dismissal_refs(item, false, &mut private);
+                if is_private_dismissal(item, true, &private) {
+                    record_private_dismissal_refs(item, true, &mut private);
                 }
             }
         }
@@ -3165,8 +3232,9 @@ fn collect_private_ids_from_review_map(
 fn redact_review_map_json(
     rm: &mut serde_json::Map<String, serde_json::Value>,
     private_ids: &PrivatePreexistingIds,
-) -> bool {
+) -> ReviewMapRedaction {
     let mut changed = false;
+    let mut findings_removed = false;
 
     if let Some(removed) = rm.remove("related_preexisting_dismissed")
         && !removed.is_null()
@@ -3199,9 +3267,11 @@ fn redact_review_map_json(
     for (section, is_post_verification) in [("verification", false), ("post_verification", true)] {
         if let Some(sec) = rm.get_mut(section).and_then(|v| v.as_object_mut()) {
             if let Some(arr) = sec.get_mut("findings").and_then(|v| v.as_array_mut()) {
+                let before = arr.len();
                 changed |= strip_items_and_bugids(arr, |item| {
                     is_private_verified_finding(item, private_ids)
                 });
+                findings_removed |= arr.len() != before;
             }
             if !is_post_verification {
                 for ic_key in ["inconclusive_concerns", "hard_cases"] {
@@ -3225,8 +3295,10 @@ fn redact_review_map_json(
 
     for key in ["verification_findings", "post_verification_findings"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
             changed |=
                 strip_items_and_bugids(arr, |item| is_private_verified_finding(item, private_ids));
+            findings_removed |= arr.len() != before;
         }
     }
     for key in ["inconclusive_concerns", "hard_cases"] {
@@ -3280,7 +3352,10 @@ fn redact_review_map_json(
         recompute_redacted_stage_counts(rm);
     }
 
-    changed
+    ReviewMapRedaction {
+        changed,
+        findings_removed,
+    }
 }
 
 fn collect_rm_section_items(
@@ -9402,6 +9477,44 @@ F:\tdrivers/custom/
     }
 
     #[test]
+    fn test_redact_preserves_separate_sashiko_patch_summary() {
+        let mut review = serde_json::json!({
+            "output": serde_json::json!({
+                "findings":[{"id":"VF1","preexisting":true,"problem":"Private finding"}],
+                "summary":"Change summary","review_inline":"Private report",
+                "review_map":{"project":"sashiko","stages":[
+                    {"name":"summary","skipped":false,"error":null}
+                ]}
+            }).to_string(),
+            "summary":"Change summary","inline_review":"Private report"
+        });
+        redact_review_private_preexisting(&mut review, false);
+        let output: serde_json::Value =
+            serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["summary"], "Change summary");
+        assert_eq!(review["summary"], "Change summary");
+        assert!(!review.to_string().contains("Private"));
+    }
+
+    #[test]
+    fn test_redact_reports_containing_ordinary_private_findings() {
+        let mut review = serde_json::json!({
+            "output": serde_json::json!({
+                "findings":[{"id":"VF1", "preexisting":true, "problem":"Private ordinary finding"}],
+                "dismissed_concerns":[{"id":"PVD1", "source_ids":["I1"], "description":"Private dismissal"}],
+                "review_map":{"verification":{"inconclusive_concerns":[{"id":"I1","preexisting":true}]}},
+                "summary":"Private ordinary summary", "review_inline":"Private ordinary report"
+            }).to_string(),
+            "summary":"Private outer summary", "inline_review":"Private outer report"
+        });
+        redact_review_private_preexisting(&mut review, false);
+        let output: serde_json::Value =
+            serde_json::from_str(review["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["findings"], serde_json::json!([]));
+        assert!(!review.to_string().contains("Private"));
+    }
+
+    #[test]
     fn test_redact_preserves_public_findings_in_mixed_clusters_and_shared_concerns() {
         // Case 1: Mixed deduplication cluster G1 split into VF1 (preexisting: false, Medium)
         // and VF2 (preexisting: true), plus separate private cluster G2 (VF3) and public
@@ -9559,7 +9672,7 @@ F:\tdrivers/custom/
             }
         });
 
-        assert!(redact_review_output_json(&mut mixed_cluster));
+        assert!(redact_review_output_json(&mut mixed_cluster).changed);
         let serialized = mixed_cluster.to_string();
 
         // Public finding, its public raw concern C1, its thread, and public dismissal survive.
@@ -9703,7 +9816,7 @@ F:\tdrivers/custom/
             }
         });
 
-        assert!(redact_review_output_json(&mut shared_concern));
+        assert!(redact_review_output_json(&mut shared_concern).changed);
         let shared_str = shared_concern.to_string();
         assert_eq!(shared_concern["findings"].as_array().unwrap().len(), 1);
         assert_eq!(shared_concern["findings"][0]["id"], "VF1");
@@ -9754,7 +9867,7 @@ F:\tdrivers/custom/
                 {"description": "Private preexisting bug", "severity": "High", "preexisting": true}
             ]
         });
-        assert!(redact_review_output_json(&mut legacy_no_map));
+        assert!(redact_review_output_json(&mut legacy_no_map).changed);
         assert_eq!(legacy_no_map["findings"].as_array().unwrap().len(), 1);
         assert!(legacy_no_map["concerns"].as_array().unwrap().is_empty());
         assert_eq!(legacy_no_map["concerns_count"], 2);
@@ -9804,7 +9917,7 @@ F:\tdrivers/custom/
                 "threads": []
             }
         });
-        assert!(redact_review_output_json(&mut with_stages));
+        assert!(redact_review_output_json(&mut with_stages).changed);
         let stages = with_stages["review_map"]["stages"].as_array().unwrap();
         assert_eq!(stages[0]["concerns_count"], 1);
         assert_eq!(stages[1]["concerns_count"], 0);
@@ -9939,7 +10052,7 @@ F:\tdrivers/custom/
             }
         });
 
-        assert!(redact_review_output_json(&mut payload));
+        assert!(redact_review_output_json(&mut payload).changed);
         let text = payload.to_string();
 
         // Public post-verification findings PVF1 and PVF3 + legacy VF_PUB survive.
@@ -13158,4 +13271,98 @@ async fn create_auth_token(
         "max_bug_access": canonical_access,
         "expires_in_days": expires_in_days,
     })))
+}
+
+#[cfg(test)]
+mod private_report_redaction_regressions {
+    use super::*;
+    #[test]
+    fn top_level_post_verification_dismissal_redacts_linked_records() {
+        let mut output = serde_json::json!({"findings":[],"dismissed_concerns":[
+            {"id":"PVD1","source_ids":["I1"],"raw_source_ids":["C2"],"cluster_ids":["G2"],"description":"Private dismissal"}],
+            "review_map":{"verification":{"inconclusive_concerns":[{"id":"I1","preexisting":true}]},
+                "raw_concerns":[{"id":"C2","description":"Linked private raw"}],
+                "deduplicated_clusters":[{"id":"G2","source_ids":["C2"],"concerns":[{"id":"C2","description":"Linked private raw"}]}],
+                "threads":[{"post_verification_id":"PVD1","outcome":"dismissed","title":"Linked private thread"}]}});
+        let ids = collect_private_preexisting_ids(output.as_object().unwrap());
+        assert!(ids.inconclusive_ids.contains("I1"));
+        assert!(ids.verdict_ids.contains("PVD1"));
+        assert!(ids.raw_ids.contains("C2"));
+        assert!(ids.cluster_ids.contains("G2"));
+        redact_review_output_json(&mut output);
+        assert!(output["dismissed_concerns"].as_array().unwrap().is_empty());
+        assert!(
+            output["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output["review_map"]["deduplicated_clusters"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output["review_map"]["threads"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn top_level_preexisting_dismissal_redacts_source_inconclusive() {
+        let mut output = serde_json::json!({"findings":[],"dismissed_concerns":[
+            {"id":"PVD1","preexisting":true,"source_ids":["I1"],"description":"Private dismissal"}],
+            "review_map":{"verification":{"inconclusive_concerns":[{"id":"I1","preexisting":false,
+                "raw_source_ids":["C1"],"cluster_ids":["G1"]}]},
+                "raw_concerns":[{"id":"C1","description":"Linked private raw"}]}});
+        let ids = collect_private_preexisting_ids(output.as_object().unwrap());
+        assert!(ids.verdict_ids.contains("PVD1"));
+        assert!(ids.inconclusive_ids.contains("I1"));
+        redact_review_output_json(&mut output);
+        assert!(output["dismissed_concerns"].as_array().unwrap().is_empty());
+        assert!(
+            output["review_map"]["verification"]["inconclusive_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output["review_map"]["raw_concerns"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn invalid_patch_summary_provenance_clears_reports() {
+        for provenance in [
+            serde_json::json!({"project":"linux","stages":[{"name":"summary","skipped":false,"error":null}]}),
+            serde_json::json!({"project":"sashiko","stages":[{"name":"summary","skipped":true,"error":null}]}),
+            serde_json::json!({"project":"sashiko","stages":[{"name":"summary","skipped":false,"error":"failed"}]}),
+        ] {
+            let output = serde_json::json!({"findings":[{"id":"VF1","preexisting":true,"problem":"Private finding"}],
+                "summary":"Private summary","review_inline":"Private report","review_map":provenance});
+            let mut review = serde_json::json!({"output":output.to_string(),"summary":"Private outer summary","inline_review":"Private outer report"});
+            redact_review_private_preexisting(&mut review, false);
+            assert!(review["summary"].is_null());
+            assert!(review["inline_review"].is_null());
+            assert!(!review.to_string().contains("Private"));
+        }
+    }
+    #[test]
+    fn sensitive_non_json_and_missing_findings_clear_reports() {
+        let mut review = serde_json::json!({"output":"broken {\"bugid\":\"linux-private\"}","summary":"Private summary","inline_review":"Private report"});
+        redact_review_private_preexisting(&mut review, false);
+        assert!(review["output"].is_null());
+        assert!(review["summary"].is_null());
+        assert!(review["inline_review"].is_null());
+        let mut output = serde_json::json!({"summary":"Private summary","review_inline":"Private report",
+            "review_map":{"post_verification":{"findings":[{"id":"PVF1","preexisting":true,"problem":"Private finding"}]}}});
+        let result = redact_review_output_json(&mut output);
+        assert!(result.summary_removed && result.inline_review_removed);
+        assert_eq!(output["summary"], "");
+        assert_eq!(output["review_inline"], "");
+    }
 }
