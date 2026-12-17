@@ -79,19 +79,42 @@ struct ModelSnapshot {
     default_efforts: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteRejectionKind {
+    CyberPolicy,
+    ModelReported,
+}
+
+impl RouteRejectionKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CyberPolicy => "cybersecurity rejection",
+            Self::ModelReported => "model-reported non-completion",
+        }
+    }
+}
+
 #[derive(Debug)]
-struct CyberPolicyRejection {
+struct RouteRejection {
+    kind: RouteRejectionKind,
     message: String,
     usage: Option<AiUsage>,
 }
 
-impl std::fmt::Display for CyberPolicyRejection {
+impl std::fmt::Display for RouteRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.message.fmt(f)
     }
 }
 
-impl std::error::Error for CyberPolicyRejection {}
+impl std::error::Error for RouteRejection {}
+
+pub(crate) fn is_incomplete_error(error: &anyhow::Error) -> bool {
+    error.is::<RouteRejection>()
+        || error
+            .downcast_ref::<crate::ai::RemoteAiError>()
+            .is_some_and(|remote| remote.terminal_non_completion)
+}
 
 pub struct CodexCliProvider {
     connector: daemon::Connector,
@@ -274,7 +297,7 @@ impl AiProvider for CodexCliProvider {
                 let warmed = match &result {
                     Ok(_) => true,
                     Err(error) => error
-                        .downcast_ref::<CyberPolicyRejection>()
+                        .downcast_ref::<RouteRejection>()
                         .and_then(|rejection| rejection.usage.as_ref())
                         .is_some_and(|usage| usage.prompt_tokens > 0),
                 };
@@ -287,7 +310,7 @@ impl AiProvider for CodexCliProvider {
                     return Ok(response);
                 }
                 Err(error) => {
-                    let rejection = match error.downcast::<CyberPolicyRejection>() {
+                    let rejection = match error.downcast::<RouteRejection>() {
                         Ok(rejection) => rejection,
                         Err(error) => {
                             if index > 0
@@ -310,13 +333,21 @@ impl AiProvider for CodexCliProvider {
                     // once in order, including another model at the same tier.
                     let next = (index + 1 < routes.len()).then_some(index + 1);
                     let Some(next) = next else {
-                        let suggestions = higher_tier_suggestions(
-                            route,
-                            &routes,
-                            &lock_unpoisoned(&self.available_models),
-                        );
+                        let suggestions = if rejection.kind == RouteRejectionKind::CyberPolicy {
+                            higher_tier_suggestions(
+                                route,
+                                &routes,
+                                &lock_unpoisoned(&self.available_models),
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let outcome = match rejection.kind {
+                            RouteRejectionKind::CyberPolicy => "rejected the request",
+                            RouteRejectionKind::ModelReported => "reported an incomplete review",
+                        };
                         let mut message = format!(
-                            "no further configured Codex fallback after {} rejected the request",
+                            "no further configured Codex fallback after {} {outcome}",
                             route.model
                         );
                         if !suggestions.is_empty() {
@@ -330,11 +361,12 @@ impl AiProvider for CodexCliProvider {
                     };
                     if request.conversation_id.is_none() {
                         return Err(rejection)
-                            .context("Codex cyber fallback requires a stage conversation ID");
+                            .context("Codex fallback requires a stage conversation ID");
                     }
                     info!(
-                        "{}codex-cli: cybersecurity rejection on {} ({}); retrying this turn on {} ({})",
+                        "{}codex-cli: {} on {} ({}); retrying this turn on {} ({})",
                         get_log_prefix(),
+                        rejection.kind.label(),
                         route.model,
                         if route.pass_cyber_tier {
                             route.cyber_tier.as_str()
@@ -405,7 +437,8 @@ impl AiProvider for CodexCliProvider {
     }
 
     fn cache_transport(&self) -> Option<&'static str> {
-        Some("daemon-native-tools-v1")
+        // Cached answers bypass the daemon's non-completion checks.
+        Some("daemon-native-tools-v7")
     }
 
     fn response_model(&self, request: &AiRequest) -> String {
@@ -419,9 +452,8 @@ impl AiProvider for CodexCliProvider {
     }
 }
 
-/// A cybersecurity-policy refusal is the only error that can change models.
-/// HTTP 403 by itself is not one: it also covers login, quota, and transport
-/// failures, which must remain visible rather than being retried elsewhere.
+/// HTTP 403 alone does not establish a cybersecurity-policy refusal: it also
+/// covers login, quota, and transport failures, which must remain visible.
 fn is_cyber_policy_rejection(message: &str) -> bool {
     message
         .to_ascii_lowercase()

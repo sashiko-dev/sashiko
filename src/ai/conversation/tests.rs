@@ -153,6 +153,7 @@ async fn explicit_error_feedback_retires_the_previous_conversation_id() -> Resul
                 return Err(RemoteAiError {
                     message: "needs correction".into(),
                     class: AiErrorClass::Fatal,
+                    terminal_non_completion: false,
                 }
                 .into());
             }

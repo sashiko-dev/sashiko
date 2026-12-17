@@ -2215,9 +2215,7 @@ Return ONLY a valid JSON object matching:
         response: &crate::ai::AiResponse,
     ) -> std::result::Result<Self::Output, crate::ai::session::ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let parsed: ContractCartographerOutput =
-            crate::workflow::output::parse_json_from_text(text)
-                .map_err(crate::ai::session::ValidationError::FormatViolation)?;
+        let parsed: ContractCartographerOutput = crate::workflow::output::parse_session_json(text)?;
         if parsed.file_invariants.trim().is_empty()
             || parsed.architecture_contract_notes.trim().is_empty()
         {

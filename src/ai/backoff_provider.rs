@@ -541,6 +541,7 @@ impl AiProvider for BackoffProvider {
                         return Err(super::RemoteAiError {
                             message: e.to_string(),
                             class: AiErrorClass::RetrySession,
+                            terminal_non_completion: false,
                         }
                         .into());
                     }

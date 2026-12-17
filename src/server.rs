@@ -2503,7 +2503,7 @@ async fn redact_embedded_bugs(
 
     if !principal.has_global_bug_visibility() {
         // Patchset endpoints embed an array under `reviews`; single-review
-        // endpoints place `output`/`logs`/`input` at the top level.
+        // endpoints place the review fields at the top level.
         if let Some(reviews) = payload.get_mut("reviews").and_then(|r| r.as_array_mut()) {
             for review in reviews.iter_mut() {
                 redact_review_private_preexisting(review, had_bugs);
@@ -2517,41 +2517,57 @@ async fn redact_embedded_bugs(
 }
 
 /// Strips private pre-existing bug details and capability `bugid` slugs from a
-/// single review JSON object (`output`, `logs`, `input`) for callers without
-/// global bug visibility.
+/// single review JSON object for callers without global bug visibility.
 fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: bool) {
     let Some(obj) = review.as_object_mut() else {
         return;
     };
 
-    let mut touched_private = false;
+    // A failed stage can quote private context without naming a bug. The
+    // patchset summary omits logs and bug links, so don't rely on either
+    // being present to recognize a worker diagnostic.
+    let status = obj.get("status").and_then(|v| v.as_str());
+    let skipped = status == Some(crate::ReviewStatus::Skipped.as_str());
+    let mut hide_diagnostics = status == Some(crate::ReviewStatus::Failed.as_str())
+        || obj
+            .get("result")
+            .and_then(|v| v.as_str())
+            .is_some_and(raw_text_mentions_private_bug_data)
+        || obj
+            .get("logs")
+            .is_some_and(logs_value_may_contain_private_bugs);
     if let Some(output_str) = obj
         .get("output")
         .and_then(|v| v.as_str())
         .map(str::to_string)
     {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str) {
+        // Without a review object the worker error can be a JSON string.
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output_str)
+            && parsed.is_object()
+        {
             if redact_review_output_json(&mut parsed) {
-                touched_private = true;
+                hide_diagnostics = true;
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     obj.insert("output".to_string(), serde_json::Value::String(serialized));
                 }
             }
-        } else if raw_text_mentions_private_bug_data(&output_str) {
-            touched_private = true;
-            obj.insert("output".to_string(), serde_json::Value::Null);
+        } else {
+            hide_diagnostics |= raw_text_mentions_private_bug_data(&output_str);
+            if had_bugs || hide_diagnostics {
+                obj.insert("output".to_string(), serde_json::Value::Null);
+            }
         }
     }
 
-    let logs_sensitive = obj
-        .get("logs")
-        .is_some_and(logs_value_may_contain_private_bugs);
-    if had_bugs || touched_private || logs_sensitive {
-        if obj.contains_key("logs") {
-            obj.insert("logs".to_string(), serde_json::Value::Null);
-        }
-        if obj.contains_key("input") {
-            obj.insert("input".to_string(), serde_json::Value::Null);
+    if had_bugs || hide_diagnostics {
+        for field in ["result", "logs", "input"] {
+            // A bug on a sibling patch does not make a skip reason private.
+            if field == "result" && skipped && !hide_diagnostics {
+                continue;
+            }
+            if let Some(value) = obj.get_mut(field) {
+                *value = serde_json::Value::Null;
+            }
         }
     }
 }
@@ -9367,12 +9383,15 @@ F:\tdrivers/custom/
         )
         .await
         .unwrap();
+        let private_error = "Parallel stage 'post-verification-1' did not complete: \
+                             Model reported it could not complete the review: private reason";
         tx.execute(
-            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
-             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
-                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
-                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
-            libsql::params![logs_json, selection_only_logs],
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at, result_description)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000, NULL),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001, 'Clean'),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002, 'secret selection result'),
+                    (4, 2, 2, 'Failed', 'ai-2', ?2, 1003, ?3)",
+            libsql::params![logs_json, selection_only_logs, private_error],
         )
         .await
         .unwrap();
@@ -9502,8 +9521,44 @@ F:\tdrivers/custom/
                 "{path} leaked related-preexisting-selection input_context"
             );
             assert!(
+                !text.contains("secret selection result"),
+                "{path} leaked related-preexisting-selection result"
+            );
+            assert!(
                 !text.contains("related-preexisting-selection"),
                 "{path} leaked failed/stage related-preexisting-selection metadata"
+            );
+        }
+
+        // Only the logs identify the private context. The summary omits them.
+        for path in [
+            "/api/patch?id=qa-clean-2",
+            "/api/patchset?id=qa-clean-2",
+            "/api/review?id=4",
+            "/api/review_log?id=4",
+        ] {
+            let body: serde_json::Value = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let failed = match body["reviews"].as_array() {
+                Some(reviews) => {
+                    let clean = reviews.iter().find(|r| r["id"] == 2).unwrap();
+                    assert_eq!(clean["result"], "Clean", "{path}");
+                    reviews.iter().find(|r| r["id"] == 4).unwrap()
+                }
+                None => &body,
+            };
+            assert_eq!(failed["status"], "Failed", "{path}");
+            assert_eq!(failed["output"], r#"{"findings":[]}"#, "{path}");
+            assert_eq!(
+                failed.get("result"),
+                Some(&serde_json::Value::Null),
+                "{path}"
             );
         }
 
@@ -9526,6 +9581,23 @@ F:\tdrivers/custom/
             .unwrap();
         assert!(op_text.contains("related_preexisting_dismissed"));
         assert!(op_text.contains(secret_bugid));
+        let op_summary: serde_json::Value = client
+            .get(format!("http://{addr}/api/patchset?id=qa-clean-2"))
+            .bearer_auth(&op_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let op_failed = op_summary["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == 4)
+            .unwrap();
+        assert_eq!(op_failed["result"], private_error);
+        assert!(op_failed.get("logs").is_none());
 
         // Ordinary public reviews with no private pre-existing bug data keep
         // their public logs readable.
@@ -9542,8 +9614,62 @@ F:\tdrivers/custom/
                 .as_str()
                 .is_some_and(|s| s.contains("clean"))
         );
+        assert_eq!(clean_body["result"], "Clean");
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn test_redact_preserves_public_skip_reason_with_sibling_bugs() {
+        let reason = "Skipped: touches only ignored files";
+        let mut review = serde_json::json!({
+            "status": "Skipped", "result": reason, "logs": "log", "input": "input"
+        });
+        redact_review_private_preexisting(&mut review, true);
+        assert_eq!(review["result"], reason);
+        assert!(review["logs"].is_null());
+        assert!(review["input"].is_null());
+
+        review["result"] = serde_json::json!("Skipped related-preexisting-check-1");
+        redact_review_private_preexisting(&mut review, true);
+        assert!(review["result"].is_null());
+    }
+
+    #[test]
+    fn test_redact_failed_review_without_transcript_or_bug_links() {
+        let error = "Model reported it could not complete the review: private reason";
+        let mut review = serde_json::json!({"status": "Failed", "result": error});
+        redact_review_private_preexisting(&mut review, false);
+        assert_eq!(
+            review,
+            serde_json::json!({"status": "Failed", "result": null})
+        );
+
+        let mut review = serde_json::json!({
+            "status": "Failed",
+            "result": error,
+            "output": serde_json::to_string(error).unwrap(),
+        });
+        redact_review_private_preexisting(&mut review, false);
+        assert_eq!(
+            review,
+            serde_json::json!({"status": "Failed", "result": null, "output": null})
+        );
+    }
+
+    #[test]
+    fn test_redact_private_worker_error_stored_as_json_string() {
+        let error = "Parallel stage 'related-preexisting-check-2' did not complete: private reason";
+        let mut review = serde_json::json!({
+            "output": serde_json::to_string(error).unwrap(),
+            "result": "Review failed",
+            "input": "private input",
+        });
+        redact_review_private_preexisting(&mut review, false);
+        assert_eq!(
+            review,
+            serde_json::json!({"output": null, "result": null, "input": null})
+        );
     }
 
     #[test]

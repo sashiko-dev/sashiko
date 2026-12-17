@@ -836,6 +836,29 @@ fn format_error_chain(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
+/// Keep the retry decision separate from untrusted diagnostic text when
+/// returning workflow failures to the parent reviewer.
+fn attach_review_errors(output: &mut Value, errors: Vec<(i64, anyhow::Error)>) {
+    if errors.is_empty() {
+        return;
+    }
+    let mut messages = Vec::with_capacity(errors.len());
+    for (index, err) in errors {
+        if crate::ai::codex_cli::is_incomplete_error(&err) {
+            output["terminal_non_completion"] = json!(true);
+        }
+        let message = format_error_chain(&err);
+        if index != i64::MAX
+            && let Some(patches) = output["patches"].as_array_mut()
+        {
+            mark_patch_review_incomplete(patches, index, &message);
+        }
+        messages.push((index, message));
+    }
+    output["partial"] = json!(true);
+    output["error"] = json!(combined_review_error(messages));
+}
+
 /// Lists the failed patches (and any failed series design assessment) in order.
 fn combined_review_error(mut errors: Vec<(i64, String)>) -> String {
     errors.sort_by_key(|(patch_index, _)| *patch_index);
@@ -1679,22 +1702,13 @@ async fn run_worker_in_worktree(
     // collect every result and report the failures alongside them.
     let mut results = Vec::new();
     let mut review_errors = Vec::new();
-    let mut failed_outcomes = Vec::new();
-    let mut patch_results_local = std::mem::take(&mut patch_results);
 
     let patch_reviews_fut = async {
         let mut buffered = futures_stream.buffer_unordered(concurrency);
         while let Some((patch_index, result)) = buffered.next().await {
             match result {
                 Ok(res) => results.push(res),
-                Err(err) => {
-                    if let Some(wf) = err.downcast_ref::<crate::workflow::WorkflowFailure>() {
-                        failed_outcomes.push((patch_index, wf.outcome.clone()));
-                    }
-                    let err = format_error_chain(&err);
-                    mark_patch_review_incomplete(&mut patch_results_local, patch_index, &err);
-                    review_errors.push((patch_index, err));
-                }
+                Err(err) => review_errors.push((patch_index, err)),
             }
         }
     };
@@ -1727,23 +1741,17 @@ async fn run_worker_in_worktree(
     };
 
     let (_, design_outcome) = tokio::join!(patch_reviews_fut, design_fut);
-    let mut patch_results = patch_results_local;
 
     let mut design_exec = None;
     if let Some(res) = design_outcome {
         match res {
             Ok(exec) => design_exec = Some(exec),
-            Err(err) => {
-                if let Some(wf) = err.downcast_ref::<crate::workflow::WorkflowFailure>() {
-                    failed_outcomes.push((i64::MAX, wf.outcome.clone()));
-                }
-                review_errors.push((i64::MAX, format_error_chain(&err)));
-            }
+            Err(err) => review_errors.push((i64::MAX, err)),
         }
     }
 
     results.sort_by_key(|res| res["patch_index"].as_i64().unwrap_or(0));
-    failed_outcomes.sort_by_key(|(idx, _)| *idx);
+    review_errors.sort_by_key(|(idx, _)| *idx);
 
     // Aggregate findings, inline reviews, history, input context, and concern counts
     let mut combined_summary = String::new();
@@ -1764,11 +1772,15 @@ async fn run_worker_in_worktree(
     let mut total_concerns_count: u64 = 0;
     let mut total_dismissed_concerns_count: u64 = 0;
 
-    for (_idx, failed) in failed_outcomes {
+    for (_, err) in &review_errors {
+        let Some(failure) = err.downcast_ref::<crate::workflow::WorkflowFailure>() else {
+            continue;
+        };
+        let failed = &failure.outcome;
         total_tokens_in = total_tokens_in.saturating_add(u64::from(failed.tokens_in));
         total_tokens_out = total_tokens_out.saturating_add(u64::from(failed.tokens_out));
         total_tokens_cached = total_tokens_cached.saturating_add(u64::from(failed.tokens_cached));
-        for msg in failed.history {
+        for msg in &failed.history {
             if let Ok(val) = serde_json::to_value(msg) {
                 combined_history.push(val);
             }
@@ -1937,12 +1949,7 @@ async fn run_worker_in_worktree(
         "tokens_cached": total_tokens_cached
     });
 
-    if !review_errors.is_empty()
-        && let Some(fields) = combined_result.as_object_mut()
-    {
-        fields.insert("partial".into(), json!(true));
-        fields.insert("error".into(), json!(combined_review_error(review_errors)));
-    }
+    attach_review_errors(&mut combined_result, review_errors);
 
     Ok(combined_result)
 }
@@ -3148,6 +3155,37 @@ mod tests {
         assert_eq!(patches[1]["review_map"]["raw_concerns"][0]["id"], "C1");
         assert_eq!(patches[1]["review_map"]["stages"][0]["log_start"], 4);
         assert_eq!(patches[1]["review_map"]["stages"][0]["log_end"], 6);
+    }
+
+    #[test]
+    fn worker_result_preserves_terminal_failures_across_mixed_patch_outcomes() {
+        let failure = anyhow::Error::new(crate::ai::RemoteAiError {
+            message: "Review not completed".into(),
+            class: crate::ai::AiErrorClass::Fatal,
+            terminal_non_completion: true,
+        })
+        .context(crate::workflow::WorkflowFailure {
+            message: "Stage failed".to_string(),
+            outcome: crate::workflow::WorkflowOutcome::default(),
+        });
+        let mut result = json!({
+            "patches":[{"index":1},{"index":2},{"index":3}],
+            "review":{"findings":[{"patch_index":3}]},
+        });
+        attach_review_errors(&mut result, vec![(1, failure), (2, anyhow!("timed out"))]);
+        assert_eq!(result["terminal_non_completion"], true);
+        assert_eq!(result["partial"], true);
+        assert_eq!(
+            result["error"],
+            "patch 1: Stage failed: Remote AI Error: Review not completed; patch 2: timed out"
+        );
+        assert_eq!(result["patches"][0]["review_status"], "incomplete");
+        assert!(result["patches"][2].get("review_error").is_none());
+        assert_eq!(result["review"]["findings"][0]["patch_index"], 3);
+
+        let mut ordinary = json!({"patches":[{"index":1}]});
+        attach_review_errors(&mut ordinary, vec![(1, anyhow!("Review not completed"))]);
+        assert!(ordinary.get("terminal_non_completion").is_none());
     }
 
     #[test]
