@@ -104,6 +104,7 @@ async fn temporary_errors_keep_their_class_and_release_the_failed_slot_after_cle
             .send(Err(RemoteAiError {
                 message: "temporary fixture failure".into(),
                 class,
+                terminal_non_completion: false,
             }
             .into()))
             .map_err(|_| anyhow::anyhow!("caller left"))?;

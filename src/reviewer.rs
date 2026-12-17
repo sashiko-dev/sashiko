@@ -127,6 +127,10 @@ impl ReviewUsage {
     }
 }
 
+fn can_retry_worker_result(output: &Value, retries: u32, max_retries: u32) -> bool {
+    retries < max_retries && output["terminal_non_completion"] != true
+}
+
 fn review_model_label(output: &Value, configured_model: &str) -> String {
     let Some(models) = output["model_usage"].as_object() else {
         return configured_model.to_string();
@@ -3624,6 +3628,7 @@ impl Reviewer {
 
             match result {
                 Ok(mut json_output) => {
+                    let can_retry = can_retry_worker_result(&json_output, retries, max_retries);
                     let patches_status = json_output["patches"].as_array();
                     let target_applied = patches_status
                         .and_then(|arr| arr.iter().find(|p| p["index"] == index))
@@ -3765,7 +3770,7 @@ impl Reviewer {
                                 "Review tool returned error for ps={} idx={}: {}",
                                 patchset_id, index, error_msg
                             );
-                            if retries < max_retries {
+                            if can_retry {
                                 retries += 1;
                                 // Keep the review row In Review and hand it to the next
                                 // attempt so an intermediate retry never writes a Failed row
@@ -4215,7 +4220,7 @@ impl Reviewer {
                                 );
                                 return Ok(PatchResult::Success);
                             } else {
-                                if retries < max_retries {
+                                if can_retry {
                                     retries += 1;
                                     // Keep the review row In Review and hand it to the next
                                     // attempt so an intermediate retry never writes a Failed row
@@ -4263,7 +4268,7 @@ impl Reviewer {
                             let error_msg = json_output["error"]
                                 .as_str()
                                 .unwrap_or("Missing review content");
-                            if retries < max_retries {
+                            if can_retry {
                                 retries += 1;
                                 // Keep the review row In Review and hand it to the next
                                 // attempt so an intermediate retry never writes a Failed row
@@ -4312,7 +4317,7 @@ impl Reviewer {
                         let error_msg = json_output["error"]
                             .as_str()
                             .unwrap_or("Tool failed to return patch status");
-                        if retries < max_retries {
+                        if can_retry {
                             retries += 1;
                             // Keep the review row In Review and hand it to the next
                             // attempt so an intermediate retry never writes a Failed row
@@ -4394,7 +4399,10 @@ impl Reviewer {
                         .downcast_ref::<ReviewError>()
                         .is_some_and(|re| matches!(re, ReviewError::BudgetExceeded(_)));
                     error!("Review execution failed for {}: {}", patchset_id, e);
-                    if !budget_exceeded && retries < max_retries {
+                    if !budget_exceeded
+                        && !crate::ai::codex_cli::is_incomplete_error(&e)
+                        && retries < max_retries
+                    {
                         retries += 1;
                         // Keep the review row In Review and hand it to the next
                         // attempt so an intermediate retry never writes a Failed row
@@ -5121,7 +5129,11 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 Err(e) => {
                                                     let class = classify_ai_error(&e);
                                                     let message = format!("{e:#}");
-                                                    let payload = RemoteAiErrorPayload::new(message, class);
+                                                    let payload = RemoteAiErrorPayload::new(
+                                                        message,
+                                                        class,
+                                                        crate::ai::codex_cli::is_incomplete_error(&e),
+                                                    );
                                                     let reply = json!({
                                                         "type": "error",
                                                         "tx_id": tx_id,
@@ -6396,6 +6408,18 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn terminal_worker_result_overrides_remaining_retries() {
+        let mut output =
+            json!({"error":"review failed","patches":[{"index":1,"status":"applied"}]});
+        assert!(can_retry_worker_result(&output, 0, 3));
+        assert!(!can_retry_worker_result(&output, 3, 3));
+        output["terminal_non_completion"] = json!(true);
+        assert!(!can_retry_worker_result(&output, 0, 3));
+        output["terminal_non_completion"] = json!(false);
+        assert!(can_retry_worker_result(&output, 0, 3));
+    }
 
     #[test]
     fn review_label_reflects_the_models_that_answered_or_were_refused() {

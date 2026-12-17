@@ -2859,8 +2859,12 @@
 
         function renderReviewCard(r, emailHtml = '') {
             const uniqueId = Math.random().toString(36).substr(2, 9);
+            const statusRaw = r.status || 'Finished';
+            const s = statusRaw.toLowerCase();
+            const completed = s === 'reviewed' || s === 'finished';
+            const showDetails = completed || s === 'failed' || s === 'skipped';
             let displayResult = '';
-            let parsedFindings = false;
+            let findingCount = null;
             let outputJson = null;
             const inlineReview = r.inline_review || r.description;
             const hasInlineFindings = hasNonEmptyInlineReview(r);
@@ -2874,14 +2878,10 @@
                         const relatedPreexisting = Array.isArray(outputJson.related_preexisting) ? outputJson.related_preexisting : [];
                         const preCounts = isPatchset ? { low: 0, medium: 0, high: 0, critical: 0 }
                             : countFindingsBySeverity(outputJson.findings.filter(f => f.preexisting).concat(relatedPreexisting), true);
-                        const total = newCounts.low + newCounts.medium + newCounts.high + newCounts.critical +
+                        findingCount = newCounts.low + newCounts.medium + newCounts.high + newCounts.critical +
                             preCounts.low + preCounts.medium + preCounts.high + preCounts.critical;
 
-                        if (total === 0) {
-                            displayResult = hasInlineFindings
-                                ? '<span style="font-weight:bold;">See inline review</span>'
-                                : '<span class="text-success-bold">No regressions</span>';
-                        } else {
+                        if (findingCount > 0) {
                             const sevs = [
                                 ['Critical', 'critical', 'var(--sev-critical)'],
                                 ['High', 'high', 'var(--sev-high)'],
@@ -2896,14 +2896,13 @@
                                 return `${label}: ${newSpan}${preSpan}`;
                             }).join(' · ');
                         }
-                        parsedFindings = true;
                     }
                 }
             } catch (e) {}
 
-            if (!parsedFindings) {
-                const rawResult = r.result || 'Finished';
-                if (rawResult === "Review completed successfully.") {
+            if (!displayResult) {
+                const rawResult = r.result || (completed ? 'Finished' : statusRaw);
+                if (completed && (findingCount === 0 || rawResult === "Review completed successfully.")) {
                     displayResult = hasInlineFindings
                         ? '<span style="font-weight:bold;">See inline review</span>'
                         : '<span class="text-success-bold">No regressions</span>';
@@ -2921,12 +2920,8 @@
 
             const summaryText = (r.summary || (outputJson && outputJson.summary) || '').trim();
             const summaryHtml = renderCollapsibleBlock(`summary-${uniqueId}`, 'Summary', summaryText, true, false);
-            const hasIssues = (parsedFindings && !displayResult.includes('No regressions')) || hasInlineFindings;
+            const hasIssues = findingCount > 0 || hasInlineFindings;
             const inlineHtml = renderCollapsibleBlock(`inline-${uniqueId}`, 'Inline Review', inlineReview, hasIssues, true);
-
-            const statusRaw = r.status || 'Finished';
-            const s = statusRaw.toLowerCase();
-            const showDetails = s === 'reviewed' || s === 'finished' || s === 'failed' || s === 'skipped';
 
             return `
                 <div class="review-card">
