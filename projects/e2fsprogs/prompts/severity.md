@@ -54,9 +54,6 @@ byte-swapping**, **crash on valid filesystems**, or **violate `fuse2fs` /
   error triggered during normal operation on a valid filesystem, data races in
   multi-threaded `fuse2fs`/`fuse4fs`, or permission/uid/gid/suid bypasses in
   FUSE mounts.
-- **Missing or Broken `Signed-off-by` Trailer**: Missing `Signed-off-by:` DCO
-  sign-off, missing or placeholder email address, bot identity, or
-  handle/username instead of a real human name.
 
 ## Medium
 
@@ -88,4 +85,5 @@ build failure:
 - Calling `printf`/`fprintf(stderr, ...)` directly inside `libext2fs`, `libe2p`,
   `libcom_err`, or `libss` library routines instead of returning `errcode_t`.
 - Concrete `Fixes:` trailer SHA/subject mismatches or standalone commit-message
-  hygiene issues on submitted commits.
+  hygiene issues on submitted commits (unless overridden by a loaded stage
+  guideline such as `dco.md`).

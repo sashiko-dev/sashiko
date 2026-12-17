@@ -38,10 +38,11 @@ use crate::workflows::linux_patch_review::{
     apply_planning_stage_output, apply_post_verification_stage_output,
     apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
     build_combined_analysis_stage, build_stage_efforts_schema, collect_stage_prompts,
-    extra_prompt_paths_for_items, extra_prompt_paths_for_state, format_planning_feedback,
-    format_post_verification_feedback, format_verification_stage_feedback,
-    resolve_combined_stage_effort, resolve_stage_effort, validate_planning_stage_efforts,
-    validate_post_verification_batch_items, validate_verification_stage_output,
+    dco_user_prompt_files, extra_prompt_paths_for_items, extra_prompt_paths_for_state,
+    format_planning_feedback, format_post_verification_feedback,
+    format_verification_stage_feedback, resolve_combined_stage_effort, resolve_stage_effort,
+    validate_planning_stage_efforts, validate_post_verification_batch_items,
+    validate_verification_stage_output,
 };
 
 use crate::workflows::qemu_patch_review::{
@@ -134,7 +135,7 @@ You are a senior Zephyr maintainer evaluating the high-level intent, architectur
 - Public API Impact: If a public header changes, check the API's status in its `@version` tag (and whether a long-shipped unversioned public header breaks signatures), SemVer version bump, and draft release or migration notes. Flag a breaking change to a stable API that does not follow the API lifecycle.
 - Alternatives: Are there obviously simpler or more idiomatic approaches that achieve the same goal using existing Zephyr facilities?
 - Single Responsibility: Flag commits that bundle unrelated changes or reformatting, split skeleton/fixup work that should be squashed, or place a test before the fix it verifies (breaking bisectability).
-- Commit Message Audit (Mandatory): Verify the title follows `area: summary`, the body concisely explains WHY the change is needed, the problem/approach, and key impact rather than either restating the title or walking through mechanical implementation details line-by-line, and claims match actual reachability and final code (flag misleading `Fixes:` trailers on defensive-only hardening, omitted test-only scope needed for backport decisions, PR-feedback references, or `cherry picked from` trailers). Verify a `Signed-off-by: Real Name <email>` trailer is present (`<fixes_context>` when available) using a real human name (not a handle/username, placeholder, or bot identity) and a valid routable `<email>` address; if `Signed-off-by:` is missing or clearly broken, raise a `High` severity concern (`"preexisting": false`) on `"commit_message"`."#;
+- Commit Message Audit (Mandatory): Verify the title follows `area: summary`, the body concisely explains WHY the change is needed, the problem/approach, and key impact rather than either restating the title or walking through mechanical implementation details line-by-line, and claims match actual reachability and final code (flag misleading `Fixes:` trailers on defensive-only hardening, omitted test-only scope needed for backport decisions, PR-feedback references, or `cherry picked from` trailers)."#;
 
 const STAGE_IMPLEMENTATION_INSTRUCTION: &str = r#"# Verify implementation against intent
 
@@ -248,7 +249,7 @@ const STAGE_POST_VERIFICATION_INSTRUCTION: &str = r#"# Per-finding post-verifica
 
 You are the lead reviewer performing deep, tool-assisted codebase verification of a speculative or contested candidate issue (`inconclusive_concerns`) identified during initial verification.
 For each candidate in `inconclusive_concerns`, use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual code in the worktree.
-1. Dismiss in `dismissed_concerns` any candidate that alleges a build, compilation, syntax, or linter error of the kind `scripts/ci/check_compliance.py` or a Twister build reports. A Kconfig or Devicetree logic error that builds cleanly but behaves wrongly is not such an error and must be verified like any other candidate (carry forward the candidate's target `file`, `function_or_symbol`, and `code_snippet` in `locations`). For valid missing or clearly broken `Signed-off-by:` findings (missing trailer, non-real name/handle/placeholder/bot identity, or missing/invalid `<email>`), validate in `findings` at `High` severity with `"preexisting": false`.
+1. Dismiss in `dismissed_concerns` any candidate that alleges a build, compilation, syntax, or linter error of the kind `scripts/ci/check_compliance.py` or a Twister build reports. A Kconfig or Devicetree logic error that builds cleanly but behaves wrongly is not such an error and must be verified like any other candidate (carry forward the candidate's target `file`, `function_or_symbol`, and `code_snippet` in `locations`).
 2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** For all other candidates, both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. Except for rule 1 exclusions and exact duplicates dismissed under rule 8, only dismiss a code-behavior candidate in `dismissed_concerns` if concrete, verifiable code in the repository proves the exact failure mechanism, branch, caller, and external interaction cannot occur across ALL callers, entry points, and modes. Citing a single caller does NOT disprove a buffer overflow, race, missing validation, or lifecycle leak in a helper function unless `git_grep` across all callers and entry points (ISRs, work handlers, driver API entry points, shell commands, and system call verifiers) proves every caller upholds the invariant. Do NOT give code the benefit of the doubt.
 3. **LOCAL BOUNDARY & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems or parallel execution will safely mask or prevent the issue, or by rationalizing an unpaired init/deinit, get/put, or ref/unref call, an unchecked error return, or overwritten state as a "harmless no-op" or "intentional behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
 4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller does NOT uphold the invariant; the caller does NOT clean up the resource on an error path; the cited lock does NOT serialize the access against the competing thread, ISR, or CPU; or an unintended state mutation affects downstream consumers), you MUST report the bug as a verified finding in `findings`.
@@ -576,7 +577,10 @@ fn analysis_stage(
         user_template = user_template.include_file(*guide);
     }
 
-    let user_template = with_series_context(user_template, def.wants_series_context);
+    let mut user_template = with_series_context(user_template, def.wants_series_context);
+    if def.name == "goal" {
+        user_template = user_template.include_files_from_state(dco_user_prompt_files);
+    }
 
     Box::new(
         Stage::builder(def.name)
@@ -739,6 +743,8 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
         },
     );
 
+    let user_template = user_template.include_files_from_state(dco_user_prompt_files);
+
     Stage::builder(VERIFICATION.name)
         .system_prompt(zephyr_system_prompt(true))
         .user_prompt(user_template)
@@ -883,6 +889,8 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
         candidate_json.clone()
     })
     .with_var("validated_findings", render_validated_findings);
+
+    let user_template = user_template.include_files_from_state(dco_user_prompt_files);
 
     Stage::builder(stage_name)
         .required()

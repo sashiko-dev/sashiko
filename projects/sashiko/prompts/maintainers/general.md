@@ -6,10 +6,6 @@ symbols = []
 
 ## Commit Message Hygiene
 
-- Every commit MUST carry a valid real-name `Signed-off-by: Full Name <email>`
-  trailer matching the commit author or committer (`git commit -s`). Flag
-  missing sign-offs, single-word handles/nicknames, or bot/placeholder
-  identities.
 - Commit messages must never use markdown backticks (`` ` ``) to quote code,
   symbols, types, functions, or file names, and must not contain internal
   metadata tags (such as `TAG=` or `CONV=`).

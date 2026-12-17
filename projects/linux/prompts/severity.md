@@ -118,12 +118,6 @@ Evaluate all three dimensions below and state them at the start of
     - Significant performance or power regression on a hot path.
     - Confirmed lock-ordering inversion or sleep-in-atomic bug on a reachable
       runtime path.
-    - Missing or clearly broken `Signed-off-by` trailer in the commit message
-      (such as a missing DCO sign-off, missing or placeholder email address,
-      bot identity, anonymous placeholder like `Your Name`/`unknown`/`root`, or
-      an `@` address in the name field; single-word human mononyms and
-      established single-token contributor identities are valid known identities
-      in Linux and must not be flagged).
 - **Never `High`**:
     - Speculative findings resting on unverified assumptions (cap at `Medium`).
     - Bugs requiring both privileged/debug access (`root`, `CAP_SYS_ADMIN`,
@@ -132,7 +126,8 @@ Evaluate all three dimensions below and state them at the start of
     - One-shot or cold error-unwind leaks such as driver `probe()` allocation
       failures (use `Medium`).
     - Bugs in `kselftests`, `tools/`, `samples/`, `scripts/`, or
-      `Documentation/`.
+      `Documentation/` (unless overridden by a loaded stage guideline such as
+      `dco.md`).
 
 ## Medium
 
@@ -166,7 +161,8 @@ Evaluate all three dimensions below and state them at the start of
 - **Definition**: Minor non-production defects, improbable or debug-only edge
   cases, hardening weaknesses without an exploit path, concrete minor
   technical or maintainability defects, and mandatory commit-trailer or
-  subsystem maintainer-note requirements with negligible production impact.
+  subsystem maintainer-note requirements with negligible production impact
+  (unless overridden by a loaded stage guideline such as `dco.md`).
 - **Question to ask**: Is this a real, concrete defect confined to minor
   test/tool behavior, debug/developer-only configurations, unrealistic inputs,
   minor technical/maintainability defects, or mandatory commit-trailer /

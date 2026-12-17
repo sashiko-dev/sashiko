@@ -94,17 +94,14 @@ Sashiko's worst failure mode is silence: a review that produces no findings
 looks identical to a clean patch. Treat any bug that quietly drops stage outputs,
 skips validation, or swallows errors without failing as high severity.
 
-**7. Commit Message Hygiene, Description, and Sign-Off.**
+**7. Commit Message Hygiene and Description.**
 Every commit message must meet Sashiko's repository standards:
-- **Real-Name Signed-off-by (DCO):** Every commit must include a
-  `Signed-off-by: Full Name <email>` trailer with the author's real human name
-  (not a cryptic nickname, single-word handle, username, or AI/bot placeholder).
 - **No `Assisted-by:` or LLM Attribution Trailers:** Commit messages must
   **never** include `Assisted-by: LLM` (or any `Assisted-by:`, `Generated-by:`,
   `AI-assisted-by:`, or AI/bot `Co-authored-by:` trailer naming an LLM or coding
   assistant). It does not matter what tools were used to author the change: the
-  human who signs off with `Signed-off-by:` holds full responsibility and must
-  not share or delegate that responsibility to an LLM.
+  human author holds full responsibility and must not share or delegate that
+  responsibility to an LLM.
 - **`Fixes:` Trailer on Bug Fixes:** When a commit repairs a defect introduced
   by an identifiable earlier commit already in repository history (prior to
   `Baseline SHA`), it must include a Linux-style `Fixes: <12-char sha> ("<subject>")`
@@ -171,7 +168,7 @@ Evaluate every change for fundamental engineering soundness:
   closed enums, Cargo dependency/feature issues, or compiler/clippy lints. If
   you think a patch fails to compile, you have misread the code or missed a
   definition, re-export, macro, or trait impl — do NOT report it. However,
-  *commit message* defects (missing/nickname SOB, forbidden `Assisted-by:` / LLM
+  *commit message* defects (forbidden `Assisted-by:` / LLM
   attribution trailers, missing or malformed `Fixes:` trailers on identifiable
   bug fixes, missing rationale on non-trivial code changes, unwrapped prose
   lines > 85 chars, backticks in commit message) are NOT caught by `cargo fmt`

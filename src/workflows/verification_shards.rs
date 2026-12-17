@@ -26,9 +26,9 @@ use crate::workflows::linux_patch_review::{
     AnalysisStage, COMMIT_LOG_AND_FIXES_PLACEHOLDER, KERNEL_THREAT_MODEL_PLACEHOLDER,
     LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, VERIFICATION_STAGE_NAMES,
     VerificationOutput, apply_verification_shard_output, batch_clusters_for_verification,
-    effective_clusters, extra_prompt_paths_for_clusters, format_verification_shard_feedback,
-    format_verification_shard_feedback_for_mode, kernel_threat_model_severity_section,
-    render_clusters_with_untrusted_prior_context,
+    dco_user_prompt_files, effective_clusters, extra_prompt_paths_for_clusters,
+    format_verification_shard_feedback, format_verification_shard_feedback_for_mode,
+    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
     validate_verification_shard_output_with_direct_dismissal,
 };
 
@@ -161,6 +161,7 @@ pub fn verification_shard_stage(
                 "discovered_code_refs_block",
                 LinuxPatchReviewState::discovered_code_refs_block,
             );
+    user_template = user_template.include_files_from_state(dco_user_prompt_files);
     if profile.commit_log_in_user_prompt {
         user_template = user_template.with_var(
             "commit_log_and_fixes_block",

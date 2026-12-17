@@ -27,7 +27,6 @@ Review policy for patches that touch the Traditional Chinese kernel documentatio
 - For a translated document that syncs an upstream English change, report a missing or malformed update to commit <12-hex> ("<subject>") reference (the form used by zh_TW commits; Documentation/doc-guide/checktransupdate.rst).
 - Report a translation update that references a merge commit instead of the last non-merge commit that changed the English file.
 - Do not require the update reference on an initial translation or a standalone fix with no corresponding English commit.
-- Report a translation commit without Signed-off-by: the kernel DCO requires it.
 - Report checkpatch-visible issues in the patch, such as whitespace errors or a malformed commit message.
 - Do not report that scripts/checkpatch.pl was not run; its output is not part of the review input.
 - Do not report that the patch was not sent through git send-email or to scripts/get_maintainer.pl recipients, including linux-doc; mail delivery is not observable in the review input.

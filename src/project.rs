@@ -160,6 +160,19 @@ impl ProjectId {
         }
     }
 
+    /// Whether this project bundles a `dco.md` prompt for Developer's
+    /// Certificate of Origin `Signed-off-by:` trailer auditing.
+    pub const fn has_dco_prompt(self) -> bool {
+        match self {
+            ProjectId::Linux
+            | ProjectId::Sashiko
+            | ProjectId::Qemu
+            | ProjectId::Zephyr
+            | ProjectId::E2fsprogs => true,
+            ProjectId::Gcc | ProjectId::Llvm | ProjectId::BinutilsGdb => false,
+        }
+    }
+
     /// Automated bots whose reports are trusted in prior-version feedback.
     ///
     /// Build and fuzzing bots report mechanically observed failures (compiler
