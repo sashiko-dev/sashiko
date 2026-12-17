@@ -543,3 +543,6 @@ reply_to = ["author", "list"]
 ["linux-xfs@vger.kernel.org"]
 reply_to = ["author", "list"]
 positive_review = "all"
+
+["linux-tegra@vger.kernel.org"]
+reply_to = ["author", "list"]
