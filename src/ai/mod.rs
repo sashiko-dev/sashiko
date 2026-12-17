@@ -453,18 +453,29 @@ pub(crate) struct RemoteAiErrorPayload {
     pub message: String,
     #[serde(flatten)]
     pub class: AiErrorClass,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_non_completion: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl RemoteAiErrorPayload {
     #[cfg(any(feature = "server", test))]
-    pub fn new(message: String, class: AiErrorClass) -> Self {
-        Self { message, class }
+    pub fn new(message: String, class: AiErrorClass, terminal_non_completion: bool) -> Self {
+        Self {
+            message,
+            class,
+            terminal_non_completion,
+        }
     }
 
     pub fn into_error(self) -> RemoteAiError {
         RemoteAiError {
             message: self.message,
             class: self.class,
+            terminal_non_completion: self.terminal_non_completion,
         }
     }
 }
@@ -475,6 +486,7 @@ impl RemoteAiErrorPayload {
 pub struct RemoteAiError {
     pub message: String,
     pub class: AiErrorClass,
+    pub terminal_non_completion: bool,
 }
 
 pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -1444,6 +1456,7 @@ pub mod gemini;
 pub mod goose_cli;
 pub mod kiro_cli;
 pub mod logging_provider;
+pub(crate) mod non_completion;
 pub mod ollama;
 pub mod openai;
 pub mod openai_common;
@@ -1540,6 +1553,7 @@ impl IpcRegistry {
             return Err(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             });
         }
         if map.insert(tx_id, tx).is_some() {
@@ -1724,6 +1738,7 @@ pub(crate) fn start_stdin_reader(registry: Arc<IpcRegistry>) -> tokio::task::Joi
             .abort_all(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             })
             .await;
     })
@@ -1990,7 +2005,7 @@ mod tests {
                 }),
             ),
         ] {
-            let payload = RemoteAiErrorPayload::new("x".to_string(), class);
+            let payload = RemoteAiErrorPayload::new("x".to_string(), class, false);
             let serialized = serde_json::to_value(&payload)?;
             assert_eq!(serialized, expected);
             let round_trip: RemoteAiErrorPayload = serde_json::from_value(serialized)?;
@@ -1999,9 +2014,23 @@ mod tests {
             let err = RemoteAiError {
                 message: "remote error".to_string(),
                 class,
+                terminal_non_completion: false,
             };
             assert_eq!(err.ai_error_class(), class);
         }
+
+        let terminal =
+            RemoteAiErrorPayload::new("review incomplete".to_string(), AiErrorClass::Fatal, true);
+        let wire = serde_json::to_value(&terminal)?;
+        assert_eq!(wire["terminal_non_completion"], true);
+        let decoded: RemoteAiErrorPayload = serde_json::from_value(wire)?;
+        assert!(decoded.into_error().terminal_non_completion);
+
+        let legacy: RemoteAiErrorPayload = serde_json::from_value(json!({
+            "message": "old worker error",
+            "class": "fatal"
+        }))?;
+        assert!(!legacy.into_error().terminal_non_completion);
 
         let err = serde_json::from_value::<RemoteAiErrorPayload>(json!({
             "message": "x",
@@ -2060,6 +2089,7 @@ mod tests {
                 RemoteAiError {
                     message: msg.to_string(),
                     class,
+                    terminal_non_completion: false,
                 },
                 class,
             );
@@ -2374,6 +2404,7 @@ mod tests {
             .abort_all(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             })
             .await;
 
@@ -2557,6 +2588,7 @@ mod tests {
             class: AiErrorClass::Transient {
                 retry_after: DEFAULT_RETRY_AFTER,
             },
+            terminal_non_completion: false,
         }
         .into();
         assert!(!is_non_retryable_review_error(&transient_err));

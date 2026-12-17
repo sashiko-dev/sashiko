@@ -202,7 +202,7 @@ access program via `cyberAccessProgram` on each `turn/start`.
 | `auto_start` | bool | `true` | Start the local Codex daemon with Codex defaults if stopped. Set to `false` to require a running daemon. When settings come from the invoking checkout, target repository or reused worktree, or Git cannot resolve a required repository root, local AI commands require a running daemon unless you set `SASHIKO__AI__CODEX_CLI__AUTO_START=true` in the environment. |
 | `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Set on each thread. A run whose effort is substituted by an enterprise-managed requirements layer fails. |
 | `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier the daemon advertises for the model in `availableAccessPrograms.cyber`. If the lookup fails or the model has no recognized tier, Sashiko warns and omits the field, leaving the account default in effect. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
-| `fallbacks` | array of tables | `[]` | Ordered alternatives for a recorded cybersecurity-policy refusal on a live thread. Sashiko tries each configured route at most once, including models at the same cyber tier. The fallback applies only to that refused turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
+| `fallbacks` | array of tables | `[]` | Ordered alternatives for a recorded cybersecurity-policy refusal or a completed Codex turn with `sashiko_completed: false` on a live thread. Sashiko tries each configured route at most once, including models at the same cyber tier. The fallback applies only to that turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
 
 For example, keep Astra for ordinary stages and retry a rejected stage on a
 Blue-capable model at a higher reasoning effort:
@@ -238,11 +238,21 @@ current tier was explicitly lowered. These are candidates, not automatic
 retries or guarantees of acceptance. No recommendation is inferred from a
 failed catalog refresh.
 
-A fallback requires a stage conversation ID and a failed turn recorded on
+A fallback requires a stage conversation ID and an accepted turn recorded on
 the original live Codex thread. If Codex refuses `turn/start` before
 recording a turn, or if the thread cannot be reused, the stage returns an
 error. Sashiko does not reconstruct the request, copy partial output to a
 new thread, or schedule a separate fallback retry.
+
+If a completed turn reports `{"sashiko_completed":false,"reason":"..."}`,
+Sashiko tries the next configured route on the same thread. A missing
+reason or empty result arrays do not hide the marker. It must be on the
+whole response object, including fenced JSON, to trigger a fallback.
+Quoting it in a text report does not trigger one. A JSON stage can still
+stop on a selected object in surrounding prose. The reason is diagnostic
+and does not select a cyber tier.
+Without a usable fallback, the stage stops without a worker retry.
+Legacy status text remains terminal even when a fallback is configured.
 
 The primary tier follows normal settings precedence, including for a
 repository's own settings file. `SASHIKO__AI__CODEX_CLI__CYBER_ACCESS_PROGRAM`

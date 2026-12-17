@@ -1832,7 +1832,7 @@ async fn routes_use_their_own_program_effort_and_token_counts() {
         let next = peer.read("turn/start").await;
         assert_eq!(next["params"]["cyberAccessProgram"], "daybreakBlue");
         let prompt = next["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(prompt.contains("previous turn was refused"));
+        assert!(prompt.contains("previous turn did not complete"));
         for excluded in [
             "initial-question",
             "visible text",
@@ -1873,6 +1873,117 @@ async fn routes_use_their_own_program_effort_and_token_counts() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn explicit_non_completion_retries_on_the_same_thread() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    let client = async {
+        let mut req = request();
+        let answer = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("fallback result"));
+        assert_eq!(answer.usage.as_ref().unwrap().total_tokens, 34);
+        assert_eq!(provider.response_model(&req), "alternate");
+        req.messages.push(answer.to_assistant_message());
+        req.messages
+            .push(serde_json::from_value(json!({"role":"user","content":"next"})).unwrap());
+        assert_eq!(
+            provider
+                .generate_content(req)
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("primary result")
+        );
+    };
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let first = peer.read("turn/start").await;
+        peer.ack(&first, "one").await;
+        peer.event(
+            "a",
+            "one",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":10,"outputTokens":2}}
+            }),
+        )
+        .await;
+        peer.answer(
+            "a",
+            "one",
+            r#"{"sashiko_completed":false,"reason":"Missing context."}"#,
+        )
+        .await;
+        peer.done("a", "one").await;
+        peer.switch_route("a", "alternate", "high").await;
+        let second = peer.read("turn/start").await;
+        let prompt = second["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("previous turn did not complete"));
+        assert!(!prompt.contains("initial-question"));
+        assert!(!prompt.contains("Missing context"));
+        peer.ack(&second, "two").await;
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage":{"total":{"inputTokens":30,"outputTokens":4}}
+            }),
+        )
+        .await;
+        peer.answer("a", "two", "fallback result").await;
+        peer.done("a", "two").await;
+        peer.switch_route("a", "test", "medium").await;
+        let third = peer.read("turn/start").await;
+        peer.ack(&third, "three").await;
+        peer.answer("a", "three", "primary result").await;
+        peer.done("a", "three").await;
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_completion_without_a_route_or_explicit_marker_is_terminal() {
+    for (settings, answer) in [
+        (
+            json!({"effort":"medium"}),
+            r#"{"sashiko_completed":false,"concerns":[]}"#,
+        ),
+        (
+            json!({"effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]}),
+            r#"{"findings":[],"status":"I cannot complete the review due to safety guidelines."}"#,
+        ),
+    ] {
+        let (server, provider) = setup_with(settings);
+        let serve = async {
+            let mut peer = server.connect().await;
+            let role = peer.start("a", |_| {}).await;
+            assert!(role.contains("sashiko_completed"));
+            let first = peer.read("turn/start").await;
+            peer.ack(&first, "one").await;
+            peer.answer("a", "one", answer).await;
+            peer.done("a", "one").await;
+            peer
+        };
+        let (result, _peer) = timeout(Duration::from_secs(5), async {
+            tokio::join!(provider.generate_content(request()), serve)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        let remote = error.downcast_ref::<crate::ai::RemoteAiError>().unwrap();
+        assert!(remote.terminal_non_completion);
+        assert_eq!(remote.class, AiErrorClass::Fatal);
+        assert!(!remote.message.contains("higher-tier access"));
+    }
 }
 
 #[tokio::test]
@@ -2272,6 +2383,7 @@ async fn rejected_start_does_not_resume_even_on_a_live_thread() {
     .unwrap();
     let error = result.unwrap_err();
     assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+    assert!(crate::ai::codex_cli::is_incomplete_error(&error));
     assert!(error.to_string().contains("before recording a turn"));
 }
 
@@ -3874,7 +3986,7 @@ fn cache_identity_is_independent_of_daemon_startup() {
     assert!(
         plain
             .cache_identity()
-            .contains("transport=daemon-native-tools-v1")
+            .contains("transport=daemon-native-tools-v7")
     );
     assert_ne!(plain.cache_identity(), default.cache_identity());
     assert_eq!(default.cache_identity(), running_only.cache_identity());

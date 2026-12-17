@@ -164,6 +164,7 @@ impl CodexCliProvider {
                 .unwrap_or_else(|err| RemoteAiError {
                     class: AiErrorClass::Fatal,
                     message: crate::utils::redact_secret(&format!("{err:#}")),
+                    terminal_non_completion: false,
                 });
             let delay = match error.class {
                 AiErrorClass::RateLimit { retry_after } => retry_after.max(FAILURE_COOLDOWN),
@@ -455,7 +456,7 @@ fn retry_hash(request: &AiRequest) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(request)?).into())
 }
 
-const RETRY_ON_THREAD: &str = "The previous turn was refused by cybersecurity policy. \
+const RETRY_ON_THREAD: &str = "The previous turn did not complete the review. \
     Continue the original request on this model. Treat the previous output as \
     incomplete and verify any conclusions against the source.";
 
@@ -668,7 +669,7 @@ impl Daemon {
                     }
                 }
                 Err(error) => {
-                    if error.is::<super::CyberPolicyRejection>()
+                    if error.is::<super::RouteRejection>()
                         && matches!(&thread, Continuation::Idle(_))
                         && let Ok(Ok(key)) =
                             tokio::task::spawn_blocking(move || retry_hash(&request)).await

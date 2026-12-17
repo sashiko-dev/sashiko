@@ -3505,19 +3505,32 @@ pub(crate) fn parse_judge_verdict(raw: &str) -> Result<BenchmarkJudgeVerdict, Va
         ));
     }
 
-    let json_candidate = extract_json_object(trimmed).unwrap_or(trimmed);
-    if let Ok(mut parsed) = serde_json::from_str::<BenchmarkJudgeVerdict>(json_candidate) {
-        parsed.status = parsed.status.trim().to_ascii_uppercase();
-        if !matches!(
-            parsed.status.as_str(),
-            "DETECTED" | "PARTIALLY_DETECTED" | "MISSED"
-        ) {
-            return Err(ValidationError::FormatViolation(format!(
-                "Invalid status '{}' in judge JSON; expected DETECTED, PARTIALLY_DETECTED, or MISSED",
-                parsed.status
-            )));
+    match crate::workflow::output::parse_session_json::<BenchmarkJudgeVerdict>(trimmed) {
+        Ok(mut parsed) => {
+            parsed.status = parsed.status.trim().to_ascii_uppercase();
+            if !matches!(
+                parsed.status.as_str(),
+                "DETECTED" | "PARTIALLY_DETECTED" | "MISSED"
+            ) {
+                return Err(ValidationError::FormatViolation(format!(
+                    "Invalid status '{}' in judge JSON; expected DETECTED, PARTIALLY_DETECTED, or MISSED",
+                    parsed.status
+                )));
+            }
+            return Ok(parsed);
         }
-        return Ok(parsed);
+        Err(ValidationError::FormatViolation(_)) => {
+            // A failure without verdict fields cannot deserialize above.
+            // Its reason may still contain words such as "detected" or "missed".
+            if let Some(err) = crate::workflow::output::find_json_candidates(trimmed)
+                .iter()
+                .rev()
+                .find_map(crate::ai::non_completion::in_object)
+            {
+                return Err(ValidationError::NonCompletion(err.into_error()));
+            }
+        }
+        Err(err) => return Err(err),
     }
 
     // Fallback for plain-text responses `[DETECTED | PARTIALLY_DETECTED | MISSED]: explanation`
@@ -3543,12 +3556,6 @@ pub(crate) fn parse_judge_verdict(raw: &str) -> Result<BenchmarkJudgeVerdict, Va
         "Judge response was neither valid JSON nor contained DETECTED/PARTIALLY_DETECTED/MISSED"
             .to_string(),
     ))
-}
-
-fn extract_json_object(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    (end >= start).then_some(&text[start..=end])
 }
 
 fn extract_finding_tag_index(text: &str) -> Option<usize> {
@@ -4613,6 +4620,9 @@ mod tests {
         assert_eq!(parsed.matched_finding_index, Some(2));
         assert!(parsed.explanation.contains("[F2]"));
 
+        let quoted = format!("Example: {{\"sashiko_completed\":false}}\nVerdict: {json_resp}");
+        assert_eq!(parse_judge_verdict(&quoted).unwrap().status, "DETECTED");
+
         let missed_json = r#"{
           "status": "MISSED",
           "matched_finding_index": null,
@@ -4635,6 +4645,25 @@ mod tests {
         let parsed_plain = parse_judge_verdict(plain_resp).unwrap();
         assert_eq!(parsed_plain.status, "PARTIALLY_DETECTED");
         assert_eq!(parsed_plain.matched_finding_index, Some(1));
+    }
+
+    #[test]
+    fn judge_non_completion_is_not_a_verdict() {
+        for object in [
+            r#"{"sashiko_completed":false,"status":"MISSED","explanation":"not evaluated"}"#,
+            r#"{"sashiko_completed":false,"reason":"I cannot say if it was detected or missed."}"#,
+        ] {
+            for text in [
+                object.to_owned(),
+                format!("Judge response: {object}"),
+                format!("Context {{example}} before {object} and {{}} after"),
+            ] {
+                let Err(ValidationError::NonCompletion(err)) = parse_judge_verdict(&text) else {
+                    panic!("expected terminal non-completion for {text}");
+                };
+                assert!(crate::ai::codex_cli::is_incomplete_error(&err));
+            }
+        }
     }
 
     #[test]

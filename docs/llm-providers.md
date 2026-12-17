@@ -617,7 +617,7 @@ whatever the origin. A run whose effort that layer substitutes fails
 rather than record a review at an effort other than the one configured.
 Leave the setting unset to accept the account default.
 
-**Cyber-policy fallback:**
+**Codex fallback:**
 
 ```toml
 [ai.codex_cli]
@@ -639,10 +639,11 @@ file from the repository under review. For direct runs, configure fallback
 lists in the environment or in a file outside the invocation checkout,
 target repository and any reused worktree.
 
-Only a recorded failed turn on the original live thread is eligible for
-fallback. A refusal at `turn/start`, loss of the socket or a missing or
-mismatched continuation stops the request. Sashiko never replays a
-fallback on a fresh thread, including when returning a tool result.
+Only a recorded failed turn or a completed turn with an explicit
+`sashiko_completed: false` response on the original live thread is
+eligible for fallback. A refusal at `turn/start`, loss of the socket or
+a missing or mismatched continuation stops the request. Sashiko never
+replays a fallback on a fresh thread, including when returning a tool result.
 Sashiko sends the selected access program on each turn and restores the
 primary model before the next logical turn. If the primary effort was
 unset, Sashiko restores the effort reported when the thread opened.

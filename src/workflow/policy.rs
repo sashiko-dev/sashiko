@@ -34,6 +34,7 @@ pub enum ParallelPolicy {
     #[default]
     FailFast,
     /// Continue running remaining parallel stages, logging warnings for failed ones.
+    /// Required failures and terminal non-completions still abort the workflow.
     BestEffort,
 }
 
