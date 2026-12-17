@@ -86,6 +86,43 @@ enum PatchResult {
     Cancelled,
 }
 
+#[derive(Default)]
+struct ReviewUsage {
+    by_model: HashMap<String, AiUsage>,
+    uncached: usize,
+    output: usize,
+}
+
+impl ReviewUsage {
+    fn charge(
+        &mut self,
+        models: impl IntoIterator<Item = (String, AiUsage)>,
+        usage: Option<&AiUsage>,
+        limits: &crate::settings::ReviewSettings,
+    ) -> Result<(), ReviewError> {
+        for (model, count) in models {
+            self.by_model.entry(model).or_default().accumulate(&count);
+        }
+        if let Some(usage) = usage {
+            self.uncached = self.uncached.saturating_add(usage.uncached_tokens());
+            self.output = self.output.saturating_add(usage.completion_tokens);
+        }
+        if limits.max_total_tokens > 0 && self.uncached > limits.max_total_tokens {
+            return Err(ReviewError::BudgetExceeded(format!(
+                "Token budget exceeded: {} uncached input + output tokens used > {} limit",
+                self.uncached, limits.max_total_tokens
+            )));
+        }
+        if limits.max_total_output_tokens > 0 && self.output > limits.max_total_output_tokens {
+            return Err(ReviewError::BudgetExceeded(format!(
+                "Output token budget exceeded: {} output tokens used > {} limit",
+                self.output, limits.max_total_output_tokens
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn review_model_label(output: &Value, configured_model: &str) -> String {
     let Some(models) = output["model_usage"].as_object() else {
         return configured_model.to_string();
@@ -4797,7 +4834,6 @@ async fn run_review_tool_with_cmd_and_overrides(
 
     let stdin_writer = Arc::new(tokio::sync::Mutex::new(stdin));
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::time::Instant as TokioInstant;
     use tokio::time::{timeout, timeout_at};
@@ -4859,9 +4895,7 @@ async fn run_review_tool_with_cmd_and_overrides(
             let mut lines = reader.lines();
             let mut final_result: Option<Value> = None;
 
-            let total_tokens_used = Arc::new(AtomicUsize::new(0));
-            let total_output_tokens_used = Arc::new(AtomicUsize::new(0));
-            let model_usage = Arc::new(Mutex::new(HashMap::<String, AiUsage>::new()));
+            let review_usage = Arc::new(Mutex::new(ReviewUsage::default()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
@@ -4965,9 +4999,7 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let provider_clone = provider.clone();
                                         let settings_clone = settings.clone();
                                         let stdin_clone = stdin_writer.clone();
-                                        let total_tokens_used_clone = total_tokens_used.clone();
-                                        let total_output_tokens_used_clone = total_output_tokens_used.clone();
-                                        let model_usage_clone = model_usage.clone();
+                                        let usage = review_usage.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = tokio::spawn(async move {
@@ -5014,30 +5046,11 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                     let usage_by_model = provenance
                                                         .map(|p| p.usage_by_model)
                                                         .unwrap_or_else(|| vec![(answer_model.clone(), p.usage.clone().unwrap_or_default())]);
-                                                    {
-                                                        let mut totals = model_usage_clone.lock().unwrap_or_else(|poison| poison.into_inner());
-                                                        for (model, usage) in usage_by_model {
-                                                            totals.entry(model).or_default().accumulate(&usage);
-                                                        }
-                                                    }
-                                                    if let Some(usage) = &p.usage {
-                                                        let cached = usage.cached_tokens.unwrap_or(0);
-                                                        let uncached_input = usage.prompt_tokens.saturating_sub(cached);
-                                                        let current_total = total_tokens_used_clone.fetch_add(uncached_input + usage.completion_tokens, Ordering::SeqCst) + uncached_input + usage.completion_tokens;
-                                                        let current_output = total_output_tokens_used_clone.fetch_add(usage.completion_tokens, Ordering::SeqCst) + usage.completion_tokens;
-                                                        let token_budget = settings_clone.review.max_total_tokens;
-                                                        if token_budget > 0 && current_total > token_budget {
-                                                            let err_msg = format!("Token budget exceeded: {} uncached input + output tokens used > {} limit", current_total, token_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
-
-                                                        let output_budget = settings_clone.review.max_total_output_tokens;
-                                                        if output_budget > 0 && current_output > output_budget {
-                                                            let err_msg = format!("Output token budget exceeded: {} output tokens used > {} limit", current_output, output_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
+                                                    let charge = usage.lock().unwrap_or_else(|p| p.into_inner())
+                                                        .charge(usage_by_model, p.usage.as_ref(), &settings_clone.review);
+                                                    if let Err(err) = charge {
+                                                        let _ = abort_tx_clone.send(err.into()).await;
+                                                        return;
                                                     }
 
                                                     if let Some(tool_calls) = &p.tool_calls
@@ -5164,8 +5177,8 @@ async fn run_review_tool_with_cmd_and_overrides(
 
             // Return result
             if let Some(mut res) = final_result {
-                let usage = model_usage.lock().unwrap_or_else(|poison| poison.into_inner());
-                res["model_usage"] = serde_json::to_value(&*usage)?;
+                let usage = review_usage.lock().unwrap_or_else(|poison| poison.into_inner());
+                res["model_usage"] = serde_json::to_value(&usage.by_model)?;
                 Ok(res)
             } else {
                 Err(anyhow::anyhow!("Review tool finished without valid result"))
