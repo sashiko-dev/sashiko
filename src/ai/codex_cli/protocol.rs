@@ -29,18 +29,18 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error as WsError, Message, error::ProtocolError, protocol::WebSocketConfig},
 };
 use tracing::{info, warn};
 
-use super::{Attempt, CodexRoute, CyberTier, ModelSnapshot, Tokens};
+use super::{Attempt, CodexRoute, CyberTier, ModelSnapshot, Tokens, lock_unpoisoned};
 use crate::ai::{
     AiErrorClass, AiResponse, AiTool, DEFAULT_RETRY_AFTER, LOG_CONTEXT, RemoteAiError,
     classify_status_code,
@@ -870,12 +870,28 @@ fn idle_notification(event: &Value, thread: &str) -> bool {
 /// Only the reader owns the thread while parked. Dropping the sender on
 /// expiry, eviction or a history mismatch releases the socket, too.
 pub(super) struct ParkedThread {
-    reclaim: oneshot::Sender<()>,
+    reclaim: oneshot::Sender<Reclaim>,
     reader: tokio::task::JoinHandle<Result<Thread, &'static str>>,
 }
 
+struct Reclaim {
+    route: CodexRoute,
+    primary: bool,
+    deadline: tokio::time::Instant,
+    trace: Option<Arc<Mutex<SocketTrace>>>,
+}
+
+// A dropped JoinHandle detaches the task. After reclaim, dropping the
+// sender no longer stops the reader, which may still be waiting for a pong.
+struct AbortReader(tokio::task::AbortHandle);
+
+impl Drop for AbortReader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(super) struct SocketTrace {
-    enabled: bool,
     conversation: Option<uuid::Uuid>,
     thread_id: Option<String>,
     started: Instant,
@@ -889,10 +905,9 @@ pub(super) struct SocketTrace {
 }
 
 impl SocketTrace {
-    fn new(conversation: Option<uuid::Uuid>, enabled: bool) -> Self {
+    fn new(conversation: Option<uuid::Uuid>) -> Self {
         let started = Instant::now();
         Self {
-            enabled,
             conversation,
             thread_id: None,
             started,
@@ -907,16 +922,11 @@ impl SocketTrace {
     }
 
     fn phase(&mut self, phase: &'static str) {
-        if self.enabled {
-            self.phase = phase;
-            self.phase_at = Instant::now();
-        }
+        self.phase = phase;
+        self.phase_at = Instant::now();
     }
 
     fn frame(&mut self, frame: &Option<Result<Message, WsError>>) {
-        if !self.enabled {
-            return;
-        }
         self.other_frames += 1;
         self.last_frame = Some(match frame {
             Some(Ok(Message::Ping(_))) => "ping",
@@ -930,10 +940,7 @@ impl SocketTrace {
         });
     }
 
-    fn report(&self, outcome: &'static str, timing: Option<wait_trace::PollTiming>) {
-        if !self.enabled {
-            return;
-        }
+    fn report(&self, outcome: &'static str, timing: wait_trace::PollTiming) {
         tracing::debug!(target: "sashiko::ai::wait", "socket_handoff {}", json!({
             "conversation": self.conversation,
             "thread": self.thread_id,
@@ -946,10 +953,10 @@ impl SocketTrace {
             "pong_received_ms": self.pong_received_ms,
             "other_frames": self.other_frames,
             "last_frame": self.last_frame,
-            "polls": timing.map(|t| t.polls),
-            "wakes": timing.map(|t| t.wakes),
-            "max_wake_to_poll_us": timing.map(|t| t.max_wake_to_poll_us),
-            "max_poll_us": timing.map(|t| t.max_poll_us),
+            "polls": timing.polls,
+            "wakes": timing.wakes,
+            "max_wake_to_poll_us": timing.max_wake_to_poll_us,
+            "max_poll_us": timing.max_poll_us,
         }));
     }
 }
@@ -961,41 +968,30 @@ impl ParkedThread {
         primary: bool,
         conversation: Option<uuid::Uuid>,
     ) -> Result<Thread, &'static str> {
-        let enabled = tracing::enabled!(target: "sashiko::ai::wait", tracing::Level::DEBUG);
-        let mut trace = SocketTrace::new(conversation, enabled);
-        let work = timeout(Duration::from_secs(1), async {
-            // A reader that has already stopped carries the reason for replay.
-            let _ = self.reclaim.send(());
-            let mut thread = self.reader.await.map_err(|_| "socket_error")??;
-            trace.reclaimed_ms = Some(trace.started.elapsed().as_millis());
-            if trace.enabled {
-                trace.thread_id = Some(thread.id.clone());
-            }
-            // Catalog discovery can recover after this socket was initialized.
-            if route.pass_cyber_tier && !thread.client.experimental {
-                return Err("capabilities_changed");
-            }
-            // Settings updates require a concrete effort. Only a new user
-            // turn can start fresh to recover an unreported account default.
-            if primary && thread.effort.is_some() && thread.target_effort(route, true).is_none() {
-                return Err("unknown_primary_effort");
-            }
-            thread.check_idle(Some(&mut trace)).await?;
-            Ok(thread)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let trace = tracing::enabled!(target: "sashiko::ai::wait", tracing::Level::DEBUG)
+            .then(|| Arc::new(Mutex::new(SocketTrace::new(conversation))));
+        let _abort = AbortReader(self.reader.abort_handle());
+        // A reader that has already stopped carries the reason for replay.
+        let _ = self.reclaim.send(Reclaim {
+            route: route.clone(),
+            primary,
+            deadline,
+            trace: trace.clone(),
         });
-        let (result, timing) = if enabled {
-            let (result, timing) = wait_trace::poll_timed(work).await;
-            (result, Some(timing))
-        } else {
-            (work.await, None)
+        let work = async {
+            timeout_at(deadline, self.reader)
+                .await
+                .map_err(|_| "socket_timeout")?
+                .unwrap_or(Err("socket_error"))
         };
-        let outcome = match &result {
-            Ok(Ok(_)) => "ok",
-            Ok(Err(reason)) => reason,
-            Err(_) => "socket_timeout",
+        let Some(trace) = trace else {
+            return work.await;
         };
-        trace.report(outcome, timing);
-        result.map_err(|_| "socket_timeout")?
+        let (result, timing) = wait_trace::poll_timed(work).await;
+        let outcome = result.as_ref().err().copied().unwrap_or("ok");
+        lock_unpoisoned(&trace).report(outcome, timing);
+        result
     }
 }
 
@@ -1009,7 +1005,7 @@ impl Thread {
                     // Broadcasts must not delay eviction or a new turn.
                     biased;
                     result = &mut requested => {
-                        result.map_err(|_| "expired")?;
+                        self.probe(result.map_err(|_| "expired")?).await?;
                         return Ok(self);
                     }
                     frame = self.client.socket.next() => self.idle_frame(frame).await?,
@@ -1017,6 +1013,38 @@ impl Thread {
             }
         });
         ParkedThread { reclaim, reader }
+    }
+
+    // The review future polls many stages together. Finish the round trip
+    // on the reader task, even if that future is busy with another stage.
+    async fn probe(&mut self, request: Reclaim) -> Result<(), &'static str> {
+        let Reclaim {
+            route,
+            primary,
+            deadline,
+            trace,
+        } = request;
+        if let Some(trace) = &trace {
+            let mut trace = lock_unpoisoned(trace);
+            trace.reclaimed_ms = Some(trace.started.elapsed().as_millis());
+            trace.thread_id = Some(self.id.clone());
+        }
+        // Catalog discovery can recover after this socket was initialized.
+        if route.pass_cyber_tier && !self.client.experimental {
+            return Err("capabilities_changed");
+        }
+        // Settings updates require a concrete effort. Only a new user
+        // turn can start fresh to recover an unreported account default.
+        if primary && self.effort.is_some() && self.target_effort(&route, true).is_none() {
+            return Err("unknown_primary_effort");
+        }
+        // Enforce the same deadline even when the caller is not polled.
+        // Do not start a probe or accept a late pong after expiry.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err("socket_timeout"),
+            result = self.check_idle(trace.as_deref()) => result,
+        }
     }
 
     async fn idle_frame(
@@ -1044,18 +1072,19 @@ impl Thread {
     /// a round trip before sending a delta.
     pub(super) async fn check_idle(
         &mut self,
-        mut trace: Option<&mut SocketTrace>,
+        trace: Option<&Mutex<SocketTrace>>,
     ) -> Result<(), &'static str> {
         let nonce = uuid::Uuid::new_v4();
-        if let Some(trace) = &mut trace {
-            trace.phase("ping_send");
+        if let Some(trace) = trace {
+            lock_unpoisoned(trace).phase("ping_send");
         }
         self.client
             .socket
             .send(Message::Ping(nonce.as_bytes().to_vec().into()))
             .await
             .map_err(|_| "socket_error")?;
-        if let Some(trace) = &mut trace {
+        if let Some(trace) = trace {
+            let mut trace = lock_unpoisoned(trace);
             trace.ping_sent_ms = Some(trace.started.elapsed().as_millis());
             trace.phase("pong_wait");
         }
@@ -1064,14 +1093,15 @@ impl Thread {
             let frame = self.client.socket.next().await;
             if matches!(&frame, Some(Ok(Message::Pong(data))) if data.as_ref() == nonce.as_bytes())
             {
-                if let Some(trace) = &mut trace {
+                if let Some(trace) = trace {
+                    let mut trace = lock_unpoisoned(trace);
                     trace.pong_received_ms = Some(trace.started.elapsed().as_millis());
                     trace.phase("completed");
                 }
                 return Ok(());
             }
-            if let Some(trace) = &mut trace {
-                trace.frame(&frame);
+            if let Some(trace) = trace {
+                lock_unpoisoned(trace).frame(&frame);
             }
             self.idle_frame(frame).await?;
         }
