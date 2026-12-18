@@ -606,7 +606,10 @@ impl Daemon {
         } else {
             let mut resumed = None;
             if let Some(Continuation::Idle(parked)) = thread {
-                match parked.resume(route, mode == ThreadUse::Primary).await {
+                match parked
+                    .resume(route, mode == ThreadUse::Primary, stage)
+                    .await
+                {
                     Ok(thread) => resumed = Some(thread),
                     Err(reason) => {
                         attempt.replay_reason = Some(reason);

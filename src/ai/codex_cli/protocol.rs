@@ -809,16 +809,103 @@ pub(super) struct ParkedThread {
     reader: tokio::task::JoinHandle<Result<Thread, &'static str>>,
 }
 
+pub(super) struct SocketTrace {
+    enabled: bool,
+    conversation: Option<uuid::Uuid>,
+    thread_id: Option<String>,
+    started: Instant,
+    phase: &'static str,
+    phase_at: Instant,
+    reclaimed_ms: Option<u128>,
+    ping_sent_ms: Option<u128>,
+    pong_received_ms: Option<u128>,
+    other_frames: usize,
+    last_frame: Option<&'static str>,
+}
+
+impl SocketTrace {
+    fn new(conversation: Option<uuid::Uuid>, enabled: bool) -> Self {
+        let started = Instant::now();
+        Self {
+            enabled,
+            conversation,
+            thread_id: None,
+            started,
+            phase: "reader_reclaim",
+            phase_at: started,
+            reclaimed_ms: None,
+            ping_sent_ms: None,
+            pong_received_ms: None,
+            other_frames: 0,
+            last_frame: None,
+        }
+    }
+
+    fn phase(&mut self, phase: &'static str) {
+        if self.enabled {
+            self.phase = phase;
+            self.phase_at = Instant::now();
+        }
+    }
+
+    fn frame(&mut self, frame: &Option<Result<Message, WsError>>) {
+        if !self.enabled {
+            return;
+        }
+        self.other_frames += 1;
+        self.last_frame = Some(match frame {
+            Some(Ok(Message::Ping(_))) => "ping",
+            Some(Ok(Message::Pong(_))) => "pong",
+            Some(Ok(Message::Text(_))) => "text",
+            Some(Ok(Message::Binary(_))) => "binary",
+            Some(Ok(Message::Close(_))) => "close",
+            Some(Err(_)) => "socket_error",
+            None => "eof",
+            _ => "other",
+        });
+    }
+
+    fn report(&self, outcome: &'static str, timing: Option<wait_trace::PollTiming>) {
+        if !self.enabled {
+            return;
+        }
+        tracing::debug!(target: "sashiko::ai::wait", "socket_handoff {}", json!({
+            "conversation": self.conversation,
+            "thread": self.thread_id,
+            "outcome": outcome,
+            "phase": self.phase,
+            "elapsed_ms": self.started.elapsed().as_millis(),
+            "phase_age_ms": self.phase_at.elapsed().as_millis(),
+            "reclaimed_ms": self.reclaimed_ms,
+            "ping_sent_ms": self.ping_sent_ms,
+            "pong_received_ms": self.pong_received_ms,
+            "other_frames": self.other_frames,
+            "last_frame": self.last_frame,
+            "polls": timing.map(|t| t.polls),
+            "wakes": timing.map(|t| t.wakes),
+            "max_wake_to_poll_us": timing.map(|t| t.max_wake_to_poll_us),
+            "max_poll_us": timing.map(|t| t.max_poll_us),
+        }));
+    }
+}
+
 impl ParkedThread {
     pub(super) async fn resume(
         self,
         route: &CodexRoute,
         primary: bool,
+        conversation: Option<uuid::Uuid>,
     ) -> Result<Thread, &'static str> {
-        timeout(Duration::from_secs(1), async {
+        let enabled = tracing::enabled!(target: "sashiko::ai::wait", tracing::Level::DEBUG);
+        let mut trace = SocketTrace::new(conversation, enabled);
+        let work = timeout(Duration::from_secs(1), async {
             // A reader that has already stopped carries the reason for replay.
             let _ = self.reclaim.send(());
             let mut thread = self.reader.await.map_err(|_| "socket_error")??;
+            trace.reclaimed_ms = Some(trace.started.elapsed().as_millis());
+            if trace.enabled {
+                trace.thread_id = Some(thread.id.clone());
+            }
             // Catalog discovery can recover after this socket was initialized.
             if route.pass_cyber_tier && !thread.client.experimental {
                 return Err("capabilities_changed");
@@ -828,11 +915,22 @@ impl ParkedThread {
             if primary && thread.effort.is_some() && thread.target_effort(route, true).is_none() {
                 return Err("unknown_primary_effort");
             }
-            thread.check_idle().await?;
+            thread.check_idle(Some(&mut trace)).await?;
             Ok(thread)
-        })
-        .await
-        .map_err(|_| "socket_timeout")?
+        });
+        let (result, timing) = if enabled {
+            let (result, timing) = wait_trace::poll_timed(work).await;
+            (result, Some(timing))
+        } else {
+            (work.await, None)
+        };
+        let outcome = match &result {
+            Ok(Ok(_)) => "ok",
+            Ok(Err(reason)) => reason,
+            Err(_) => "socket_timeout",
+        };
+        trace.report(outcome, timing);
+        result.map_err(|_| "socket_timeout")?
     }
 }
 
@@ -879,19 +977,36 @@ impl Thread {
 
     /// The decoder may still hold a partial frame at handoff. Require
     /// a round trip before sending a delta.
-    pub(super) async fn check_idle(&mut self) -> Result<(), &'static str> {
+    pub(super) async fn check_idle(
+        &mut self,
+        mut trace: Option<&mut SocketTrace>,
+    ) -> Result<(), &'static str> {
         let nonce = uuid::Uuid::new_v4();
+        if let Some(trace) = &mut trace {
+            trace.phase("ping_send");
+        }
         self.client
             .socket
             .send(Message::Ping(nonce.as_bytes().to_vec().into()))
             .await
             .map_err(|_| "socket_error")?;
+        if let Some(trace) = &mut trace {
+            trace.ping_sent_ms = Some(trace.started.elapsed().as_millis());
+            trace.phase("pong_wait");
+        }
         loop {
             tokio::task::consume_budget().await;
             let frame = self.client.socket.next().await;
             if matches!(&frame, Some(Ok(Message::Pong(data))) if data.as_ref() == nonce.as_bytes())
             {
+                if let Some(trace) = &mut trace {
+                    trace.pong_received_ms = Some(trace.started.elapsed().as_millis());
+                    trace.phase("completed");
+                }
                 return Ok(());
+            }
+            if let Some(trace) = &mut trace {
+                trace.frame(&frame);
             }
             self.idle_frame(frame).await?;
         }

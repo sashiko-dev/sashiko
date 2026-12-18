@@ -2110,7 +2110,7 @@ async fn same_model_routes_compare_effective_efforts_and_restore_the_primary() {
                 );
                 result.unwrap();
             } else {
-                let result = thread.park().resume(&primary, true).await;
+                let result = thread.park().resume(&primary, true, None).await;
                 assert_eq!(result.err(), Some("unknown_primary_effort"));
             }
         })
@@ -4805,6 +4805,8 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
 async fn parked_socket_handoff_bounds_partial_frames() {
     use tokio::io::AsyncWriteExt;
 
+    let (log, _guard, _other) = capture_log_with("warn,sashiko::ai::wait=debug");
+    let conversation = Uuid::new_v4();
     timeout(Duration::from_secs(5), async {
         let (server, provider) = setup();
         let daemon = provider.connector.resolve().await.unwrap();
@@ -4828,7 +4830,7 @@ async fn parked_socket_handoff_bounds_partial_frames() {
 
         // Answer the probe. Its pong cannot complete the 125-byte frame
         // left in the decoder, so the handoff must still time out.
-        let (result, ()) = tokio::join!(parked.resume(&route, true), async {
+        let (result, ()) = tokio::join!(parked.resume(&route, true, Some(conversation)), async {
             assert!(peer.0.next().await.unwrap().unwrap().is_ping());
             peer.0.flush().await.unwrap();
         });
@@ -4836,6 +4838,57 @@ async fn parked_socket_handoff_bounds_partial_frames() {
     })
     .await
     .unwrap();
+    let events: Vec<Value> = fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("socket_handoff "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["conversation"], json!(conversation));
+    assert_eq!(events[0]["outcome"], "socket_timeout");
+    assert_eq!(events[0]["phase"], "pong_wait");
+    assert!(events[0]["reclaimed_ms"].is_number());
+    assert!(events[0]["ping_sent_ms"].is_number());
+    assert!(events[0]["pong_received_ms"].is_null());
+    assert!(events[0]["polls"].as_u64().unwrap() > 1);
+}
+
+#[tokio::test]
+async fn parked_socket_handoff_traces_matching_pong() {
+    let (log, _guard, _other) = capture_log_with("warn,sashiko::ai::wait=debug");
+    let conversation = Uuid::new_v4();
+    timeout(Duration::from_secs(5), async {
+        let (server, provider) = setup();
+        let daemon = provider.connector.resolve().await.unwrap();
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            server.thread("a")
+        );
+        let parked = thread.unwrap().park();
+        let (result, ()) = tokio::join!(parked.resume(&route, true, Some(conversation)), async {
+            let ping = peer.0.next().await.unwrap().unwrap();
+            match ping {
+                Message::Ping(data) => peer.0.send(Message::Pong(data)).await.unwrap(),
+                other => panic!("expected ping, got {other:?}"),
+            }
+        });
+        assert!(result.is_ok());
+    })
+    .await
+    .unwrap();
+    let events: Vec<Value> = fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("socket_handoff "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["conversation"], json!(conversation));
+    assert_eq!(events[0]["outcome"], "ok");
+    assert_eq!(events[0]["phase"], "completed");
+    assert!(events[0]["pong_received_ms"].is_number());
 }
 
 #[tokio::test]
@@ -4857,7 +4910,7 @@ async fn idle_probe_accepts_unsolicited_pong_backlog() {
             .await
             .unwrap();
         let mut thread = thread.unwrap();
-        let (result, ()) = tokio::join!(thread.check_idle(), async {
+        let (result, ()) = tokio::join!(thread.check_idle(None), async {
             let ping = peer.0.next().await.unwrap().unwrap();
             let Message::Ping(data) = ping else {
                 panic!("expected ping");
