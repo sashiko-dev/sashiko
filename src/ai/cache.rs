@@ -291,6 +291,7 @@ impl CachingAiProvider {
         request: &AiRequest,
         primary_hash: &str,
     ) -> Result<Vec<String>> {
+        let started = Instant::now();
         let mut rows = self
             .store
             .conn
@@ -303,6 +304,8 @@ impl CachingAiProvider {
             let model: String = row.get(1)?;
             pairs.push((prov, model));
         }
+        let catalog_ms = started.elapsed().as_millis();
+        let pairs_count = pairs.len();
 
         let current_identity = self.inner.cache_identity();
         let current_model = self.inner.get_capabilities().model_name;
@@ -334,6 +337,16 @@ impl CachingAiProvider {
                 }
             }
         }
+
+        debug!(target: "sashiko::ai::cache", "cache_candidates {}", serde_json::json!({
+            "conversation": request.conversation_id,
+            "catalog_ms": catalog_ms,
+            "build_ms": started.elapsed().as_millis().saturating_sub(catalog_ms),
+            "pairs": pairs_count,
+            "identities": candidate_identities.len(),
+            "canonicals": canonicals.len(),
+            "hashes": candidate_hashes.len(),
+        }));
 
         Ok(candidate_hashes)
     }
@@ -405,22 +418,52 @@ impl AiProvider for CachingAiProvider {
             }
             return self.inner.generate_content(request).await;
         }
+        let lookup_started = Instant::now();
         let canonical = Self::canonical_request_json(&request);
         let hash = self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let hash_prefix = &hash[..12];
+        let key_ms = lookup_started.elapsed().as_millis();
+        let mut primary_ms = 0;
+        let mut candidate_build_ms = 0;
+        let mut candidate_probe_ms = 0;
+        let mut candidate_probes = 0;
+        let report_lookup = |outcome: &'static str,
+                             primary_ms: u128,
+                             candidate_build_ms: u128,
+                             candidate_probe_ms: u128,
+                             candidate_probes: usize| {
+            debug!(target: "sashiko::ai::cache", "cache_lookup {}", serde_json::json!({
+                "conversation": request.conversation_id,
+                "outcome": outcome,
+                "elapsed_ms": lookup_started.elapsed().as_millis(),
+                "key_ms": key_ms,
+                "primary_ms": primary_ms,
+                "candidate_build_ms": candidate_build_ms,
+                "candidate_probe_ms": candidate_probe_ms,
+                "candidate_probes": candidate_probes,
+            }));
+        };
 
         if self.replay {
             let mut is_cross_model = false;
+            let primary_started = Instant::now();
             let mut cached_entry = self.query_cache_row(&hash).await?;
+            primary_ms = primary_started.elapsed().as_millis();
 
             if cached_entry.is_none() && self.resume {
-                for cand_hash in self.candidate_resume_hashes(&request, &hash).await? {
+                let candidate_started = Instant::now();
+                let candidate_hashes = self.candidate_resume_hashes(&request, &hash).await?;
+                candidate_build_ms = candidate_started.elapsed().as_millis();
+                let probe_started = Instant::now();
+                for cand_hash in candidate_hashes {
+                    candidate_probes += 1;
                     if let Some(entry) = self.query_cache_row(&cand_hash).await? {
                         cached_entry = Some(entry);
                         is_cross_model = true;
                         break;
                     }
                 }
+                candidate_probe_ms = probe_started.elapsed().as_millis();
             }
 
             if let Some((response_json, model, tokens_saved, created_at, hit_prefix)) = cached_entry
@@ -467,12 +510,26 @@ impl AiProvider for CachingAiProvider {
                 }
                 self.record_provenance(&request, provenance);
                 crate::metrics::inc_ai_cache_request(crate::metrics::CacheOutcome::Hit);
+                report_lookup(
+                    "hit",
+                    primary_ms,
+                    candidate_build_ms,
+                    candidate_probe_ms,
+                    candidate_probes,
+                );
                 return Ok(resp);
             }
         }
 
         crate::metrics::inc_ai_cache_request(crate::metrics::CacheOutcome::Miss);
         debug!("Cache miss [{}]", hash_prefix);
+        report_lookup(
+            "miss",
+            primary_ms,
+            candidate_build_ms,
+            candidate_probe_ms,
+            candidate_probes,
+        );
 
         let resp = self.inner.generate_content(request.clone()).await?;
 
