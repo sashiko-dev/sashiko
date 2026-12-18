@@ -119,7 +119,9 @@ pub fn glob_to_regex(glob: &str) -> Result<regex::Regex> {
 
 fn get_grep_regex() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^([a-zA-Z0-9_./-]+)(:|-|=)([0-9]+)(:|-|=)(.*)$").unwrap())
+    RE.get_or_init(|| {
+        regex::Regex::new(r"^([a-zA-Z0-9_.,+/-]+)(:|-|=)([0-9]+)(:|-|=)(.*)$").unwrap()
+    })
 }
 
 const MAX_GREP_HUNK_LINES: usize = 200;
