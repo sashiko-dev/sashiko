@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use super::{
@@ -38,6 +39,28 @@ pub struct CachingAiProvider {
 const MAX_RECORDED_STAGES: usize = 4096;
 const RESPONSE_PROVENANCE_IDLE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const CACHE_PROVENANCE_KEY: &str = "_sashiko_response_provenance";
+
+// A resume miss can serialize several copies of a full conversation.
+// Bound CPU and memory independently of the much larger network limit.
+const CACHE_WORKERS: usize = 4;
+static CACHE_SLOTS: Semaphore = Semaphore::const_new(CACHE_WORKERS);
+
+async fn cache_work<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    cache_work_with_slots(&CACHE_SLOTS, work).await
+}
+
+async fn cache_work_with_slots<T: Send + 'static>(
+    slots: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let permit = slots.acquire().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        // A cancelled caller must not free the slot while the job still runs.
+        let _permit = permit;
+        work()
+    })
+    .await?)
+}
 
 impl CachingAiProvider {
     fn needs_live_agent(&self, request: &AiRequest) -> bool {
@@ -168,7 +191,11 @@ impl CachingAiProvider {
         serde_json::to_string(&val).unwrap_or_default()
     }
 
-    fn compute_cache_key_for_identity(&self, identity: &str, canonical: &str) -> String {
+    fn compute_cache_key_for_identity(
+        identity: &str,
+        canonical: &str,
+        transport: Option<&str>,
+    ) -> String {
         // The model and the provider's own knobs never appear in the request,
         // so hash them alongside it. Without them a raised reasoning effort
         // replays the answer recorded at the lower one.
@@ -179,7 +206,7 @@ impl CachingAiProvider {
         // Resume probes identities from other providers, including older
         // database entries. Scope every probe to the current transport,
         // never to a tag parsed from a configurable model or knob.
-        if let Some(transport) = self.inner.cache_transport() {
+        if let Some(transport) = transport {
             hasher.update(b"\0");
             hasher.update(transport.as_bytes());
         }
@@ -190,25 +217,37 @@ impl CachingAiProvider {
     #[cfg(test)]
     fn compute_cache_key(&self, request: &AiRequest) -> String {
         let canonical = Self::canonical_request_json(request);
-        self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical)
+        Self::compute_cache_key_for_identity(
+            &self.inner.cache_identity(),
+            &canonical,
+            self.inner.cache_transport(),
+        )
     }
 
-    fn candidate_canonicals(request: &AiRequest) -> Vec<String> {
+    async fn primary_key(&self, request: Arc<AiRequest>) -> Result<(String, String)> {
+        let identity = self.inner.cache_identity();
+        let transport = self.inner.cache_transport();
+        cache_work(move || {
+            let canonical = Self::canonical_request_json(&request);
+            let hash = Self::compute_cache_key_for_identity(&identity, &canonical, transport);
+            (hash, canonical)
+        })
+        .await
+    }
+
+    fn candidate_canonicals(mut request: AiRequest, canonical: String) -> Vec<String> {
         let efforts = [
-            request.reasoning_effort,
             None,
             Some(ReasoningEffort::Low),
             Some(ReasoningEffort::Medium),
             Some(ReasoningEffort::High),
         ];
-        let mut seen_efforts = Vec::with_capacity(4);
-        let mut canonicals = Vec::with_capacity(4);
-        let mut cand_req = request.clone();
+        let original = request.reasoning_effort;
+        let mut canonicals = vec![canonical];
         for effort in efforts {
-            if !seen_efforts.contains(&effort) {
-                seen_efforts.push(effort);
-                cand_req.reasoning_effort = effort;
-                canonicals.push(Self::canonical_request_json(&cand_req));
+            if effort != original {
+                request.reasoning_effort = effort;
+                canonicals.push(Self::canonical_request_json(&request));
             }
         }
         canonicals
@@ -288,8 +327,9 @@ impl CachingAiProvider {
 
     async fn candidate_resume_hashes(
         &self,
-        request: &AiRequest,
+        request: Arc<AiRequest>,
         primary_hash: &str,
+        canonical: String,
     ) -> Result<Vec<String>> {
         let started = Instant::now();
         let mut rows = self
@@ -304,6 +344,7 @@ impl CachingAiProvider {
             let model: String = row.get(1)?;
             pairs.push((prov, model));
         }
+        drop(rows);
         let catalog_ms = started.elapsed().as_millis();
         let pairs_count = pairs.len();
 
@@ -326,25 +367,34 @@ impl CachingAiProvider {
             }
         }
 
-        let canonicals = Self::candidate_canonicals(request);
-        let mut candidate_hashes = Vec::new();
-        let mut seen_hashes = std::collections::HashSet::new();
-        for cand_id in &candidate_identities {
-            for cand_canonical in &canonicals {
-                let cand_hash = self.compute_cache_key_for_identity(cand_id, cand_canonical);
-                if cand_hash != primary_hash && seen_hashes.insert(cand_hash.clone()) {
-                    candidate_hashes.push(cand_hash);
+        let identities = candidate_identities.len();
+        let transport = self.inner.cache_transport();
+        let conversation = request.conversation_id;
+        let primary_hash = primary_hash.to_owned();
+        let (candidate_hashes, canonicals) = cache_work(move || {
+            let canonicals = Self::candidate_canonicals(Arc::unwrap_or_clone(request), canonical);
+            let mut hashes = Vec::new();
+            let mut seen = std::collections::HashSet::from([primary_hash]);
+            for identity in candidate_identities {
+                for canonical in &canonicals {
+                    let hash =
+                        Self::compute_cache_key_for_identity(&identity, canonical, transport);
+                    if seen.insert(hash.clone()) {
+                        hashes.push(hash);
+                    }
                 }
             }
-        }
+            (hashes, canonicals.len())
+        })
+        .await?;
 
         debug!(target: "sashiko::ai::cache", "cache_candidates {}", serde_json::json!({
-            "conversation": request.conversation_id,
+            "conversation": conversation,
             "catalog_ms": catalog_ms,
             "build_ms": started.elapsed().as_millis().saturating_sub(catalog_ms),
             "pairs": pairs_count,
-            "identities": candidate_identities.len(),
-            "canonicals": canonicals.len(),
+            "identities": identities,
+            "canonicals": canonicals,
             "hashes": candidate_hashes.len(),
         }));
 
@@ -419,8 +469,8 @@ impl AiProvider for CachingAiProvider {
             return self.inner.generate_content(request).await;
         }
         let lookup_started = Instant::now();
-        let canonical = Self::canonical_request_json(&request);
-        let hash = self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
+        let request = Arc::new(request);
+        let (hash, mut canonical) = self.primary_key(request.clone()).await?;
         let hash_prefix = &hash[..12];
         let key_ms = lookup_started.elapsed().as_millis();
         let mut primary_ms = 0;
@@ -452,7 +502,9 @@ impl AiProvider for CachingAiProvider {
 
             if cached_entry.is_none() && self.resume {
                 let candidate_started = Instant::now();
-                let candidate_hashes = self.candidate_resume_hashes(&request, &hash).await?;
+                let candidate_hashes = self
+                    .candidate_resume_hashes(request.clone(), &hash, std::mem::take(&mut canonical))
+                    .await?;
                 candidate_build_ms = candidate_started.elapsed().as_millis();
                 let probe_started = Instant::now();
                 for cand_hash in candidate_hashes {
@@ -531,9 +583,9 @@ impl AiProvider for CachingAiProvider {
             candidate_probes,
         );
 
-        let resp = self.inner.generate_content(request.clone()).await?;
+        drop(canonical);
+        let resp = self.inner.generate_content((*request).clone()).await?;
 
-        let request_json = serde_json::to_string(&request)?;
         let provenance = self.inner.response_provenance(&request).unwrap_or_else(|| {
             let model = self.inner.response_model(&request);
             AiResponseProvenance {
@@ -552,6 +604,7 @@ impl AiProvider for CachingAiProvider {
         let response_json = serde_json::to_string(&response_json)?;
         self.record_provenance(&request, provenance);
         let cache_id = self.inner.cache_identity();
+        let request_json = cache_work(move || serde_json::to_string(&*request)).await??;
         let tokens_saved = resp
             .usage
             .as_ref()
@@ -636,13 +689,23 @@ impl AiProvider for CachingAiProvider {
             );
             return;
         }
-        let canonical = Self::canonical_request_json(request);
-        let hash = self.compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
+        let owned = Arc::new(request.clone());
+        let (hash, canonical) = match self.primary_key(owned.clone()).await {
+            Ok(key) => key,
+            Err(error) => {
+                warn!(
+                    "{}Cannot compute response cache key before forget: {error:#}",
+                    get_log_prefix()
+                );
+                self.inner.forget(request).await;
+                return;
+            }
+        };
         let mut hashes_to_delete = vec![hash];
         let prefix = get_log_prefix();
         if self.resume {
             match self
-                .candidate_resume_hashes(request, &hashes_to_delete[0])
+                .candidate_resume_hashes(owned, &hashes_to_delete[0], canonical)
                 .await
             {
                 Ok(cands) => hashes_to_delete.extend(cands),
@@ -1588,7 +1651,11 @@ mod tests {
         let eligible = key(Some(uuid::Uuid::new_v4()));
         assert_eq!(
             eligible,
-            provider.compute_cache_key_for_identity(&provider.inner.cache_identity(), legacy)
+            CachingAiProvider::compute_cache_key_for_identity(
+                &provider.inner.cache_identity(),
+                legacy,
+                None,
+            )
         );
         assert_eq!(key(Some(uuid::Uuid::new_v4())), eligible);
         assert_ne!(key(None), eligible);
@@ -1640,6 +1707,52 @@ mod tests {
             patch("Monday, October 26, 2026"),
             patch("Tuesday, October 27, 2026")
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_cache_work_keeps_its_slot_until_the_worker_exits() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(cache_work_with_slots(&SLOTS, move || {
+            started.send(std::thread::current().id()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        assert_ne!(running.await.unwrap(), std::thread::current().id());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(SLOTS.available_permits(), 0);
+        release.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(5), SLOTS.acquire())
+            .await
+            .expect("cache worker did not return its slot")
+            .unwrap();
+        drop(permit);
+        assert_eq!(SLOTS.available_permits(), 1);
+    }
+
+    #[test]
+    fn resume_reuses_the_original_before_other_efforts() {
+        let mut request = AiRequest {
+            system: Some("Monday, October 26, 2026".into()),
+            conversation_id: Some(uuid::Uuid::new_v4()),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            ..Default::default()
+        };
+        let primary = CachingAiProvider::canonical_request_json(&request);
+        let actual = CachingAiProvider::candidate_canonicals(request.clone(), primary);
+        let expected = [
+            Some(ReasoningEffort::Medium),
+            None,
+            Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::High),
+        ]
+        .map(|effort| {
+            request.reasoning_effort = effort;
+            CachingAiProvider::canonical_request_json(&request)
+        });
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
