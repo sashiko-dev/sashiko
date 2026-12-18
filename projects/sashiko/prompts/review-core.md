@@ -176,5 +176,17 @@ Evaluate every change for fundamental engineering soundness:
   bug fixes, missing rationale on non-trivial code changes, unwrapped prose
   lines > 85 chars, backticks in commit message) are NOT caught by `cargo fmt`
   and MUST be reported.
+- **Prompt changes stay procedural.** When a change adds rules to a top-level
+  stage prompt (for example `review-core.md`, `false-positive-guide.md`,
+  `severity.md`, `prompt-injection.md`, `security-audit.md`), keep them
+  procedural: state the reasoning procedure, not volatile implementation facts
+  (a helper's traversal direction or internal behavior); remove them, or move
+  them into `projects/*/prompts/notes/` where a notes set exists. Naming a
+  stable public API contract the rule has
+  to reference to be actionable (a function name or module path) is fine.
+  Top-level prompts are loaded into stages without the code-notes snapshot
+  caveat, so a hardcoded implementation fact that drifts (or differs on another
+  branch) makes verifiers trust stale prose instead of the reviewed tree and
+  dismiss real bugs.
 - **Prefer one proven finding to three speculative ones.** Every false positive
   spends the author's trust.
