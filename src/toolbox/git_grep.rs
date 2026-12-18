@@ -21,6 +21,32 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+/// Adds `-c grep.threads=1` before the `grep` subcommand.
+///
+/// Git defaults `grep.threads` to the host CPU count (e.g. 32 threads per
+/// `git grep`), which causes heavy scheduler thrashing and RSS spikes when
+/// multiple review workers or batched tool calls run `git grep` concurrently.
+/// Fixing `grep.threads=1` keeps each `git grep` invocation to a single worker
+/// thread so cross-call concurrency maps cleanly 1:1 to CPU cores.
+pub fn apply_grep_threads(cmd: &mut tokio::process::Command) {
+    cmd.args(["-c", "grep.threads=1"]);
+}
+
+/// Returns `true` when `pattern` contains no regex metacharacters, so fixed-string
+/// matching (`-F`) produces results identical to PCRE2 (`-P`) or ERE (`-E`)
+/// without regex compilation overhead.
+pub fn is_plain_literal(pattern: &str) -> bool {
+    !pattern.contains([
+        '\\', '^', '$', '.', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}', '\n', '\r', '\0',
+    ])
+}
+
+/// Searches repository trees via `git grep <revision>`.
+///
+/// Intentionally searches `<revision>` rather than the checked-out working tree:
+/// fast-path baseline reviews skip working-tree checkout (`--no-checkout`),
+/// multi-patch reviews share one worktree directory via `virtual_head`, and
+/// commit-only semantics ignore uncommitted edits or `local_exec` artifacts.
 pub struct GitGrepTool;
 
 #[async_trait]
@@ -91,6 +117,7 @@ impl LlmTool<SashikoToolContext> for GitGrepTool {
         }
 
         let mut cmd = crate::git_cmd::in_dir_async(&context.worktree_path);
+        apply_grep_threads(&mut cmd);
         cmd.arg("grep");
 
         if count_only {
@@ -104,7 +131,7 @@ impl LlmTool<SashikoToolContext> for GitGrepTool {
             cmd.arg("-n").arg("-I").arg(format!("-C{}", context_lines));
         }
 
-        if is_literal {
+        if is_literal || is_plain_literal(pattern) {
             cmd.arg("-F");
         } else {
             cmd.arg("-P");
@@ -165,5 +192,91 @@ impl LlmTool<SashikoToolContext> for GitGrepTool {
         }
 
         Ok(Value::String(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    fn init_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = crate::git_cmd::in_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(
+            dir.path().join("code.c"),
+            "int literal_sym = dev->lock;\nint regex_target = ab;\nint bracket_arr[0];\n",
+        )
+        .unwrap();
+        run_git(&["add", "code.c"]);
+        run_git(&["commit", "-m", "Initial commit"]);
+        dir
+    }
+
+    fn make_context(path: std::path::PathBuf) -> SashikoToolContext {
+        SashikoToolContext {
+            worktree_path: path,
+            active_patch_files: RwLock::new(Vec::new()),
+            virtual_head: RwLock::new(None),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    #[test]
+    fn test_is_plain_literal() {
+        assert!(is_plain_literal("folio_lock"));
+        assert!(is_plain_literal("dev->lock"));
+        assert!(is_plain_literal("#include <linux/mm>"));
+        assert!(is_plain_literal("-ETIMEDOUT"));
+        assert!(is_plain_literal("a_b-c/d:e=1"));
+        // `.` is a wildcard in PCRE2/ERE so filenames keep regex matching unless is_literal=true.
+        assert!(!is_plain_literal("#include <linux/mm.h>"));
+
+        for meta in [
+            "a\\b", "^start", "end$", "a.b", "a|b", "a?b", "a*b", "a+b", "(a)", "a[0]", "a{1}",
+            "a\nb", "a\rb", "a\0b",
+        ] {
+            assert!(!is_plain_literal(meta), "expected regex for {meta:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_git_grep_auto_fixed_string_vs_regex() {
+        let repo = init_test_repo();
+        let ctx = make_context(repo.path().to_path_buf());
+
+        // Plain identifier/pointer literal uses -F and matches cleanly.
+        let lit = GitGrepTool
+            .call(json!({"revision": "HEAD", "pattern": "dev->lock"}), &ctx)
+            .await
+            .unwrap();
+        assert!(lit.as_str().unwrap().contains("literal_sym"));
+
+        // Pattern with '+' metacharacter still runs with -P when is_literal=false.
+        let regex_match = GitGrepTool
+            .call(json!({"revision": "HEAD", "pattern": "a+b"}), &ctx)
+            .await
+            .unwrap();
+        assert!(regex_match.as_str().unwrap().contains("regex_target"));
+
+        // Explicit is_literal=true forces -F even when metacharacters are present.
+        let escaped_match = GitGrepTool
+            .call(
+                json!({"revision": "HEAD", "pattern": "bracket_arr[0]", "is_literal": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(escaped_match.as_str().unwrap().contains("bracket_arr[0]"));
     }
 }

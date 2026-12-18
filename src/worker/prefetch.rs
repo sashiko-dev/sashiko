@@ -727,6 +727,7 @@ pub async fn prefetch_external_callers_for_chunks(
 
     for batch in all_syms.chunks(35) {
         let mut cmd = crate::git_cmd::in_dir_async(repository);
+        crate::toolbox::git_grep::apply_grep_threads(&mut cmd);
         cmd.args([
             "-c",
             "safe.bareRepository=all",
@@ -980,6 +981,7 @@ async fn resolve_symbol_definitions_with_pathspecs(
         );
 
         let mut cmd = crate::git_cmd::in_dir_async(repository);
+        crate::toolbox::git_grep::apply_grep_threads(&mut cmd);
         cmd.args(["-c", "safe.bareRepository=all"])
             .arg("grep")
             .arg("--full-name")
