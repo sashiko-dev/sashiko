@@ -42,6 +42,8 @@ pub struct StageOutcome {
     pub skipped: bool,
     /// Why the stage failed.
     pub error: Option<String>,
+    /// True when a failure on this stage is non-fatal to the workflow.
+    pub non_fatal: bool,
 }
 
 impl StageOutcome {
@@ -563,6 +565,7 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
                     tokens_cached: 0,
                     skipped: true,
                     error: None,
+                    non_fatal: false,
                 },
                 Box::new(|_| {}),
             ));
@@ -656,6 +659,7 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
             history: result.history,
             skipped: false,
             error: None,
+            non_fatal: false,
         };
 
         let reducer = self.reducer.clone();

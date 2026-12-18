@@ -609,6 +609,49 @@ PRE-EXISTING ISSUES: If any finding has `"preexisting": true`, place its `[Sever
 
 PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"` (for example `"As reported by Dan Carpenter on v2"`), begin that finding's comment with `<attribution_line> [N], ...` integrated naturally into the opening sentence (or `<attribution_line>, ...` when `reference_url` is absent). If the finding is also pre-existing, the attribution comes first. Number footnotes sequentially (`[1]`, `[2]`, ...) across the review and list all `[N] <reference_url>` entries together at the very bottom of the entire review email after all inline comments. Print only the reviewer's display name—never include their email address (`<...>`) in the comment text. Never distinguish between findings raised by fresh analysis vs prior-feedback in the email, never credit anyone else, never credit Sashiko or earlier Sashiko reviews, and use no backticks or markdown."#;
 
+pub const STAGE_FINDING_INLINE_REVIEWS_INSTRUCTION: &str = r#"# Per-finding inline review comment generation
+
+Reference style guide:
+@include("inline-template.md")
+
+OVERRIDE FOR STANDALONE INLINE COMMENTS:
+You are an automated review bot generating one standalone, polite, plain-text inline code-review comment per finding, using ONLY the tone, distillation, and diagram rules from inline-template.md.
+
+Each comment will be anchored directly to its file and line in a code-review UI, so you MUST omit all LKML email and diff framing from inline-template.md:
+- Do NOT include `commit <hash>`, `Author:`, `Date:`, `Subject:`, or `Link:` headers.
+- Do NOT quote diff hunks (`> diff --git ...`, `> @@ ... @@`, or any `> ` lines).
+- Do NOT include `[ ... ]` separators or `[Severity: ...]` tags.
+- Do NOT call any tools.
+
+Every line and word must either help the reader understand the problem or show why it is worth fixing. Follow inline-template.md: lead with a concrete question about the code (not an accusation), distill the `severity_explanation`, `reasoning`, and working notes into one most likely trigger and the consequence that matters most, use plain text with no markdown or backticks, never mention line numbers, and include an ASCII scenario diagram or minimal snippet only when prose cannot say it as briefly.
+
+PRE-EXISTING ISSUES: If a finding has `"preexisting": true`, state explicitly at the start of its comment that the problem was not introduced by this patch (for example: "This problem wasn't introduced by this patch, but...").
+
+PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"`, begin that finding's comment with `<attribution_line>, ...` integrated naturally into the opening sentence (omitting email addresses and without crediting Sashiko).
+
+Return ONLY a JSON object with a `comments` array containing one entry per input finding:
+{
+  "comments": [
+    {
+      "index": 0,
+      "inline_review": "..."
+    }
+  ]
+}
+Every input finding index must appear exactly once with a non-empty `inline_review`."#;
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct FindingInlineReviewItem {
+    pub index: usize,
+    pub inline_review: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct FindingInlineReviewsOutput {
+    #[serde(default)]
+    pub comments: Vec<FindingInlineReviewItem>,
+}
+
 const STAGE_JSON_SCHEMA_EXAMPLE: &str = r#"
 Checklists: guides may ask you to add tasks or suspected bugs to a checklist. Keep that checklist internal to your reasoning. If it identifies a concrete suspected bug, carry it forward as a JSON concern with file, function_or_symbol, line when known, triggering condition, and evidence. Do not output generic checklist progress as a concern.
 
@@ -2860,6 +2903,122 @@ pub static POST_VERIFICATION: ConsolidationStage = ConsolidationStage {
     wants_series_context: true,
 };
 
+pub fn validate_finding_inline_reviews_output(
+    output: &FindingInlineReviewsOutput,
+    state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    let expected = state.findings.len();
+    let mut seen = vec![false; expected];
+    for item in &output.comments {
+        if item.index >= expected {
+            return Err(format!(
+                "Comment index {} is out of bounds for {} findings.",
+                item.index, expected
+            ));
+        }
+        if seen[item.index] {
+            return Err(format!(
+                "Duplicate comment for finding index {}.",
+                item.index
+            ));
+        }
+        let trimmed = item.inline_review.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "Finding index {} has an empty inline_review.",
+                item.index
+            ));
+        }
+        if let Some(bad_line) = trimmed.lines().find(|l| l.trim_start().starts_with("```")) {
+            return Err(format!(
+                "Finding index {} contains Markdown code fence ({:?}); plain text is required.",
+                item.index, bad_line
+            ));
+        }
+        if let Some(bad_header) = trimmed
+            .lines()
+            .take_while(|l| !l.trim().is_empty())
+            .take(5)
+            .find(|l| {
+                let lower = l.trim_start().to_lowercase();
+                lower.starts_with("author:")
+                    || lower.starts_with("subject:")
+                    || lower.starts_with("date:")
+                    || lower.starts_with("link:")
+                    || lower.strip_prefix("commit ").is_some_and(|rest| {
+                        let hash = rest.trim();
+                        hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            })
+        {
+            return Err(format!(
+                "Finding index {} starts with email/commit header ({:?}); omit all headers.",
+                item.index, bad_header
+            ));
+        }
+        if let Some(bad_line) = trimmed.lines().find(|l| {
+            let trimmed_line = l.trim();
+            let lower = l.trim_start().to_lowercase();
+            l.starts_with('>') || trimmed_line == "[ ... ]" || lower.starts_with("[severity:")
+        }) {
+            return Err(format!(
+                "Finding index {} includes diff/report framing ({:?}); omit '>' diff quotes, [Severity:], and [ ... ].",
+                item.index, bad_line
+            ));
+        }
+        seen[item.index] = true;
+    }
+    if let Some(missing) = seen.iter().position(|present| !present) {
+        return Err(format!(
+            "Missing inline_review comment for finding index {}.",
+            missing
+        ));
+    }
+    Ok(())
+}
+
+pub fn format_finding_inline_reviews_feedback(violation: &str) -> String {
+    format!(
+        "\n\nPrevious attempt was rejected: {}. Return ONLY a JSON object with a 'comments' array containing one entry per finding index.",
+        violation
+    )
+}
+
+pub fn indexed_report_findings_json(findings: &[Value]) -> String {
+    let raw = crate::workflows::prior_attribution::report_findings_json(findings);
+    let Ok(mut items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+        return raw;
+    };
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some(map) = item.as_object_mut() {
+            map.insert("index".to_string(), Value::from(idx));
+        }
+    }
+    serde_json::to_string_pretty(&items).unwrap_or(raw)
+}
+
+pub fn apply_finding_inline_reviews(findings: &mut [Value], output: &FindingInlineReviewsOutput) {
+    for item in &output.comments {
+        if let Some(finding) = findings.get_mut(item.index)
+            && let Some(map) = finding.as_object_mut()
+        {
+            let trimmed = item.inline_review.trim();
+            if !trimmed.is_empty() {
+                map.insert(
+                    "inline_review".to_string(),
+                    Value::String(trimmed.to_string()),
+                );
+            }
+        }
+    }
+}
+
+pub static FINDING_INLINE_REVIEWS: ConsolidationStage = ConsolidationStage {
+    name: "finding-inline-reviews",
+    short: "Per-Finding Inline Reviews",
+    wants_series_context: false,
+};
+
 pub static REPORT: ConsolidationStage = ConsolidationStage {
     name: "report",
     short: "Report Generation",
@@ -2869,8 +3028,13 @@ pub static REPORT: ConsolidationStage = ConsolidationStage {
 /// In the order the workflow runs them. Each builder refers to its own
 /// definition above, so the name a stage registers under is the same string
 /// this list recognises and labels.
-pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] =
-    &[&DEDUPLICATION, &VERIFICATION, &POST_VERIFICATION, &REPORT];
+pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] = &[
+    &DEDUPLICATION,
+    &VERIFICATION,
+    &POST_VERIFICATION,
+    &REPORT,
+    &FINDING_INLINE_REVIEWS,
+];
 
 /// Maximum number of candidate items that fast-path skips LLM deduplication
 /// when no prior-version surviving items (`PC*`/`PD*`) exist.
@@ -4737,6 +4901,62 @@ Return raw text output, not JSON."#
         .build()
 }
 
+pub fn finding_inline_reviews_stage_with_effort(
+    _max_turns: usize,
+    temperature: f32,
+    effort: Option<crate::ai::EffortMode>,
+) -> Stage<LinuxPatchReviewState, FindingInlineReviewsOutput> {
+    Stage::builder(FINDING_INLINE_REVIEWS.name)
+        .system_prompt(PromptTemplate::new(
+            "You are an expert Linux kernel code reviewer formatting per-finding inline comments.",
+        ))
+        .user_prompt(
+            PromptTemplate::<LinuxPatchReviewState>::new(format!(
+                r#"{STAGE_FINDING_INLINE_REVIEWS_INSTRUCTION}
+
+{{{{commit_log_and_fixes_block}}}}
+
+Existing LKML report draft (reuse its distilled phrasing where applicable):
+{{{{report_draft}}}}
+
+Findings:
+{{{{findings}}}}"#
+            ))
+            .include_file("inline-template.md")
+            .with_var(
+                "commit_log_and_fixes_block",
+                LinuxPatchReviewState::commit_log_and_fixes_block,
+            )
+            .with_var("report_draft", |s: &LinuxPatchReviewState| {
+                if s.review_inline.trim().is_empty() {
+                    "(none)".to_string()
+                } else {
+                    s.review_inline.clone()
+                }
+            })
+            .with_var("findings", |s: &LinuxPatchReviewState| {
+                indexed_report_findings_json(&s.findings)
+            }),
+        )
+        .output_format(
+            OutputFormat::json()
+                .with_validator(validate_finding_inline_reviews_output)
+                .with_feedback_formatter(format_finding_inline_reviews_feedback),
+        )
+        .policy(StagePolicy {
+            tools: ToolScope::None,
+            max_turns: 1,
+            temperature,
+            reasoning_effort: effort.map(crate::ai::EffortMode::lightweight_stage_effort),
+            ..Default::default()
+        })
+        .skip_if(|s| s.skip_report || s.findings.is_empty())
+        .reduce(|state, out: FindingInlineReviewsOutput| {
+            apply_finding_inline_reviews(&mut state.findings, &out);
+        })
+        .build()
+}
+
 // ---------------------------------------------------------------------------
 // Complete Kernel Review Workflow Graph
 // ---------------------------------------------------------------------------
@@ -4820,6 +5040,11 @@ pub fn build_linux_patch_review_workflow_with_effort(
             ParallelPolicy::FailFast,
         )
         .stage(report_stage_with_effort(max_turns, temperature, effort))
+        .optional_stage(finding_inline_reviews_stage_with_effort(
+            max_turns,
+            temperature,
+            effort,
+        ))
         .build()
 }
 
@@ -5852,7 +6077,7 @@ mod tests {
     fn test_build_workflow_graph_structure() {
         let workflow = build_linux_patch_review_workflow();
         assert_eq!(workflow.name, "linux_patch_review");
-        assert_eq!(workflow.steps.len(), 9);
+        assert_eq!(workflow.steps.len(), 10);
     }
 
     #[test]
@@ -7264,6 +7489,7 @@ mod tests {
                 "verification",
                 "post-verification",
                 "report",
+                "finding-inline-reviews",
             ]
         );
 
@@ -7387,6 +7613,7 @@ mod tests {
                 "verification",
                 "post-verification",
                 "report",
+                "finding-inline-reviews",
             ]
         );
 
@@ -8340,5 +8567,124 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
                 && t["raw_dismissed_ids"] == json!([])
                 && t["stages"] == json!(["locking"])
         }));
+    }
+
+    #[test]
+    fn test_finding_inline_reviews_validate_and_apply() {
+        let mut state = LinuxPatchReviewState {
+            findings: vec![
+                json!({"problem": "buf leaked on error path", "severity": "High"}),
+                json!({"problem": "lock not released", "severity": "Medium"}),
+            ],
+            ..Default::default()
+        };
+
+        let indexed: Vec<Value> =
+            serde_json::from_str(&indexed_report_findings_json(&state.findings)).unwrap();
+        assert_eq!(indexed[0]["index"], 0);
+        assert_eq!(indexed[1]["index"], 1);
+
+        let valid = FindingInlineReviewsOutput {
+            comments: vec![
+                FindingInlineReviewItem {
+                    index: 0,
+                    inline_review: "  Does foo_open() leak buf when bar() fails?  ".to_string(),
+                },
+                FindingInlineReviewItem {
+                    index: 1,
+                    inline_review: "Can baz() return with &dev->lock still held?".to_string(),
+                },
+            ],
+        };
+        assert!(validate_finding_inline_reviews_output(&valid, &state).is_ok());
+
+        apply_finding_inline_reviews(&mut state.findings, &valid);
+        assert_eq!(
+            state.findings[0]["inline_review"],
+            "Does foo_open() leak buf when bar() fails?"
+        );
+        assert_eq!(
+            state.findings[1]["inline_review"],
+            "Can baz() return with &dev->lock still held?"
+        );
+
+        let missing = FindingInlineReviewsOutput {
+            comments: vec![valid.comments[0].clone()],
+        };
+        assert!(validate_finding_inline_reviews_output(&missing, &state).is_err());
+
+        let fenced = FindingInlineReviewsOutput {
+            comments: vec![
+                FindingInlineReviewItem {
+                    index: 0,
+                    inline_review: "```c\nfoo();\n```".to_string(),
+                },
+                valid.comments[1].clone(),
+            ],
+        };
+        assert!(validate_finding_inline_reviews_output(&fenced, &state).is_err());
+
+        for ok in [
+            "Commit message omits why bar() is safe here.",
+            "Does foo() overflow when bar() returns early?\n\ncommit \"add bar\" sets limit to 1.",
+            "Can x exceed limit?\n\n  if (x\n  > limit)\n      return -EINVAL;",
+        ] {
+            let out = FindingInlineReviewsOutput {
+                comments: vec![
+                    FindingInlineReviewItem {
+                        index: 0,
+                        inline_review: ok.to_string(),
+                    },
+                    valid.comments[1].clone(),
+                ],
+            };
+            assert!(
+                validate_finding_inline_reviews_output(&out, &state).is_ok(),
+                "expected acceptance for: {ok:?}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   \n ",
+            "commit abcdef123456\nAuthor: Foo <a@b.c>\nDoes foo leak?",
+            "Author: Foo <a@b.c>\nDoes foo leak?",
+            "Subject: [PATCH] foo\nDoes foo leak?",
+            "Date: Tue, 15 Dec 2026\nDoes foo leak?",
+            "Link: https://lore.kernel.org/r/123\nDoes foo leak?",
+            "Does foo leak?\n> +foo();",
+            "[Severity: High]\nDoes foo leak?",
+            "Does foo leak?\n[ ... ]",
+        ] {
+            let out = FindingInlineReviewsOutput {
+                comments: vec![
+                    FindingInlineReviewItem {
+                        index: 0,
+                        inline_review: bad.to_string(),
+                    },
+                    valid.comments[1].clone(),
+                ],
+            };
+            assert!(
+                validate_finding_inline_reviews_output(&out, &state).is_err(),
+                "expected rejection for: {bad:?}"
+            );
+        }
+
+        let duplicate = FindingInlineReviewsOutput {
+            comments: vec![valid.comments[0].clone(), valid.comments[0].clone()],
+        };
+        assert!(validate_finding_inline_reviews_output(&duplicate, &state).is_err());
+
+        let oob = FindingInlineReviewsOutput {
+            comments: vec![
+                valid.comments[0].clone(),
+                FindingInlineReviewItem {
+                    index: 2,
+                    inline_review: "Out of bounds".to_string(),
+                },
+            ],
+        };
+        assert!(validate_finding_inline_reviews_output(&oob, &state).is_err());
     }
 }

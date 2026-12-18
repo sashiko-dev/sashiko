@@ -1362,6 +1362,7 @@ mod tests {
                 history_start: 0,
                 history_end: 3,
                 error: None,
+                non_fatal: false,
             }],
             ..Default::default()
         };

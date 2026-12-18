@@ -875,6 +875,7 @@ pub struct Finding {
     pub severity: Severity,
     pub severity_explanation: Option<String>,
     pub problem: String,
+    pub inline_review: Option<String>,
     pub preexisting: Option<bool>,
     pub locations: Option<serde_json::Value>,
 }
@@ -3701,6 +3702,52 @@ impl Database {
             }
         }
 
+        if current_version < 26 {
+            info!("Applying database migration version 26 (finding inline_review)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 26 {
+                debug!(
+                    "Database already at version {} under the migration lock; skipping version 26.",
+                    locked_version
+                );
+                tx.rollback().await?;
+            } else {
+                let has_findings_table = {
+                    let mut tables = tx
+                        .query(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'findings'",
+                            (),
+                        )
+                        .await?;
+                    tables.next().await?.is_some()
+                };
+                if has_findings_table {
+                    let has_inline_review = {
+                        let mut columns = tx.query("PRAGMA table_info(findings)", ()).await?;
+                        let mut found = false;
+                        while let Some(row) = columns.next().await? {
+                            let name: String = row.get(1)?;
+                            found |= name == "inline_review";
+                        }
+                        found
+                    };
+                    if !has_inline_review {
+                        tx.execute_batch(include_str!("migrations/026_finding_inline_review.sql"))
+                            .await?;
+                    }
+                }
+                tx.execute("PRAGMA user_version = 26", ()).await?;
+                tx.commit().await?;
+            }
+        }
+
         let has_patchwork_outbox = {
             let mut rows = self
                 .read_conn()
@@ -3766,7 +3813,7 @@ impl Database {
         )
         .await?;
 
-        debug!("Database schema is up to date at version 23.");
+        debug!("Database schema is up to date at version 26.");
 
         Ok(())
     }
@@ -4459,11 +4506,11 @@ impl Database {
         let inserted = self
             .execute(
                 "INSERT INTO findings (
-                    review_id, severity, severity_explanation, problem, preexisting,
+                    review_id, severity, severity_explanation, problem, inline_review, preexisting,
                     locations, prior_attribution, found_by, origin_kind,
                     originally_raised_by, originally_raised_in_version, prior_reference_url
                  )
-                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                  FROM reviews
                  WHERE id = ?
                    AND COALESCE(status, '') != 'Cancelled'
@@ -4486,6 +4533,7 @@ impl Database {
                     finding.severity as i32,
                     finding.severity_explanation,
                     finding.problem,
+                    finding.inline_review,
                     val,
                     locations_val,
                     attribution_val,
@@ -13761,7 +13809,7 @@ impl Database {
         for chunk in reviews.chunks(FINDINGS_CHUNK_SIZE) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
-                "SELECT review_id, severity, problem, severity_explanation, preexisting, locations
+                "SELECT review_id, severity, problem, inline_review, severity_explanation, preexisting, locations
                    FROM findings
                   WHERE review_id IN ({})
                   ORDER BY id ASC",
@@ -13781,10 +13829,11 @@ impl Database {
                 }
                 .to_string();
                 let problem: String = f_row.get(2).unwrap_or_default();
-                let severity_explanation: Option<String> = f_row.get(3).ok();
-                let int: Option<i64> = f_row.get(4).ok();
+                let inline_review: Option<String> = f_row.get(3).ok();
+                let severity_explanation: Option<String> = f_row.get(4).ok();
+                let int: Option<i64> = f_row.get(5).ok();
                 let preexisting = int.map(|val| val != 0);
-                let locations_str: Option<String> = f_row.get(5).ok();
+                let locations_str: Option<String> = f_row.get(6).ok();
                 let locations =
                     locations_str.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
 
@@ -13794,6 +13843,7 @@ impl Database {
                     .push(json!({
                         "severity": severity,
                         "problem": problem,
+                        "inline_review": inline_review,
                         "severity_explanation": severity_explanation,
                         "preexisting": preexisting,
                         "locations": locations,
@@ -18408,7 +18458,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -18560,6 +18610,7 @@ mod tests {
             severity: Severity::Low,
             severity_explanation: None,
             problem: "nit".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -21935,6 +21986,7 @@ mod tests {
             severity: Severity::Low,
             severity_explanation: None,
             problem: "Pre-existing issue".to_string(),
+            inline_review: None,
             preexisting: Some(true),
             locations: None,
         })
@@ -23130,6 +23182,89 @@ mod tests {
         // Non-existent review
         let none_details = db.get_review_details(99999).await.unwrap();
         assert!(none_details.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_finding_inline_review_roundtrip() {
+        let db = setup_db().await;
+        let thread_id = db.create_thread("root_ir", "Subject", 100).await.unwrap();
+        db.create_message(
+            "msg_ir", thread_id, None, "Author", "Patch", 100, "", "", "", None, None,
+        )
+        .await
+        .unwrap();
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                Some("msg_ir"),
+                "msg_ir",
+                "Subject",
+                "Author",
+                100,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let patch_id = db.create_patch(ps_id, "msg_ir", 1, "diff").await.unwrap();
+        let review_id = db
+            .create_review(ps_id, Some(patch_id), "gemini", "gemini-4-neon", None, None)
+            .await
+            .unwrap();
+        db.complete_review(
+            review_id,
+            "Reviewed",
+            "Summary",
+            Some("Issues"),
+            None,
+            Some("Full email"),
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_finding(Finding {
+            review_id,
+            severity: Severity::High,
+            severity_explanation: Some("Leaks buf".to_string()),
+            problem: "foo() leaks buf".to_string(),
+            inline_review: Some("Does foo() leak buf on error?".to_string()),
+            preexisting: Some(false),
+            locations: None,
+        })
+        .await
+        .unwrap();
+        db.create_finding(Finding {
+            review_id,
+            severity: Severity::Low,
+            severity_explanation: None,
+            problem: "bar() minor issue".to_string(),
+            inline_review: None,
+            preexisting: Some(false),
+            locations: None,
+        })
+        .await
+        .unwrap();
+
+        let reviews = db
+            .query_completed_reviews_for_release(ps_id, Some(patch_id))
+            .await
+            .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].findings.len(), 2);
+        assert_eq!(
+            reviews[0].findings[0]["inline_review"],
+            "Does foo() leak buf on error?"
+        );
+        assert!(reviews[0].findings[1]["inline_review"].is_null());
     }
 
     #[tokio::test]
@@ -32918,7 +33053,22 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
+
+        let mut cols = db
+            .conn
+            .query("PRAGMA table_info(findings)", ())
+            .await
+            .unwrap();
+        let mut has_inline_review = false;
+        while let Some(row) = cols.next().await.unwrap() {
+            let name: String = row.get(1).unwrap();
+            has_inline_review |= name == "inline_review";
+        }
+        assert!(
+            has_inline_review,
+            "findings table should include inline_review"
+        );
 
         for (table, expected_cols) in [
             (
@@ -34796,6 +34946,7 @@ mod tests {
             severity: Severity::Low,
             severity_explanation: Some("Minor issue".to_string()),
             problem: "Minor error path cleanup order in drv_prep".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -34822,6 +34973,7 @@ mod tests {
             severity: Severity::High,
             severity_explanation: Some("Crash on NULL pointer".to_string()),
             problem: "Unchecked kzalloc return in drv_probe".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -36732,6 +36884,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             severity: Severity::High,
             severity_explanation: Some("partial finding before DB completion error".to_string()),
             problem: "partial finding".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -36876,6 +37029,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             severity: Severity::Medium,
             severity_explanation: Some("aborted finding".to_string()),
             problem: "aborted".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -36952,6 +37106,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             severity: Severity::Low,
             severity_explanation: Some("orphaned finding".to_string()),
             problem: "orphaned".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -37115,6 +37270,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             severity: Severity::Medium,
             severity_explanation: Some("first attempt partial finding".to_string()),
             problem: "partial".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -37437,6 +37593,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
                     severity: Severity::High,
                     severity_explanation: Some("stale worker".to_string()),
                     problem: "stale".to_string(),
+                    inline_review: None,
                     preexisting: Some(false),
                     locations: None,
                 })
@@ -40218,7 +40375,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.migrate().await?;
         let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
         let version: u32 = ver_rows.next().await?.unwrap().get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
 
         // Merging a later row into a pre-existing anonymous/NNTP target row
         // must NOT copy merge_from_id.submitter_email onto target_id.

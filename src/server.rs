@@ -10586,6 +10586,7 @@ F:\tdrivers/custom/
             severity: crate::db::Severity::High,
             severity_explanation: Some("Exploitable UAF".to_string()),
             problem: "Use-after-free in btrfs".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })

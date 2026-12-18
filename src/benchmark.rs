@@ -2278,6 +2278,7 @@ async fn finalize_ancestor_patchset_state(
                         },
                         severity_explanation: seeded.severity_explanation.clone(),
                         problem: seeded.problem.clone(),
+                        inline_review: None,
                         preexisting: Some(seeded.preexisting),
                         locations: None,
                     })
@@ -2705,6 +2706,7 @@ fn populate_findings_and_stages_from_output(data: &mut CommitReviewData, output:
                             | "deduplication"
                             | "verification"
                             | "report"
+                            | "finding-inline-reviews"
                             | "summary"
                     )
                     && !name.starts_with("verification-")

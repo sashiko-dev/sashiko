@@ -41,6 +41,9 @@ pub struct StageRunRecord {
     /// Why the stage failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// True when a failure on this stage is non-fatal to the workflow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_fatal: bool,
 }
 
 /// Execution outcome and aggregated metrics from running a workflow.
@@ -83,6 +86,7 @@ fn stage_outcome_from_error(err: &anyhow::Error) -> StageOutcome {
             history: failure.history.clone(),
             skipped: false,
             error,
+            non_fatal: false,
         }
     } else {
         StageOutcome {
@@ -118,6 +122,7 @@ fn record_stage_outcome(
         history_start,
         history_end,
         error: stage_outcome.error,
+        non_fatal: stage_outcome.non_fatal,
     });
 }
 
@@ -207,6 +212,20 @@ impl WorkflowEngine {
                         return Err(err);
                     }
                 },
+
+                WorkflowStep::OptionalStage(stage) => {
+                    match stage.execute(env, state, event_cb).await {
+                        Ok(stage_outcome) => {
+                            record_stage_outcome(outcome, stage.name(), stage_outcome)
+                        }
+                        Err(err) => {
+                            warn!("Optional stage '{}' failed: {}", stage.name(), err);
+                            let mut stage_outcome = stage_outcome_from_error(&err);
+                            stage_outcome.non_fatal = true;
+                            record_stage_outcome(outcome, stage.name(), stage_outcome);
+                        }
+                    }
+                }
 
                 WorkflowStep::Parallel { stages, policy } => {
                     execute_parallel_batch(stages, *policy, env, state, event_cb, outcome).await?;
@@ -1193,5 +1212,106 @@ mod tests {
                 vec!["res_1".to_string(), "res_2".to_string()],
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_optional_stage_failure_is_non_fatal_and_continues() {
+        struct FailingOptionalProvider;
+
+        #[async_trait::async_trait]
+        impl AiProvider for FailingOptionalProvider {
+            async fn generate_content(
+                &self,
+                request: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                let prompt = request
+                    .messages
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                if prompt.contains("Optional") {
+                    return Ok(crate::ai::AiResponse {
+                        content: Some("not valid json".to_string()),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: Some(crate::ai::AiUsage {
+                            prompt_tokens: 11,
+                            completion_tokens: 7,
+                            total_tokens: 18,
+                            cached_tokens: Some(3),
+                        }),
+                        truncated: false,
+                    });
+                }
+                Ok(crate::ai::AiResponse {
+                    content: Some(r#"{"items":["kept"]}"#.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "mock".to_string(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let env = WorkflowEnv {
+            provider: Arc::new(FailingOptionalProvider),
+            tools: Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf())),
+            base_dir: temp.path(),
+            context_tag: None,
+        };
+        let mut state = DummyState::default();
+        let workflow = Workflow::builder("opt_test")
+            .optional_stage(
+                Stage::builder("opt_fail")
+                    .user_prompt(PromptTemplate::new("Optional"))
+                    .output_format(OutputFormat::json())
+                    .policy(crate::workflow::StagePolicy {
+                        max_validation_attempts: 1,
+                        ..Default::default()
+                    })
+                    .reduce(|_: &mut DummyState, _: DummyConcernsOutput| {})
+                    .build(),
+            )
+            .stage(
+                Stage::builder("after")
+                    .user_prompt(PromptTemplate::new("After"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|st: &mut DummyState, out: DummyConcernsOutput| {
+                        st.findings.extend(out.items);
+                    })
+                    .build(),
+            )
+            .build();
+
+        let finished = std::sync::Mutex::new(false);
+        let record = |event: WorkflowEvent| {
+            if let WorkflowEvent::WorkflowFinished { .. } = event {
+                *finished.lock().unwrap() = true;
+            }
+        };
+
+        let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, Some(&record))
+            .await
+            .unwrap();
+        assert!(*finished.lock().unwrap());
+        assert_eq!(state.findings, vec!["kept"]);
+        assert_eq!(outcome.stage_runs.len(), 2);
+        assert_eq!(outcome.stage_runs[0].name, "opt_fail");
+        assert!(outcome.stage_runs[0].non_fatal);
+        assert!(outcome.stage_runs[0].error.is_some());
+        assert_eq!(outcome.stage_runs[0].tokens_in, 11);
+        assert_eq!(outcome.stage_runs[0].tokens_out, 7);
+        assert_eq!(outcome.stage_runs[0].tokens_cached, 3);
+        assert!(outcome.stage_runs[0].history_end > outcome.stage_runs[0].history_start);
     }
 }

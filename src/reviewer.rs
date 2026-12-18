@@ -3649,6 +3649,10 @@ impl Reviewer {
 
                                         let problem =
                                             f["problem"].as_str().unwrap_or("").to_string();
+                                        let inline_review = f
+                                            .get("inline_review")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
                                         let severity_explanation = f["severity_explanation"]
                                             .as_str()
                                             .map(|s| s.to_string());
@@ -3675,6 +3679,7 @@ impl Reviewer {
                                                     severity,
                                                     severity_explanation,
                                                     problem,
+                                                    inline_review,
                                                     preexisting,
                                                     locations,
                                                 },
@@ -7559,6 +7564,7 @@ fi
             severity: Severity::Low,
             severity_explanation: None,
             problem: "nit".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -9553,6 +9559,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             severity: Severity::High,
             severity_explanation: Some("use-after-free".to_string()),
             problem: "UAF on error path".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -10502,6 +10509,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     severity: Severity::High,
                     severity_explanation: None,
                     problem: "Null deref".to_string(),
+                    inline_review: None,
                     preexisting: Some(false),
                     locations: None,
                 })
@@ -10511,6 +10519,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     severity: Severity::Medium,
                     severity_explanation: None,
                     problem: "Leak on error".to_string(),
+                    inline_review: None,
                     preexisting: Some(false),
                     locations: None,
                 })
@@ -10681,6 +10690,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 severity: Severity::High,
                 severity_explanation: None,
                 problem: "Bug".to_string(),
+                inline_review: None,
                 preexisting: Some(false),
                 locations: None,
             })
@@ -11206,6 +11216,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             severity: Severity::High,
             severity_explanation: None,
             problem: "usb: null deref on error path".to_string(),
+            inline_review: None,
             preexisting: Some(false),
             locations: None,
         })
@@ -11431,6 +11442,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     severity: Severity::High,
                     severity_explanation: None,
                     problem: "usb: null deref".to_string(),
+                    inline_review: None,
                     preexisting: Some(false),
                     locations: None,
                 })
