@@ -133,6 +133,9 @@ pub struct LinuxPatchReviewState {
     pub fixes: String,
     /// Pre-computed deterministic `Fixes:` trailer checks and `git blame` candidates.
     pub fixes_analysis: crate::worker::fixes_check::FixesAnalysis,
+    /// History of the modified code for a `history` stage, collected only
+    /// for projects with a history profile.
+    pub code_history: Option<crate::workflows::code_history::CodeHistoryContext>,
     /// UTC date string pinned once at review start so every stage shares a
     /// byte-identical system prompt even across a UTC midnight boundary.
     pub review_date: String,

@@ -519,8 +519,9 @@ pub fn extract_diff_blame_targets(diff_only: &str) -> (Vec<String>, Vec<HunkBlam
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            current_pre_file = parse_diff_git_pre_path(rest);
+        if line.starts_with("diff --git ") {
+            current_pre_file =
+                super::location_resolver::diff_section_source(line, lines[i + 1..].iter().copied());
             if let Some(ref f) = current_pre_file
                 && f != "/dev/null"
                 && !modified_files.iter().any(|existing| existing == f)
@@ -576,17 +577,6 @@ pub fn extract_diff_blame_targets(diff_only: &str) -> (Vec<String>, Vec<HunkBlam
     }
 
     (modified_files, targets)
-}
-
-fn parse_diff_git_pre_path(rest: &str) -> Option<String> {
-    let trimmed = rest.trim();
-    let pos = trimmed.find(" b/")?;
-    let a_part = &trimmed[..pos];
-    let path = a_part
-        .strip_prefix("a/")
-        .unwrap_or(a_part)
-        .trim_matches('"');
-    (!path.is_empty()).then(|| path.to_string())
 }
 
 fn build_hunk_blame_target(
