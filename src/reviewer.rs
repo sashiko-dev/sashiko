@@ -4453,7 +4453,15 @@ async fn run_review_tool_with_cmd_and_overrides(
     cmd.env_clear();
 
     // Only restore critical, non-sensitive system variables
-    for var in &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"] {
+    for var in &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "MALLOC_ARENA_MAX",
+    ] {
         if let Ok(val) = std::env::var(var) {
             cmd.env(var, val);
         }
