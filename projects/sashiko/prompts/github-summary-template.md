@@ -55,8 +55,8 @@ with `- [<SEVERITY>]` and individual findings are separated by an empty line:
 
 - [<SEVERITY>] <short, direct problem description naming file and symbol>
 
-Where `<SEVERITY>` is strictly one of `CRITICAL`, `HIGH`, `MEDIUM`, or `LOW` in
-uppercase square brackets. If a finding is pre-existing (not introduced by this
+Where `<SEVERITY>` is strictly one of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or
+`UNKNOWN` in uppercase square brackets. If a finding is pre-existing (not introduced by this
 patch), note `(pre-existing)` at the start of its description. If a finding
 includes `prior_attribution` with an `attribution_line` (for example
 `As reported by Alice on v1`), begin its description with

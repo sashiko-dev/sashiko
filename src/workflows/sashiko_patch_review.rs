@@ -267,7 +267,7 @@ For each candidate in `inconclusive_concerns`, use the available Git and file to
 const STAGE_REPORT_INSTRUCTION: &str = r#"# Generate plain-text inline review report
 
 Generate the plain-text inline review report following the exact formatting rules and structure in `github-summary-template.md`.
-- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`), followed at the very bottom by any `[N] <reference_url>` footnote entries, or `No issues found.` if there are no findings.
+- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`, `- [UNKNOWN] ...`), followed at the very bottom by any `[N] <reference_url>` footnote entries, or `No issues found.` if there are no findings.
 - Write every finding in simple, direct LKML-style language, as an experienced maintainer replying to a patch on a mailing list would: short sentences, plain words, active voice, the concrete triggering scenario and its visible consequence, and a one-sentence fix when it is obvious. Do not hedge, inflate, use buzzwords, restate the patch, or describe the review process.
 - If any finding has `"preexisting": true`, state explicitly in its explanation that the issue was not introduced by this change.
 - If any finding includes `"prior_attribution"` with an `"attribution_line"` (for example `"As reported by Alice on v1"`), begin that bullet's description with `<attribution_line> [N], ...` integrated naturally into the opening sentence (or `<attribution_line>, ...` when `reference_url` is absent), print only the reviewer's display name (never their `<email>` address), number footnotes sequentially (`[1]`, `[2]`, ...) across the review, and list all `[N] <reference_url>` entries together at the very bottom of the review when `reference_url` is present, with no backticks or markdown link syntax.
@@ -704,10 +704,11 @@ fn validate_github_summary_format(
                 || l.starts_with("- [HIGH]")
                 || l.starts_with("- [MEDIUM]")
                 || l.starts_with("- [LOW]")
+                || l.starts_with("- [UNKNOWN]")
         });
         if !has_severity_bullet {
             return Err(
-                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', or '- [LOW]'. Include every finding."
+                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', '- [LOW]', or '- [UNKNOWN]'. Include every finding."
                     .to_string(),
             );
         }
@@ -743,10 +744,12 @@ pub fn format_sashiko_inline_findings(text: &str) -> String {
             || l.starts_with("- [HIGH]")
             || l.starts_with("- [MEDIUM]")
             || l.starts_with("- [LOW]")
+            || l.starts_with("- [UNKNOWN]")
             || l.starts_with("- [critical]")
             || l.starts_with("- [high]")
             || l.starts_with("- [medium]")
-            || l.starts_with("- [low]");
+            || l.starts_with("- [low]")
+            || l.starts_with("- [unknown]");
 
         if is_bullet_severity
             && !out_lines.is_empty()
@@ -1739,12 +1742,22 @@ mod tests {
     }
 
     #[test]
+    fn report_accepts_unknown_as_the_only_severity() {
+        let state = SashikoPatchReviewState {
+            findings: vec![serde_json::json!({"severity": "Unknown", "problem": "Test issue"})],
+            ..Default::default()
+        };
+        assert!(validate_github_summary_format("- [UNKNOWN] Test issue.", &state).is_ok());
+        assert!(validate_github_summary_format("No issues found.", &state).is_err());
+    }
+
+    #[test]
     fn test_format_sashiko_inline_findings_inserts_empty_lines() {
-        let raw = "- [HIGH] First finding line one\n  first finding continuation.\n- [MEDIUM] Second finding line one\n  second finding continuation.\n- [LOW] Third finding.";
+        let raw = "- [HIGH] First finding line one\n  first finding continuation.\n- [MEDIUM] Second finding line one\n  second finding continuation.\n- [LOW] Third finding.\n- [UNKNOWN] Fourth finding.\n- [unknown] Fifth finding.";
         let formatted = format_sashiko_inline_findings(raw);
         assert_eq!(
             formatted,
-            "- [HIGH] First finding line one\n  first finding continuation.\n\n- [MEDIUM] Second finding line one\n  second finding continuation.\n\n- [LOW] Third finding."
+            "- [HIGH] First finding line one\n  first finding continuation.\n\n- [MEDIUM] Second finding line one\n  second finding continuation.\n\n- [LOW] Third finding.\n\n- [UNKNOWN] Fourth finding.\n\n- [unknown] Fifth finding."
         );
         // Idempotent when already separated by empty lines
         assert_eq!(format_sashiko_inline_findings(&formatted), formatted);

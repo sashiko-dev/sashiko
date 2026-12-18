@@ -261,7 +261,7 @@ For each candidate in `inconclusive_concerns`, use the available Git and file to
 const STAGE_REPORT_INSTRUCTION: &str = r#"# Generate plain-text inline review report
 
 Generate the plain-text inline review report following the exact formatting rules and structure in `report-template.md`.
-- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`), or `No issues found.` if there are no findings.
+- Output ONLY a plain bulleted list of ALL findings ordered from highest severity to lowest (`- [CRITICAL] ...`, `- [HIGH] ...`, `- [MEDIUM] ...`, `- [LOW] ...`, `- [UNKNOWN] ...`), or `No issues found.` if there are no findings.
 - If any finding has `"preexisting": true`, state explicitly in its explanation that the issue was not introduced by this change.
 - Do NOT include `Summary:` or `Findings:` headers.
 - Do NOT use backticks, markdown code blocks, or markdown headings. Wrap all lines at 78 characters or fewer."#;

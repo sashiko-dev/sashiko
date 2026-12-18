@@ -376,6 +376,7 @@
         .ai-comment-high { border-left-color: var(--sev-high) !important; }
         .ai-comment-medium { border-left-color: var(--sev-medium) !important; }
         .ai-comment-low { border-left-color: var(--sev-low) !important; }
+        .ai-comment-unknown { border-left-color: var(--sev-unknown) !important; }
 
         /* Thread tree */
         .thread-tree { font-size: 0.95em; }
@@ -1601,11 +1602,11 @@
 
                     let severity = null, displayLine = line, isBulletSeverity = false;
                     if (type === 'TEXT' && renderAiComments) {
-                        const severityMatch = line.match(/\[Severity:\s*(Critical|High|Medium|Low)\]/i);
-                        const bulletMatch = line.match(/^\s*-\s*\[(Critical|High|Medium|Low)\]/i);
+                        const severityMatch = line.match(/\[Severity:\s*(Critical|High|Medium|Low|Unknown)\]/i);
+                        const bulletMatch = line.match(/^\s*-\s*\[(Critical|High|Medium|Low|Unknown)\]/i);
                         if (severityMatch) {
                             severity = severityMatch[1].toLowerCase();
-                            displayLine = line.replace(/\[Severity:\s*(Critical|High|Medium|Low)\]/i, '').trim();
+                            displayLine = line.replace(severityMatch[0], '').trim();
                         } else if (bulletMatch) {
                             severity = bulletMatch[1].toLowerCase();
                             isBulletSeverity = true;
