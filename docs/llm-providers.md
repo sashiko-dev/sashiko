@@ -764,6 +764,22 @@ event type and `event_age_ms`, or nulls if no matching event has arrived.
 Unknown event types appear as `other`. These records contain no review
 text and send no traffic to the daemon.
 
+With the same wait debug filter, each parked Codex socket handoff emits
+one `socket_handoff` record. Its `reclaimed_ms`, `ping_sent_ms`, and
+`pong_received_ms` are measured from handoff start; `phase` and
+`phase_age_ms` show where a failure stopped. `other_frames` and
+`last_frame` describe unrelated frames without their payloads. `polls`,
+`wakes`, `max_wake_to_poll_us`, and `max_poll_us` separate a silent or
+incomplete peer response from slow local task polling. A large
+`max_wake_to_poll_us` can include time spent in a long poll, so check
+`max_poll_us` too. The existing one-second deadline is unchanged.
+
+Set `sashiko::ai::cache=debug` to get payload-free `cache_lookup` and
+`cache_candidates` records. They separate key creation, primary SQL
+lookup, candidate enumeration, and candidate SQL probes by conversation
+ID. These timings can identify competing local work during a socket
+handoff; they do not prove it caused a particular timeout.
+
 For an active Codex turn, compare `delta_count` and `delta_bytes` across
 `ai_wait` records to see whether the response is growing. These count
 visible agent-message updates and UTF-8 bytes, including output discarded
