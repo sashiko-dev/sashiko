@@ -4802,6 +4802,59 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
 }
 
 #[tokio::test]
+async fn parked_socket_probe_progresses_while_other_stages_occupy_the_caller() {
+    use futures_util::FutureExt;
+
+    let (server, provider) = setup();
+    let daemon = provider.connector.resolve().await.unwrap();
+    let route = provider.routes.lock().unwrap()[0].clone();
+    let (thread, mut peer) = tokio::join!(
+        Thread::start(&daemon.path, &route, &TEST_TOOLS),
+        server.thread("a")
+    );
+    let parked = thread.unwrap().park();
+    let mut resume = Box::pin(parked.resume(&route, true, None));
+    // A sibling future in the same review can occupy the caller after
+    // this poll. The daemon must still get the probe and answer it.
+    assert!(resume.as_mut().now_or_never().is_none());
+    timeout(Duration::from_secs(2), async {
+        assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+        peer.0.flush().await.unwrap();
+    })
+    .await
+    .expect("the reader needed another poll of the review future");
+    assert!(resume.await.is_ok());
+}
+
+#[tokio::test]
+async fn cancelling_parked_socket_probe_releases_the_socket() {
+    use futures_util::FutureExt;
+    use tokio::io::AsyncReadExt;
+
+    let (server, provider) = setup();
+    let daemon = provider.connector.resolve().await.unwrap();
+    let route = provider.routes.lock().unwrap()[0].clone();
+    let (thread, mut peer) = tokio::join!(
+        Thread::start(&daemon.path, &route, &TEST_TOOLS),
+        server.thread("a")
+    );
+    let mut resume = Box::pin(thread.unwrap().park().resume(&route, true, None));
+    assert!(resume.as_mut().now_or_never().is_none());
+    // Do not flush Tungstenite's automatic pong after reading the ping.
+    let ping = timeout(Duration::from_secs(2), peer.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ping.is_ping());
+    drop(resume);
+    let read = timeout(Duration::from_millis(500), peer.0.get_mut().read_u8())
+        .await
+        .expect("reader was detached until the probe deadline");
+    assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
 async fn parked_socket_handoff_bounds_partial_frames() {
     use tokio::io::AsyncWriteExt;
 
