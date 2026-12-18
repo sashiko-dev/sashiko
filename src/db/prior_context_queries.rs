@@ -592,6 +592,7 @@ impl Database {
                     thread_id: r.get(8)?,
                 });
             }
+            drop(rows);
 
             // Coverless series record patch 1 as their cover letter; its body
             // is a patch, not a cover, so its changelog is not read twice.
@@ -613,6 +614,7 @@ impl Database {
                 if let Some(mr) = mrows.next().await? {
                     raw_covers.push((ps.id, mr.get::<libsql::Value>(0)?));
                 }
+                drop(mrows);
             }
         }
 
