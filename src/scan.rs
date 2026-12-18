@@ -2316,9 +2316,6 @@ struct ChunkScanResult {
     early_exited: bool,
     candidate_bugs: Vec<crate::api::BugInput>,
     dismissed_concerns: Vec<serde_json::Value>,
-    tokens_in: usize,
-    tokens_out: usize,
-    tokens_cached: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2371,9 +2368,6 @@ async fn scan_single_chunk(
             early_exited: true,
             candidate_bugs: Vec::new(),
             dismissed_concerns: Vec::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            tokens_cached: 0,
         });
     }
 
@@ -2451,13 +2445,7 @@ async fn scan_single_chunk(
         }
     };
 
-    let outcome =
-        crate::workflow::WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb))
-            .await?;
-
-    let tokens_in = outcome.tokens_in as usize;
-    let tokens_out = outcome.tokens_out as usize;
-    let tokens_cached = outcome.tokens_cached as usize;
+    crate::workflow::WorkflowEngine::execute(&workflow, &env, &mut state, Some(&event_cb)).await?;
 
     let early_exited = state.planned_stages.is_empty()
         && state.manual_stages.as_ref().is_none_or(Vec::is_empty)
@@ -2483,25 +2471,56 @@ async fn scan_single_chunk(
         early_exited,
         candidate_bugs,
         dismissed_concerns: dismissed,
-        tokens_in,
-        tokens_out,
-        tokens_cached,
     })
 }
 
-#[cfg(feature = "server")]
+// Count at the provider boundary across all scan phases. Stage results
+// include successful responses but can miss failed attempts before a retry.
 struct TokenAccountingProvider {
     inner: std::sync::Arc<dyn crate::ai::AiProvider>,
-    tokens_in: std::sync::atomic::AtomicUsize,
-    tokens_out: std::sync::atomic::AtomicUsize,
-    tokens_cached: std::sync::atomic::AtomicUsize,
+    usage: tokio::sync::watch::Sender<crate::ai::AiUsage>,
 }
 
-#[cfg(feature = "server")]
+impl TokenAccountingProvider {
+    fn new(inner: std::sync::Arc<dyn crate::ai::AiProvider>) -> Self {
+        Self {
+            inner,
+            usage: tokio::sync::watch::Sender::new(Default::default()),
+        }
+    }
+
+    async fn finish(self: std::sync::Arc<Self>, mut summary: ScanSummary) -> ScanSummary {
+        // A cancelled dispatch may still own a reporter during cleanup.
+        // Wait for the last sender without retaining per-request records.
+        let mut totals = self.usage.subscribe();
+        drop(self);
+        while totals.changed().await.is_ok() {}
+        let usage = totals.borrow();
+        summary.tokens_in = usage.prompt_tokens;
+        summary.tokens_out = usage.completion_tokens;
+        summary.tokens_cached = usage.cached_tokens.unwrap_or_default();
+        summary
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::ai::AiProvider for TokenAccountingProvider {
     async fn prepare(&self) -> Result<()> {
         self.inner.prepare().await
+    }
+
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
+    fn map_cached_inner(
+        &self,
+        decorator: &mut Option<crate::ai::AiProviderDecorator>,
+    ) -> Option<std::sync::Arc<dyn crate::ai::AiProvider>> {
+        Some(std::sync::Arc::new(Self {
+            inner: self.inner.map_cached_inner(decorator)?,
+            usage: self.usage.clone(),
+        }))
     }
 
     fn response_model(&self, request: &crate::ai::AiRequest) -> String {
@@ -2519,18 +2538,15 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
         &self,
         request: crate::ai::AiRequest,
     ) -> Result<crate::ai::AiResponse> {
-        let resp = self.inner.generate_content(request).await?;
+        let totals = self.usage.clone();
+        let report = crate::ai::observe_failed_usage(move |usage| {
+            totals.send_modify(|total| total.accumulate(usage));
+        });
+        let resp = crate::ai::FAILED_USAGE
+            .scope(report, self.inner.generate_content(request))
+            .await?;
         if let Some(ref usage) = resp.usage {
-            self.tokens_in
-                .fetch_add(usage.prompt_tokens, std::sync::atomic::Ordering::Relaxed);
-            self.tokens_out.fetch_add(
-                usage.completion_tokens,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            self.tokens_cached.fetch_add(
-                usage.cached_tokens.unwrap_or(0),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            self.usage.send_modify(|total| total.accumulate(usage));
         }
         Ok(resp)
     }
@@ -2547,6 +2563,10 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
         self.inner.handles_request_telemetry()
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        self.inner.handles_warm_turn_gate()
+    }
+
     fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
         self.inner.get_capabilities()
     }
@@ -2561,6 +2581,10 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
     }
 }
 
@@ -2600,12 +2624,6 @@ async fn submit_scan_candidates(
     if candidate_bugs.is_empty() {
         return;
     }
-    let accounting_provider = std::sync::Arc::new(TokenAccountingProvider {
-        inner: provider.clone(),
-        tokens_in: std::sync::atomic::AtomicUsize::new(0),
-        tokens_out: std::sync::atomic::AtomicUsize::new(0),
-        tokens_cached: std::sync::atomic::AtomicUsize::new(0),
-    });
     let attributed_db = db.with_bug_actor(
         "sashiko",
         "sashiko:linux_scan",
@@ -2614,7 +2632,7 @@ async fn submit_scan_candidates(
     let bug_worker = std::sync::Arc::new(
         crate::worker::bug_worker::BugWorker::new(
             db,
-            accounting_provider.clone(),
+            provider,
             options.repo_path.to_string_lossy().to_string(),
         )
         .with_project(crate::project::ProjectId::Linux)
@@ -2787,16 +2805,6 @@ async fn submit_scan_candidates(
             }
         }
     }
-
-    summary.tokens_in += accounting_provider
-        .tokens_in
-        .load(std::sync::atomic::Ordering::Relaxed);
-    summary.tokens_out += accounting_provider
-        .tokens_out
-        .load(std::sync::atomic::Ordering::Relaxed);
-    summary.tokens_cached += accounting_provider
-        .tokens_cached
-        .load(std::sync::atomic::Ordering::Relaxed);
 }
 
 fn merge_file_prefetched_headers(chunks: &[ScanChunk], max_chars: usize) -> String {
@@ -2894,9 +2902,6 @@ async fn verify_scan_candidates_standalone(
     for (problem, res) in outcomes {
         match res {
             Ok(crate::workflows::linux_bug::StandaloneBugOutcome::Verified(bug)) => {
-                summary.tokens_in += bug.tokens_in;
-                summary.tokens_out += bug.tokens_out;
-                summary.tokens_cached += bug.tokens_cached;
                 let verified = VerifiedScanBug::from_standalone(*bug);
                 emit_scan_progress(
                     progress,
@@ -2909,15 +2914,7 @@ async fn verify_scan_candidates_standalone(
                     summary.findings.push(verified);
                 }
             }
-            Ok(crate::workflows::linux_bug::StandaloneBugOutcome::Discarded {
-                reason,
-                tokens_in,
-                tokens_out,
-                tokens_cached,
-            }) => {
-                summary.tokens_in += tokens_in;
-                summary.tokens_out += tokens_out;
-                summary.tokens_cached += tokens_cached;
+            Ok(crate::workflows::linux_bug::StandaloneBugOutcome::Discarded { reason, .. }) => {
                 tracing::info!(
                     "Scan candidate '{}' discarded by linux_bug pipeline: {}",
                     problem,
@@ -2938,17 +2935,6 @@ async fn verify_scan_candidates_standalone(
             }
             Err(e) => {
                 summary.candidates_failed += 1;
-                if let Some(pf) =
-                    e.downcast_ref::<crate::workflows::linux_bug::StandaloneBugPipelineFailure>()
-                {
-                    summary.tokens_in += pf.tokens_in;
-                    summary.tokens_out += pf.tokens_out;
-                    summary.tokens_cached += pf.tokens_cached;
-                } else if let Some(sf) = e.downcast_ref::<crate::ai::session::SessionFailure>() {
-                    summary.tokens_in += sf.usage.prompt_tokens;
-                    summary.tokens_out += sf.usage.completion_tokens;
-                    summary.tokens_cached += sf.usage.cached_tokens.unwrap_or(0);
-                }
                 let msg = e.to_string();
                 tracing::warn!(
                     "Failed to run linux_bug pipeline for scan candidate '{}': {}",
@@ -3038,7 +3024,9 @@ pub async fn run_scan(
         )
         .await,
     );
-    let provider = build_scan_provider(settings, options.concurrency).await?;
+    let provider = std::sync::Arc::new(TokenAccountingProvider::new(
+        build_scan_provider(settings, options.concurrency).await?,
+    ));
 
     let mut shared_tb = crate::toolbox::ToolBox::new(options.repo_path.clone());
     shared_tb.set_virtual_head(target_sha.clone());
@@ -3051,9 +3039,6 @@ pub async fn run_scan(
     let temperature = settings.ai.temperature;
     let effort = options.effort.or_else(|| settings.effective_effort());
 
-    let mut synthesis_tokens_in = 0usize;
-    let mut synthesis_tokens_out = 0usize;
-    let mut synthesis_tokens_cached = 0usize;
     let mut file_invariants_by_file: BTreeMap<String, String> = BTreeMap::new();
 
     let run_cartographer = options.stages.as_ref().is_none_or(|manual| {
@@ -3129,9 +3114,6 @@ pub async fn run_scan(
             let (f_idx, file_path, res) = outcome;
             match res {
                 Ok(sr) => {
-                    synthesis_tokens_in += sr.usage.prompt_tokens;
-                    synthesis_tokens_out += sr.usage.completion_tokens;
-                    synthesis_tokens_cached += sr.usage.cached_tokens.unwrap_or(0);
                     let contract_notes = sr.output.architecture_contract_notes.trim().to_string();
                     if !contract_notes.is_empty() {
                         for chunk in &mut loaded_files[f_idx].chunks {
@@ -3147,11 +3129,6 @@ pub async fn run_scan(
                     }
                 }
                 Err(e) => {
-                    if let Some(sf) = e.downcast_ref::<crate::ai::session::SessionFailure>() {
-                        synthesis_tokens_in += sf.usage.prompt_tokens;
-                        synthesis_tokens_out += sf.usage.completion_tokens;
-                        synthesis_tokens_cached += sf.usage.cached_tokens.unwrap_or(0);
-                    }
                     tracing::warn!(
                         "Contract cartographer pass skipped for '{}': {}",
                         file_path,
@@ -3224,9 +3201,6 @@ pub async fn run_scan(
         min_severity: Some(options.min_severity),
         files_scanned: files.len(),
         chunks_total,
-        tokens_in: synthesis_tokens_in,
-        tokens_out: synthesis_tokens_out,
-        tokens_cached: synthesis_tokens_cached,
         ..Default::default()
     };
 
@@ -3239,9 +3213,6 @@ pub async fn run_scan(
                 } else {
                     summary.chunks_analyzed += 1;
                 }
-                summary.tokens_in += chunk_res.tokens_in;
-                summary.tokens_out += chunk_res.tokens_out;
-                summary.tokens_cached += chunk_res.tokens_cached;
                 summary
                     .dismissed_concerns
                     .extend(chunk_res.dismissed_concerns);
@@ -3251,13 +3222,8 @@ pub async fn run_scan(
                     }
                 }
             }
-            Err(e) => {
+            Err(_) => {
                 summary.chunks_failed += 1;
-                if let Some(wf) = e.downcast_ref::<crate::workflow::WorkflowFailure>() {
-                    summary.tokens_in += wf.outcome.tokens_in as usize;
-                    summary.tokens_out += wf.outcome.tokens_out as usize;
-                    summary.tokens_cached += wf.outcome.tokens_cached as usize;
-                }
             }
         }
     }
@@ -3266,7 +3232,7 @@ pub async fn run_scan(
     if let Some(db) = submit_db {
         submit_scan_candidates(
             db,
-            provider,
+            provider.clone(),
             &options,
             settings,
             &target_sha,
@@ -3275,7 +3241,7 @@ pub async fn run_scan(
             progress,
         )
         .await;
-        return Ok(summary);
+        return Ok(provider.finish(summary).await);
     }
 
     verify_scan_candidates_standalone(
@@ -3289,12 +3255,212 @@ pub async fn run_scan(
     )
     .await;
 
-    Ok(summary)
+    Ok(provider.finish(summary).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cache")]
+    #[tokio::test(start_paused = true)]
+    async fn scan_cache_hits_bypass_warmup_and_share_usage() -> Result<()> {
+        use crate::ai::{
+            AiProvider, AiRequest, AiResponse, ProviderCapabilities, cache::CachingAiProvider,
+            decorate_uncached,
+        };
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+
+        struct Remote(Notify);
+        #[async_trait::async_trait]
+        impl AiProvider for Remote {
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                if request.messages[0].content.as_deref() == Some("miss") {
+                    self.0.notify_one();
+                    return std::future::pending().await;
+                }
+                Ok(serde_json::from_value(serde_json::json!({
+                    "usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}
+                }))?)
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "remote".into(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let remote = Arc::new(Remote(Notify::new()));
+        let cache = CachingAiProvider::new(remote.clone(), ":memory:", 30).await?;
+        let hit: AiRequest = serde_json::from_value(serde_json::json!({
+            "system": "x".repeat(crate::workflow::warm_gate::DEFAULT_MIN_PREFIX_BYTES),
+            "messages": [{"role":"user","content":"hit"}]
+        }))?;
+        cache.generate_content(hit.clone()).await?;
+        let provider = Arc::new(TokenAccountingProvider::new(Arc::new(cache)));
+        {
+            let gated = decorate_uncached(provider.clone(), |inner| {
+                Arc::new(crate::workflow::WarmTurnGateProvider::new(inner))
+            });
+            let mut miss = hit.clone();
+            miss.messages[0].content = Some("miss".into());
+            let mut leader = gated.generate_content(miss);
+            tokio::select! {
+                _ = &mut leader => panic!("uncached leader should be pending"),
+                _ = remote.0.notified() => {}
+            }
+            timeout(Duration::from_secs(1), gated.generate_content(hit)).await??;
+        }
+        let summary = provider.finish(ScanSummary::default()).await;
+        assert_eq!(summary.tokens_in, 20);
+        assert_eq!(summary.tokens_cached, 20);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_counts_failed_retry_response_and_cancelled_usage_once() {
+        use crate::ai::{
+            AiProvider, AiRequest, AiResponse, AiUsage, FAILED_USAGE, ProviderCapabilities,
+            backoff_provider::BackoffProvider, gemini::GeminiError, quota::QuotaManager,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Waker};
+
+        struct Metered {
+            calls: AtomicUsize,
+            pending: tokio::sync::mpsc::UnboundedSender<crate::ai::FailedUsageReporter>,
+        }
+        #[async_trait::async_trait]
+        impl AiProvider for Metered {
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                match self.calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        crate::ai::report_failed_usage(
+                            "test".into(),
+                            AiUsage {
+                                prompt_tokens: 12,
+                                completion_tokens: 2,
+                                cached_tokens: Some(9),
+                                total_tokens: 14,
+                            },
+                        );
+                        Err(GeminiError::TransientError(Default::default(), "retry".into()).into())
+                    }
+                    1 => Ok(serde_json::from_value(serde_json::json!({
+                        "usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}
+                    }))?),
+                    _ => {
+                        self.pending.send(FAILED_USAGE.with(Arc::clone)).unwrap();
+                        std::future::pending().await
+                    }
+                }
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "test".into(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        let (pending, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inner = Arc::new(Metered {
+            calls: AtomicUsize::new(0),
+            pending,
+        });
+        let provider = Arc::new(TokenAccountingProvider::new(Arc::new(
+            BackoffProvider::new(inner, Arc::new(QuotaManager::new()), None),
+        )));
+        provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut call = provider.generate_content(AiRequest::default());
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        let report = rx.try_recv().unwrap();
+        let mut finish = std::pin::pin!(provider.finish(ScanSummary::default()));
+        assert!(finish.as_mut().poll(&mut cx).is_pending());
+        report(
+            "test".into(),
+            AiUsage {
+                prompt_tokens: 5,
+                completion_tokens: 1,
+                cached_tokens: Some(3),
+                total_tokens: 6,
+            },
+        );
+        drop(report);
+        let summary = finish.await;
+        assert_eq!(summary.tokens_in, 37);
+        assert_eq!(summary.tokens_out, 7);
+        assert_eq!(summary.tokens_cached, 12);
+    }
+
+    #[tokio::test]
+    async fn decorated_scan_prepares_only_the_cache_identity() -> Result<()> {
+        use crate::ai::{
+            AiProvider, AiRequest, AiResponse, ProviderCapabilities, quota::QuotaManager,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Default)]
+        struct Probe {
+            full: AtomicUsize,
+            cache: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AiProvider for Probe {
+            async fn prepare(&self) -> Result<()> {
+                self.full.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn prepare_cache(&self) -> Result<()> {
+                self.cache.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                panic!("cache setup cannot dispatch a request")
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "probe".into(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let probe = Arc::new(Probe::default());
+        let mut ai = crate::settings::Settings::new()?.ai;
+        ai.provider = "codex-cli".into();
+        ai.log_turns = true;
+        let decorated = crate::local_review::decorate_provider(
+            probe.clone(),
+            &ai,
+            &Arc::new(tokio::sync::Semaphore::new(1)),
+            &Arc::new(QuotaManager::new()),
+            &None,
+        );
+        let provider = crate::workflow::WarmTurnGateProvider::new(Arc::new(
+            TokenAccountingProvider::new(decorated),
+        ));
+        provider.prepare_cache().await?;
+        assert_eq!(probe.cache.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.full.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_sanitize_scan_path_valid_and_invalid() {

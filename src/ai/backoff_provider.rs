@@ -40,6 +40,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use crate::ai::quota::QuotaManager;
+use crate::ai::wait_trace::Wait;
 use crate::ai::{
     AiErrorClass, AiProvider, AiProviderDecorator, AiRequest, AiResponse, CacheStats,
     ProviderCapabilities, classify_ai_error, classify_ai_error_detail, get_log_prefix,
@@ -370,6 +371,10 @@ impl AiProvider for BackoffProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         // A shared catalog refresh can outlast several pacing intervals.
         // Reserve each slot and start request timing only after it finishes.
@@ -378,6 +383,10 @@ impl AiProvider for BackoffProvider {
         let mut attempt: u32 = 0;
         let mut transient_streak: i32 = 0;
         let record_telemetry = !self.inner.handles_request_telemetry();
+        let quota = self.quota.clone();
+        let report = crate::ai::observe_failed_usage(move |usage| {
+            quota.record_tokens(usage.uncached_tokens());
+        });
         loop {
             // Honour any active global rate-limit window before trying. The
             // wait is reported so a caller can keep it off its own deadline.
@@ -387,9 +396,13 @@ impl AiProvider for BackoffProvider {
                     QuotaWaitGuard(b.as_ref())
                 });
                 if self.inner.handles_dispatch_gate() {
-                    self.quota.wait_for_cooldown().await
+                    Wait::new("cooldown", request.conversation_id)
+                        .delay(self.quota.wait_for_cooldown())
+                        .await
                 } else {
-                    self.quota.wait_for_access().await
+                    Wait::new("quota", request.conversation_id)
+                        .delay(self.quota.wait_for_access())
+                        .await
                 }
             };
             if let Some(budget) = &self.budget {
@@ -407,7 +420,9 @@ impl AiProvider for BackoffProvider {
                         })
                     })
                     .flatten();
-                self.inner.generate_content(request.clone()).await
+                crate::ai::FAILED_USAGE
+                    .scope(report.clone(), self.inner.generate_content(request.clone()))
+                    .await
             };
             if let Some(started) = call_started {
                 crate::metrics::observe_ai_request_duration(started.elapsed());
@@ -415,9 +430,9 @@ impl AiProvider for BackoffProvider {
 
             match response_res {
                 Ok(response) => {
-                    self.quota.report_success().await;
                     let actual_tokens = response.usage.as_ref().map_or(0, |u| u.uncached_tokens());
                     self.quota.record_tokens(actual_tokens);
+                    self.quota.report_success().await;
                     return Ok(response);
                 }
                 Err(e) => {
@@ -460,7 +475,9 @@ impl AiProvider for BackoffProvider {
                                 retry_target,
                                 e
                             );
-                            sleep(jittered).await;
+                            Wait::new("backoff", request.conversation_id)
+                                .delay(sleep(jittered))
+                                .await;
                         }
                         AiErrorClass::Fatal => return Err(e),
                     }
@@ -493,6 +510,10 @@ impl AiProvider for BackoffProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
     }
 
     fn response_model(&self, request: &AiRequest) -> String {
@@ -537,6 +558,15 @@ mod tests {
         async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n < self.fail_times {
+                crate::ai::report_failed_usage(
+                    "mock".into(),
+                    crate::ai::AiUsage {
+                        prompt_tokens: 12,
+                        cached_tokens: Some(9),
+                        completion_tokens: 2,
+                        total_tokens: 14,
+                    },
+                );
                 let err = match self.behaviour {
                     Behaviour::Transient => {
                         GeminiError::TransientError(Duration::from_secs(0), "503 overloaded".into())
@@ -660,6 +690,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp.content.as_deref(), Some("ok"));
         assert_eq!(m.calls.load(Ordering::SeqCst), 4); // 3 transient failures + success
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_usage_throttles_retries_only_for_uncached_tokens() {
+        // A failed call spends five uncached tokens. With room for six,
+        // neither the cached prefix nor a second charge should delay us.
+        for limit in [6, 5] {
+            let inner = mock(Behaviour::Transient, 1, Duration::ZERO);
+            let quota = Arc::new(QuotaManager::with_limits(None, Some(limit)));
+            let provider = BackoffProvider::new(inner.clone(), quota, None);
+            let start = tokio::time::Instant::now();
+            provider.generate_content(dummy_request()).await.unwrap();
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(start.elapsed() >= Duration::from_secs(60), limit == 5);
+        }
     }
 
     #[tokio::test]

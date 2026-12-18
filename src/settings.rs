@@ -14,7 +14,10 @@
 
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 pub use crate::ai::{EffortMode, model_supports_effort};
 use crate::project::ProjectId;
@@ -744,14 +747,14 @@ pub struct ClaudeCliSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-#[allow(unused)]
 pub struct CodexCliSettings {
-    /// Reasoning effort passed as `codex exec -c model_reasoning_effort=<v>`.
+    /// Allow Codex to start its daemon if it reports that it is stopped.
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    /// Reasoning effort passed in the thread config.
     /// Valid values: "none", "minimal", "low", "medium", "high", "xhigh",
-    /// "max". Leave unset for the account default. A `-c` override outranks
-    /// `~/.codex/config.toml`, but not an enterprise-managed requirements
-    /// layer, which substitutes its own value whatever the origin. A run
-    /// whose effort that layer substitutes fails.
+    /// "max". Leave unset for the account default. Fail if the daemon
+    /// reports a different effort than the one requested.
     #[serde(default)]
     pub effort: Option<String>,
     /// Cyber access requested for the primary model. `auto` selects the
@@ -798,7 +801,8 @@ pub enum CodexCyberAccess {
 #[serde(deny_unknown_fields)]
 pub struct CodexCliFallback {
     pub model: String,
-    /// Leave unset to use this model's account default.
+    /// Leave unset to use the model catalog's default reasoning effort.
+    /// A route change needs an explicit effort if no default is advertised.
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -2156,6 +2160,39 @@ impl Settings {
         Self::resolved_repo_local_with(&path, &dir, Self::checkout_toplevel_in(&dir).as_deref())
     }
 
+    /// Codex may start a persistent service. A required target has to
+    /// resolve to a known worktree or bare repository. Check the supplied
+    /// directory too: core.worktree can point outside it.
+    pub fn config_in_codex_target(path: &Path, repo: &Path) -> bool {
+        let (Ok(path), Ok(dir)) = (std::path::absolute(path), repo.canonicalize()) else {
+            return true;
+        };
+        // The operator explicitly selected this target, which can be a
+        // bare mirror. Limit the override to these read-only path probes.
+        let rev_parse = |arg: &str| {
+            Self::bounded_git_output(&dir, &["-c", "safe.bareRepository=all", "rev-parse", arg])
+        };
+        let root = |arg: &str| {
+            let out = rev_parse(arg)?;
+            let name = std::str::from_utf8(&out).ok()?.trim_end_matches('\n');
+            let root = Path::new(name);
+            if !root.is_absolute() {
+                return None;
+            }
+            root.canonicalize().ok()
+        };
+        let top = root("--show-toplevel").or_else(|| {
+            if rev_parse("--is-bare-repository")? != b"true\n" {
+                return None;
+            }
+            root("--absolute-git-dir")
+        });
+        // A bare repository can be part of a larger checkout. Git stops
+        // there, but the enclosing worktree can still supply the settings.
+        Self::resolved_repo_local_with(&path, &dir, top.as_deref())
+            || Self::config_in_resolved_worktree(&path, &dir)
+    }
+
     /// Check an optional worktree without treating a plain directory (such
     /// as the operator's home) as a checkout. The .git directory or linked
     /// worktree file marks the boundary even if Git refuses to open it.
@@ -2167,11 +2204,29 @@ impl Settings {
         let Ok(path) = std::path::absolute(path) else {
             return true;
         };
+        Self::config_in_resolved_worktree(&path, &dir)
+    }
+
+    fn config_in_resolved_worktree(path: &Path, dir: &Path) -> bool {
         for root in dir.ancestors() {
             match root.join(".git").try_exists() {
-                Ok(true) => return Self::config_path_is_repo_local(&path, &dir, root),
-                Ok(false) => continue,
+                Ok(true) => return Self::config_path_is_repo_local(path, dir, root),
+                Ok(false) => {}
                 Err(_) => return true,
+            }
+            // HEAD and objects can also be ordinary tracked paths inside
+            // a worktree. They cannot rule out an enclosing checkout.
+            let Ok(head) = root.join("HEAD").try_exists() else {
+                return true;
+            };
+            if !head {
+                continue;
+            }
+            let Ok(objects) = root.join("objects").try_exists() else {
+                return true;
+            };
+            if objects && Self::config_path_is_repo_local(path, dir, root) {
+                return true;
             }
         }
         false
@@ -2236,13 +2291,66 @@ impl Settings {
 
     /// The checkout root containing `cwd`, resolved by running git there.
     fn checkout_toplevel_in(cwd: &Path) -> Option<PathBuf> {
-        let out = crate::git_cmd::in_dir(cwd)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
+        let output = Self::bounded_git_output(cwd, &["rev-parse", "--show-toplevel"])?;
+        toplevel_from_git(cwd, true, &output).canonicalize().ok()
+    }
+
+    /// Git probes used before the signal handlers are installed must not
+    /// hang on a checkout-controlled repository or produce unbounded output.
+    /// A temporary file prevents a pipe writer from blocking while we poll.
+    fn bounded_git_output(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+        let mut command = crate::git_cmd::in_dir(cwd);
+        command.args(args);
+        Self::bounded_command_output(command)
+    }
+
+    fn bounded_command_output(command: std::process::Command) -> Option<Vec<u8>> {
+        Self::bounded_command_output_with_timeout(command, Duration::from_secs(3))
+    }
+
+    fn bounded_command_output_with_timeout(
+        mut command: std::process::Command,
+        timeout: Duration,
+    ) -> Option<Vec<u8>> {
+        const MAX_OUTPUT: u64 = 8 * 1024;
+        let mut output = tempfile::tempfile().ok()?;
+        let writer = output.try_clone().ok()?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        toplevel_from_git(cwd, out.status.success(), &out.stdout)
-            .canonicalize()
-            .ok()
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return None,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => {}
+            }
+            if started.elapsed() >= timeout
+                || output
+                    .metadata()
+                    .map_or(true, |meta| meta.len() > MAX_OUTPUT)
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if output.metadata().ok()?.len() > MAX_OUTPUT {
+            return None;
+        }
+        output.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        output.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= MAX_OUTPUT).then_some(bytes)
     }
 
     pub fn user_config_path() -> PathBuf {
@@ -3804,6 +3912,31 @@ concurrency = 4
         let top =
             Settings::checkout_toplevel_in(tmp.path()).expect("a git repository has a toplevel");
         assert_eq!(top, tmp.path().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bounded_command_output_rejects_hangs_and_oversized_replies() {
+        let mut normal = std::process::Command::new("sh");
+        normal.args(["-c", "printf 'root\\n'"]);
+        assert_eq!(
+            Settings::bounded_command_output_with_timeout(normal, Duration::from_secs(1)),
+            Some(b"root\n".to_vec())
+        );
+
+        let mut oversized = std::process::Command::new("sh");
+        oversized.args(["-c", "printf '%09000d' 0"]);
+        assert!(
+            Settings::bounded_command_output_with_timeout(oversized, Duration::from_secs(1))
+                .is_none()
+        );
+
+        let mut hung = std::process::Command::new("sh");
+        hung.args(["-c", "exec sleep 30"]);
+        assert!(
+            Settings::bounded_command_output_with_timeout(hung, Duration::from_millis(20))
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

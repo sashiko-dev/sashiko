@@ -1,5 +1,10 @@
 # DESIGN: Review-Scoped Codex Cyber Fallback
 
+The [daemon transport](DESIGN_CODEX_CLI_DAEMON.md) supersedes the
+original CLI discovery, event stream, retry prompts and context-window
+handling below. The daemon provider requires the original live thread
+with a recorded failed turn and does not reconstruct a refused request.
+
 ## Problem
 
 A Codex review stage can be refused by cybersecurity policy after the CLI

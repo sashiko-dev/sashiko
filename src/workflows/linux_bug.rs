@@ -526,8 +526,7 @@ Return ONLY a valid JSON object matching this schema:
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let parsed: VerificationJson = crate::workflow::output::parse_json_from_text(text)
-            .map_err(|e| ValidationError::FormatViolation(e.to_string()))?;
+        let parsed: VerificationJson = crate::workflow::output::parse_session_json(text)?;
         Ok(parsed)
     }
 }
@@ -949,8 +948,7 @@ Return ONLY a valid JSON object matching this schema:
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let parsed: NormalizationJson = crate::workflow::output::parse_json_from_text(text)
-            .map_err(|e| ValidationError::FormatViolation(e.to_string()))?;
+        let parsed: NormalizationJson = crate::workflow::output::parse_session_json(text)?;
         let title = parsed.canonical_title.trim();
         if title.is_empty() {
             return Err(ValidationError::FormatViolation(
@@ -1551,8 +1549,7 @@ impl LlmSession for DedupSession<'_> {
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let parsed: DedupJson = crate::workflow::output::parse_json_from_text(text)
-            .map_err(ValidationError::FormatViolation)?;
+        let parsed: DedupJson = crate::workflow::output::parse_session_json(text)?;
 
         if parsed.is_duplicate {
             if let Some(dup_id) = parsed.duplicate_of_id {
@@ -1677,8 +1674,7 @@ Return ONLY a valid JSON object matching this schema:
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let mut parsed: TracingJson = crate::workflow::output::parse_json_from_text(text)
-            .map_err(|e| ValidationError::FormatViolation(e.to_string()))?;
+        let mut parsed: TracingJson = crate::workflow::output::parse_session_json(text)?;
 
         if let Some(ref mut sha) = parsed.introducing_commit_sha {
             *sha = sha.trim().to_string();
@@ -1867,8 +1863,7 @@ Return ONLY a valid JSON object matching:
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let parsed: SeverityJson = crate::workflow::output::parse_json_from_text(text)
-            .map_err(|e| ValidationError::FormatViolation(e.to_string()))?;
+        let parsed: SeverityJson = crate::workflow::output::parse_session_json(text)?;
         let _ = Severity::from_str(&parsed.severity);
         Ok(parsed)
     }
@@ -2315,6 +2310,7 @@ Write the report for this bug following the system prompt. Distill the descripti
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("").trim();
+        crate::workflow::output::check_completion(text)?;
         if text.is_empty() {
             return Err(ValidationError::FormatViolation("Output was empty".into()));
         }
@@ -5320,8 +5316,7 @@ impl LlmSession for VerifyUpstreamFixSession<'_> {
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        let mut parsed: UpstreamFixVerdict = crate::workflow::output::parse_json_from_text(text)
-            .map_err(ValidationError::FormatViolation)?;
+        let mut parsed: UpstreamFixVerdict = crate::workflow::output::parse_session_json(text)?;
 
         parsed.status = parsed.status.trim().to_lowercase();
         if !matches!(
@@ -6292,8 +6287,7 @@ impl LlmSession for SecurityEvalSession<'_> {
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
         let parsed: crate::security_eval::RawSecurityEvaluationOutput =
-            crate::workflow::output::parse_json_from_text(text)
-                .map_err(ValidationError::FormatViolation)?;
+            crate::workflow::output::parse_session_json(text)?;
         let threat_model_sha = self.threat_model.map(|tm| tm.commit.clone());
         crate::security_eval::SecurityEvaluation::from_raw_output(
             parsed,
@@ -7227,6 +7221,14 @@ mod tests {
         let runner = SessionRunner::new(&mock_provider);
         let res = runner.run(&mut session).await.unwrap();
         assert!(res.output.contains("int *ptr = alloc();"));
+
+        let incomplete = MockAiProvider {
+            response_text: r#"{"sashiko_completed":false,"reason":"No report"}"#.into(),
+        };
+        let Err(err) = SessionRunner::new(&incomplete).run(&mut session).await else {
+            panic!("expected an incomplete report to stop the session");
+        };
+        assert!(crate::ai::codex_cli::is_incomplete_error(&err));
     }
 
     #[test]

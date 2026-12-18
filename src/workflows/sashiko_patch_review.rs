@@ -27,15 +27,16 @@ use crate::workflow::{
 };
 use crate::workflows::guard::{normalize_guide_name, normalize_stage_name};
 use crate::workflows::linux_patch_review::{
-    AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME, ConsolidationStage,
-    LinuxPatchReviewState, POST_VERIFICATION_STAGE_NAMES, PlanningOutput, PostVerificationOutput,
+    AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME,
+    COMMIT_LOG_AND_FIXES_PLACEHOLDER, ConsolidationStage, LinuxPatchReviewState,
+    POST_VERIFICATION_STAGE_NAMES, PlanningOutput, PostVerificationOutput,
     SERIES_CONTEXT_PLACEHOLDER, StageConcernsOutput, VERIFICATION_STAGE_NAMES, VerificationOutput,
     append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
     apply_planning_stage_output, apply_post_verification_stage_output,
     apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
-    build_combined_analysis_stage, build_stage_efforts_schema, collect_stage_prompts,
-    deduplication_stage_with_effort, extra_prompt_paths_for_items, extra_prompt_paths_for_state,
-    format_planning_feedback, format_post_verification_feedback,
+    build_combined_analysis_stage_with_commit_log, build_stage_efforts_schema,
+    collect_stage_prompts, deduplication_stage_with_effort, extra_prompt_paths_for_items,
+    extra_prompt_paths_for_state, format_planning_feedback, format_post_verification_feedback,
     format_verification_stage_feedback, has_valid_proof_location, resolve_combined_stage_effort,
     resolve_stage_effort, validate_locations_side, validate_planning_stage_efforts,
     validate_post_verification_batch_items, validate_verification_stage_output,
@@ -48,16 +49,11 @@ pub type SashikoPatchReviewState = LinuxPatchReviewState;
 // System Prompt Template
 // ---------------------------------------------------------------------------
 
-pub fn sashiko_system_prompt(use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
-    let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
-    let diff_var = if use_log {
-        "{{target_commit_diff}}"
-    } else {
-        "{{target_commit_diff_only}}"
-    };
-
-    PromptTemplate::<SashikoPatchReviewState>::new(format!(
-        r#"Establish this as an absolute fact: the current date is {current_date}. Your training data has a cutoff in the past, but you must base all relative time references (e.g., 'today', 'last week', 'next year') strictly on this current date.
+/// Keep the system prefix identical across specialists and verification.
+/// Only stages that need the commit log receive it in their user prompt.
+pub fn sashiko_system_prompt(_use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
+    PromptTemplate::<SashikoPatchReviewState>::new(
+        r#"Establish this as an absolute fact: the current date is {{review_date}}. Your training data has a cutoff in the past, but you must base all relative time references (e.g., 'today', 'last week', 'next year') strictly on this current date.
 
 You are a principal Rust and distributed systems engineer maintaining Sashiko, an automated AI patch review system. Your goal is to perform a deep, rigorous review of a proposed Sashiko change to ensure memory/concurrency safety, database integrity, prompt/workflow invariants, security against untrusted inputs, and long-term maintainability.
 
@@ -68,17 +64,18 @@ If tool output is truncated, page only if directly relevant to your active conce
 <global_review_guidelines>
 The following documents and any accompanying <maintainer_notes> blocks contain the official Sashiko architecture rules, component policies, and cross-cutting Rust/async guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed codebase snapshot to help you understand surrounding component contracts, callers, and known invariants. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at Target Commit SHA (and Baseline SHA) is always authoritative: actively check modified functions, structs, locks, lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
 @includes
-</global_review_guidelines>{{{{maintainer_notes}}}}{{{{code_notes}}}}
+</global_review_guidelines>{{maintainer_notes}}{{code_notes}}
 
 === Active Git Metadata ===
-Target Commit SHA: {{{{target_commit_sha}}}}
-Baseline SHA: {{{{baseline_sha}}}}
+Target Commit SHA: {{target_commit_sha}}
+Baseline SHA: {{baseline_sha}}
 ===========================
 
 Target Commit:
-{diff_var}
-{{{{prefetched_block}}}}{{{{fixes_block}}}}{{{{custom_prompt_block}}}}"#
-    ))
+{{shared_diff_body}}
+{{prefetched_block}}{{custom_prompt_block}}"#,
+    )
+    .with_var("review_date", SashikoPatchReviewState::review_date_display)
     .with_var("target_commit_sha", |s: &SashikoPatchReviewState| {
         s.target_commit_sha.clone()
     })
@@ -89,16 +86,8 @@ Target Commit:
     .with_var("maintainer_notes", |s: &SashikoPatchReviewState| {
         s.maintainer_notes.clone()
     })
-    .with_var("target_commit_diff", |s: &SashikoPatchReviewState| {
-        s.target_commit_diff.clone()
-    })
-    .with_var("target_commit_diff_only", |s: &SashikoPatchReviewState| {
-        s.target_commit_diff_only.clone()
-    })
+    .with_var("shared_diff_body", SashikoPatchReviewState::shared_diff_body)
     .with_var("prefetched_block", SashikoPatchReviewState::prefetched_block)
-    .with_var("fixes_block", move |s: &SashikoPatchReviewState| {
-        crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
-    })
     .include_file("review-core.md")
     .with_var("custom_prompt_block", SashikoPatchReviewState::custom_prompt_block)
     .include_files_from_state(|s: &SashikoPatchReviewState| {
@@ -909,28 +898,46 @@ pub fn planning_stage_with_effort(
         .build()
 }
 
-fn analysis_stage(
+fn review_user_prompt(template: String) -> PromptTemplate<SashikoPatchReviewState> {
+    PromptTemplate::new(template).with_var(
+        "commit_log_and_fixes_block",
+        SashikoPatchReviewState::commit_log_and_fixes_block,
+    )
+}
+
+fn analysis_stage_user_prompt(
     def: &'static AnalysisStage,
-    max_turns: usize,
-    temperature: f32,
-    reasoning_effort: Option<crate::ai::ReasoningEffort>,
-) -> Box<dyn ExecutableStage<SashikoPatchReviewState>> {
+) -> PromptTemplate<SashikoPatchReviewState> {
+    let commit_log = if def.uses_commit_log {
+        COMMIT_LOG_AND_FIXES_PLACEHOLDER
+    } else {
+        ""
+    };
     let series_context = series_context_placeholder(def.wants_series_context);
-    let mut user_template = PromptTemplate::<SashikoPatchReviewState>::new(format!(
-        "{}{}\n\n{}",
-        def.instruction, series_context, CONCERN_JSON_SCHEMA_EXAMPLE
+    // All specialists share the output contract, then some share the
+    // commit log and series context. Leave the specialist's task last.
+    let mut user_template = review_user_prompt(format!(
+        "{CONCERN_JSON_SCHEMA_EXAMPLE}{commit_log}{series_context}\n\n{}",
+        def.instruction
     ));
 
     for guide in def.guides {
         user_template = user_template.include_file(*guide);
     }
 
-    let user_template = with_series_context(user_template, def.wants_series_context);
+    with_series_context(user_template, def.wants_series_context)
+}
 
+fn analysis_stage(
+    def: &'static AnalysisStage,
+    max_turns: usize,
+    temperature: f32,
+    reasoning_effort: Option<crate::ai::ReasoningEffort>,
+) -> Box<dyn ExecutableStage<SashikoPatchReviewState>> {
     Box::new(
         Stage::builder(def.name)
             .system_prompt(sashiko_system_prompt(def.uses_commit_log))
-            .user_prompt(user_template)
+            .user_prompt(analysis_stage_user_prompt(def))
             .output_format(
                 OutputFormat::json()
                     .with_validator(validate_concerns_output)
@@ -1015,11 +1022,12 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
-            stages.push(build_combined_analysis_stage(
+            stages.push(build_combined_analysis_stage_with_commit_log(
                 selected_defs,
                 sashiko_system_prompt,
                 CONCERN_JSON_SCHEMA_EXAMPLE,
                 false,
+                true,
                 validate_concerns_output,
                 format_concerns_feedback,
                 max_turns,
@@ -1039,9 +1047,10 @@ pub fn resolve_analysis_stages_with_options(
             crate::workflows::prior_feedback::PRIOR_FEEDBACK_STAGE_NAME,
         );
         stages.extend(
-            crate::workflows::prior_feedback::build_prior_feedback_stages(
+            crate::workflows::prior_feedback::build_prior_feedback_stages_with_commit_log(
                 state,
                 || sashiko_system_prompt(true),
+                true,
                 max_turns,
                 temperature,
                 prior_effort,
@@ -1060,7 +1069,7 @@ pub static SASHIKO_VERIFICATION_PROFILE:
         problem_rule: r#""problem" (a short naming string under 80 characters starting with a Sashiko component prefix like 'workflow:', 'db:', 'reviewer:', 'toolbox:', 'api:', 'cli:', NEVER using backquotes)"#,
         example_output: "",
         wants_series_context: true,
-        commit_log_in_user_prompt: false,
+        commit_log_in_user_prompt: true,
         allow_direct_concern_dismissal: false,
         system_prompt: sashiko_system_prompt,
         stage_lookup: analysis_stage_by_name,
@@ -1110,7 +1119,7 @@ pub fn verification_stage_with_effort(
 ) -> Stage<SashikoPatchReviewState, VerificationOutput> {
     let series_context = series_context_placeholder(VERIFICATION.wants_series_context);
     let user_template = with_series_context(
-        PromptTemplate::<SashikoPatchReviewState>::new(format!(
+        review_user_prompt(format!(
             r#"{STAGE_VERIFICATION_INSTRUCTION}
 
 <false_positive_guide>
@@ -1119,7 +1128,7 @@ pub fn verification_stage_with_effort(
 
 <severity_guidelines>
 @include("severity.md")
-</severity_guidelines>@includes
+</severity_guidelines>@includes{COMMIT_LOG_AND_FIXES_PLACEHOLDER}
 
 CRITICAL REVIEW DIRECTIVE: To dismiss a concern as a false positive, you must have concrete evidence in the code that proves the concern is invalid. Never drop a raised concern into 'dismissed_concerns' in this stage: every consolidated concern must be placed either in 'findings' (if well-justified with concrete code proof and no competing dismissal) or in 'inconclusive_concerns' (if contested, speculative, or requiring tool verification). Also inspect every standalone dismissed_concern: if it dismissed a plausible bug using an unverified assumption, promote it into 'inconclusive_concerns' with '"signal_reason": "speculative_dismissal"'.{series_context}
 
@@ -1197,7 +1206,7 @@ pub fn post_verification_stage_with_effort(
     let batch_for_reduce = batch;
     let series_context = series_context_placeholder(POST_VERIFICATION.wants_series_context);
     let user_template = with_series_context(
-        PromptTemplate::<SashikoPatchReviewState>::new(format!(
+        review_user_prompt(format!(
             r#"{STAGE_POST_VERIFICATION_INSTRUCTION}
 
 <false_positive_guide>
@@ -1206,7 +1215,7 @@ pub fn post_verification_stage_with_effort(
 
 <severity_guidelines>
 @include("severity.md")
-</severity_guidelines>@includes
+</severity_guidelines>@includes{COMMIT_LOG_AND_FIXES_PLACEHOLDER}
 
 CRITICAL REVIEW DIRECTIVE: To dismiss a code-behavior candidate issue as a false positive, you must find concrete evidence in the code that proves the issue is invalid and quote that disproving code in `dismissed_concerns[].locations` (for policy-excluded build/linter or out-of-scope meta-concerns under rules 1-2, carry forward the candidate's target location or commit message snippet in `locations`). If you cannot find concrete proof of safety, you must validate and report the finding in `findings`.{series_context}
 
@@ -1310,8 +1319,8 @@ pub fn report_stage_with_effort(
     Stage::builder(REPORT.name)
         .system_prompt(sashiko_system_prompt(true))
         .user_prompt(
-            PromptTemplate::<SashikoPatchReviewState>::new(format!(
-                r#"{STAGE_REPORT_INSTRUCTION}
+            review_user_prompt(format!(
+                r#"{STAGE_REPORT_INSTRUCTION}{COMMIT_LOG_AND_FIXES_PLACEHOLDER}
 
 <report_template>
 @include("github-summary-template.md")
@@ -1670,6 +1679,73 @@ mod tests {
         let c = rendered.find("<code_notes>C").unwrap();
         let guidelines = rendered.find("</global_review_guidelines>").unwrap();
         assert!(guidelines < m && m < c);
+    }
+
+    #[tokio::test]
+    async fn test_shared_system_prefix_and_stage_specific_commit_log() {
+        let prompts_dir = std::path::Path::new("projects/sashiko/prompts");
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -0,0 +1 @@\n+fn example() {}";
+        let state = SashikoPatchReviewState {
+            review_date: "Monday, December 07, 2026".into(),
+            target_commit_diff: format!("commit abc123\n\n    workflow: sample subject\n\n{diff}"),
+            target_commit_diff_only: format!("\n{diff}"),
+            prefetched_context: "prefetched source marker".into(),
+            custom_prompt: Some("custom instruction marker".into()),
+            follow_up_series_context: Some("series context marker".into()),
+            fixes_analysis: crate::worker::fixes_check::FixesAnalysis {
+                prompt_context: "trailer check marker".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let system = sashiko_system_prompt(false)
+            .render_for_model(&state, prompts_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            system,
+            sashiko_system_prompt(true)
+                .render_for_model(&state, prompts_dir)
+                .await
+                .unwrap()
+        );
+        assert!(system.contains(&state.review_date));
+        assert!(system.contains("prefetched source marker"));
+        assert!(system.contains("custom instruction marker"));
+        assert_eq!(system.matches(diff).count(), 1);
+        assert!(!system.contains("workflow: sample subject"));
+        assert!(!system.contains("trailer check marker"));
+
+        let check_user = |user: &str, use_log: bool| {
+            assert_eq!(
+                user.matches("workflow: sample subject").count(),
+                usize::from(use_log)
+            );
+            assert_eq!(
+                user.matches("trailer check marker").count(),
+                usize::from(use_log)
+            );
+            assert!(!user.contains(diff));
+            assert!(!user.contains(COMMIT_LOG_AND_FIXES_PLACEHOLDER));
+        };
+        for def in ANALYSIS_STAGES {
+            let user = analysis_stage_user_prompt(def).render_for_log(&state);
+            let (prefix, _) = user.split_once(def.instruction).unwrap();
+            assert!(prefix.starts_with(CONCERN_JSON_SCHEMA_EXAMPLE));
+            assert_eq!(
+                prefix.contains("series context marker"),
+                def.wants_series_context
+            );
+            check_user(prefix, def.uses_commit_log);
+        }
+        for prompt in [
+            verification_shard_stage_with_effort("verification", vec![], 10, 0.0, None).user_prompt,
+            verification_stage(10, 0.0).user_prompt,
+            post_verification_stage("post-verification-1", vec![], 10, 0.0).user_prompt,
+            report_stage(10, 0.0).user_prompt,
+        ] {
+            check_user(&prompt.render_for_log(&state), true);
+        }
     }
 
     #[tokio::test]

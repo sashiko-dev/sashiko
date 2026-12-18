@@ -17,6 +17,8 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::ai::ValidationError;
+
 /// Validation function for strongly-typed JSON outputs against current workflow state.
 pub type JsonValidator<S, T> = Box<dyn Fn(&T, &S) -> Result<(), String> + Send + Sync>;
 
@@ -163,27 +165,40 @@ where
         state: &S,
         recitation_fallback_active: bool,
     ) -> Result<T, String> {
+        self.validate_session(raw_text, state, recitation_fallback_active)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn validate_session(
+        &self,
+        raw_text: &str,
+        state: &S,
+        recitation_fallback_active: bool,
+    ) -> Result<T, ValidationError> {
+        use ValidationError::FormatViolation;
+
         match self {
             Self::Json { validator, .. } => {
-                let parsed = parse_json_from_text::<T>(raw_text)?;
+                let parsed = parse_session_json::<T>(raw_text)?;
                 if let Some(v) = validator {
-                    v(&parsed, state)?;
+                    v(&parsed, state).map_err(FormatViolation)?;
                 }
                 Ok(parsed)
             }
             Self::Text { validator, .. } => {
+                check_completion(raw_text)?;
                 if recitation_fallback_active {
                     if raw_text.trim().is_empty() {
-                        return Err("The output must not be empty.".to_string());
+                        return Err(FormatViolation("The output must not be empty.".into()));
                     }
                 } else {
-                    validator(raw_text, state)?;
+                    validator(raw_text, state).map_err(FormatViolation)?;
                 }
                 // Safe cast since Self::Text is only constructed when T = String
                 let boxed_any: Box<dyn std::any::Any> = Box::new(raw_text.to_string());
                 match boxed_any.downcast::<T>() {
                     Ok(val) => Ok(*val),
-                    Err(_) => Err("Failed to downcast text output".to_string()),
+                    Err(_) => Err(FormatViolation("Failed to downcast text output".into())),
                 }
             }
         }
@@ -192,49 +207,50 @@ where
 
 /// Parses JSON from text with fallback extraction of embedded JSON objects.
 pub fn parse_json_from_text<T: DeserializeOwned>(raw_text: &str) -> Result<T, String> {
-    let unfenced = strip_leading_json_fence(raw_text);
-    let cleaned = crate::utils::clean_json_string(unfenced);
-    let primary_err = match serde_json::from_str::<T>(&cleaned) {
+    parse_session_json(raw_text).map_err(|e| e.to_string())
+}
+
+/// Cached replies and other providers can skip the Codex turn check.
+/// Only inspect whole replies so reports can quote a marker in a diff.
+pub(crate) fn check_completion(raw_text: &str) -> Result<(), ValidationError> {
+    if let Some(err) = crate::ai::non_completion::in_response(raw_text) {
+        return Err(ValidationError::NonCompletion(err.into_error()));
+    }
+    Ok(())
+}
+
+/// Preserve a terminal failure separately from a retryable format violation.
+pub(crate) fn parse_session_json<T: DeserializeOwned>(
+    raw_text: &str,
+) -> Result<T, ValidationError> {
+    // Check before deserialization discards unknown fields.
+    check_completion(raw_text)?;
+    let primary_err = match crate::utils::parse_json_response(raw_text) {
         Ok(val) => return Ok(val),
         Err(e) => e,
     };
-    if let Ok(val) = serde_json::from_str::<T>(unfenced) {
-        return Ok(val);
-    }
 
     // Try finding JSON objects in text (e.g. within ```json ``` blocks or braces)
-    let candidates = find_json_candidates(raw_text);
-    for cand in candidates.into_iter().rev() {
-        if let Ok(val) = serde_json::from_value::<T>(cand) {
+    for cand in find_json_candidates(raw_text).iter().rev() {
+        if let Ok(val) = T::deserialize(cand) {
+            // Only inspect the object this stage accepts. A different
+            // snippet in the same reply may just quote the input patch.
+            if let Some(err) = crate::ai::non_completion::in_object(cand) {
+                return Err(ValidationError::NonCompletion(err.into_error()));
+            }
             return Ok(val);
         }
     }
 
-    Err(format!(
+    Err(ValidationError::FormatViolation(format!(
         "Failed to parse JSON from output ({primary_err}): {}",
         crate::utils::utf8_prefix(raw_text, 200)
-    ))
+    )))
 }
 
-/// Removes a leading ```json (or bare ```) fence and its closing marker.
-/// Models sometimes wrap the whole payload in a code fence despite being
-/// asked for raw JSON, and a fenced non-object payload is invisible to the
-/// balanced-brace fallback below.
-fn strip_leading_json_fence(text: &str) -> &str {
-    let Some(body) = text
-        .trim_start()
-        .strip_prefix("```")
-        .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-    else {
-        return text;
-    };
-    match body.trim_end().strip_suffix("```") {
-        Some(inner) => inner.trim_end(),
-        None => text,
-    }
-}
-
-fn find_json_candidates(text: &str) -> Vec<Value> {
+/// Find complete JSON objects in surrounding text, skipping nested objects
+/// after a successful parse so example fields cannot become whole replies.
+pub(crate) fn find_json_candidates(text: &str) -> Vec<Value> {
     let mut candidates = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -244,10 +260,7 @@ fn find_json_candidates(text: &str) -> Vec<Value> {
             && let Some(end) = find_matching_brace(&chars, i)
         {
             let candidate: String = chars[i..=end].iter().collect();
-            let clean_candidate = crate::utils::clean_json_string(&candidate);
-            if let Ok(v) =
-                serde_json::from_str(&clean_candidate).or_else(|_| serde_json::from_str(&candidate))
-            {
+            if let Ok(v) = crate::utils::parse_json_response(&candidate) {
                 candidates.push(v);
                 i = end + 1;
                 continue;
@@ -295,6 +308,79 @@ mod tests {
     struct DummyOutput {
         name: String,
         count: u32,
+    }
+
+    #[test]
+    fn only_the_selected_json_object_can_stop_a_stage() {
+        let fmt = OutputFormat::<(), DummyOutput>::json();
+        let result = r#"{"name":"result","count":1}"#;
+        let quoted = r#"{"name":"example","count":0,"sashiko_completed":false}"#;
+        let other = r#"{"sashiko_completed":false}"#;
+        for text in [
+            format!("Quoted: {quoted}\nResult: {result}"),
+            format!("Result: {result}\nUnrelated: {other}"),
+        ] {
+            assert_eq!(fmt.validate(&text, &()).unwrap().name, "result");
+        }
+        let array = format!("```json\n[{quoted}]\n```");
+        let items = OutputFormat::<(), Vec<DummyOutput>>::json()
+            .validate(&array, &())
+            .unwrap();
+        assert_eq!(items[0].name, "example");
+        let diff = format!("@@ -1 +1 @@\n+{quoted}\n");
+        assert_eq!(OutputFormat::text().validate(&diff, &()).unwrap(), diff);
+    }
+
+    #[test]
+    fn text_stages_stop_only_on_whole_non_completion_replies() {
+        let object = r#"{"sashiko_completed":false,"reason":"No result"}"#;
+        let fenced = format!("```json\n{object}\n```");
+        let quoted = format!("The patch includes {object} as an example.");
+        let fmt = OutputFormat::<(), String>::text();
+        for fallback in [false, true] {
+            for text in [object, &fenced] {
+                assert!(matches!(
+                    fmt.validate_session(text, &(), fallback),
+                    Err(ValidationError::NonCompletion(_))
+                ));
+            }
+            assert_eq!(
+                fmt.validate_session(&quoted, &(), fallback).unwrap(),
+                quoted
+            );
+        }
+    }
+
+    #[test]
+    fn selected_failure_survives_typed_deserialization() {
+        #[derive(Deserialize)]
+        struct Output {
+            #[serde(rename = "findings")]
+            _findings: Vec<String>,
+        }
+        let fmt = OutputFormat::<(), Output>::json();
+        for field in [
+            r#""sashiko\u005fcompleted":false"#,
+            r#""status":"I cannot review this patch.""#,
+            r#""error":"I cannot complete the review.""#,
+        ] {
+            let object = format!(r#"{{"findings":[],{field}}}"#);
+            let fenced = format!("```json\n{object}\n```");
+            let embedded = format!("Example: {{\"findings\":[\"example\"]}}\nResult:\n{fenced}");
+            for text in [object, fenced, embedded] {
+                assert!(
+                    matches!(
+                        fmt.validate_session(&text, &(), false),
+                        Err(ValidationError::NonCompletion(_))
+                    ),
+                    "{text}"
+                );
+            }
+        }
+        assert!(matches!(
+            fmt.validate_session(r#"{"sashiko_completed":false}"#, &(), false),
+            Err(ValidationError::NonCompletion(_))
+        ));
     }
 
     #[test]

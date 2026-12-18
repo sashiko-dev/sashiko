@@ -502,14 +502,13 @@ prompt plus that overhead still fits.
 
 ## Codex CLI
 
-Uses a local [Codex CLI](https://github.com/openai/codex) (OpenAI)
-installation as the completion backend. This uses your Codex
-subscription -- no per-token charge, no API key.
+Uses the local [Codex CLI](https://github.com/openai/codex) app-server
+daemon with your existing Codex login. A subscription login does not
+require an API key in Sashiko.
 
-**Prerequisites:** Install the `codex` CLI and authenticate. For automatic
-cyber-tier selection, use a CLI version that supports `codex debug models`
-and `codex exec --cyber-access-program`. An older CLI can still use the
-account default when no tier is selected explicitly.
+**Prerequisites:** Install a version of the `codex` CLI that supports
+`codex app-server daemon version` and `codex app-server daemon start`,
+and authenticate with Codex.
 
 **Apply the example config:**
 
@@ -519,9 +518,96 @@ cp docs/examples/Settings.codex-cli.toml Settings.toml
 
 **What you get:**
 
-- Runs `codex exec --json --sandbox read-only` as a stateless backend
-- Prompt sent via stdin to avoid `ARG_MAX` issues
-- No tool access -- sandbox is read-only
+Sashiko runs `codex app-server daemon version` to find the local Unix
+socket. Sashiko looks up the model catalog before checking the response
+cache if any access tier is automatic or if multiple routes are configured
+and any route omits its reasoning effort. Otherwise a cache hit needs no
+daemon.
+If Codex reports a stopped daemon, Sashiko runs
+`codex app-server daemon start` without flags. Codex manages its own
+installation and startup settings. The daemon stays up after the review.
+Concurrent requests share discovery. After a failure, the next request
+can probe again after two seconds. If the socket disappears or refuses
+a connection, Sashiko repeats discovery once before submitting a turn.
+The probe and start commands each have a 1 MiB output limit.
+
+Across a local patch-series review, initial turns on the primary Codex
+model first warm the shared instructions (the same tools and the first
+8 KiB of system text). One turn per distinct full system prompt can
+then run in parallel to warm the patch or scan chunk for its other
+stages. Each successful primary first turn refreshes both groups, even
+when they were already warm. After four minutes without a refresh, the
+gate treats a group as cold again. Waiting turns do not occupy dispatch
+slots; other prefixes and follow-up turns remain
+parallel. This reduces simultaneous cold-cache requests but does not
+guarantee a cache hit. Debug usage records include `warm_wait_ms`,
+`warm_group`, and the daemon's
+cached-input count for checking the effect. A fallback does not mark the
+primary model's prefix warm unless that primary turn consumed prompt tokens.
+
+Set `auto_start = false` under `[ai.codex_cli]` to require an already
+running daemon. When settings come from the invoking checkout, target
+repository or reused worktree, or Git cannot resolve a required
+repository root, local commands such as
+`review`, `scan` and `notes` require one unless you set
+`SASHIKO__AI__CODEX_CLI__AUTO_START=true` in the environment.
+An unsupported CLI or failed startup returns an error. If a submitted
+turn loses its acknowledgement or Sashiko cannot confirm cancellation,
+the provider reports the failure without retrying because Codex may
+still be processing the request. This does not disable retries of a
+whole review by the Sashiko service.
+
+Sashiko runs the daemon discovery and startup commands in empty temporary
+directories. Each stage gets a separate ephemeral, read-only Codex
+thread in an empty working directory. Sashiko
+sets a short review role in place of Codex's usual base instructions
+(including any `model_instructions_file`). It asks Codex to omit the
+checkout's `AGENTS.md`, skill list and environment details, and to
+disable native tools such as the shell, subagents, apps, plugins and
+web search.
+These settings apply only to the review thread. Sashiko requests
+`never` for approvals and accepts a managed `on-request` policy.
+It rejects interactive requests in either case.
+
+For stages with tools, the daemon must support the experimental
+`thread/start.dynamicTools` API. Sashiko registers the stage's functions
+once per thread. Codex requests a function with `item/tool/call`.
+Sashiko's session runner executes it and returns the result on the
+same turn. Each call counts against the stage's normal turn budget.
+Assistant text is always an answer, never a tool request.
+
+For primary requests, if the history or tool list changes, the result ID
+does not match, or the continuation expires, the next request includes
+the full prompt.
+This includes the tool-free final turn at the budget limit. A retry
+after malformed JSON can reuse an idle thread with known token totals.
+Even with `--resume`, earlier text-protocol responses are not reused.
+
+Independent stages fork separate ephemeral threads from an empty,
+named Codex session. Reusing the same parent across runs gives matching
+prompts the same cache routing key. Codex controls cache hits and
+eviction. Sashiko never sends a model turn to the parent.
+
+The parent persists in Codex with fixed instructions, tool definitions
+and no review history. Sashiko stores its ID and publication status
+in the user's private
+`$XDG_CACHE_HOME/sashiko/codex` directory (default
+`~/.cache/sashiko/codex`), keyed by daemon, Codex home, model and
+thread settings. Sashiko replaces a missing or modified parent and
+leaves existing Codex sessions alone. If sharing is unavailable,
+Sashiko warns and starts an independent ephemeral thread. If a new
+parent is not yet available, later requests recheck it for five
+minutes before attempting to create a replacement.
+
+Sashiko asks Codex to omit its built-in tools from review threads. An empty
+MCP server table would inherit the operator's tool catalogs, so Sashiko
+uses `config/read` in the thread's empty working directory before
+`thread/start` or `thread/fork`. Only the server names are used for thread-local
+overrides. This leaves the daemon's settings and other clients alone.
+Sashiko stops before creating a thread if Codex cannot return a valid
+MCP server table or if an enabled server cannot be disabled by name.
+For example, Codex splits overrides on dots, so a server with a dotted
+name must already be disabled. Sashiko rejects interactive tool requests.
 
 **Reasoning effort:**
 
@@ -530,15 +616,15 @@ cp docs/examples/Settings.codex-cli.toml Settings.toml
 effort = "xhigh"    # "none", "minimal", "low", "medium", "high", "xhigh", "max"
 ```
 
-Sashiko passes this as `codex exec -c model_reasoning_effort=<effort>`,
-so the setting applies only to a reasoning model such as `gpt-5-codex`.
-A `-c` override outranks `~/.codex/config.toml`. It does not outrank an
+Sashiko sets `model_reasoning_effort` on the thread.
+The setting applies only to a reasoning model such as
+`gpt-5-codex`. It outranks `~/.codex/config.toml`, but not an
 enterprise-managed requirements layer, which substitutes its own value
 whatever the origin. A run whose effort that layer substitutes fails
 rather than record a review at an effort other than the one configured.
 Leave the setting unset to accept the account default.
 
-**Cyber-policy fallback:**
+**Codex fallback:**
 
 ```toml
 [ai.codex_cli]
@@ -549,20 +635,180 @@ model = "gpt-6-sol"
 effort = "high"
 ```
 
-Sashiko refreshes the available model tiers once per patch-series review.
+Sashiko shares one successful `model/list` lookup per patch-series review,
+including hidden models and subsequent pages. A failed lookup can be
+retried by a later request. If the cache key requires the catalog, the
+lookup must succeed before Sashiko can read or write the response cache.
+Codex manages catalog freshness. The lookup does not start a model turn.
 Each route defaults to `auto`, which selects the highest advertised tier
 for that model. Sashiko honors an explicit primary tier even in a settings
 file from the repository under review. For direct runs, configure fallback
 lists in the environment or in a file outside the invocation checkout,
 target repository and any reused worktree.
 
-If a stage receives a cyber-policy refusal, it retries only that turn on
-the next configured route, passing the complete visible JSON event stream
-as context. Later turns start again on the primary model. For `auto`, a
-failed catalog refresh leaves the CLI account default in effect. Private
-reasoning is not available in the event stream. See
+Only a recorded failed turn or a completed turn with an explicit
+`sashiko_completed: false` response on the original live thread is
+eligible for fallback. A refusal at `turn/start`, loss of the socket or
+a missing or mismatched continuation stops the request. Sashiko never
+replays a fallback on a fresh thread, including when returning a tool result.
+Sashiko sends the selected access program on each turn and restores the
+primary model before the next logical turn. If the primary effort was
+unset, Sashiko restores the effort reported when the thread opened.
+A fallback with no explicit effort requires a default in the model
+catalog. With `auto`, a missing tier leaves the account default in effect,
+as does a failed lookup when running without the response cache.
+Private reasoning is not available in the event stream. See
 [the configuration reference](configuration.md#aicodex_cli) for route
 settings and limits.
+
+**Tracing usage and estimating cost:**
+
+Set `RUST_LOG=warn,sashiko::ai::usage=debug` and capture stderr in
+`review.log`. The normal agent JSON stays on stdout. The `codex_usage`
+lines contain one JSON object per provider attempt, including failed or
+cancelled attempts. Match `conversation` with the `stage_context` lines
+to group calls by workflow stage. The usage records include the model,
+effort, transport, outcome, elapsed time and numeric patch context when
+available, without logging prompts, answers or tool arguments. Group
+by `input_kind` (initial, tool_result or follow_up) and `continued` to
+spot expensive replays. `replay_reason` explains why a follow-up
+used the full prompt, for example `history_changed` or `not_retained`.
+Between turns, Sashiko keeps reading the daemon socket, answering
+WebSocket pings and discarding unrelated lifecycle notifications.
+It sends no periodic heartbeat. Before reusing an idle thread, it checks
+the socket with a local WebSocket ping. This does not start a model turn. Socket
+checks distinguish a close, an error, a timeout, a backlog and an
+unexpected event.
+For a new conversation, `cache_parent` reports `created`, `reused` or
+`standalone`. A reused parent does not guarantee cached tokens.
+
+To diagnose a stall, set
+`RUST_LOG=warn,sashiko::ai::usage=debug,sashiko::ai::wait=debug`.
+Join `ai_wait` records to `stage_context` by `conversation`. Shared model
+discovery has no conversation. Each process-local `wait_id` starts with
+`start`, reports `waiting` every 15 seconds and ends with `ok`, `error`
+or `dropped` (for example, on cancellation or an outer timeout).
+
+Look at `operation` to tell a `cold_prefix` wait from a `concurrency`
+slot, dispatch `pacing`, quota `cooldown`, retry `backoff`, connection
+setup or a specific daemon RPC.
+Match `warm_group` to `codex_warm_leader` to find the stage warming
+that prefix. A `turn/start` with `last_event` set to `sent` is waiting
+for an acknowledgement. After that, `turn` reports the last matching
+event type and `event_age_ms`, or nulls if no matching event has arrived.
+Unknown event types appear as `other`. These records contain no review
+text and send no traffic to the daemon.
+
+With the same wait debug filter, each parked Codex socket handoff emits
+one `socket_handoff` record. Its `reclaimed_ms`, `ping_sent_ms`, and
+`pong_received_ms` are measured from handoff start; `phase` and
+`phase_age_ms` show where a failure stopped. `other_frames` and
+`last_frame` describe unrelated frames without their payloads. `polls`,
+`wakes`, `max_wake_to_poll_us`, and `max_poll_us` separate a silent or
+incomplete peer response from slow local task polling. A large
+`max_wake_to_poll_us` can include time spent in a long poll, so check
+`max_poll_us` too. The existing one-second deadline is unchanged.
+
+Set `sashiko::ai::cache=debug` to get payload-free `cache_lookup` and
+`cache_candidates` records. They separate key creation, primary SQL
+lookup, candidate enumeration, and candidate SQL probes by conversation
+ID. These timings can identify competing local work during a socket
+handoff; they do not prove it caused a particular timeout.
+
+For an active Codex turn, compare `delta_count` and `delta_bytes` across
+`ai_wait` records to see whether the response is growing. These count
+visible agent-message updates and UTF-8 bytes, including output discarded
+on a daemon retry. The final `codex_usage` record includes the same
+counters and the turn's `wait_id`. These are not token counts.
+
+To inspect the actual text, set **both** `SASHIKO_CODEX_TRACE_STREAM=1`
+and the `sashiko::ai::codex_stream=trace` log filter for that process:
+
+```sh
+(
+    umask 077
+    SASHIKO_CODEX_TRACE_STREAM=1 \
+    RUST_LOG=warn,sashiko::ai::wait=debug,sashiko::ai::usage=debug,sashiko::ai::codex_stream=trace \
+        sashiko review --agent HEAD >review.json 2>progress.log
+)
+```
+
+Use fresh files in a private directory. The trace can grow quickly and
+may contain source code, tool arguments or other sensitive text. Keep it
+out of shared logs. Use `tail -F progress.log` during the review.
+Sashiko emits one JSON-escaped `codex_stream` line to stderr as soon as
+it processes each matching `item/agentMessage/delta`, without waiting
+for the next status interval or the end of the turn. Updates received
+before the start acknowledgement wait for the turn ID. Group by
+`wait_id`, then `retry` and `message_index` (both zero-based). This is
+not a transcript: it excludes reasoning events, raw RPC data and answers
+delivered only as completed items.
+
+For a full visible conversation, use the independent message trace:
+
+```sh
+(
+    umask 077
+    SASHIKO_CODEX_TRACE_MESSAGES=1 \
+    RUST_LOG=warn,sashiko::ai::codex_messages=trace,sashiko::ai::wait=debug,sashiko::ai::usage=debug \
+        sashiko review --agent HEAD >review.json 2>progress.log
+)
+```
+
+Each `codex_message` record is one JSON line. Group by `thread` and
+`request_id`, then follow `seq` from the submitted prompt through the
+acknowledgement, agent text (both deltas and completed messages), tool
+arguments and results, usage, retries, errors and terminal status.
+Match tool requests to results by `rpc_id`. Outgoing records describe
+what the client attempts to send, not proof of receipt. The reader logs
+messages while tools run. It releases early records only after matching
+the acknowledged turn; large pre-acknowledgement traces use an anonymous
+temporary file. If temporary space runs low, Sashiko warns and disables
+tracing for that turn. Cancellation can interrupt replay. Neither trace
+includes private reasoning or raw daemon configuration. Keep the files
+private: this option records full prompts, source and tool output.
+Combining both options logs deltas twice.
+
+For full prompts, `prefix_bytes` counts the system text before the first
+message. The `prefix_group` identifier covers both the tool declarations
+and that system text. Group by model and `prefix_group` to compare
+`cached_input` within one process. The group ID is randomized across processes.
+Both fields are null on a delta or when there is no prefix. Matching
+prefixes do not imply that Codex wrote or reused a cache entry.
+
+The `last_call_input`, `last_call_cached_input` and
+`last_call_cache_write_input` fields describe only the last model call
+reported by Codex. Do not add them to the attempt totals. The daemon
+does not identify which text matched or where a cache entry ended.
+
+`prompt_bytes` counts the text sent to Codex on that call. A continued
+tool call counts only the result text. Model input can still
+include that history. Compare `uncached_input` as well as `input` and
+`cached_input`. Sashiko response-cache hits never start a model turn, so do not
+appear in these records. Reasoning tokens are part of output; do not add
+them again. Missing or inconsistent counts are null. Failed or cancelled
+calls can have partial usage. The trace is not a billing statement.
+
+For a single model, set the shell variables `INPUT`, `CACHED` and
+`OUTPUT` to your prices per million tokens. This example assumes cache
+writes cost the normal input rate. Use `cache_write_input` to adjust it
+if your rates differ. `reported_cost` covers only attempts with known
+counts. Check `missing` before using the estimate. Subscription quota
+and actual charges cannot be inferred from token counts.
+
+```sh
+jq -Rn --argjson input "$INPUT" --argjson cached "$CACHED" --argjson output "$OUTPUT" '
+  [inputs | capture("codex_usage (?<row>\\{.*\\})$") | .row | fromjson]
+  | if length == 0 then error("no Codex usage records")
+    elif (map(.model) | unique | length) != 1 then error("use one model per estimate")
+    else map(. + {estimate: (if .cached_input == null then null else
+      ((.uncached_input * $input + .cached_input * $cached + .output * $output) / 1000000)
+      end)})
+    | {model: .[0].model, attempts: length,
+       missing: (map(select(.estimate == null)) | length),
+       reported_cost: (map(.estimate) | add)}
+    end' review.log
+```
 
 ## Devin CLI
 

@@ -2,6 +2,7 @@ use crate::ai::AiProvider;
 use crate::api::BugInput;
 use crate::db::{AttributedSubsystem, Database, SubsystemSource};
 use crate::toolbox::ToolBox;
+use crate::worker::review_jobs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -630,7 +631,9 @@ impl BugWorker {
         let succeeded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let mut handles = Vec::with_capacity(worker_concurrency);
+        // Dropping the command must cancel the claim loops before provider
+        // shutdown wakes them with errors. Dropping JoinHandles detaches them.
+        let mut handles = tokio::task::JoinSet::new();
         for _ in 0..worker_concurrency {
             let worker = self.clone();
             let repo = repo_path.clone();
@@ -639,7 +642,7 @@ impl BugWorker {
             let succeeded = Arc::clone(&succeeded);
             let failed = Arc::clone(&failed);
 
-            handles.push(tokio::spawn(async move {
+            handles.spawn(review_jobs::track(async move {
                 loop {
                     let prev = claimed_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if prev >= max_bugs {
@@ -682,8 +685,8 @@ impl BugWorker {
             }));
         }
 
-        for handle in handles {
-            if let Err(e) = handle.await {
+        while let Some(result) = handles.join_next().await {
+            if let Err(e) = result {
                 error!("Security evaluation worker task panicked: {}", e);
             }
         }
@@ -891,6 +894,10 @@ impl BugWorker {
     }
 
     pub async fn run(&self) {
+        review_jobs::track(self.poll_bugs()).await;
+    }
+
+    async fn poll_bugs(&self) {
         let concurrency = self.settings.concurrency.max(1);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let lease_ttl_seconds = clamp_lease_ttl_seconds(self.settings.lease_ttl_seconds);
@@ -922,9 +929,9 @@ impl BugWorker {
             );
         }
         let mut last_fix_check: Option<tokio::time::Instant> = None;
-        let mut fix_check_handle: Option<tokio::task::JoinHandle<usize>> = None;
+        let mut fix_check_handle: Option<tokio::task::JoinHandle<Option<()>>> = None;
         let mut last_security_eval: Option<tokio::time::Instant> = None;
-        let mut security_eval_handle: Option<tokio::task::JoinHandle<(usize, usize)>> = None;
+        let mut security_eval_handle: Option<tokio::task::JoinHandle<Option<()>>> = None;
 
         loop {
             if fix_check_handle.as_ref().is_some_and(|h| h.is_finished())
@@ -942,8 +949,8 @@ impl BugWorker {
             {
                 last_fix_check = Some(tokio::time::Instant::now());
                 let worker = self.clone();
-                fix_check_handle = Some(tokio::spawn(async move {
-                    worker.check_open_bugs_upstream().await
+                fix_check_handle = Some(review_jobs::spawn(async move {
+                    worker.check_open_bugs_upstream().await;
                 }));
             }
 
@@ -964,10 +971,10 @@ impl BugWorker {
             {
                 last_security_eval = Some(tokio::time::Instant::now());
                 let worker = self.clone();
-                security_eval_handle = Some(tokio::spawn(async move {
+                security_eval_handle = Some(review_jobs::spawn(async move {
                     worker
                         .evaluate_bugs_security_batch(security_eval_batch_size, concurrency)
-                        .await
+                        .await;
                 }));
             }
 
@@ -987,7 +994,7 @@ impl BugWorker {
             {
                 Ok(Some(bug)) => {
                     let worker = self.clone();
-                    tokio::spawn(async move {
+                    review_jobs::spawn(async move {
                         let _permit = permit;
                         let _ = worker
                             .process_claimed_bug(bug, &claim_id, claim_started, lease_ttl_seconds)

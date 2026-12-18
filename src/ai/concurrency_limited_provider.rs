@@ -28,7 +28,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
-use crate::ai::{AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities};
+use crate::ai::{
+    AiProvider, AiRequest, AiResponse, CacheStats, ProviderCapabilities, wait_trace::Wait,
+};
 
 /// How many concurrent model calls a review `concurrency` allows.
 ///
@@ -81,10 +83,39 @@ impl ConcurrencyLimitedProvider {
     }
 }
 
+// A provider may need to finish cancelling an accepted request after the
+// caller goes away. Keep its permit and accounting together until then.
+pub(super) struct Admission {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    budget: Option<Arc<dyn crate::ai::backoff_provider::RetryBudget>>,
+    _outer: Option<Arc<Admission>>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        crate::metrics::dec_ai_inflight_requests();
+        if let Some(budget) = &self.budget {
+            budget.on_request_end();
+        }
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE: Arc<Admission>;
+}
+
+pub(super) fn retain_admission() -> Option<Arc<Admission>> {
+    ACTIVE.try_with(Arc::clone).ok()
+}
+
 #[async_trait]
 impl AiProvider for ConcurrencyLimitedProvider {
     async fn prepare(&self) -> Result<()> {
         self.inner.prepare().await
+    }
+
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
     }
 
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
@@ -92,7 +123,7 @@ impl AiProvider for ConcurrencyLimitedProvider {
         // dispatch a request and must not reserve capacity or consume quota.
         self.inner.prepare().await?;
 
-        let _permit = {
+        let permit = {
             let _wait_guard = self.budget.as_ref().map(|b| {
                 b.on_wait_start();
                 crate::ai::backoff_provider::QuotaWaitGuard(b.as_ref())
@@ -100,15 +131,16 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
             loop {
                 if let Some(quota) = &self.quota {
-                    quota.wait_for_cooldown().await;
+                    Wait::new("cooldown", request.conversation_id)
+                        .delay(quota.wait_for_cooldown())
+                        .await;
                 }
                 if let Some(budget) = &self.budget {
                     budget.check()?;
                 }
 
-                let permit = self
-                    .semaphore
-                    .acquire()
+                let permit = Wait::new("concurrency", request.conversation_id)
+                    .run(self.semaphore.clone().acquire_owned())
                     .await
                     .map_err(|e| anyhow::anyhow!("concurrency semaphore closed: {e}"))?;
 
@@ -119,7 +151,10 @@ impl AiProvider for ConcurrencyLimitedProvider {
                         }
                         Ok(())
                     };
-                    match quota.wait_for_pacing_checked(check).await? {
+                    match Wait::new("pacing", request.conversation_id)
+                        .run(quota.wait_for_pacing_checked(check))
+                        .await?
+                    {
                         Some(_) => break permit,
                         None => {
                             drop(permit);
@@ -134,21 +169,18 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
         if let Some(budget) = &self.budget {
             budget.check()?;
-        }
-        let _active_guard = self.budget.as_ref().map(|b| {
-            b.on_request_start();
-            crate::ai::backoff_provider::RequestActiveGuard(b.as_ref())
-        });
-        struct AiInflightGuard;
-        impl Drop for AiInflightGuard {
-            fn drop(&mut self) {
-                crate::metrics::dec_ai_inflight_requests();
-            }
+            budget.on_request_start();
         }
         crate::metrics::inc_ai_inflight_requests();
-        let _inflight_guard = AiInflightGuard;
+        let active = Arc::new(Admission {
+            _permit: permit,
+            budget: self.budget.clone(),
+            _outer: retain_admission(),
+        });
         let call_started = std::time::Instant::now();
-        let res = self.inner.generate_content(request).await;
+        let res = ACTIVE
+            .scope(active, self.inner.generate_content(request))
+            .await;
         crate::metrics::observe_ai_request_duration(call_started.elapsed());
         if let Err(ref err) = res {
             crate::ai::backoff_provider::record_ai_error_metric(err);
@@ -191,6 +223,10 @@ impl AiProvider for ConcurrencyLimitedProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
     }
 
     fn response_model(&self, request: &AiRequest) -> String {

@@ -147,13 +147,7 @@ impl WorkflowEngine {
         state: &mut S,
         event_cb: Option<&(dyn Fn(WorkflowEvent) + Send + Sync)>,
     ) -> Result<WorkflowOutcome> {
-        let provider = if env.provider.handles_warm_turn_gate() {
-            Arc::clone(&env.provider)
-        } else {
-            crate::ai::decorate_uncached(Arc::clone(&env.provider), |inner| {
-                Arc::new(WarmTurnGateProvider::new(inner))
-            })
-        };
+        let provider = WarmTurnGateProvider::wrap_if_needed(Arc::clone(&env.provider));
         let gated_env = WorkflowEnv {
             provider,
             tools: Arc::clone(&env.tools),
@@ -385,6 +379,7 @@ async fn execute_parallel_batch<S: Send + Sync + 'static>(
             let mut successes = 0usize;
             let mut first_error = None;
             let mut required_error = None;
+            let mut incomplete_error = None;
 
             for (stage, res) in stages.iter().zip(results) {
                 match res {
@@ -400,7 +395,16 @@ async fn execute_parallel_batch<S: Send + Sync + 'static>(
                             err
                         );
                         record_stage_outcome(outcome, stage.name(), stage_outcome_from_error(&err));
-                        if stage.is_required() {
+                        // Record every sibling, but never let a success or
+                        // a retryable failure hide a terminal non-completion.
+                        if crate::ai::codex_cli::is_incomplete_error(&err) {
+                            incomplete_error.get_or_insert_with(|| {
+                                err.context(format!(
+                                    "Parallel stage '{}' did not complete",
+                                    stage.name()
+                                ))
+                            });
+                        } else if stage.is_required() {
                             if required_error.is_none() {
                                 required_error = Some(err.context(format!(
                                     "Required parallel stage '{}' failed",
@@ -418,7 +422,7 @@ async fn execute_parallel_batch<S: Send + Sync + 'static>(
                 }
             }
 
-            if let Some(err) = required_error {
+            if let Some(err) = incomplete_error.or(required_error) {
                 return Err(err);
             }
             if !stages.is_empty()
@@ -747,6 +751,68 @@ mod tests {
             cut.error
         );
         assert_eq!(outcome.stage_runs[1].error, None);
+    }
+
+    #[tokio::test]
+    async fn best_effort_keeps_terminal_errors_and_all_sibling_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        for required in [false, true] {
+            let provider = Arc::new(MockProvider::queued(vec![
+                "__ERROR__".into(),
+                r#"{"items":[],"sashiko_completed":false}"#.into(),
+                r#"{"items":[]}"#.into(),
+            ]));
+            let env = WorkflowEnv {
+                provider: provider.clone(),
+                tools: Arc::new(ToolBox::new(tmp.path().to_path_buf())),
+                base_dir: tmp.path(),
+                context_tag: None,
+            };
+            let stage = |name, required: bool| -> Box<dyn ExecutableStage<DummyState>> {
+                let builder = Stage::builder(name)
+                    .user_prompt(PromptTemplate::new("Analyze"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|_: &mut DummyState, _: DummyConcernsOutput| {});
+                Box::new(
+                    if required {
+                        builder.required()
+                    } else {
+                        builder
+                    }
+                    .build(),
+                )
+            };
+            let workflow = Workflow::builder("incomplete")
+                .parallel(
+                    vec![
+                        stage("ordinary", required),
+                        stage("incomplete", false),
+                        stage("clean", false),
+                    ],
+                    ParallelPolicy::BestEffort,
+                )
+                .build();
+            let err = WorkflowEngine::execute(&workflow, &env, &mut DummyState::default(), None)
+                .await
+                .unwrap_err();
+            assert!(crate::ai::codex_cli::is_incomplete_error(&err));
+            assert_eq!(provider.call_count.load(Ordering::SeqCst), 3);
+            let runs = &err
+                .downcast_ref::<WorkflowFailure>()
+                .unwrap()
+                .outcome
+                .stage_runs;
+            assert_eq!(runs.len(), 3);
+            assert!(runs[0].error.is_some());
+            assert!(
+                runs[1]
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("could not complete")
+            );
+            assert!(runs[2].error.is_none());
+        }
     }
 
     #[tokio::test]
