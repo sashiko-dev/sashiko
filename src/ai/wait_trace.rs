@@ -15,7 +15,9 @@
 //! Payload-free progress records for waits that precede a usage report.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use serde_json::json;
@@ -24,6 +26,94 @@ use uuid::Uuid;
 
 const TARGET: &str = "sashiko::ai::wait";
 const INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PollTiming {
+    pub polls: u64,
+    pub wakes: u64,
+    pub max_wake_to_poll_us: u64,
+    pub max_poll_us: u64,
+}
+
+struct PollCounters {
+    started: Instant,
+    polls: AtomicU64,
+    wakes: AtomicU64,
+    pending_wake_us: AtomicU64,
+    max_wake_to_poll_us: AtomicU64,
+    max_poll_us: AtomicU64,
+}
+
+struct ForwardWake {
+    counters: Arc<PollCounters>,
+    downstream: Waker,
+}
+
+impl Wake for ForwardWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.counters.wakes.fetch_add(1, Ordering::Relaxed);
+        let when = self.counters.started.elapsed().as_micros() as u64 + 1;
+        let _ = self.counters.pending_wake_us.compare_exchange(
+            0,
+            when,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.downstream.wake_by_ref();
+    }
+}
+
+/// Observe the existing future and its waker without adding any timer or I/O.
+/// Call only when tracing is enabled; each poll wraps the caller's waker.
+pub(super) async fn poll_timed<T>(work: impl Future<Output = T>) -> (T, PollTiming) {
+    let counters = Arc::new(PollCounters {
+        started: Instant::now(),
+        polls: AtomicU64::new(0),
+        wakes: AtomicU64::new(0),
+        pending_wake_us: AtomicU64::new(0),
+        max_wake_to_poll_us: AtomicU64::new(0),
+        max_poll_us: AtomicU64::new(0),
+    });
+    let mut work = std::pin::pin!(work);
+    let value = std::future::poll_fn(|cx| {
+        counters.polls.fetch_add(1, Ordering::Relaxed);
+        let first_wake = counters.pending_wake_us.swap(0, Ordering::Relaxed);
+        if first_wake != 0 {
+            let lag = counters
+                .started
+                .elapsed()
+                .as_micros()
+                .saturating_add(1)
+                .saturating_sub(first_wake as u128) as u64;
+            counters
+                .max_wake_to_poll_us
+                .fetch_max(lag, Ordering::Relaxed);
+        }
+        let waker = Waker::from(Arc::new(ForwardWake {
+            counters: counters.clone(),
+            downstream: cx.waker().clone(),
+        }));
+        let mut wrapped = Context::from_waker(&waker);
+        let polled_at = Instant::now();
+        let result = work.as_mut().poll(&mut wrapped);
+        counters
+            .max_poll_us
+            .fetch_max(polled_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        result
+    })
+    .await;
+    let timing = PollTiming {
+        polls: counters.polls.load(Ordering::Relaxed),
+        wakes: counters.wakes.load(Ordering::Relaxed),
+        max_wake_to_poll_us: counters.max_wake_to_poll_us.load(Ordering::Relaxed),
+        max_poll_us: counters.max_poll_us.load(Ordering::Relaxed),
+    };
+    (value, timing)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Progress {
@@ -147,5 +237,31 @@ impl Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self.record(self.outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Poll;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn poll_timing_detects_delayed_repoll() {
+        let mut first = true;
+        let ((), timing) = poll_timed(std::future::poll_fn(|cx| {
+            if first {
+                first = false;
+                cx.waker().wake_by_ref();
+                std::thread::sleep(Duration::from_millis(20));
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }))
+        .await;
+        assert_eq!(timing.polls, 2);
+        assert_eq!(timing.wakes, 1);
+        assert!(timing.max_wake_to_poll_us >= 15_000);
+        assert!(timing.max_poll_us >= 15_000);
     }
 }
