@@ -928,8 +928,436 @@ pub fn schedule_commit_graph_rebuild(repo_path: &Path) {
     });
 }
 
+/// Default maximum age before orphaned `tmp_pack_*` files and stale
+/// `fetch-pack` `.keep` locks in `<objects>/pack` are pruned ahead of repack.
+pub const DEFAULT_REPACK_STALE_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(24 * 3600);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StalePackCleanupReport {
+    tmp_packs_removed: usize,
+    tmp_pack_bytes_removed: u64,
+    fetch_pack_keeps_removed: usize,
+    skipped_open_fd: usize,
+    skipped_live_pid: usize,
+    different_host_hints: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FetchPackKeepInfo {
+    pid: Option<u32>,
+    host: Option<String>,
+}
+
+fn parse_fetch_pack_keep(content: &[u8]) -> Option<FetchPackKeepInfo> {
+    let first_line = content
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
+    let line = std::str::from_utf8(first_line).ok()?;
+    let rest = line.strip_prefix("fetch-pack")?;
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let pid = tokens.first().and_then(|tok| tok.parse::<u32>().ok());
+    let host = match (pid, tokens.get(1), tokens.get(2)) {
+        (Some(_), Some(&"on"), Some(host)) if !host.is_empty() => Some((*host).to_string()),
+        _ => None,
+    };
+    Some(FetchPackKeepInfo { pid, host })
+}
+
+#[cfg(target_os = "linux")]
+fn read_local_hostname() -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct OpenPackHandles {
+    inodes: std::collections::HashSet<(u64, u64)>,
+    paths: std::collections::HashSet<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+fn is_proc_vanished_error(e: &std::io::Error) -> bool {
+    // On Linux procfs, a process exiting mid-scan can return ENOENT (NotFound)
+    // or ESRCH (errno 3, mapped by Rust to ErrorKind::Uncategorized).
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_proc_pid_fds(
+    fd_dir: &Path,
+    target_inodes: &std::collections::HashSet<(u64, u64)>,
+    target_paths: &std::collections::HashSet<PathBuf>,
+    handles: &mut OpenPackHandles,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let fd_entries = match std::fs::read_dir(fd_dir) {
+        Ok(entries) => entries,
+        Err(e)
+            if is_proc_vanished_error(&e) || e.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow!("Failed to read {:?}: {}", fd_dir, e)),
+    };
+
+    for fd_entry_res in fd_entries {
+        let fd_entry = match fd_entry_res {
+            Ok(entry) => entry,
+            Err(e)
+                if is_proc_vanished_error(&e)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                continue;
+            }
+            Err(e) => return Err(anyhow!("Failed to iterate {:?}: {}", fd_dir, e)),
+        };
+        let fd_path = fd_entry.path();
+        if let Ok(meta) = std::fs::metadata(&fd_path) {
+            let inode = (meta.dev(), meta.ino());
+            if target_inodes.contains(&inode) {
+                handles.inodes.insert(inode);
+            }
+        }
+        if !target_paths.is_empty()
+            && let Ok(link_target) = std::fs::read_link(&fd_path)
+            && target_paths.contains(&link_target)
+        {
+            handles.paths.insert(link_target);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn collect_open_pack_candidates(
+    target_inodes: &std::collections::HashSet<(u64, u64)>,
+    target_paths: &std::collections::HashSet<PathBuf>,
+) -> Result<OpenPackHandles> {
+    collect_open_pack_candidates_in_proc_root(Path::new("/proc"), target_inodes, target_paths)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_open_pack_candidates_in_proc_root(
+    proc_root: &Path,
+    target_inodes: &std::collections::HashSet<(u64, u64)>,
+    target_paths: &std::collections::HashSet<PathBuf>,
+) -> Result<OpenPackHandles> {
+    let mut handles = OpenPackHandles::default();
+    let proc_entries = std::fs::read_dir(proc_root).map_err(|e| {
+        anyhow!(
+            "Failed to read {:?} for open pack handles: {}",
+            proc_root,
+            e
+        )
+    })?;
+
+    for proc_entry_res in proc_entries {
+        let proc_entry = match proc_entry_res {
+            Ok(entry) => entry,
+            Err(e) if is_proc_vanished_error(&e) => continue,
+            Err(e) => return Err(anyhow!("Failed to iterate {:?}: {}", proc_root, e)),
+        };
+        let pid_name = proc_entry.file_name();
+        let Some(pid_str) = pid_name.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        scan_proc_pid_fds(
+            &proc_entry.path().join("fd"),
+            target_inodes,
+            target_paths,
+            &mut handles,
+        )?;
+    }
+
+    Ok(handles)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum ArtifactKind {
+    TmpPack,
+    FetchPackKeep,
+}
+
+#[cfg(target_os = "linux")]
+struct StaleCandidate {
+    path: PathBuf,
+    canon_path: PathBuf,
+    kind: ArtifactKind,
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_fetch_pack_keep(
+    path: &Path,
+    local_host: Option<&str>,
+    report: &mut StalePackCleanupReport,
+) -> Option<ArtifactKind> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            debug!("Skipping {:?} (open error): {}", path, e);
+            return None;
+        }
+    };
+    let mut header = Vec::new();
+    if let Err(e) = file.take(512).read_to_end(&mut header) {
+        debug!("Skipping {:?} (read error): {}", path, e);
+        return None;
+    }
+    let info = parse_fetch_pack_keep(&header)?;
+    let different_host = match (info.host.as_deref(), local_host) {
+        (Some(recorded), Some(local)) => recorded != local,
+        _ => false,
+    };
+    if different_host {
+        report.different_host_hints += 1;
+        debug!(
+            "Stale fetch-pack keep {:?} recorded host {:?} differs from local {:?}; still checking age and open fds",
+            path, info.host, local_host
+        );
+    } else if let Some(pid) = info.pid
+        && pid > 0
+        && Path::new(&format!("/proc/{}", pid)).is_dir()
+    {
+        report.skipped_live_pid += 1;
+        debug!(
+            "Preserving stale fetch-pack keep {:?}: PID {} still live on host",
+            path, pid
+        );
+        return None;
+    }
+    Some(ArtifactKind::FetchPackKeep)
+}
+
+#[cfg(target_os = "linux")]
+fn classify_stale_pack_entry(
+    entry: &std::fs::DirEntry,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    local_host: Option<&str>,
+    canon_pack_dir: &Path,
+    report: &mut StalePackCleanupReport,
+) -> Option<StaleCandidate> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file_name = entry.file_name();
+    let name = file_name.to_str()?;
+    let is_tmp_pack = name.starts_with("tmp_pack_");
+    let is_keep = name.ends_with(".keep");
+    if !is_tmp_pack && !is_keep {
+        return None;
+    }
+
+    let path = entry.path();
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            debug!("Skipping {:?} (metadata error): {}", path, e);
+            return None;
+        }
+    };
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    if !matches!(now.duration_since(modified), Ok(age) if age > max_age) {
+        return None;
+    }
+
+    let kind = if is_tmp_pack {
+        ArtifactKind::TmpPack
+    } else {
+        inspect_fetch_pack_keep(&path, local_host, report)?
+    };
+
+    Some(StaleCandidate {
+        path,
+        canon_path: canon_pack_dir.join(name),
+        kind,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn remove_stale_pack_candidate(
+    cand: &StaleCandidate,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    report: &mut StalePackCleanupReport,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    // Re-check symlink_metadata right before unlinking so a replaced file
+    // cannot be removed under an older check.
+    let fresh_meta = match std::fs::symlink_metadata(&cand.path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            debug!("Skipping {:?} (re-stat error): {}", cand.path, e);
+            return;
+        }
+    };
+    if !fresh_meta.file_type().is_file()
+        || fresh_meta.dev() != cand.dev
+        || fresh_meta.ino() != cand.ino
+    {
+        return;
+    }
+    let Ok(fresh_mod) = fresh_meta.modified() else {
+        return;
+    };
+    if !matches!(now.duration_since(fresh_mod), Ok(age) if age > max_age) {
+        return;
+    }
+
+    match std::fs::remove_file(&cand.path) {
+        Ok(()) => match cand.kind {
+            ArtifactKind::TmpPack => {
+                report.tmp_packs_removed += 1;
+                report.tmp_pack_bytes_removed =
+                    report.tmp_pack_bytes_removed.saturating_add(cand.len);
+            }
+            ArtifactKind::FetchPackKeep => {
+                report.fetch_pack_keeps_removed += 1;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!(
+                "Failed to remove stale pack artifact {:?}: {}",
+                cand.path, e
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prune_stale_pack_artifacts(
+    pack_dir: &Path,
+    max_age: std::time::Duration,
+) -> Result<StalePackCleanupReport> {
+    let local_host = read_local_hostname();
+    prune_stale_pack_artifacts_with_host(pack_dir, max_age, local_host.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn prune_stale_pack_artifacts_with_host(
+    pack_dir: &Path,
+    max_age: std::time::Duration,
+    local_host: Option<&str>,
+) -> Result<StalePackCleanupReport> {
+    if max_age.is_zero() {
+        return Ok(StalePackCleanupReport::default());
+    }
+    if let Err(e) = std::fs::read_dir("/proc/self/fd") {
+        warn!(
+            "Skipping stale pack cleanup for {:?}: /proc/self/fd unreadable ({})",
+            pack_dir, e
+        );
+        return Ok(StalePackCleanupReport::default());
+    }
+
+    let entries = match std::fs::read_dir(pack_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StalePackCleanupReport::default());
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "Failed to read pack directory {:?}: {}",
+                pack_dir,
+                e
+            ));
+        }
+    };
+
+    let now = std::time::SystemTime::now();
+    let canon_pack_dir = std::fs::canonicalize(pack_dir).unwrap_or_else(|_| pack_dir.to_path_buf());
+    let mut report = StalePackCleanupReport::default();
+    let mut candidates = Vec::new();
+    let mut candidate_inodes = std::collections::HashSet::new();
+    let mut candidate_paths = std::collections::HashSet::new();
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if let Some(cand) = classify_stale_pack_entry(
+            &entry,
+            now,
+            max_age,
+            local_host,
+            &canon_pack_dir,
+            &mut report,
+        ) {
+            candidate_inodes.insert((cand.dev, cand.ino));
+            candidate_paths.insert(cand.path.clone());
+            candidate_paths.insert(cand.canon_path.clone());
+            candidates.push(cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(report);
+    }
+
+    let open_handles = collect_open_pack_candidates(&candidate_inodes, &candidate_paths)?;
+
+    for cand in &candidates {
+        if open_handles.inodes.contains(&(cand.dev, cand.ino))
+            || open_handles.paths.contains(&cand.path)
+            || open_handles.paths.contains(&cand.canon_path)
+        {
+            report.skipped_open_fd += 1;
+            debug!("Preserving open pack artifact {:?}", cand.path);
+            continue;
+        }
+        remove_stale_pack_candidate(cand, now, max_age, &mut report);
+    }
+
+    Ok(report)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prune_stale_pack_artifacts(
+    pack_dir: &Path,
+    max_age: std::time::Duration,
+) -> Result<StalePackCleanupReport> {
+    let _ = (pack_dir, max_age);
+    Ok(StalePackCleanupReport::default())
+}
+
 /// Rolls the pack directory up into a geometric progression and
-/// writes a multi-pack index over the result.
+/// writes a multi-pack index over the result, pruning stale pack
+/// artifacts older than `DEFAULT_REPACK_STALE_MAX_AGE` first.
 ///
 /// Loose objects join the rollup.  A fetch carrying fewer objects
 /// than transfer.unpackLimit writes them loose rather than as a pack,
@@ -941,8 +1369,69 @@ pub fn schedule_commit_graph_rebuild(repo_path: &Path) {
 /// the same reason: an object no ref can reach is rolled up with the
 /// rest.
 pub async fn repack_repository(repo_path: &Path) -> Result<()> {
+    repack_repository_with_stale_age(repo_path, Some(DEFAULT_REPACK_STALE_MAX_AGE)).await
+}
+
+/// Rolls the pack directory up into a geometric progression and writes a
+/// multi-pack index, optionally pruning stale pack artifacts older than
+/// `stale_max_age` first (`None` disables pruning).
+pub async fn repack_repository_with_stale_age(
+    repo_path: &Path,
+    stale_max_age: Option<std::time::Duration>,
+) -> Result<()> {
     let lock = get_object_store_lock();
     let _guard = lock.lock().await;
+
+    if let Some(max_age) = stale_max_age.filter(|d| !d.is_zero()) {
+        match object_dir(repo_path, "pack").await {
+            Ok(pack_dir) => {
+                let pack_dir_log = pack_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    prune_stale_pack_artifacts(&pack_dir, max_age)
+                })
+                .await
+                {
+                    Ok(Ok(report)) => {
+                        if report.tmp_packs_removed > 0
+                            || report.fetch_pack_keeps_removed > 0
+                            || report.skipped_open_fd > 0
+                            || report.skipped_live_pid > 0
+                        {
+                            info!(
+                                "Stale pack hygiene in {:?} (max_age={}h): removed {} tmp_pack_* ({} bytes) and {} fetch-pack .keep files (skipped {} open-fd, {} live-pid, {} foreign-host hints)",
+                                pack_dir_log,
+                                max_age.as_secs() / 3600,
+                                report.tmp_packs_removed,
+                                report.tmp_pack_bytes_removed,
+                                report.fetch_pack_keeps_removed,
+                                report.skipped_open_fd,
+                                report.skipped_live_pid,
+                                report.different_host_hints
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        warn!(
+                            "Stale pack hygiene failed for {:?} (continuing repack): {}",
+                            pack_dir_log, e
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Stale pack hygiene task failed for {:?} (continuing repack): {}",
+                            pack_dir_log, e
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to locate pack directory for {:?} before repack (continuing): {}",
+                    repo_path, e
+                );
+            }
+        }
+    }
 
     info!("Repacking {:?}", repo_path);
     let started = std::time::Instant::now();
@@ -3913,6 +4402,206 @@ mod tests {
         assert_eq!(stale[1].remote, "net-next");
         assert_eq!(stale[1].state, crate::metrics::GitRemoteState::Stale);
         assert_eq!(stale[1].url, "https://git.kernel.org/net-next.git");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_prune_stale_pack_artifacts_respects_age_content_host_and_open_fds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pack_dir = dir.path().join("objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+
+        let now = std::time::SystemTime::now();
+        let old_time = now - std::time::Duration::from_secs(26 * 3600);
+        let fresh_time = now - std::time::Duration::from_secs(2 * 3600);
+        let max_age = std::time::Duration::from_secs(24 * 3600);
+
+        let local_host = "sashiko-pod-a".to_string();
+        let foreign_host = "sashiko-pod-b".to_string();
+        let my_pid = std::process::id();
+
+        let write_with_mtime = |name: &str, body: &[u8], mtime: std::time::SystemTime| -> PathBuf {
+            let p = pack_dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            std::io::Write::write_all(&mut &f, body).unwrap();
+            f.set_modified(mtime).unwrap();
+            p
+        };
+
+        // 1. Old orphaned tmp_pack_* -> deleted.
+        let stale_tmp = write_with_mtime("tmp_pack_stale01", b"partial-pack", old_time);
+        // 2. Young tmp_pack_* -> preserved.
+        let fresh_tmp = write_with_mtime("tmp_pack_fresh02", b"active-pack", fresh_time);
+        // 3. Old tmp_pack_* held open by this test process -> preserved via /proc/self/fd.
+        let open_tmp_path = pack_dir.join("tmp_pack_open03");
+        let _open_tmp_file = {
+            let f = std::fs::File::create(&open_tmp_path)?;
+            std::io::Write::write_all(&mut &f, b"open-tmp-pack")?;
+            f.set_modified(old_time)?;
+            f
+        };
+
+        // 4. Old fetch-pack .keep with dead PID on local host -> deleted.
+        let stale_keep_dead_pid = write_with_mtime(
+            "pack-1111.keep",
+            format!("fetch-pack 999999999 on {}\n", local_host).as_bytes(),
+            old_time,
+        );
+        // 5. Old fetch-pack .keep with live PID on local host -> preserved.
+        let stale_keep_live_pid = write_with_mtime(
+            "pack-2222.keep",
+            format!("fetch-pack {} on {}\n", my_pid, local_host).as_bytes(),
+            old_time,
+        );
+        // 6. Old fetch-pack .keep from different host (even colliding PID 1) -> deleted; hint counted.
+        let stale_keep_foreign = write_with_mtime(
+            "pack-3333.keep",
+            format!("fetch-pack {} on {}\n", my_pid, foreign_host).as_bytes(),
+            old_time,
+        );
+        // 7. Young fetch-pack .keep from different host -> preserved (host mismatch is only a hint).
+        let fresh_keep_foreign = write_with_mtime(
+            "pack-4444.keep",
+            format!("fetch-pack 999999999 on {}\n", foreign_host).as_bytes(),
+            fresh_time,
+        );
+        // 8. Old custom non-fetch-pack .keep -> preserved.
+        let custom_keep = write_with_mtime("pack-5555.keep", b"pinned manually\n", old_time);
+        // 9. Old fetch-pack .keep held open by this process -> preserved.
+        let open_keep_path = pack_dir.join("pack-6666.keep");
+        let _open_keep_file = {
+            let f = std::fs::File::create(&open_keep_path)?;
+            std::io::Write::write_all(
+                &mut &f,
+                format!("fetch-pack 999999999 on {}\n", local_host).as_bytes(),
+            )?;
+            f.set_modified(old_time)?;
+            f
+        };
+        // 10. Regular packfile -> never touched.
+        let normal_pack = write_with_mtime("pack-0000.pack", b"PACK", old_time);
+        // 11. Symlinks and directories matching artifact patterns -> never deleted.
+        let symlink_target = write_with_mtime("preserve_target", b"keep-target", old_time);
+        let tmp_symlink = pack_dir.join("tmp_pack_symlink");
+        std::os::unix::fs::symlink(&symlink_target, &tmp_symlink)?;
+        let keep_dir = pack_dir.join("pack-dir.keep");
+        std::fs::create_dir(&keep_dir)?;
+
+        let report = prune_stale_pack_artifacts_with_host(&pack_dir, max_age, Some(&local_host))?;
+        assert_eq!(report.tmp_packs_removed, 1);
+        assert_eq!(report.tmp_pack_bytes_removed, b"partial-pack".len() as u64);
+        assert_eq!(report.fetch_pack_keeps_removed, 2);
+        assert_eq!(report.skipped_open_fd, 2);
+        assert_eq!(report.skipped_live_pid, 1);
+        assert_eq!(report.different_host_hints, 1);
+
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(open_tmp_path.exists());
+        assert!(!stale_keep_dead_pid.exists());
+        assert!(stale_keep_live_pid.exists());
+        assert!(!stale_keep_foreign.exists());
+        assert!(fresh_keep_foreign.exists());
+        assert!(custom_keep.exists());
+        assert!(open_keep_path.exists());
+        assert!(normal_pack.exists());
+        assert!(tmp_symlink.symlink_metadata().is_ok());
+        assert!(symlink_target.exists());
+        assert!(keep_dir.is_dir());
+
+        // Zero duration disables pruning completely.
+        let zero_report = prune_stale_pack_artifacts(&pack_dir, std::time::Duration::ZERO)?;
+        assert_eq!(zero_report, StalePackCleanupReport::default());
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_fetch_pack_keep_boundaries() {
+        assert_eq!(parse_fetch_pack_keep(b"fetch-pack-custom\n"), None);
+        assert_eq!(parse_fetch_pack_keep(b"pinned manually\n"), None);
+        assert_eq!(parse_fetch_pack_keep(b"fetch-pack \xff\n"), None);
+        assert_eq!(
+            parse_fetch_pack_keep(b"fetch-pack"),
+            Some(FetchPackKeepInfo {
+                pid: None,
+                host: None,
+            })
+        );
+        assert_eq!(
+            parse_fetch_pack_keep(b"fetch-pack 12345\n"),
+            Some(FetchPackKeepInfo {
+                pid: Some(12345),
+                host: None,
+            })
+        );
+        assert_eq!(
+            parse_fetch_pack_keep(b"fetch-pack 12345 on pod-0\n\xfftrailing"),
+            Some(FetchPackKeepInfo {
+                pid: Some(12345),
+                host: Some("pod-0".to_string()),
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_collect_open_pack_candidates_fails_closed_when_proc_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_proc = dir.path().join("missing-proc");
+        let inodes = std::collections::HashSet::from([(1, 2)]);
+        let paths = std::collections::HashSet::new();
+        assert!(collect_open_pack_candidates_in_proc_root(&missing_proc, &inodes, &paths).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_repack_repository_with_stale_age_prunes_stale_artifacts_and_respects_none()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path().to_path_buf();
+        let init = crate::git_cmd::in_dir_async(&repo_path)
+            .args(["init"])
+            .output()
+            .await?;
+        assert!(init.status.success());
+        for args in [
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            let out = crate::git_cmd::in_dir_async(&repo_path)
+                .args(&args)
+                .output()
+                .await?;
+            assert!(out.status.success());
+        }
+        std::fs::write(repo_path.join("README"), "hello\n")?;
+        for args in [vec!["add", "README"], vec!["commit", "-m", "initial"]] {
+            let out = crate::git_cmd::in_dir_async(&repo_path)
+                .args(&args)
+                .output()
+                .await?;
+            assert!(out.status.success());
+        }
+
+        let pack_dir = object_dir(&repo_path, "pack").await?;
+        std::fs::create_dir_all(&pack_dir)?;
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 3600);
+        let disabled_tmp = pack_dir.join("tmp_pack_disabled");
+        {
+            let f = std::fs::File::create(&disabled_tmp)?;
+            std::io::Write::write_all(&mut &f, b"stale")?;
+            f.set_modified(old_time)?;
+        }
+
+        repack_repository_with_stale_age(&repo_path, None).await?;
+        assert!(disabled_tmp.exists(), "None max_age must skip cleanup");
+
+        repack_repository(&repo_path).await?;
+        assert!(
+            !disabled_tmp.exists(),
+            "default 24h max_age must remove stale tmp_pack_*"
+        );
         Ok(())
     }
 }

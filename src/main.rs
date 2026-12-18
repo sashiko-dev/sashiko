@@ -1996,8 +1996,9 @@ async fn run_daemon(
 
     // Start Repack Worker
     let repack_handle = {
-        let repack_worker = Arc::new(sashiko::worker::repack::RepackWorker::new(
+        let repack_worker = Arc::new(sashiko::worker::repack::RepackWorker::with_stale_max_age(
             repo_path.clone(),
+            settings.git.repack_stale_age(),
         ));
         spawn_supervised_worker("RepackWorker", move || {
             let worker = Arc::clone(&repack_worker);

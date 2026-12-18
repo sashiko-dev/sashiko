@@ -127,6 +127,9 @@ blocklist = []
 
 [git]
 repository_path = "third_party/linux"
+# Remove orphaned tmp_pack_* files and stale fetch-pack .keep files older than
+# this many hours before repacking (0 disables cleanup; max 8760).
+repack_stale_age_hours = 24
 
 # Track custom remotes and attempt to apply patches on their branches.
 # [[git.custom_remotes]]
