@@ -525,6 +525,7 @@ impl Worker {
             inconclusive_concerns: Vec::new(),
             concerns: Vec::new(),
             findings: Vec::new(),
+            withheld_private_findings: Vec::new(),
             summary: String::new(),
             review_inline: String::new(),
             fixes: String::new(),

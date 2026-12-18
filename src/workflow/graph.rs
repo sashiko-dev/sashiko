@@ -58,6 +58,9 @@ pub enum WorkflowStep<S: Send + Sync> {
         condition: Box<dyn Fn(&S) -> bool + Send + Sync>,
         reason: &'static str,
     },
+
+    /// Deterministic state-only mutation with no model interaction.
+    Mutate(Box<dyn Fn(&mut S) + Send + Sync>),
 }
 
 /// A declarative workflow graph operating over state `S`.
@@ -154,6 +157,15 @@ impl<S: Send + Sync + 'static> WorkflowBuilder<S> {
             condition: Box::new(condition),
             reason,
         });
+        self
+    }
+
+    /// Appends a deterministic state mutation that runs between stages.
+    pub fn mutate<F>(mut self, mutation: F) -> Self
+    where
+        F: Fn(&mut S) + Send + Sync + 'static,
+    {
+        self.steps.push(WorkflowStep::Mutate(Box::new(mutation)));
         self
     }
 
