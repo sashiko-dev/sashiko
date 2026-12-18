@@ -531,7 +531,7 @@ effort = "xhigh"    # "none", "minimal", "low", "medium", "high", "xhigh", "max"
 ```
 
 Sashiko passes this as `codex exec -c model_reasoning_effort=<effort>`,
-so the setting applies only to a reasoning model such as `gpt-5-codex`.
+so the setting applies only to a reasoning model such as `gpt-6.1-sol`.
 A `-c` override outranks `~/.codex/config.toml`. It does not outrank an
 enterprise-managed requirements layer, which substitutes its own value
 whatever the origin. A run whose effort that layer substitutes fails

@@ -889,7 +889,7 @@ mod tests {
 
     fn route(effort: Option<&str>) -> CodexRoute {
         CodexRoute {
-            model: "gpt-5-codex".to_string(),
+            model: "gpt-6.1-sol".to_string(),
             effort: effort.map(str::to_string),
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
@@ -1207,7 +1207,7 @@ mod tests {
                 conversation_id: Some(stage_b),
                 ..AiRequest::default()
             }),
-            "gpt-5-codex"
+            "gpt-6.1-sol"
         );
         assert_eq!(blue_route.effort.as_deref(), Some("max"));
         assert!(
