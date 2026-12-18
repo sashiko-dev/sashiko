@@ -1,0 +1,15 @@
+# Nodecode Cyber v1, an OpenAI-compatible API with memory-only zero data retention.
+# Export OPENAI_API_KEY with your sk-nc-... key.
+# Setup: docs/llm-providers.md, section "OpenAI-Compatible Providers".
+
+[ai]
+provider = "openai-compatible"
+model = "nodecode-cyber-v1"
+
+[ai.openai_compat]
+base_url = "https://api.nodecode.ai/v1"
+context_window_size = 128000
+max_tokens = 16384
+
+[review]
+concurrency = 4
