@@ -68,7 +68,7 @@ If tool output is truncated, page only if directly relevant to your active conce
 <global_review_guidelines>
 The following documents and any accompanying <maintainer_notes> blocks contain the official Sashiko architecture rules, component policies, and cross-cutting Rust/async guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed codebase snapshot to help you understand surrounding component contracts, callers, and known invariants. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at Target Commit SHA (and Baseline SHA) is always authoritative: actively check modified functions, structs, locks, lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
 @includes
-</global_review_guidelines>{{{{maintainer_notes}}}}{{{{code_notes}}}}
+</global_review_guidelines>{{{{maintainer_notes}}}}{{{{external_docs}}}}{{{{code_notes}}}}
 
 === Active Git Metadata ===
 Target Commit SHA: {{{{target_commit_sha}}}}
@@ -88,6 +88,9 @@ Target Commit:
     .with_var("code_notes", |s: &SashikoPatchReviewState| s.code_notes.clone())
     .with_var("maintainer_notes", |s: &SashikoPatchReviewState| {
         s.maintainer_notes.clone()
+    })
+    .with_var("external_docs", |s: &SashikoPatchReviewState| {
+        s.external_docs.clone()
     })
     .with_var("target_commit_diff", |s: &SashikoPatchReviewState| {
         s.target_commit_diff.clone()

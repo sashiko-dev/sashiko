@@ -91,6 +91,8 @@ pub struct LinuxScanState {
     pub maintainers_hint: Option<String>,
     /// Rendered `<maintainer_notes>` block for the system prompt, or empty.
     pub maintainer_notes: String,
+    /// Rendered `<external_docs>` block for seeded operator reference docs, or empty.
+    pub external_docs: String,
     /// Rendered `<code_notes>` block for the system prompt, or empty.
     pub code_notes: String,
     /// Verbatim Linux kernel threat model (`Documentation/process/threat-model.rst`), when present.
@@ -364,7 +366,7 @@ TOOL USAGE & EFFICIENCY: First check `<target_chunk_source>`, `<intra_file_conte
 
 <global_review_guidelines>
 Any accompanying <maintainer_notes> blocks contain subsystem-specific priorities, architectural rules, and maintainer expectations that you MUST adhere to during your audit. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed kernel snapshot to help you understand surrounding subsystem contracts, callers, and known pitfalls. However, <code_notes> and <file_invariants> are NOT substitutes for the live code under audit: always verify against verbatim code at Target Revision SHA before dismissing a suspected defect.
-</global_review_guidelines>{{{{maintainer_notes}}}}{{{{code_notes}}}}
+</global_review_guidelines>{{{{maintainer_notes}}}}{{{{external_docs}}}}{{{{code_notes}}}}
 
 === Active Scan Target Metadata ===
 Target Revision SHA: {{{{target_sha}}}}
@@ -393,6 +395,9 @@ Functions defined in this chunk (lines {{{{start_line}}}}..={{{{end_line}}}}):
     .with_var("end_line", |s: &LinuxScanState| s.end_line.to_string())
     .with_var("maintainer_notes", |s: &LinuxScanState| {
         s.maintainer_notes.clone()
+    })
+    .with_var("external_docs", |s: &LinuxScanState| {
+        s.external_docs.clone()
     })
     .with_var("code_notes", |s: &LinuxScanState| s.code_notes.clone())
     .with_var("file_function_index", |s: &LinuxScanState| {
@@ -480,7 +485,7 @@ pub fn linux_contract_audit_system_prompt() -> PromptTemplate<LinuxScanState> {
 
 You are an independent Linux kernel Contract-Breakage Auditor (Agent 2) verifying implementation code against `<architecture_contract_notes>` synthesized by an isolated Architecture Cartographer (Agent 1).
 
-TOOL USAGE & EFFICIENCY: First check `<architecture_contract_notes>`, `<external_callers>`, `<target_chunk_source>`, `<intra_file_context>`, and `<pre_fetched_context>` already provided below—do NOT re-read code lines already shown in your prompt. When you need additional external callers or definitions using tools (`git_read_files`, `git_grep`, `git_blame`, `git_log`, `git_show`), batch independent tool calls into a single turn, pass explicit `start_line` and `end_line` bounds (`<= 200` lines) to `git_read_files`, and always pass `Target Revision SHA` (`{{{{target_sha}}}}`).{{{{maintainer_notes}}}}
+TOOL USAGE & EFFICIENCY: First check `<architecture_contract_notes>`, `<external_callers>`, `<target_chunk_source>`, `<intra_file_context>`, and `<pre_fetched_context>` already provided below—do NOT re-read code lines already shown in your prompt. When you need additional external callers or definitions using tools (`git_read_files`, `git_grep`, `git_blame`, `git_log`, `git_show`), batch independent tool calls into a single turn, pass explicit `start_line` and `end_line` bounds (`<= 200` lines) to `git_read_files`, and always pass `Target Revision SHA` (`{{{{target_sha}}}}`).{{{{maintainer_notes}}}}{{{{external_docs}}}}
 
 === Active Scan Target Metadata ===
 Target Revision SHA: {{{{target_sha}}}}
@@ -514,6 +519,9 @@ Functions defined in this chunk (lines {{{{start_line}}}}..={{{{end_line}}}}):
     .with_var("end_line", |s: &LinuxScanState| s.end_line.to_string())
     .with_var("maintainer_notes", |s: &LinuxScanState| {
         s.maintainer_notes.clone()
+    })
+    .with_var("external_docs", |s: &LinuxScanState| {
+        s.external_docs.clone()
     })
     .with_var("contract_notes", |s: &LinuxScanState| {
         s.contract_notes.trim().to_string()
@@ -2001,6 +2009,7 @@ struct ContractCartographerSession<'a> {
     target_sha: &'a str,
     maintainers_hint: Option<&'a str>,
     maintainer_notes: &'a str,
+    external_docs: &'a str,
     numbered_full_source: &'a str,
     external_headers: &'a str,
     external_callers: &'a str,
@@ -2026,14 +2035,28 @@ impl crate::ai::session::LlmSession for ContractCartographerSession<'_> {
         } else {
             format!("\n\n{}", self.maintainer_notes.trim())
         };
+        let ext_docs = if self.external_docs.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", self.external_docs.trim())
+        };
+        let has_spec_tools = self
+            .tools
+            .as_ref()
+            .is_some_and(|tb| tb.has_docs_for_stage("contract-audit"));
+        let tool_guidance = if has_spec_tools {
+            "only invoke Git tools (`git_read_files` with `<= 150`-line ranges, or `git_grep`) if a critical external struct or caller contract is missing, or `spec_list`/`spec_search`/`spec_read` to verify hardware or protocol contracts documented in external reference specifications."
+        } else {
+            "only invoke Git tools (`git_read_files` with `<= 150`-line ranges, or `git_grep`) if a critical external struct or caller contract is missing."
+        };
         format!(
-            "You are a Linux kernel Architecture & Design-Contract Cartographer (Agent 1) documenting `{}` at commit `{}`.{}{}\n\n\
+            "You are a Linux kernel Architecture & Design-Contract Cartographer (Agent 1) documenting `{}` at commit `{}`.{}{}{}\n\n\
             STRICT ROLE & CONTEXT ISOLATION:\n\
             - Do NOT hunt for bugs, do NOT speculate about defects, and do NOT rationalize questionable implementation lines.\n\
             - Your sole responsibility is to reconstruct and write down the NORMATIVE design contracts—how data structures, lifecycles, locks, pointers/sentinels, and caller/callee interfaces are SUPPOSED to work—derived from struct/type definitions, initialization/allocation sites, external callers (`<external_callers>`), vtable/ops registrations, docstrings, and majority patterns across sibling functions.\n\
             - CRITICAL ANTI-RATIONALIZATION RULE: Never treat an individual function's early return, missing NULL/bounds check, or lock omission as part of the intended specification unless an explicit comment or hardware/ABI rule justifies it. Explicitly distinguish base VM/device/map state (allocated unconditionally for every instance) from optional/lazy feature state (allocated only when an optional feature is enabled) when documenting teardown/flush/release hooks!\n\
-            - `<full_file_source>`, `<external_header_definitions>`, and `<external_callers>` are already provided below; only invoke Git tools (`git_read_files` with `<= 150`-line ranges, or `git_grep`) if a critical external struct or caller contract is missing.",
-            self.file_path, self.target_sha, maint, notes
+            - `<full_file_source>`, `<external_header_definitions>`, and `<external_callers>` are already provided below; {}",
+            self.file_path, self.target_sha, maint, notes, ext_docs, tool_guidance
         )
     }
 
@@ -2055,12 +2078,18 @@ impl crate::ai::session::LlmSession for ContractCartographerSession<'_> {
                 self.external_callers.trim()
             )
         };
+        let doc_hint = self
+            .tools
+            .as_ref()
+            .and_then(|tb| tb.doc_prompt_hint_for_stage("contract-audit"))
+            .map(|h| format!("\n\n{}", h.trim()))
+            .unwrap_or_default();
         format!(
             r####"Study the complete numbered source of `{file_path}` at commit `{target_sha}` together with its external headers and external callers:
 
 <full_file_source>
 {full_source}
-</full_file_source>{ext_hdr}{ext_callers}
+</full_file_source>{ext_hdr}{ext_callers}{doc_hint}
 
 Produce a JSON object with two fields:
 1. `"file_invariants"` (concise bullet list, <= 2500 chars): high-signal lock->field rules, atomic/RCU/NMI/IRQ contexts, nullable pointer lifecycles, and base-vs-optional teardown obligations for downstream bug verifiers.
@@ -2082,6 +2111,7 @@ Return ONLY a valid JSON object matching:
             full_source = self.numbered_full_source,
             ext_hdr = ext_hdr,
             ext_callers = ext_callers,
+            doc_hint = doc_hint,
         )
     }
 
@@ -2207,6 +2237,7 @@ pub async fn run_contract_cartographer_pass(
     target_sha: &str,
     maintainers_hint: Option<&str>,
     maintainer_notes: &str,
+    external_docs: &str,
     numbered_full_source: &str,
     external_headers: &str,
     external_callers: &str,
@@ -2220,6 +2251,7 @@ pub async fn run_contract_cartographer_pass(
         target_sha,
         maintainers_hint,
         maintainer_notes,
+        external_docs,
         numbered_full_source,
         external_headers,
         external_callers,
@@ -2820,6 +2852,7 @@ F:\tfs/smb/
             target_sha: "08f97454b7fa39bfcf82524955c771d2d693d6fe",
             maintainers_hint: None,
             maintainer_notes: "",
+            external_docs: "",
             numbered_full_source: "1: int f(void) { return 0; }",
             external_headers: "",
             external_callers: "",

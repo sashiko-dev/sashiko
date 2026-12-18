@@ -150,6 +150,10 @@ pub struct BenchmarkOptions {
     pub project: ProjectId,
     pub prompts: PathBuf,
     pub settings_path: Option<PathBuf>,
+    /// Propagated to benchmark worker subprocesses when `settings_path` was
+    /// resolved from a repo-local settings file so workers also drop
+    /// file-sourced `[[review.docs]]` entries.
+    pub ignore_file_docs: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -1656,6 +1660,8 @@ async fn run_benchmark_reviews(
         prompts: Some(options.prompts.clone()),
         settings_path: options.settings_path.clone(),
         report_preexisting,
+        ignore_file_docs: options.ignore_file_docs,
+        trust_daemon_file_docs: false,
         skip_patch_ids,
         // Each patchset's review sets this from the gate.
         related_preexisting: Default::default(),
