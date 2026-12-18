@@ -2803,10 +2803,14 @@ impl Reviewer {
         embargo_until: Option<i64>,
     ) -> Vec<(Option<i64>, String)> {
         let mut failures = Vec::new();
-        loop {
-            let Some(job) = queue.lock().await.pop() else {
-                break;
-            };
+        // The guard binds inside a block scrutinee so it drops before the
+        // loop body runs: on edition 2024 an unbraced scrutinee would hold
+        // the queue lock across the whole body, and the clear()/drain()
+        // re-locks below would deadlock the task.
+        while let Some(job) = {
+            let mut q = queue.lock().await;
+            q.pop()
+        } {
             match Self::check_patchset_claim_active_with_retry(&ctx.db, patchset_id).await {
                 Ok(true) => {}
                 Ok(false) => {

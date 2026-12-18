@@ -520,6 +520,9 @@ fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
     if let Some(e) = error.downcast_ref::<gemini::GeminiError>() {
         return Some(e);
     }
+    if let Some(e) = error.downcast_ref::<mistral::MistralError>() {
+        return Some(e);
+    }
     if let Some(e) = error.downcast_ref::<crate::worker::prompts::ReviewError>() {
         return Some(e);
     }
@@ -656,6 +659,30 @@ where
             if !has_key && !has_custom_base_url && !has_extra_headers {
                 return Err(openai_common::OpenAiCompatError::AuthenticationError(
                     "OpenAI API key is not set. Set OPENAI_API_KEY (or LLM_API_KEY), or configure [ai.openai_compat] base_url or extra_headers.".to_string(),
+                )
+                .into());
+            }
+            Ok(())
+        }
+        "mistral" => {
+            let mistral_cfg = ai.mistral.as_ref();
+            let has_key =
+                non_empty_env(&env, "MISTRAL_API_KEY") || non_empty_env(&env, "LLM_API_KEY");
+            let has_custom_base_url = mistral_cfg
+                .and_then(|s| s.base_url.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .is_some_and(|u| {
+                    // Compare normalized spellings: https://api.mistral.ai,
+                    // .../v1, and .../v1/ all name the hosted endpoint, and
+                    // without a key those still fail with HTTP 401.
+                    mistral::MistralClient::normalize_base_url(u)
+                        .map(|normalized| normalized != mistral::MistralClient::DEFAULT_BASE_URL)
+                        .unwrap_or(true)
+                });
+            if !has_key && !has_custom_base_url {
+                return Err(mistral::MistralError::AuthenticationError(
+                    "Mistral API key is not set. Set MISTRAL_API_KEY (or LLM_API_KEY), or configure [ai.mistral] base_url.".to_string(),
                 )
                 .into());
             }
@@ -1199,6 +1226,14 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 other => bail!("Unsupported openai api: {}", other),
             }
         }
+        "mistral" => {
+            let model = ai.model.clone();
+            Ok(Arc::new(mistral::MistralClient::new(
+                model,
+                ai.mistral.as_ref(),
+                ai.api_timeout_secs,
+            )?))
+        }
         "ollama" => {
             let model = ai.model.clone();
             let base_url = ai
@@ -1395,6 +1430,7 @@ pub mod gemini;
 pub mod goose_cli;
 pub mod kiro_cli;
 pub mod logging_provider;
+pub mod mistral;
 pub mod ollama;
 pub mod openai;
 pub mod openai_common;
@@ -2037,6 +2073,26 @@ mod tests {
             },
         );
         assert_ai_error_class(
+            mistral::MistralError::RateLimitExceeded(Duration::from_secs(13)),
+            AiErrorClass::RateLimit {
+                retry_after: Duration::from_secs(13),
+            },
+        );
+        assert_ai_error_class(
+            mistral::MistralError::TransientError(Duration::from_secs(17), "busy".to_string()),
+            AiErrorClass::Transient {
+                retry_after: Duration::from_secs(17),
+            },
+        );
+        assert_ai_error_class(
+            mistral::MistralError::AuthenticationError("no key".to_string()),
+            AiErrorClass::Fatal,
+        );
+        assert_ai_error_class(
+            mistral::MistralError::PermanentError("redirect loop".to_string()),
+            AiErrorClass::Fatal,
+        );
+        assert_ai_error_class(
             ReviewError::FormatRejection("bad response".to_string()),
             AiErrorClass::Fatal,
         );
@@ -2476,6 +2532,52 @@ mod tests {
             .expect_err("openai without key must fail");
         assert!(openai_err.to_string().contains("OPENAI_API_KEY"));
         assert!(openai_err.to_string().contains("[ai.openai_compat]"));
+
+        settings.ai.provider = "mistral".to_string();
+        settings.ai.mistral = None;
+        let mistral_err = validate_provider_credentials_with(&settings.ai, |_| None, false)
+            .expect_err("mistral without key or custom base_url must fail");
+        assert!(mistral_err.to_string().contains("MISTRAL_API_KEY"));
+        // A key from either variable satisfies validation.
+        assert!(
+            validate_provider_credentials_with(
+                &settings.ai,
+                |k| (k == "MISTRAL_API_KEY" || k == "LLM_API_KEY").then(|| "secret".to_string()),
+                false
+            )
+            .is_ok()
+        );
+        // Every accepted spelling of the hosted endpoint still requires a
+        // key: normalization must not read them as a custom gateway.
+        for spelling in [
+            "https://api.mistral.ai",
+            "https://api.mistral.ai/",
+            "https://api.mistral.ai/v1",
+            "https://api.mistral.ai/v1/",
+        ] {
+            settings.ai.mistral = Some(crate::settings::MistralSettings {
+                base_url: Some(spelling.to_string()),
+                max_tokens: None,
+                context_window_size: None,
+                effort: None,
+                prompt_caching: true,
+            });
+            let err = validate_provider_credentials_with(&settings.ai, |_| None, false)
+                .expect_err("the hosted endpoint without a key must fail");
+            assert!(
+                err.to_string().contains("MISTRAL_API_KEY"),
+                "{spelling}: {err}"
+            );
+        }
+        // A genuinely custom base_url counts as configured.
+        settings.ai.mistral = Some(crate::settings::MistralSettings {
+            base_url: Some("https://gw.example/v1".to_string()),
+            max_tokens: None,
+            context_window_size: None,
+            effort: None,
+            prompt_caching: true,
+        });
+        assert!(validate_provider_credentials_with(&settings.ai, |_| None, false).is_ok());
     }
 
     #[test]
