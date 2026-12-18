@@ -211,10 +211,82 @@ async fn write_patch_if_unchanged(
 const READ_POOL_SIZE: usize = 8;
 
 #[cfg(feature = "server")]
+const BLOCKING_READ_POOL_SIZE: usize = 4;
+
+/// Dedicated pool of read-only `libsql::Connection` handles leased exclusively
+/// to `spawn_blocking` queries behind a bounded semaphore.
+#[cfg(feature = "server")]
+struct BlockingReadPool {
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    idle: std::sync::Arc<std::sync::Mutex<Vec<libsql::Connection>>>,
+    #[cfg(test)]
+    size: usize,
+}
+
+#[cfg(feature = "server")]
+struct BlockingReadGuard {
+    conn: Option<libsql::Connection>,
+    idle: std::sync::Arc<std::sync::Mutex<Vec<libsql::Connection>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "server")]
+impl BlockingReadGuard {
+    fn conn(&self) -> Option<&libsql::Connection> {
+        self.conn.as_ref()
+    }
+}
+
+#[cfg(feature = "server")]
+impl Drop for BlockingReadGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl BlockingReadPool {
+    fn new(conns: Vec<libsql::Connection>) -> Self {
+        let size = conns.len();
+        Self {
+            sem: std::sync::Arc::new(tokio::sync::Semaphore::new(size)),
+            idle: std::sync::Arc::new(std::sync::Mutex::new(conns)),
+            #[cfg(test)]
+            size,
+        }
+    }
+
+    async fn checkout(&self) -> Result<BlockingReadGuard> {
+        let permit = self
+            .sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("blocking read pool closed"))?;
+        let conn = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.pop()
+                .ok_or_else(|| anyhow::anyhow!("blocking read pool exhausted despite permit"))?
+        };
+        Ok(BlockingReadGuard {
+            conn: Some(conn),
+            idle: self.idle.clone(),
+            _permit: permit,
+        })
+    }
+}
+
+#[cfg(feature = "server")]
 pub struct Database {
     pub conn: libsql::Connection,
     read_pool: std::sync::Arc<Vec<libsql::Connection>>,
     read_cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    blocking_read_pool: Option<std::sync::Arc<BlockingReadPool>>,
     tx_conn: libsql::Connection,
     tx_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     in_transaction: bool,
@@ -2319,6 +2391,7 @@ impl Database {
             conn: self.conn.clone(),
             read_pool: self.read_pool.clone(),
             read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
             tx_conn: self.tx_conn.clone(),
             tx_lock: self.tx_lock.clone(),
             in_transaction: self.in_transaction,
@@ -2337,6 +2410,7 @@ impl Database {
             conn: conn.clone(),
             read_pool: self.read_pool.clone(),
             read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
             tx_conn: conn,
             tx_lock: self.tx_lock.clone(),
             in_transaction: true,
@@ -2355,6 +2429,7 @@ impl Database {
             conn: self.conn.clone(),
             read_pool: self.read_pool.clone(),
             read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
             tx_conn: self.tx_conn.clone(),
             tx_lock: self.tx_lock.clone(),
             in_transaction: self.in_transaction,
@@ -2381,6 +2456,7 @@ impl Database {
             conn: self.conn.clone(),
             read_pool: self.read_pool.clone(),
             read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
             tx_conn: self.tx_conn.clone(),
             tx_lock: self.tx_lock.clone(),
             in_transaction: self.in_transaction,
@@ -2403,6 +2479,7 @@ impl Database {
             conn: self.conn.clone(),
             read_pool: self.read_pool.clone(),
             read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
             tx_conn: self.tx_conn.clone(),
             tx_lock: self.tx_lock.clone(),
             in_transaction: self.in_transaction,
@@ -2432,6 +2509,47 @@ impl Database {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             &self.read_pool[idx % self.read_pool.len()]
         }
+    }
+
+    /// Runs a synchronous `libsql` read closure on Tokio's blocking thread pool
+    /// using an exclusively leased connection from `blocking_read_pool`.
+    ///
+    /// Acquires a permit from the bounded pool semaphore before calling
+    /// `spawn_blocking`, so callers waiting for a free handle remain
+    /// async-cancellable without spawning blocking threads, slow queries never
+    /// collide with fast async-worker `read_pool` handles, and open `read_pool`
+    /// cursors cannot pin blocking reads to a stale WAL snapshot. Inside an
+    /// active transaction or on `:memory:` databases (where `self.conn` aliases
+    /// `self.tx_conn`), awaits `f` inline so cancelling the caller can never
+    /// detach a blocking thread onto `tx_conn`.
+    ///
+    /// Callers must only execute local `libsql::Connection` operations inside
+    /// `f` and must not await async locks that could deadlock under `block_on`.
+    pub(crate) async fn run_blocking_read<F, Fut, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(libsql::Connection) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>>,
+        T: Send + 'static,
+    {
+        if self.in_transaction {
+            return f(self.conn.clone()).await;
+        }
+        let Some(ref pool) = self.blocking_read_pool else {
+            return f(self.conn.clone()).await;
+        };
+        let guard = pool.checkout().await?;
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let conn = guard
+                .conn()
+                .ok_or_else(|| anyhow::anyhow!("blocking read guard missing connection"))?
+                .clone();
+            let result = handle.block_on(f(conn));
+            drop(guard);
+            result
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("blocking database task failed: {e}"))?
     }
 
     /// The status a patchset lands in once its last part arrives.
@@ -2992,7 +3110,7 @@ impl Database {
             .next()
             .await?;
 
-        let (read_pool, tx_conn) = if !settings.url.contains(":memory:") {
+        let (read_pool, blocking_read_pool, tx_conn) = if !settings.url.contains(":memory:") {
             Self::configure_file_connection(&conn, 32_768, false).await?;
             let mut pool = Vec::with_capacity(READ_POOL_SIZE);
             pool.push(conn.clone());
@@ -3002,26 +3120,42 @@ impl Database {
                 pool.push(reader);
             }
 
+            // Dedicated semaphore-bounded pool for `run_blocking_read` heavy
+            // reads so slow queries on Tokio's blocking pool cannot serialize
+            // fast async-worker readers and open cursors on `read_pool` cannot
+            // pin blocking reads to an older WAL snapshot.
+            let mut blocking_pool = Vec::with_capacity(BLOCKING_READ_POOL_SIZE);
+            for _ in 0..BLOCKING_READ_POOL_SIZE {
+                let reader = db.connect()?;
+                Self::configure_file_connection(&reader, 32_768, true).await?;
+                blocking_pool.push(reader);
+            }
+
             // Open a dedicated connection for writes and explicit transactions
             // on file-backed SQLite databases so active read cursors can never
             // block `COMMIT` with `SQL statements in progress` or collide with
             // transaction state on the same `sqlite3*` handle.
             let tx_conn = db.connect()?;
             Self::configure_file_connection(&tx_conn, 65_536, false).await?;
-            (pool, tx_conn)
+            (
+                pool,
+                Some(std::sync::Arc::new(BlockingReadPool::new(blocking_pool))),
+                tx_conn,
+            )
         } else {
             conn.query("PRAGMA busy_timeout = 5000;", ())
                 .await?
                 .next()
                 .await?;
             conn.execute("PRAGMA foreign_keys = ON;", ()).await?;
-            (Vec::new(), conn.clone())
+            (Vec::new(), None, conn.clone())
         };
 
         Ok(Self {
             conn,
             read_pool: std::sync::Arc::new(read_pool),
             read_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocking_read_pool,
             tx_conn,
             tx_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             in_transaction: false,
@@ -3701,6 +3835,64 @@ impl Database {
             }
         }
 
+        if current_version < 26 {
+            info!("Applying database migration version 26 (bug_files index)...");
+            // Create table, indexes, and triggers in a short write transaction
+            // and capture the snapshot MAX(id) under the same lock so concurrent
+            // writes are not blocked across the full backfill. Any row inserted
+            // after this transaction commits is indexed by the new triggers.
+            let backfill_max_id: Option<i64> = {
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    }
+                };
+                if locked_version >= 26 {
+                    debug!(
+                        "Database already at version {} under the migration lock; skipping version 26.",
+                        locked_version
+                    );
+                    tx.rollback().await?;
+                    None
+                } else {
+                    tx.execute_batch(include_str!("migrations/026_bug_files.sql"))
+                        .await?;
+                    let max_id: i64 = {
+                        let mut rows = tx
+                            .query("SELECT COALESCE(MAX(id), 0) FROM bug_enrichments", ())
+                            .await?;
+                        match rows.next().await? {
+                            Some(row) => row.get(0)?,
+                            None => 0,
+                        }
+                    };
+                    tx.commit().await?;
+                    Some(max_id)
+                }
+            };
+
+            if let Some(max_id) = backfill_max_id {
+                self.backfill_bug_files_chunked(max_id).await?;
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    }
+                };
+                if locked_version < 26 {
+                    tx.execute("PRAGMA user_version = 26", ()).await?;
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+            }
+        }
+
         let has_patchwork_outbox = {
             let mut rows = self
                 .read_conn()
@@ -3766,9 +3958,121 @@ impl Database {
         )
         .await?;
 
-        debug!("Database schema is up to date at version 23.");
+        debug!("Database schema is up to date at version 26.");
 
         Ok(())
+    }
+
+    /// Backfills `bug_files` for existing `bug_enrichments` rows up to `max_id`
+    /// in bounded row-count primary-key chunks so each write transaction stays
+    /// short and never triggers `SQLITE_BUSY` for concurrent readers or CLI
+    /// tools.
+    async fn backfill_bug_files_chunked(&self, max_id: i64) -> Result<()> {
+        self.backfill_bug_files_with_chunk_size(max_id, 10_000)
+            .await
+            .map(|_| ())
+    }
+
+    async fn backfill_bug_files_with_chunk_size(
+        &self,
+        max_id: i64,
+        chunk_rows: i64,
+    ) -> Result<usize> {
+        let mut last_id: i64 = 0;
+        let mut chunks_processed = 0usize;
+        while last_id < max_id {
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 26 {
+                tx.rollback().await?;
+                break;
+            }
+
+            let next_upper: Option<i64> = {
+                let mut rows = tx
+                    .query(
+                        "SELECT MAX(id) FROM (
+                            SELECT id FROM bug_enrichments
+                             WHERE id > ?1 AND id <= ?2
+                             ORDER BY id ASC
+                             LIMIT ?3
+                         )",
+                        libsql::params![last_id, max_id, chunk_rows],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0).ok().flatten(),
+                    None => None,
+                }
+            };
+            let Some(upper_id) = next_upper else {
+                tx.rollback().await?;
+                break;
+            };
+
+            // Unary `+e.kind` suppresses `idx_bug_enrichments_kind` so SQLite
+            // scans only this chunk's `INTEGER PRIMARY KEY` rowid range rather
+            // than re-scanning every matching kind entry on every chunk.
+            tx.execute(
+                "INSERT OR IGNORE INTO bug_files (enrichment_id, bug_id, file_path)
+                 SELECT e.id, e.bug_id, trim(sf.value, char(9, 10, 13, 32))
+                 FROM bug_enrichments e
+                 JOIN bugs b ON b.id = e.bug_id,
+                      json_each(
+                          CASE
+                              WHEN +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                               AND json_valid(e.data_json) = 1
+                               AND json_type(e.data_json) = 'object'
+                               AND json_type(e.data_json, '$.source_files') = 'array'
+                              THEN json_extract(e.data_json, '$.source_files')
+                              ELSE '[]'
+                          END
+                      ) sf
+                 WHERE e.id > ?1
+                   AND e.id <= ?2
+                   AND +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                   AND sf.type = 'text'
+                   AND trim(sf.value, char(9, 10, 13, 32)) != ''",
+                libsql::params![last_id, upper_id],
+            )
+            .await?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO bug_files (enrichment_id, bug_id, file_path)
+                 SELECT e.id, e.bug_id, trim(json_extract(loc.value, '$.file'), char(9, 10, 13, 32))
+                 FROM bug_enrichments e
+                 JOIN bugs b ON b.id = e.bug_id,
+                      json_each(
+                          CASE
+                              WHEN +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                               AND json_valid(e.data_json) = 1
+                               AND json_type(e.data_json) = 'object'
+                               AND json_type(e.data_json, '$.locations') = 'array'
+                              THEN json_extract(e.data_json, '$.locations')
+                              ELSE '[]'
+                          END
+                      ) loc
+                 WHERE e.id > ?1
+                   AND e.id <= ?2
+                   AND +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                   AND loc.type = 'object'
+                   AND json_type(loc.value, '$.file') = 'text'
+                   AND trim(json_extract(loc.value, '$.file'), char(9, 10, 13, 32)) != ''",
+                libsql::params![last_id, upper_id],
+            )
+            .await?;
+
+            tx.commit().await?;
+            last_id = upper_id;
+            chunks_processed += 1;
+        }
+        Ok(chunks_processed)
     }
 
     /// Atomically marks a sign-in link token hash as consumed so each magic
@@ -7942,15 +8246,7 @@ impl Database {
         };
 
         let count_sql = format!("SELECT COUNT(*) FROM bugs {}", where_clause);
-        let mut count_rows = self
-            .read_conn()
-            .query(&count_sql, query_params.clone())
-            .await?;
-        let total: usize = if let Some(row) = count_rows.next().await? {
-            row.get::<i64>(0).unwrap_or(0) as usize
-        } else {
-            0
-        };
+        let count_params = query_params.clone();
 
         let select_sql = format!(
             "SELECT {BUG_ROW_COLUMNS}
@@ -7964,18 +8260,28 @@ impl Database {
         query_params.push(libsql::Value::Integer(limit_val));
         query_params.push(libsql::Value::Integer(offset_val));
 
-        let mut rows = self.read_conn().query(&select_sql, query_params).await?;
-        let mut bugs = Vec::new();
-        while let Some(row) = rows.next().await? {
-            bugs.push(Self::parse_bug_row_core(&row)?);
-        }
+        self.run_blocking_read(move |conn| async move {
+            let mut count_rows = conn.query(&count_sql, count_params).await?;
+            let total: usize = if let Some(row) = count_rows.next().await? {
+                row.get::<i64>(0).unwrap_or(0) as usize
+            } else {
+                0
+            };
 
-        self.hydrate_bugs_batch(&mut bugs).await?;
+            let mut rows = conn.query(&select_sql, query_params).await?;
+            let mut bugs = Vec::new();
+            while let Some(row) = rows.next().await? {
+                bugs.push(Self::parse_bug_row_core(&row)?);
+            }
 
-        Ok((bugs, total))
+            Self::hydrate_bugs_batch_on_conn(&conn, &mut bugs).await?;
+
+            Ok((bugs, total))
+        })
+        .await
     }
 
-    async fn hydrate_bugs_batch(&self, bugs: &mut [Bug]) -> Result<()> {
+    async fn hydrate_bugs_batch_on_conn(conn: &libsql::Connection, bugs: &mut [Bug]) -> Result<()> {
         if bugs.is_empty() {
             return Ok(());
         }
@@ -7993,7 +8299,7 @@ impl Database {
                 .iter()
                 .map(|&id| libsql::Value::Integer(id))
                 .collect();
-            let mut subs_rows = self.read_conn().query(&subs_sql, subs_params).await?;
+            let mut subs_rows = conn.query(&subs_sql, subs_params).await?;
             let mut subs_map: std::collections::HashMap<i64, Vec<String>> =
                 std::collections::HashMap::new();
             while let Some(row) = subs_rows.next().await? {
@@ -8015,7 +8321,7 @@ impl Database {
                 .iter()
                 .map(|&id| libsql::Value::Integer(id))
                 .collect();
-            let mut enr_rows = self.read_conn().query(&enrichments_sql, enr_params).await?;
+            let mut enr_rows = conn.query(&enrichments_sql, enr_params).await?;
             let mut enrichments_map: std::collections::HashMap<i64, Vec<BugEnrichment>> =
                 std::collections::HashMap::new();
             while let Some(row) = enr_rows.next().await? {
@@ -8441,50 +8747,52 @@ impl Database {
     /// This is the only read path that pulls vectors, which is why they live in
     /// a side table rather than on the core row.
     pub async fn list_all_bugs_for_vector_search(&self) -> Result<Vec<Bug>> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT b.id, b.bugid, b.title, b.lifecycle_status, b.pipeline_state,
-                        b.reporter, b.reported_at, b.assignee, b.assigned_at,
-                        b.discovered_in_patchset_id, b.discovered_in_patch_id, b.discovered_in_commit,
-                        b.source_ref, b.duplicate_of_id, b.created_at, b.updated_at,
-                        v.vector_json
-                 FROM bugs b
-                 LEFT JOIN bug_vectors v ON v.bug_id = b.id
-                 WHERE b.duplicate_of_id IS NULL
-                   AND (
-                       b.lifecycle_status IN ('open', 'fixed', 'closed')
-                       OR (
-                           b.lifecycle_status = 'dismissed'
-                           AND (
-                               v.vector_json IS NOT NULL
-                               OR NOT EXISTS (
-                                   SELECT 1 FROM bug_enrichments e
-                                   WHERE e.bug_id = b.id
-                                     AND e.kind = 'verification'
-                                     AND json_extract(e.data_json, '$.is_valid') = 0
+        self.run_blocking_read(move |conn| async move {
+            let mut rows = conn
+                .query(
+                    "SELECT b.id, b.bugid, b.title, b.lifecycle_status, b.pipeline_state,
+                            b.reporter, b.reported_at, b.assignee, b.assigned_at,
+                            b.discovered_in_patchset_id, b.discovered_in_patch_id, b.discovered_in_commit,
+                            b.source_ref, b.duplicate_of_id, b.created_at, b.updated_at,
+                            v.vector_json
+                     FROM bugs b
+                     LEFT JOIN bug_vectors v ON v.bug_id = b.id
+                     WHERE b.duplicate_of_id IS NULL
+                       AND (
+                           b.lifecycle_status IN ('open', 'fixed', 'closed')
+                           OR (
+                               b.lifecycle_status = 'dismissed'
+                               AND (
+                                   v.vector_json IS NOT NULL
+                                   OR NOT EXISTS (
+                                       SELECT 1 FROM bug_enrichments e
+                                       WHERE e.bug_id = b.id
+                                         AND e.kind = 'verification'
+                                         AND json_extract(e.data_json, '$.is_valid') = 0
+                                   )
                                )
                            )
                        )
-                   )
-                 ORDER BY b.id ASC, v.created_at DESC, v.model DESC",
-                (),
-            )
-            .await?;
+                     ORDER BY b.id ASC, v.created_at DESC, v.model DESC",
+                    (),
+                )
+                .await?;
 
-        let mut list = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(row) = rows.next().await? {
-            let mut bug = Self::parse_bug_row_core(&row)?;
-            if seen.insert(bug.id) {
-                bug.vector_json = row.get(16).ok().flatten();
-                list.push(bug);
+            let mut list = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            while let Some(row) = rows.next().await? {
+                let mut bug = Self::parse_bug_row_core(&row)?;
+                if seen.insert(bug.id) {
+                    bug.vector_json = row.get(16).ok().flatten();
+                    list.push(bug);
+                }
             }
-        }
 
-        self.hydrate_bugs_batch(&mut list).await?;
+            Self::hydrate_bugs_batch_on_conn(&conn, &mut list).await?;
 
-        Ok(list)
+            Ok(list)
+        })
+        .await
     }
 
     /// Parses a row selected with [`BUG_ROW_COLUMNS`]. The column order here and
@@ -18408,7 +18716,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -32918,7 +33226,7 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
 
         for (table, expected_cols) in [
             (
@@ -39512,6 +39820,11 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.migrate().await?;
 
         assert_eq!(db.read_pool.len(), READ_POOL_SIZE);
+        let blocking_pool = db
+            .blocking_read_pool
+            .as_ref()
+            .expect("file-backed db must initialize blocking_read_pool");
+        assert_eq!(blocking_pool.size, BLOCKING_READ_POOL_SIZE);
 
         async fn pragma_int(conn: &libsql::Connection, name: &str) -> Result<i64> {
             let mut rows = conn.query(&format!("PRAGMA {name};"), ()).await?;
@@ -39526,6 +39839,16 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
 
         assert_eq!(pragma_int(&db.read_pool[1], "synchronous").await?, 1);
         assert_eq!(pragma_int(&db.read_pool[1], "query_only").await?, 1);
+
+        let blocking_guard = blocking_pool.checkout().await?;
+        let blocking_conn = blocking_guard.conn().expect("checked out blocking conn");
+        assert_eq!(pragma_int(blocking_conn, "synchronous").await?, 1);
+        assert_eq!(pragma_int(blocking_conn, "query_only").await?, 1);
+        drop(blocking_guard);
+        assert_eq!(
+            blocking_pool.sem.available_permits(),
+            BLOCKING_READ_POOL_SIZE
+        );
 
         assert_eq!(pragma_int(&db.tx_conn, "synchronous").await?, 1);
         assert_eq!(pragma_int(&db.tx_conn, "cache_size").await?, -65_536);
@@ -40218,7 +40541,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.migrate().await?;
         let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
         let version: u32 = ver_rows.next().await?.unwrap().get(0)?;
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
 
         // Merging a later row into a pre-existing anonymous/NNTP target row
         // must NOT copy merge_from_id.submitter_email onto target_id.

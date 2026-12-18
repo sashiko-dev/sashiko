@@ -464,61 +464,56 @@ impl Database {
     /// whose verified or candidate locations touch any of `files`, formatted as
     /// candidate items for the related pre-existing bug selection stage.
     pub async fn open_bugs_in_files(&self, files: &[String]) -> Result<Vec<serde_json::Value>> {
-        let unique_files: BTreeSet<&str> = files
+        let unique_files: BTreeSet<String> = files
             .iter()
             .map(|f| f.trim())
             .filter(|f| !f.is_empty())
+            .map(str::to_string)
             .collect();
         if unique_files.is_empty() {
             return Ok(Vec::new());
         }
-        let file_list: Vec<&str> = unique_files.iter().copied().collect();
-        let mut found: BTreeMap<i64, super::Bug> = BTreeMap::new();
-        for chunk in file_list.chunks(FILE_CHUNK_SIZE) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT DISTINCT {cols}
-                   FROM bugs
-                  WHERE lifecycle_status = 'open'
-                    AND duplicate_of_id IS NULL
-                    AND EXISTS (
-                        SELECT 1 FROM bug_enrichments e
-                         WHERE e.bug_id = bugs.id
-                           AND e.kind IN ('verification', 'candidate', 'raw_candidate')
-                           AND json_valid(e.data_json) = 1
-                           AND (
-                               (json_type(e.data_json, '$.source_files') = 'array'
-                                AND EXISTS (
-                                    SELECT 1 FROM json_each(e.data_json, '$.source_files') sf
-                                     WHERE sf.value IN ({placeholders})
-                                ))
-                               OR (json_type(e.data_json, '$.locations') = 'array'
-                                   AND EXISTS (
-                                       SELECT 1 FROM json_each(e.data_json, '$.locations') loc
-                                        WHERE json_valid(loc.value) = 1
-                                          AND json_extract(loc.value, '$.file') IN ({placeholders})
-                                   ))
-                           )
-                    )
-                  ORDER BY id ASC",
-                cols = super::BUG_ROW_COLUMNS,
-            );
-            let mut params: Vec<libsql::Value> = Vec::with_capacity(chunk.len() * 2);
-            for _ in 0..2 {
-                params.extend(chunk.iter().map(|f| libsql::Value::Text((*f).to_string())));
+        let file_list: Vec<String> = unique_files.iter().cloned().collect();
+        self.run_blocking_read(move |conn| async move {
+            let mut found: BTreeMap<i64, super::Bug> = BTreeMap::new();
+            for chunk in file_list.chunks(FILE_CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                // Unary `+` on `lifecycle_status` and `duplicate_of_id` suppresses
+                // secondary indexes on `bugs` so SQLite always drives from the
+                // clustered `bug_files` primary key into `bugs` by rowid even for
+                // 100-file chunks without ANALYZE statistics.
+                let sql = format!(
+                    "SELECT {cols}
+                       FROM bugs
+                      WHERE +lifecycle_status = 'open'
+                        AND +duplicate_of_id IS NULL
+                        AND id IN (
+                            SELECT bf.bug_id
+                              FROM bug_files bf
+                             WHERE bf.file_path IN ({placeholders})
+                        )
+                      ORDER BY id ASC",
+                    cols = super::BUG_ROW_COLUMNS,
+                );
+                let params: Vec<libsql::Value> = chunk
+                    .iter()
+                    .map(|f| libsql::Value::Text(f.clone()))
+                    .collect();
+                let mut rows = conn.query(&sql, params).await?;
+                while let Some(row) = rows.next().await? {
+                    let bug = Self::parse_bug_row_core(&row)?;
+                    found.insert(bug.id, bug);
+                }
             }
-            let mut rows = self.read_conn().query(&sql, params).await?;
-            while let Some(row) = rows.next().await? {
-                let bug = Self::parse_bug_row_core(&row)?;
-                found.insert(bug.id, bug);
-            }
-        }
-        let mut bugs: Vec<super::Bug> = found.into_values().collect();
-        self.hydrate_bugs_batch(&mut bugs).await?;
-        Ok(bugs
-            .iter()
-            .filter_map(|bug| bug_to_related_candidate(bug, &unique_files))
-            .collect())
+            let mut bugs: Vec<super::Bug> = found.into_values().collect();
+            Self::hydrate_bugs_batch_on_conn(&conn, &mut bugs).await?;
+            let target_files: BTreeSet<&str> = unique_files.iter().map(String::as_str).collect();
+            Ok(bugs
+                .iter()
+                .filter_map(|bug| bug_to_related_candidate(bug, &target_files))
+                .collect())
+        })
+        .await
     }
 
     /// Disclosures pointing at any of `files`, for showing a review which
@@ -527,7 +522,15 @@ impl Database {
         &self,
         files: &[String],
     ) -> Result<Vec<PreexistingDisclosure>> {
-        disclosures_in_files_on(self.read_conn(), files, chrono::Utc::now().timestamp()).await
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned_files = files.to_vec();
+        let now = chrono::Utc::now().timestamp();
+        self.run_blocking_read(move |conn| async move {
+            disclosures_in_files_on(&conn, &owned_files, now).await
+        })
+        .await
     }
 
     /// The live disclosures of the review of `patch_message_id` (mailed, or
@@ -1107,5 +1110,419 @@ mod tests {
             .await
             .unwrap();
         assert!(won_cross.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_bug_files_migration_triggers_and_query_plan() {
+        let db = setup_db().await;
+
+        // Simulate upgrading an existing schema v25 database by dropping
+        // migration 26 objects, rewinding user_version, and populating edge-case
+        // enrichments before re-running migrate().
+        db.conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS trg_bug_enrichments_ai_bug_files;
+                 DROP TRIGGER IF EXISTS trg_bug_enrichments_au_bug_files;
+                 DROP TRIGGER IF EXISTS trg_bug_enrichments_ad_bug_files;
+                 DROP TABLE IF EXISTS bug_files;
+                 PRAGMA user_version = 25;",
+            )
+            .await
+            .unwrap();
+
+        db.execute(
+            "INSERT INTO bugs (id, bugid, title, lifecycle_status, pipeline_state, reporter,
+                               reported_at, created_at, updated_at)
+             VALUES (101, 'linux-bf-101', 'Backfilled bug', 'open', 'succeeded', 'r', 0, 0, 0),
+                    (102, 'linux-bf-102', 'Dynamic bug', 'open', 'succeeded', 'r', 0, 0, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        // Simulate a legacy orphaned bug_enrichments row (referencing a deleted
+        // bug from before foreign keys were enforced) to verify migration 26
+        // skips orphans instead of failing with SQLITE_CONSTRAINT_FOREIGNKEY.
+        db.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO bug_enrichments (id, bug_id, kind, tool, created_at, data_json)
+                 VALUES (200, 999999, 'verification', 'verify', 0,
+                         '{\"source_files\":[\"mm/orphan.c\"],\"locations\":[{\"file\":\"mm/orphan_loc.c\"}]}');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .await
+            .unwrap();
+
+        db.execute(
+            r#"INSERT INTO bug_enrichments (id, bug_id, kind, tool, created_at, data_json)
+               VALUES (201, 101, 'candidate', 'cand', 0, 'not-valid-json'),
+                      (202, 101, 'verification', 'verify', 0, NULL),
+                      (203, 101, 'candidate', 'cand', 0, '"scalar"'),
+                      (204, 101, 'raw_candidate', 'raw', 0, '[]'),
+                      (205, 101, 'verification', 'verify', 0, '{"source_files":"not-array","locations":123}'),
+                      (206, 101, 'verification', 'verify', 0, '{"severity":"High","source_files":["mm/a.c"," mm/b.c ","",42,null],"locations":[{"file":"mm/c.c"},{"file":"mm/a.c"},{"file":["mm/array.c"]},{"file":{"nested":"mm/obj.c"}},{"file":null},"str"]}'),
+                      (207, 101, 'audit', 'audit', 0, '{"source_files":["mm/ignored.c"]}'),
+                      (25001, 101, 'candidate', 'cand', 0, '{"locations":[{"file":"mm/chunk2.c"}]}')"#,
+            (),
+        )
+        .await
+        .unwrap();
+
+        db.migrate().await.unwrap();
+
+        let version: u32 = db
+            .conn
+            .query("PRAGMA user_version", ())
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(version, 26);
+
+        async fn fetch_bug_files(db: &Database) -> Vec<(i64, i64, String)> {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT enrichment_id, bug_id, file_path
+                       FROM bug_files
+                      ORDER BY enrichment_id, file_path",
+                    (),
+                )
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                out.push((
+                    row.get::<i64>(0).unwrap(),
+                    row.get::<i64>(1).unwrap(),
+                    row.get::<String>(2).unwrap(),
+                ));
+            }
+            out
+        }
+
+        let expected_backfill = vec![
+            (206, 101, "mm/a.c".to_string()),
+            (206, 101, "mm/b.c".to_string()),
+            (206, 101, "mm/c.c".to_string()),
+            (25001, 101, "mm/chunk2.c".to_string()),
+        ];
+        assert_eq!(fetch_bug_files(&db).await, expected_backfill);
+        let mut bf_fk_rows = db
+            .conn
+            .query("PRAGMA foreign_key_check(bug_files)", ())
+            .await
+            .unwrap();
+        assert!(bf_fk_rows.next().await.unwrap().is_none());
+
+        // Remove the synthetic orphaned enrichment before verifying full DB FK check later.
+        db.execute("DELETE FROM bug_enrichments WHERE id = 200", ())
+            .await
+            .unwrap();
+
+        // Rewinding user_version and exercising multi-chunk backfill with a
+        // small chunk size proves cursor advancement across multiple transactions.
+        db.execute("DELETE FROM bug_files", ()).await.unwrap();
+        db.execute("PRAGMA user_version = 25", ()).await.unwrap();
+        let chunks = db
+            .backfill_bug_files_with_chunk_size(25001, 3)
+            .await
+            .unwrap();
+        assert!(
+            chunks >= 3,
+            "expected multi-chunk cursor advancement, got {chunks} chunks"
+        );
+        assert_eq!(fetch_bug_files(&db).await, expected_backfill);
+
+        // Re-running migration 26 from user_version = 25 must be idempotent,
+        // and calling backfill once user_version >= 26 must exit early.
+        db.migrate().await.unwrap();
+        assert_eq!(fetch_bug_files(&db).await, expected_backfill);
+        assert_eq!(
+            db.backfill_bug_files_with_chunk_size(25001, 3)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // AFTER INSERT trigger indexes string file paths and ignores JSON array/object $.file values.
+        db.execute(
+            r#"INSERT INTO bug_enrichments (id, bug_id, kind, tool, created_at, data_json)
+               VALUES (208, 102, 'candidate', 'cand', 0, '{"severity":"Medium","locations":[{"file":"net/core/dev.c"},{"file":["net/bad.c"]},{"file":{"a":"b"}}]}')"#,
+            (),
+        )
+        .await
+        .unwrap();
+        let after_insert = fetch_bug_files(&db).await;
+        assert!(after_insert.contains(&(208, 102, "net/core/dev.c".to_string())));
+        assert!(
+            after_insert
+                .iter()
+                .filter(|(enr_id, _, _)| *enr_id == 208)
+                .count()
+                == 1
+        );
+        assert_eq!(
+            db.open_bugs_in_files(&["net/core/dev.c".to_string()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Updating verified_on_sha only preserves existing bug_files entries.
+        db.execute(
+            "UPDATE bug_enrichments
+                SET data_json = json_set(data_json, '$.verified_on_sha', 'deadbeef')
+              WHERE id = 208",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fetch_bug_files(&db)
+                .await
+                .contains(&(208, 102, "net/core/dev.c".to_string()))
+        );
+
+        // Updating locations replaces old file_path rows with the new paths.
+        db.execute(
+            r#"UPDATE bug_enrichments
+                  SET data_json = '{"severity":"Medium","source_files":["net/core/skbuff.c"]}'
+                WHERE id = 208"#,
+            (),
+        )
+        .await
+        .unwrap();
+        let after_update = fetch_bug_files(&db).await;
+        assert!(!after_update.contains(&(208, 102, "net/core/dev.c".to_string())));
+        assert!(after_update.contains(&(208, 102, "net/core/skbuff.c".to_string())));
+
+        // Changing kind out of indexed kinds clears bug_files rows for that enrichment.
+        db.execute(
+            "UPDATE bug_enrichments SET kind = 'audit' WHERE id = 208",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fetch_bug_files(&db)
+                .await
+                .iter()
+                .all(|(enr_id, _, _)| *enr_id != 208)
+        );
+
+        // Deleting a bug cascades and leaves zero foreign key violations.
+        db.execute("DELETE FROM bugs WHERE id = 101", ())
+            .await
+            .unwrap();
+        assert!(fetch_bug_files(&db).await.is_empty());
+        let mut fk_rows = db.conn.query("PRAGMA foreign_key_check", ()).await.unwrap();
+        assert!(fk_rows.next().await.unwrap().is_none());
+
+        // EXPLAIN QUERY PLAN for open_bugs_in_files must drive from bug_files
+        // primary key into bugs INTEGER PRIMARY KEY for both 1-file and 100-file
+        // IN lists without falling back to secondary indexes or json_each.
+        for file_count in [1usize, 100usize] {
+            let in_list = (0..file_count)
+                .map(|i| format!("'mm/file_{i}.c'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut plan_rows = db
+                .conn
+                .query(
+                    &format!(
+                        "EXPLAIN QUERY PLAN
+                         SELECT {cols}
+                           FROM bugs
+                          WHERE +lifecycle_status = 'open'
+                            AND +duplicate_of_id IS NULL
+                            AND id IN (
+                                SELECT bf.bug_id
+                                  FROM bug_files bf
+                                 WHERE bf.file_path IN ({in_list})
+                            )
+                          ORDER BY id ASC",
+                        cols = crate::db::BUG_ROW_COLUMNS,
+                    ),
+                    (),
+                )
+                .await
+                .unwrap();
+            let mut plan = Vec::new();
+            while let Some(row) = plan_rows.next().await.unwrap() {
+                plan.push(row.get::<String>(3).unwrap());
+            }
+            let joined_plan = plan.join("\n");
+            assert!(
+                joined_plan.contains("SEARCH bugs USING INTEGER PRIMARY KEY"),
+                "expected bugs rowid probe for {file_count} files, got:\n{joined_plan}"
+            );
+            assert!(
+                joined_plan.contains("bf USING PRIMARY KEY"),
+                "expected primary-key lookup on bug_files for {file_count} files, got:\n{joined_plan}"
+            );
+            assert!(
+                !joined_plan.contains("bug_enrichments")
+                    && !joined_plan.contains("json_each")
+                    && !joined_plan.contains("idx_bugs_"),
+                "query plan for {file_count} files must not scan bug_enrichments, json_each, or secondary bugs indexes:\n{joined_plan}"
+            );
+        }
+
+        // EXPLAIN QUERY PLAN for chunked backfill must scan bug_enrichments by
+        // INTEGER PRIMARY KEY rather than idx_bug_enrichments_kind.
+        let mut backfill_plan_rows = db
+            .conn
+            .query(
+                "EXPLAIN QUERY PLAN
+                 SELECT e.id, e.bug_id, trim(sf.value, char(9, 10, 13, 32))
+                 FROM bug_enrichments e
+                 JOIN bugs b ON b.id = e.bug_id,
+                      json_each(
+                          CASE
+                              WHEN +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                               AND json_valid(e.data_json) = 1
+                               AND json_type(e.data_json) = 'object'
+                               AND json_type(e.data_json, '$.source_files') = 'array'
+                              THEN json_extract(e.data_json, '$.source_files')
+                              ELSE '[]'
+                          END
+                      ) sf
+                 WHERE e.id > 0
+                   AND e.id <= 10000
+                   AND +e.kind IN ('verification', 'candidate', 'raw_candidate')
+                   AND sf.type = 'text'
+                   AND trim(sf.value, char(9, 10, 13, 32)) != ''",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut backfill_plan = Vec::new();
+        while let Some(row) = backfill_plan_rows.next().await.unwrap() {
+            backfill_plan.push(row.get::<String>(3).unwrap());
+        }
+        let joined_backfill_plan = backfill_plan.join("\n");
+        assert!(
+            joined_backfill_plan.contains("SEARCH e USING INTEGER PRIMARY KEY"),
+            "expected chunked backfill to scan bug_enrichments by INTEGER PRIMARY KEY, got:\n{joined_backfill_plan}"
+        );
+        assert!(
+            !joined_backfill_plan.contains("idx_bug_enrichments_kind"),
+            "chunked backfill must not use idx_bug_enrichments_kind:\n{joined_backfill_plan}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_offloaded_bug_and_disclosure_reads_on_file_backed_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("offloaded_reads.db");
+        let settings = crate::settings::DatabaseSettings {
+            url: db_path.to_string_lossy().into_owned(),
+            token: String::new(),
+        };
+        let db = Arc::new(Database::new(&settings).await.unwrap());
+        db.migrate().await.unwrap();
+
+        let blocking_pool = db
+            .blocking_read_pool
+            .as_ref()
+            .expect("file-backed db must initialize blocking_read_pool");
+        assert_eq!(blocking_pool.size, crate::db::BLOCKING_READ_POOL_SIZE);
+
+        db.execute(
+            "INSERT INTO bugs (id, bugid, title, lifecycle_status, pipeline_state, reporter,
+                               reported_at, created_at, updated_at)
+             VALUES (301, 'linux-mt-301', 'Multithread bug', 'open', 'succeeded', 'r', 0, 0, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO bug_enrichments (bug_id, kind, tool, created_at, data_json)
+               VALUES (301, 'verification', 'verify', 0, '{"severity":"High","locations":[{"file":"mm/page_alloc.c"}]}')"#,
+            (),
+        )
+        .await
+        .unwrap();
+        db.reserve_preexisting_disclosures(
+            "mt-p1@x",
+            &[candidate("mt-fp", &["mm/page_alloc.c"])],
+            same_fingerprint,
+        )
+        .await
+        .unwrap();
+
+        // Spawn more concurrent offloaded reads than BLOCKING_READ_POOL_SIZE
+        // across all four offloaded read paths to exercise semaphore queueing,
+        // exclusive query_only connection checkout, and RAII permit return.
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let db_open = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let open = db_open
+                    .open_bugs_in_files(&["mm/page_alloc.c".to_string()])
+                    .await
+                    .unwrap();
+                assert_eq!(open.len(), 1);
+                assert_eq!(open[0]["bug_id"], serde_json::json!(301));
+            }));
+
+            let db_disc = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let disclosures = db_disc
+                    .preexisting_disclosures_in_files(&["mm/page_alloc.c".to_string()])
+                    .await
+                    .unwrap();
+                assert_eq!(disclosures.len(), 1);
+                assert_eq!(disclosures[0].fingerprint, "mt-fp");
+            }));
+
+            let db_list = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let (listed, total) = db_list
+                    .list_bugs(crate::db::ListBugsParams {
+                        visibility: crate::db::BugVisibility::Unrestricted,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(total, 1);
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].id, 301);
+                assert!(
+                    listed[0]
+                        .enrichments
+                        .iter()
+                        .any(|e| e.kind == "verification")
+                );
+            }));
+
+            let db_vec = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let corpus = db_vec.list_all_bugs_for_vector_search().await.unwrap();
+                assert_eq!(corpus.len(), 1);
+                assert_eq!(corpus[0].id, 301);
+                assert!(
+                    corpus[0]
+                        .enrichments
+                        .iter()
+                        .any(|e| e.kind == "verification")
+                );
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            blocking_pool.sem.available_permits(),
+            crate::db::BLOCKING_READ_POOL_SIZE
+        );
     }
 }
