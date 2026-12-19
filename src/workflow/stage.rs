@@ -19,12 +19,14 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::time::Instant;
 
 use crate::ai::{
     AiMessage, AiProvider, AiResponse, AiResponseFormat, AiTool, ErrorAction, LlmSession,
     ReasoningEffort, SessionRunner, ToolCall, ValidationError,
 };
 use crate::toolbox::ToolBox;
+use crate::toolbox::command::TOOL_COMMAND_TIMEOUT;
 use crate::toolbox::swarm_board::SwarmBoard;
 
 use super::events::WorkflowEvent;
@@ -288,38 +290,34 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
     }
 }
 
-fn is_repeatable_tool(name: &str) -> bool {
-    let normalized = name.trim().to_lowercase();
-    normalized == "local_exec" || SwarmBoard::is_repeatable_board_tool(&normalized)
+struct LastToolCall {
+    name: String,
+    args: Value,
+    // A repeated board post acknowledges the existing claim or release.
+    // Failed posts have no sequence number and can be retried.
+    post_seq: Option<u64>,
 }
 
-async fn dispatch_tool_call(
-    tools: &ToolBox,
-    board: Option<&SwarmBoard>,
-    stage_name: &'static str,
-    tool_scope: &ToolScope,
-    name: &str,
-    args: Value,
-) -> Value {
-    let name_normalized = name.trim().to_lowercase();
-    let board_allowed = match tool_scope {
-        ToolScope::None => false,
-        ToolScope::All => true,
-        ToolScope::Selected(names) => names.iter().any(|n| n == &name_normalized),
-    };
-    if board_allowed
-        && let Some(board) = board
-        && SwarmBoard::is_board_tool(&name_normalized)
-    {
-        return match board.call_tool(stage_name, &name_normalized, args) {
-            Ok(v) => v,
-            Err(e) => json!({ "error": e.to_string() }),
-        };
+const REPEAT_WARNING: &str = "Repeated tool call with identical arguments. Retry only if needed.";
+
+fn tool_reply(mut result: Value, warn: bool) -> Value {
+    if !warn {
+        return result;
     }
-    match tools.call(name, args).await {
-        Ok(v) => v,
-        Err(e) => json!({ "error": e.to_string() }),
+    // Annotate only this reply, never the toolbox's cached value. Keep the
+    // error field visible and large plain-text outputs free of JSON escaping.
+    match &mut result {
+        Value::String(text) => {
+            text.push_str("\n\n[Sashiko: ");
+            text.push_str(REPEAT_WARNING);
+            text.push(']');
+        }
+        Value::Object(fields) if !fields.contains_key("sashiko_warning") => {
+            fields.insert("sashiko_warning".into(), REPEAT_WARNING.into());
+        }
+        _ => return json!({ "output": result, "sashiko_warning": REPEAT_WARNING }),
     }
+    result
 }
 
 /// Dynamic adapter bridging [`Stage`] to [`LlmSession`].
@@ -333,8 +331,53 @@ struct StageSession<'a, S, T> {
     log_user_prompt: String,
     context_tag: Option<String>,
     recitation_fallback_active: bool,
-    /// Name and arguments of the last call run, for the duplicate guard below.
-    last_tool_call: Option<(String, Value)>,
+    last_tool_call: Option<LastToolCall>,
+}
+
+impl<S, T> StageSession<'_, S, T> {
+    async fn dispatch(
+        &self,
+        last: &mut Option<LastToolCall>,
+        name: &str,
+        args: Value,
+        retry_deadline: Option<Instant>,
+    ) -> (Value, bool) {
+        let normalized = name.trim().to_lowercase();
+        let (current, repeated) = match last {
+            Some(prev) if prev.name == name && prev.args == args => (prev, true),
+            _ => (
+                last.insert(LastToolCall {
+                    name: name.to_owned(),
+                    args: args.clone(),
+                    post_seq: None,
+                }),
+                false,
+            ),
+        };
+        let board_allowed = match &self.stage.policy.tools {
+            ToolScope::None => false,
+            ToolScope::All => true,
+            ToolScope::Selected(names) => names.contains(&normalized),
+        };
+        let result = if board_allowed
+            && let Some(board) = self.swarm_board.as_deref()
+            && SwarmBoard::is_board_tool(&normalized)
+        {
+            board.call_tool_for_run(self.stage.name, &normalized, args, &mut current.post_seq)
+        } else {
+            self.tools
+                .call_with_deadline(name, args, retry_deadline)
+                .await
+        };
+        let reply = result.unwrap_or_else(|e| json!({ "error": e.to_string() }));
+        let warn = repeated
+            && normalized != "local_exec"
+            && !SwarmBoard::is_repeatable_board_tool(&normalized);
+        if warn {
+            tracing::warn!(stage = self.stage.name, tool = name, "Repeated tool call");
+        }
+        (reply, warn)
+    }
 }
 
 #[async_trait]
@@ -409,84 +452,73 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
     }
 
     async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
-        let repeated = self
-            .last_tool_call
-            .as_ref()
-            .is_some_and(|last| last.0 == name && last.1 == args)
-            && !is_repeatable_tool(name);
-        if repeated {
-            tracing::warn!("Blocked duplicate tool call: {} with args {:?}", name, args);
-            return Ok(json!({
-                "error": "Duplicate tool call blocked. Please change parameters or use a different tool."
-            }));
-        }
-        self.last_tool_call = Some((name.to_string(), args.clone()));
-        Ok(dispatch_tool_call(
-            &self.tools,
-            self.swarm_board.as_deref(),
-            self.stage.name,
-            &self.stage.policy.tools,
-            name,
-            args,
-        )
-        .await)
+        let mut last = self.last_tool_call.take();
+        let (reply, warn) = self.dispatch(&mut last, name, args, None).await;
+        self.last_tool_call = last;
+        Ok(tool_reply(reply, warn))
     }
 
-    async fn call_tools(&mut self, calls: Vec<ToolCall>) -> Result<Vec<(String, Value)>> {
-        let mut results: Vec<Option<(String, Value)>> = vec![None; calls.len()];
-        let mut to_run = Vec::new();
-
-        for (idx, call) in calls.into_iter().enumerate() {
-            let repeated = self
-                .last_tool_call
-                .as_ref()
-                .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments)
-                && !is_repeatable_tool(&call.function_name);
-            if repeated {
-                tracing::warn!(
-                    "Blocked duplicate tool call: {} with args {:?}",
-                    call.function_name,
-                    call.arguments
-                );
-                results[idx] = Some((
-                    call.id,
-                    json!({
-                        "error": "Duplicate tool call blocked. Please change parameters or use a different tool."
-                    }),
-                ));
-            } else {
-                self.last_tool_call = Some((call.function_name.clone(), call.arguments.clone()));
-                to_run.push((idx, call));
-            }
+    async fn call_tools(&mut self, mut calls: Vec<ToolCall>) -> Result<Vec<(String, Value)>> {
+        let mut results = Vec::with_capacity(calls.len());
+        if calls.is_empty() {
+            return Ok(results);
         }
 
-        let stage_name = self.stage.name;
-        let tool_scope = self.stage.policy.tools.clone();
-        let futures = to_run.into_iter().map(|(idx, call)| {
-            let tools = self.tools.clone();
-            let board = self.swarm_board.clone();
-            let scope = tool_scope.clone();
-            async move {
-                // A rejected call is the model's to read and correct. The
-                // trait default propagates the error instead, which ends the
-                // stage and with it the review.
-                let res = dispatch_tool_call(
-                    &tools,
-                    board.as_deref(),
-                    stage_name,
-                    &scope,
-                    &call.function_name,
-                    call.arguments,
-                )
-                .await;
-                (idx, (call.id, res))
-            }
-        });
-        for (idx, res) in futures_util::future::join_all(futures).await {
-            results[idx] = Some(res);
+        // Serialize adjacent identical requests so a cold cache doesn't
+        // launch duplicate processes. Distinct runs can proceed in parallel.
+        let mut previous = self.last_tool_call.take();
+        let session = &*self;
+        let runs = calls
+            .chunk_by_mut(|a, b| {
+                // Builds must queue independently on the toolbox mutex in
+                // request order, even for a sequence like build A, A, B.
+                a.function_name == b.function_name && a.arguments == b.arguments
+                    && !a.function_name.trim().eq_ignore_ascii_case("local_exec")
+            })
+            .map(|run| {
+                // Only the first run can continue the previous turn's last call.
+                let mut last = previous.take();
+                async move {
+                    let mut replies: Vec<(String, Value, bool)> = Vec::with_capacity(run.len());
+                    let mut full = 0;
+                    // Each turn gets a normal first attempt. Do not multiply
+                    // a command timeout by the number of same-batch retries.
+                    let deadline = Instant::now() + TOOL_COMMAND_TIMEOUT;
+                    for (index, call) in run.iter_mut().enumerate() {
+                        let (mut reply, warn) = session
+                            .dispatch(
+                                &mut last,
+                                &call.function_name,
+                                call.arguments.take(),
+                                (index > 0).then_some(deadline),
+                            )
+                            .await;
+                        // Compare actual replies before adding warnings. Avoid
+                        // copying identical output into history for every ID.
+                        // Keep errors and board receipts explicit.
+                        if warn && reply.get("error").is_none()
+                            && last.as_ref().is_some_and(|req| req.post_seq.is_none())
+                            && replies.get(full).is_some_and(|(_, prev, _)| prev == &reply)
+                        {
+                            reply = json!({"output": "Same result as the preceding call in this batch."});
+                        } else {
+                            full = index;
+                        }
+                        replies.push((std::mem::take(&mut call.id), reply, warn));
+                    }
+                    (last, replies)
+                }
+            });
+        // join_all yields runs in request order, even if a later one finished first.
+        for (last, replies) in futures_util::future::join_all(runs).await {
+            self.last_tool_call = last;
+            results.extend(
+                replies
+                    .into_iter()
+                    .map(|(id, reply, warn)| (id, tool_reply(reply, warn))),
+            );
         }
-
-        Ok(results.into_iter().flatten().collect())
+        Ok(results)
     }
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
@@ -708,9 +740,7 @@ mod tests {
             }
         }
 
-        /// One call to the concurrency probe per index, so the batch carries
-        /// distinct arguments and neither the cache nor the duplicate guard
-        /// collapses it.
+        /// Distinct arguments prevent toolbox cache hits.
         fn probing(count: usize) -> Self {
             Self {
                 turn: Mutex::new(0),
@@ -727,8 +757,7 @@ mod tests {
             }
         }
 
-        /// `times` identical calls to local_exec, which the duplicate guard
-        /// must exempt so a build retry is not mistaken for a loop.
+        /// Repeated builds are expected and need no warning.
         fn local_exec(times: usize) -> Self {
             Self {
                 turn: Mutex::new(0),
@@ -745,8 +774,7 @@ mod tests {
             }
         }
 
-        /// Emit the same batch again on the next turn, so a test can reach the
-        /// duplicate guard across two call_tools invocations.
+        /// Repeat the request on the next turn with the same arguments.
         fn repeated_next_turn(mut self) -> Self {
             self.calling_turns = 2;
             self
@@ -787,8 +815,8 @@ mod tests {
         }
     }
 
-    /// Blocks until every call in the batch is in flight. Under a sequential
-    /// implementation the first call never returns.
+    /// Only the three distinct requests should hit the barrier. Running
+    /// everything sequentially or launching a fourth probe would deadlock.
     struct ConcurrencyProbe {
         barrier: Arc<tokio::sync::Barrier>,
     }
@@ -818,9 +846,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_batch_of_tool_calls_runs_concurrently() {
+    async fn test_batch_runs_distinct_calls_concurrently_and_serializes_repeats() {
         let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(ToolCallingProvider::probing(3));
+        let mut provider = ToolCallingProvider::probing(3);
+        let mut repeat = provider.calls[0].clone();
+        repeat.id = "repeat".into();
+        provider.calls.insert(1, repeat);
+        let provider = Arc::new(provider);
         let mut toolbox = ToolBox::new(tmp.path().to_path_buf());
         toolbox.register_tool(ConcurrencyProbe {
             barrier: Arc::new(tokio::sync::Barrier::new(3)),
@@ -841,14 +873,232 @@ mod tests {
         let run = stage.execute_isolated(&env, &EmptyState, None);
         let (_outcome, _mutation) = tokio::time::timeout(std::time::Duration::from_secs(10), run)
             .await
-            .expect("the batch must run concurrently; a sequential loop never clears the barrier")
+            .expect("exactly three distinct calls must reach the barrier together")
             .expect("the stage must not end");
+        let seen = provider.seen.lock().unwrap();
+        let repeat = seen[1]
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("repeat"))
+            .unwrap();
+        let reply: Value = serde_json::from_str(repeat.content.as_deref().unwrap()).unwrap();
+        assert_eq!(reply["sashiko_warning"], REPEAT_WARNING);
+        assert!(reply["output"].as_str().unwrap().contains("Same result"));
+    }
+
+    fn tool_session(
+        stage: &Stage<EmptyState, String>,
+        tools: ToolBox,
+    ) -> StageSession<'_, EmptyState, String> {
+        StageSession {
+            stage,
+            state: &EmptyState,
+            tools: Arc::new(tools),
+            swarm_board: stage.swarm_board.clone(),
+            system_prompt: String::new(),
+            user_prompt: String::new(),
+            log_user_prompt: String::new(),
+            context_tag: None,
+            recitation_fallback_active: false,
+            last_tool_call: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct RetryProbe {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::toolbox::framework::LlmTool<crate::toolbox::SashikoToolContext> for RetryProbe {
+        fn name(&self) -> &'static str {
+            "retry_probe"
+        }
+
+        fn description(&self) -> &'static str {
+            "Fails once, fails slowly or returns a delayed result."
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {
+                "slow": { "type": "boolean" }, "late_success": { "type": "boolean" }
+            } })
+        }
+
+        async fn call(&self, args: Value, _: &crate::toolbox::SashikoToolContext) -> Result<Value> {
+            let n = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if args["late_success"] == true {
+                tokio::time::sleep(TOOL_COMMAND_TIMEOUT * 2).await;
+                return Ok(Value::String("data".repeat(4096)));
+            }
+            if args["slow"] == true {
+                tokio::time::sleep(TOOL_COMMAND_TIMEOUT * 3 / 4).await;
+                anyhow::bail!("slow failure");
+            }
+            if n == 0 {
+                anyhow::bail!("temporary failure");
+            }
+            Ok(json!("recovered"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_late_success_is_available_once_per_batch_after_retry_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tools = ToolBox::new(tmp.path().to_path_buf());
+        let probe = RetryProbe::default();
+        let attempts = probe.attempts.clone();
+        tools.register_tool(probe);
+        let stage = Stage::builder("retry")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .build();
+        let mut session = tool_session(&stage, tools);
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            function_name: "retry_probe".into(),
+            arguments: json!({"late_success": true}),
+            thought_signature: None,
+        };
+        let replies = session
+            .call_tools(vec![call("a"), call("b"), call("c")])
+            .await
+            .unwrap();
+        let data = "data".repeat(4096);
+        assert_eq!(replies[0].1, data);
+        for ((id, reply), expected) in replies[1..].iter().zip(["b", "c"]) {
+            assert_eq!(id, expected);
+            assert_eq!(
+                reply,
+                &json!({
+                    "output": "Same result as the preceding call in this batch.",
+                    "sashiko_warning": REPEAT_WARNING,
+                })
+            );
+        }
+        // A new turn gets the full result, not a reference into an earlier batch.
+        let next = session.call_tools(vec![call("d")]).await.unwrap();
+        assert_eq!(next[0].1, format!("{data}\n\n[Sashiko: {REPEAT_WARNING}]"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_same_batch_retries_share_a_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tools = ToolBox::new(tmp.path().to_path_buf());
+        let probe = RetryProbe::default();
+        let attempts = probe.attempts.clone();
+        tools.register_tool(probe);
+        let stage = Stage::builder("retry")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .build();
+        let mut session = tool_session(&stage, tools);
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            function_name: "retry_probe".into(),
+            arguments: json!({"slow": true}),
+            thought_signature: None,
+        };
+
+        // The first fails, the second runs out of time and the third
+        // must not even start. All three must still get ordered replies.
+        let replies = session
+            .call_tools(vec![call("a"), call("b"), call("c")])
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let timed_out = json!({
+            "error": "Time limit for repeated requests in this batch reached",
+            "sashiko_warning": REPEAT_WARNING,
+        });
+        assert_eq!(
+            replies,
+            [
+                ("a".into(), json!({"error": "slow failure"})),
+                ("b".into(), timed_out.clone()),
+                ("c".into(), timed_out),
+            ]
+        );
+        // The next turn starts with a fresh budget.
+        let next = session.call_tools(vec![call("d")]).await.unwrap();
+        assert_eq!(next[0].1["error"], "slow failure");
+        assert_eq!(next[0].1["sashiko_warning"], REPEAT_WARNING);
     }
 
     #[tokio::test]
-    async fn test_consecutive_duplicate_tool_call_is_blocked() {
-        // Loop prevention: the same call twice in a row is answered with a
-        // synthetic error rather than run again.
+    async fn test_identical_retry_can_recover_after_a_tool_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tools = ToolBox::new(tmp.path().to_path_buf());
+        tools.register_tool(RetryProbe::default());
+        let stage: Stage<EmptyState, String> = Stage::builder("retry")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .build();
+        let mut session = tool_session(&stage, tools);
+
+        let first = session.call_tool("retry_probe", json!({})).await.unwrap();
+        assert_eq!(first, json!({ "error": "temporary failure" }));
+        let retry = session.call_tool("retry_probe", json!({})).await.unwrap();
+        assert_eq!(retry, format!("recovered\n\n[Sashiko: {REPEAT_WARNING}]"));
+        // Other stages sharing this toolbox must not inherit the warning.
+        let cached = session.tools.call("retry_probe", json!({})).await.unwrap();
+        assert_eq!(cached, "recovered");
+    }
+
+    #[tokio::test]
+    async fn test_repeated_board_posts_keep_the_original_claim_and_release_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = Arc::new(SwarmBoard::new());
+        let stage = Stage::builder("claim")
+            .user_prompt(PromptTemplate::new("go"))
+            .output_format(OutputFormat::text())
+            .swarm_board(board.clone())
+            .build();
+        let mut session = tool_session(&stage, ToolBox::new(tmp.path().to_path_buf()));
+        let post = |id: &str, text: &str| ToolCall {
+            id: id.into(),
+            function_name: "post_message".into(),
+            arguments: json!({ "text": text }),
+            thought_signature: None,
+        };
+        let claim = "[claim] file.c:12";
+        let release = "[released] #1";
+        let first = session
+            .call_tool("post_message", json!({"text": claim}))
+            .await
+            .unwrap();
+        assert_eq!(first, json!({"status": "posted", "seq": 1}));
+        let replies = session
+            .call_tools(vec![
+                post("retry", claim),
+                post("release", release),
+                post("retry_release", release),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            replies[0].1,
+            json!({"status":"already_posted","seq":1,"sashiko_warning":REPEAT_WARNING})
+        );
+        assert_eq!(replies[1].1, json!({"status":"posted","seq":2}));
+        assert_eq!(
+            replies[2].1,
+            json!({"status":"already_posted","seq":2,"sashiko_warning":REPEAT_WARNING})
+        );
+        assert_eq!(board.stats().total_posts, 2);
+        // A later claim after a release must have a new sequence number.
+        let next = session
+            .call_tool("post_message", json!({"text": claim}))
+            .await
+            .unwrap();
+        assert_eq!(next, json!({"status": "posted", "seq": 3}));
+    }
+
+    #[tokio::test]
+    async fn test_repeated_call_in_batch_preserves_error_and_id() {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(ToolCallingProvider::rejecting(&["a", "a"]));
         let env = WorkflowEnv {
@@ -870,36 +1120,42 @@ mod tests {
             .expect("a duplicate call must not end the stage");
 
         let seen = provider.seen.lock().unwrap();
-        let replies: Vec<String> = seen[1]
+        let replies: Vec<_> = seen[1]
             .messages
             .iter()
             .filter(|m| m.role == AiRole::Tool)
-            .map(|m| m.content.clone().unwrap_or_default())
+            .map(|m| {
+                let reply: Value = serde_json::from_str(m.content.as_deref().unwrap()).unwrap();
+                (m.tool_call_id.as_deref().unwrap(), reply)
+            })
             .collect();
-        assert_eq!(replies.len(), 2);
-        assert!(
-            !replies[0].contains("Duplicate tool call blocked"),
-            "the first of the pair runs: {}",
-            replies[0]
-        );
-        assert!(
-            replies[1].contains("Duplicate tool call blocked"),
-            "the repeat is blocked: {}",
-            replies[1]
+        assert_eq!(
+            replies,
+            [
+                ("call_0", json!({ "error": "Missing revision" })),
+                (
+                    "call_1",
+                    json!({ "error": "Missing revision", "sashiko_warning": REPEAT_WARNING })
+                ),
+            ]
         );
     }
 
     #[tokio::test]
-    async fn test_consecutive_local_exec_calls_are_not_blocked() {
-        // A build tool may legitimately repeat the same command; the loop
-        // guard must not swallow the second call.
+    async fn test_consecutive_local_exec_calls_keep_order_and_do_not_warn() {
+        // With two builds left, both A calls in A, A, B must reach the
+        // build lock before B. Grouping the two As lets B take the last slot.
         let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(ToolCallingProvider::local_exec(2));
+        let mut provider = ToolCallingProvider::local_exec(3);
+        provider.calls[2].arguments = json!({"command":"false"});
+        let provider = Arc::new(provider);
         let toolbox = ToolBox::new_with_local_exec(
             tmp.path().to_path_buf(),
-            vec!["true".to_string()],
+            vec!["true".to_string(), "false".to_string()],
             30,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(
+                crate::toolbox::local_exec::MAX_LOCAL_EXEC_CALLS - 2,
+            )),
         );
         let env = WorkflowEnv {
             provider: provider.clone(),
@@ -926,17 +1182,18 @@ mod tests {
             .filter(|m| m.role == AiRole::Tool)
             .map(|m| m.content.clone().unwrap_or_default())
             .collect();
-        assert_eq!(replies.len(), 2);
+        assert_eq!(replies.len(), 3);
+        assert!(replies[2].contains("budget"));
         assert!(
-            replies
+            replies[..2]
                 .iter()
-                .all(|r| !r.contains("Duplicate tool call blocked")),
-            "local_exec calls must be exempt from the duplicate guard: {replies:?}"
+                .all(|r| !r.contains(REPEAT_WARNING) && r.contains("exit_code")),
+            "local_exec calls must be exempt from the repeat warning: {replies:?}"
         );
     }
 
     #[tokio::test]
-    async fn test_local_exec_repeat_is_not_blocked_across_turns() {
+    async fn test_local_exec_repeat_does_not_warn_across_turns() {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(ToolCallingProvider::local_exec(1).repeated_next_turn());
         let toolbox = ToolBox::new_with_local_exec(
@@ -974,15 +1231,13 @@ mod tests {
         assert!(
             replies
                 .iter()
-                .all(|r| !r.contains("Duplicate tool call blocked")),
+                .all(|r| !r.contains(REPEAT_WARNING) && r.contains("exit_code")),
             "local_exec calls must be exempt across turns: {replies:?}"
         );
     }
 
     #[tokio::test]
-    async fn test_duplicate_tool_call_is_blocked_across_turns() {
-        // The guard is per session, not per batch: the repeat here arrives on
-        // the turn after the call it repeats.
+    async fn test_duplicate_tool_call_warns_across_turns() {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(ToolCallingProvider::rejecting(&["a"]).repeated_next_turn());
         let env = WorkflowEnv {
@@ -1011,22 +1266,13 @@ mod tests {
             .map(|m| m.content.clone().unwrap_or_default())
             .collect();
         assert_eq!(replies.len(), 2);
-        assert!(
-            !replies[0].contains("Duplicate tool call blocked"),
-            "the first turn's call runs: {}",
-            replies[0]
-        );
-        assert!(
-            replies[1].contains("Duplicate tool call blocked"),
-            "the next turn's repeat is blocked: {}",
-            replies[1]
-        );
+        assert!(!replies[0].contains(REPEAT_WARNING));
+        assert!(replies[1].contains(REPEAT_WARNING));
+        assert!(replies.iter().all(|r| r.contains("Missing revision")));
     }
 
     #[tokio::test]
     async fn test_non_consecutive_duplicate_tool_call_runs() {
-        // Only a consecutive repeat is blocked, so the second "a" runs because
-        // "b" separates it from the first.
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(ToolCallingProvider::rejecting(&["a", "b", "a"]));
         let env = WorkflowEnv {
@@ -1058,8 +1304,8 @@ mod tests {
         assert!(
             replies
                 .iter()
-                .all(|r| !r.contains("Duplicate tool call blocked")),
-            "none of the three is blocked: {:?}",
+                .all(|r| !r.contains(REPEAT_WARNING) && r.contains("Missing revision")),
+            "only adjacent repeats should warn: {:?}",
             replies
         );
     }
@@ -1517,7 +1763,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Repeated identical read_board({}) must not trigger the duplicate guard.
+        // Repeated identical read_board({}) must not warn.
         {
             let seen = p1.seen.lock().unwrap();
             let second_read_reply = seen[2]
@@ -1528,7 +1774,8 @@ mod tests {
                 .and_then(|m| m.content.as_deref())
                 .unwrap_or("");
             assert!(
-                !second_read_reply.contains("Duplicate tool call blocked"),
+                !second_read_reply.contains(REPEAT_WARNING)
+                    && second_read_reply.contains("messages"),
                 "read_board must be repeatable, got: {second_read_reply}"
             );
         }

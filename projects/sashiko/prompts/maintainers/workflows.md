@@ -57,9 +57,13 @@ symbols = [
 
 - Every `LlmSession` implementation must override `call_tools`, convert
   `ToolBox` errors into `{"error": ...}` JSON values instead of aborting the
-  stage with `?`, preserve tool result ordering relative to calls, and enforce
-  the consecutive duplicate tool-call guard in both `call_tool` and
-  `call_tools`.
+  stage with `?`, preserve tool result ordering relative to calls, and apply
+  the same repeat policy in both `call_tool` and `call_tools`. In `StageSession`,
+  warn on adjacent identical requests except `local_exec` and `read_board`.
+  Queue builds individually in request order. Only abbreviate a repeated
+  result after comparing actual responses in the same batch. Do not replay
+  results at the stage level or add warnings to the shared cache. Repeated
+  successful board posts should acknowledge the original sequence number.
 - Stage output structs deserialized via `OutputFormat::json` must not mark all
   top-level fields `#[serde(default)]` without a custom validator
   (`.with_validator(...)`) that rejects empty or malformed inner objects.
