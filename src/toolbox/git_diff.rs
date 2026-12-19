@@ -15,7 +15,7 @@
 use crate::ai::truncator::Truncator;
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::validate_path;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -27,6 +27,12 @@ pub struct GitDiffTool;
 impl LlmTool<SashikoToolContext> for GitDiffTool {
     fn name(&self) -> &'static str {
         "git_diff"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::SharedIf(|ctx, args| {
+            ctx.pinned(&args["base_revision"]) && ctx.pinned(&args["target_revision"])
+        })
     }
 
     fn description(&self) -> &'static str {

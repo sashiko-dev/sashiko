@@ -14,7 +14,7 @@
 
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::for_each_line;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::{glob_to_regex, validate_path};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -26,6 +26,10 @@ pub struct GitFindFilesTool;
 impl LlmTool<SashikoToolContext> for GitFindFilesTool {
     fn name(&self) -> &'static str {
         "git_find_files"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::BY_REVISION
     }
 
     fn description(&self) -> &'static str {

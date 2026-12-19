@@ -23,8 +23,8 @@
 use crate::git_cmd;
 use crate::prior_context::sanitize_untrusted_discussion_text;
 use crate::toolbox::SashikoToolContext;
-use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::{LlmTool, ToolRegistry};
+use crate::toolbox::command::{CappedOutput, capped_output};
+use crate::toolbox::framework::{CachePolicy, LlmTool, ToolRegistry};
 use crate::toolbox::utils::validate_path;
 use crate::utils::utf8_prefix;
 use anyhow::{Result, bail};
@@ -222,7 +222,20 @@ fn floor_utf8_boundary(s: &str, idx: usize) -> usize {
     pos
 }
 
-/// Registers all time-bounded design assessment tools on `registry`.
+fn checked_stdout(out: &CappedOutput) -> Result<std::borrow::Cow<'_, str>> {
+    if !out.is_usable() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "git failed ({}): {}",
+            out.status,
+            utf8_prefix(err.trim(), 1_000)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout))
+}
+
+/// Both registries share successful reads for one design assessment only,
+/// with the same baseline, cutoff, exclusions and maintainer notes.
 /// When `allow_series` is `false` (Stage 2 blind alternatives), `read_series`
 /// is omitted so the model has no mechanism to inspect the proposed patch.
 pub fn register_design_tools(
@@ -250,6 +263,10 @@ impl LlmTool<SashikoToolContext> for DesignGitGrepTool {
         "git_grep"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
+    }
+
     fn description(&self) -> &'static str {
         "Search the baseline tree with an extended regex, optionally under a path."
     }
@@ -272,13 +289,10 @@ impl LlmTool<SashikoToolContext> for DesignGitGrepTool {
             .unwrap_or("")
             .trim();
         if pattern.is_empty() || pattern.len() > 500 || pattern.contains('\0') {
-            return Ok(json!({ "error": "pattern must be 1..500 non-NUL characters" }));
+            bail!("pattern must be 1..500 non-NUL characters");
         }
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let clean_path = match sanitize_rel_tree_path(raw_path, true) {
-            Ok(p) => p,
-            Err(e) => return Ok(json!({ "error": e.to_string() })),
-        };
+        let clean_path = sanitize_rel_tree_path(raw_path, true)?;
 
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
         crate::toolbox::git_grep::apply_grep_threads(&mut cmd);
@@ -299,13 +313,12 @@ impl LlmTool<SashikoToolContext> for DesignGitGrepTool {
             &clean_path,
         ]);
         let out = capped_output(&mut cmd).await?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        if out.status.code() == Some(1) && out.stderr.is_empty() {
+            return Ok(json!({ "result": "no matches" }));
+        }
+        let text = checked_stdout(&out)?;
         if text.trim().is_empty() {
-            if out.status.code() == Some(1) || out.status.success() {
-                return Ok(json!({ "result": "no matches" }));
-            }
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
+            return Ok(json!({ "result": "no matches" }));
         }
 
         let prefix = format!("{}:", self.0.baseline_sha);
@@ -330,6 +343,10 @@ impl LlmTool<SashikoToolContext> for DesignGitShowFileTool {
         "git_show_file"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
+    }
+
     fn description(&self) -> &'static str {
         "Show a file at the baseline commit with line numbers (default 400-line window)."
     }
@@ -348,10 +365,7 @@ impl LlmTool<SashikoToolContext> for DesignGitShowFileTool {
 
     async fn call(&self, args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let clean_path = match sanitize_rel_tree_path(raw_path, false) {
-            Ok(p) => p,
-            Err(e) => return Ok(json!({ "error": e.to_string() })),
-        };
+        let clean_path = sanitize_rel_tree_path(raw_path, false)?;
         let start = args
             .get("start_line")
             .and_then(Value::as_i64)
@@ -368,11 +382,7 @@ impl LlmTool<SashikoToolContext> for DesignGitShowFileTool {
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
         cmd.args(["show", "--end-of-options", &spec]);
         let out = capped_output(&mut cmd).await?;
-        if !out.is_usable() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
-        }
-        let content = String::from_utf8_lossy(&out.stdout);
+        let content = checked_stdout(&out)?;
         let lines: Vec<&str> = content.lines().collect();
         let end = capped_end.min(lines.len());
         let mut buf = String::new();
@@ -394,6 +404,10 @@ impl LlmTool<SashikoToolContext> for DesignGitLogTool {
         "git_log"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
+    }
+
     fn description(&self) -> &'static str {
         "One-line history of the baseline commit, optionally filtered by path and/or commit-message grep."
     }
@@ -411,10 +425,7 @@ impl LlmTool<SashikoToolContext> for DesignGitLogTool {
 
     async fn call(&self, args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let clean_path = match sanitize_rel_tree_path(raw_path, true) {
-            Ok(p) => p,
-            Err(e) => return Ok(json!({ "error": e.to_string() })),
-        };
+        let clean_path = sanitize_rel_tree_path(raw_path, true)?;
         let max_count = args
             .get("max_count")
             .and_then(Value::as_i64)
@@ -428,7 +439,7 @@ impl LlmTool<SashikoToolContext> for DesignGitLogTool {
         if let Some(g) = grep
             && (g.len() > 300 || g.contains(['\0', '\n', '\r']))
         {
-            return Ok(json!({ "error": "invalid grep filter" }));
+            bail!("invalid grep filter");
         }
 
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
@@ -438,11 +449,7 @@ impl LlmTool<SashikoToolContext> for DesignGitLogTool {
         }
         cmd.args(["--end-of-options", &self.0.baseline_sha, "--", &clean_path]);
         let out = capped_output(&mut cmd).await?;
-        if !out.is_usable() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = checked_stdout(&out)?;
         let trimmed = text.trim();
         Ok(json!({
             "result": if trimmed.is_empty() {
@@ -456,10 +463,33 @@ impl LlmTool<SashikoToolContext> for DesignGitLogTool {
 
 struct DesignGitShowCommitTool(Arc<DesignToolState>);
 
+async fn is_ancestor(repo: &Path, ancestor: &str, tip: &str) -> Result<bool> {
+    let mut cmd = git_cmd::in_dir_async(repo);
+    cmd.args([
+        "merge-base",
+        "--is-ancestor",
+        "--end-of-options",
+        ancestor,
+        tip,
+    ]);
+    let out = capped_output(&mut cmd).await?;
+    // Only status 1 means "not an ancestor". An error must not let a
+    // descendant through the blind stage's shared cache.
+    if out.status.code() == Some(1) {
+        return Ok(false);
+    }
+    checked_stdout(&out)?;
+    Ok(true)
+}
+
 #[async_trait]
 impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
     fn name(&self) -> &'static str {
         "git_show_commit"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {
@@ -479,18 +509,12 @@ impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
 
     async fn call(&self, args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
         let raw_sha = args.get("sha").and_then(Value::as_str).unwrap_or("");
-        let sha = match validate_hex_oid(raw_sha) {
-            Ok(s) => s,
-            Err(e) => return Ok(json!({ "error": e.to_string() })),
-        };
+        let sha = validate_hex_oid(raw_sha)?;
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
         let clean_path = if raw_path.trim().is_empty() {
             None
         } else {
-            match sanitize_rel_tree_path(raw_path, false) {
-                Ok(p) => Some(p),
-                Err(e) => return Ok(json!({ "error": e.to_string() })),
-            }
+            Some(sanitize_rel_tree_path(raw_path, false)?)
         };
 
         // Resolve full canonical commit OID so abbreviated prefixes cannot
@@ -503,53 +527,19 @@ impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
             &format!("{sha}^{{commit}}"),
         ]);
         let rev_out = capped_output(&mut rev_cmd).await?;
-        if !rev_out.status.success() {
-            let err = String::from_utf8_lossy(&rev_out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
-        }
-        let resolved_sha = String::from_utf8_lossy(&rev_out.stdout)
-            .trim()
-            .to_ascii_lowercase();
-        if validate_hex_oid(&resolved_sha).is_err() {
-            return Ok(json!({ "error": "failed to resolve commit OID" }));
-        }
+        let resolved_sha = validate_hex_oid(&checked_stdout(&rev_out)?)?.to_ascii_lowercase();
 
         // 1. Check whether `resolved_sha` is an ancestor of `baseline_sha`.
-        let mut anc_cmd = git_cmd::in_dir_async(&self.0.repo_path);
-        anc_cmd.args([
-            "merge-base",
-            "--is-ancestor",
-            "--end-of-options",
-            &resolved_sha,
-            &self.0.baseline_sha,
-        ]);
-        let is_ancestor = capped_output(&mut anc_cmd)
-            .await
-            .is_ok_and(|o| o.status.success());
-
-        if !is_ancestor {
+        if !is_ancestor(&self.0.repo_path, &resolved_sha, &self.0.baseline_sha).await? {
             // 2. Reject any commit in or descending from the series under review.
             if self.0.excluded_commits.contains(&resolved_sha) {
-                return Ok(json!({
-                    "result": "not allowed: commit is part of or descends from the series under review"
-                }));
+                bail!("not allowed: commit is part of or descends from the series under review");
             }
             for root in &self.0.series_roots {
-                let mut root_anc = git_cmd::in_dir_async(&self.0.repo_path);
-                root_anc.args([
-                    "merge-base",
-                    "--is-ancestor",
-                    "--end-of-options",
-                    root,
-                    &resolved_sha,
-                ]);
-                if capped_output(&mut root_anc)
-                    .await
-                    .is_ok_and(|o| o.status.success())
-                {
-                    return Ok(json!({
-                        "result": "not allowed: commit is part of or descends from the series under review"
-                    }));
+                if is_ancestor(&self.0.repo_path, root, &resolved_sha).await? {
+                    bail!(
+                        "not allowed: commit is part of or descends from the series under review"
+                    );
                 }
             }
 
@@ -564,14 +554,10 @@ impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
                 "--",
             ]);
             let ts_out = capped_output(&mut ts_cmd).await?;
-            let ct = String::from_utf8_lossy(&ts_out.stdout)
-                .trim()
-                .parse::<i64>()
-                .ok();
-            if !ts_out.status.success() || ct.is_none_or(|t| t >= self.0.cutoff_ts) {
-                return Ok(json!({
-                    "result": "not allowed: commit is not in the baseline history and not dated before the cutoff"
-                }));
+            if checked_stdout(&ts_out)?.trim().parse::<i64>()? >= self.0.cutoff_ts {
+                bail!(
+                    "not allowed: commit is not in the baseline history and not dated before the cutoff"
+                );
             }
         }
 
@@ -588,12 +574,7 @@ impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
             show_cmd.arg(p);
         }
         let out = capped_output(&mut show_cmd).await?;
-        let combined = if out.is_usable() {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        } else {
-            String::from_utf8_lossy(&out.stderr).into_owned()
-        };
-        Ok(json!({ "result": utf8_prefix(&combined, 30_000) }))
+        Ok(json!({ "result": utf8_prefix(&checked_stdout(&out)?, 30_000) }))
     }
 }
 
@@ -603,6 +584,10 @@ struct DesignMaintainerTreeLogTool(Arc<DesignToolState>);
 impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
     fn name(&self) -> &'static str {
         "maintainer_tree_log"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {
@@ -622,10 +607,7 @@ impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
 
     async fn call(&self, args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let clean_path = match sanitize_rel_tree_path(raw_path, false) {
-            Ok(p) => p,
-            Err(e) => return Ok(json!({ "error": e.to_string() })),
-        };
+        let clean_path = sanitize_rel_tree_path(raw_path, false)?;
         let grep = args
             .get("grep")
             .and_then(Value::as_str)
@@ -634,7 +616,7 @@ impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
         if let Some(g) = grep
             && (g.len() > 300 || g.contains(['\0', '\n', '\r']))
         {
-            return Ok(json!({ "error": "invalid grep filter" }));
+            bail!("invalid grep filter");
         }
 
         // Enforce committer timestamp strictly `< cutoff_ts` and within 150 days.
@@ -643,9 +625,7 @@ impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
 
         let mut rem_chk = git_cmd::in_dir_async(&self.0.repo_path);
         rem_chk.args(["for-each-ref", "--count=1", "refs/remotes"]);
-        let has_remotes = capped_output(&mut rem_chk)
-            .await
-            .is_ok_and(|o| !o.stdout.is_empty());
+        let has_remotes = !checked_stdout(&capped_output(&mut rem_chk).await?)?.is_empty();
 
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
         cmd.args([
@@ -666,11 +646,7 @@ impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
         }
         cmd.args(["--end-of-options", "--", &clean_path]);
         let out = capped_output(&mut cmd).await?;
-        if !out.is_usable() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = checked_stdout(&out)?;
 
         let mut filtered = Vec::new();
         for line in text.lines() {
@@ -713,6 +689,10 @@ impl LlmTool<SashikoToolContext> for DesignListMaintainerNotesTool {
         "list_maintainer_notes"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
+    }
+
     fn description(&self) -> &'static str {
         "List Sashiko maintainer-note files and the paths they apply to."
     }
@@ -725,11 +705,9 @@ impl LlmTool<SashikoToolContext> for DesignListMaintainerNotesTool {
         let Some(ref dir) = self.0.maintainer_notes_dir else {
             return Ok(json!({ "result": "" }));
         };
-        let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
-            return Ok(json!({ "result": "" }));
-        };
+        let mut rd = tokio::fs::read_dir(dir).await?;
         let mut names = Vec::new();
-        while let Ok(Some(entry)) = rd.next_entry().await {
+        while let Some(entry) = rd.next_entry().await? {
             if let Some(name) = entry.file_name().to_str()
                 && name.ends_with(".md")
             {
@@ -740,12 +718,9 @@ impl LlmTool<SashikoToolContext> for DesignListMaintainerNotesTool {
 
         let mut out = Vec::with_capacity(names.len());
         for (name, path) in names {
-            let head = tokio::fs::read_to_string(&path)
-                .await
-                .map(|s| utf8_prefix(&s, 800).to_string())
-                .unwrap_or_default();
+            let content = tokio::fs::read_to_string(&path).await?;
             let paths_hint = maintainer_paths_re()
-                .captures(&head)
+                .captures(utf8_prefix(&content, 800))
                 .and_then(|c| c.get(1))
                 .map(|m| utf8_prefix(m.as_str().trim(), 200))
                 .unwrap_or("");
@@ -763,6 +738,10 @@ impl LlmTool<SashikoToolContext> for DesignReadMaintainerNoteTool {
         "read_maintainer_note"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
+    }
+
     fn description(&self) -> &'static str {
         "Read one maintainer-note file."
     }
@@ -777,7 +756,7 @@ impl LlmTool<SashikoToolContext> for DesignReadMaintainerNoteTool {
 
     async fn call(&self, args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
         let Some(ref dir) = self.0.maintainer_notes_dir else {
-            return Ok(json!({ "result": "no such note" }));
+            bail!("no such note");
         };
         let raw_name = args
             .get("name")
@@ -785,15 +764,14 @@ impl LlmTool<SashikoToolContext> for DesignReadMaintainerNoteTool {
             .unwrap_or("")
             .trim();
         if raw_name.is_empty() || raw_name.contains('/') || raw_name.contains('\\') {
-            return Ok(json!({ "result": "no such note" }));
+            bail!("no such note");
         }
-        let Ok(validated) = validate_path(raw_name, dir) else {
-            return Ok(json!({ "result": "no such note" }));
-        };
-        match tokio::fs::read_to_string(&validated).await {
-            Ok(content) => Ok(json!({ "result": utf8_prefix(&content, 20_000) })),
-            Err(_) => Ok(json!({ "result": "no such note" })),
-        }
+        let validated =
+            validate_path(raw_name, dir).map_err(|_| anyhow::anyhow!("no such note"))?;
+        let content = tokio::fs::read_to_string(validated)
+            .await
+            .map_err(|_| anyhow::anyhow!("no such note"))?;
+        Ok(json!({ "result": utf8_prefix(&content, 20_000) }))
     }
 }
 
@@ -803,6 +781,10 @@ struct DesignReadSeriesTool(Arc<DesignToolState>);
 impl LlmTool<SashikoToolContext> for DesignReadSeriesTool {
     fn name(&self) -> &'static str {
         "read_series"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {
@@ -942,13 +924,14 @@ mod tests {
         assert!(excluded.contains(&p2_sha.to_ascii_lowercase()));
         assert!(!excluded.contains(&before_sha.to_ascii_lowercase()));
 
+        let notes = repo.join("notes");
         let state = Arc::new(DesignToolState {
             repo_path: repo.to_path_buf(),
-            baseline_sha: base_sha,
+            baseline_sha: base_sha.clone(),
             cutoff_ts: 1_700_002_000,
             excluded_commits: excluded,
             series_roots: vec![p1_sha.clone()],
-            maintainer_notes_dir: None,
+            maintainer_notes_dir: Some(notes.clone()),
             series_text: Arc::new("SECRET PATCH DIFF — int secret_new_fn(void)".to_string()),
         });
 
@@ -983,13 +966,13 @@ mod tests {
         // git_show_commit blocks P1 (even by short prefix!), blocks descendant P2, blocks after_sha,
         // and allows side-branch `before_sha`.
         for blocked in [&p1_sha[..8], p2_sha.as_str(), after_sha.as_str()] {
-            let res = blind_tb
+            let err = blind_tb
                 .call("git_show_commit", json!({ "sha": blocked }))
                 .await
-                .unwrap();
+                .unwrap_err();
             assert!(
-                res["result"].as_str().unwrap().contains("not allowed"),
-                "expected {blocked} to be blocked, got {res}"
+                err.to_string().contains("not allowed"),
+                "expected {blocked} to be blocked, got {err}"
             );
         }
         let ok_commit = full_tb
@@ -1014,25 +997,63 @@ mod tests {
         assert!(!mlog_str.contains("followup on top of series"));
         assert!(!mlog_str.contains("future fix after cutoff"));
 
-        // Invalid --grep regex in git_log and maintainer_tree_log reports `error` instead of `no commits`.
-        let bad_log = full_tb
-            .call("git_log", json!({ "path": "foo.c", "grep": "[unclosed" }))
-            .await
-            .unwrap();
-        assert!(
-            bad_log.get("error").is_some(),
-            "expected error, got {bad_log}"
-        );
-        let bad_mlog = full_tb
-            .call(
+        // A failed lookup on either side must not populate the shared cache.
+        let before = full_tb.cache.read().unwrap().len();
+        for (name, args) in [
+            ("git_log", json!({"path": "foo.c", "grep": "[unclosed"})),
+            (
                 "maintainer_tree_log",
-                json!({ "path": "foo.c", "grep": "[unclosed" }),
-            )
-            .await
-            .unwrap();
+                json!({"path": "foo.c", "grep": "[unclosed"}),
+            ),
+            ("git_grep", json!({"pattern": "[unclosed"})),
+            ("git_show_file", json!({"path": "missing"})),
+            ("git_show_commit", json!({"sha": p1_sha})),
+        ] {
+            assert!(full_tb.call(name, args.clone()).await.is_err(), "{name}");
+            assert!(blind_tb.call(name, args).await.is_err(), "{name}");
+        }
+        assert_eq!(full_tb.cache.read().unwrap().len(), before);
+
+        // Missing notes must remain retryable. Once read, both sides of
+        // this assessment should see the same successful snapshot.
+        let note = json!({"name":"test.md"});
         assert!(
-            bad_mlog.get("error").is_some(),
-            "expected error, got {bad_mlog}"
+            full_tb
+                .call("list_maintainer_notes", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            full_tb
+                .call("read_maintainer_note", note.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(full_tb.cache.read().unwrap().len(), before);
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("test.md"), "test note").unwrap();
+        for (name, args) in [
+            ("git_log", json!({})),
+            ("git_grep", json!({"pattern":"foo"})),
+            ("git_show_file", json!({"path":"foo.c", "end_line":1})),
+            ("git_show_commit", json!({"sha":base_sha})),
+            (
+                "maintainer_tree_log",
+                json!({"path":"foo.c", "grep":"rework"}),
+            ),
+            ("list_maintainer_notes", json!({})),
+            ("read_maintainer_note", note.clone()),
+        ] {
+            let count = full_tb.cache.read().unwrap().len();
+            let value = full_tb.call(name, args.clone()).await.unwrap();
+            assert_eq!(blind_tb.cache.read().unwrap().len(), count + 1, "{name}");
+            assert_eq!(blind_tb.call(name, args).await.unwrap(), value, "{name}");
+            assert_eq!(full_tb.cache.read().unwrap().len(), count + 1, "{name}");
+        }
+        std::fs::remove_file(notes.join("test.md")).unwrap();
+        assert_eq!(
+            blind_tb.call("read_maintainer_note", note).await.unwrap()["result"],
+            "test note"
         );
 
         // git_show_file with start_line >= 400 and omitted end_line returns a 400-line window.
