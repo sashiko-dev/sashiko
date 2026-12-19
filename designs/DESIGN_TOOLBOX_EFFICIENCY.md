@@ -68,14 +68,14 @@ for call in tool_calls {
 }
 ```
 
-Since all tool calls inside `ToolBox` are read-only and take `&self`, we can execute them concurrently without race conditions.
+Independent read-only tools can execute concurrently. Builds (`local_exec`) can change the checkout. They queue individually on the toolbox's build mutex in request order, even for identical commands.
 
 ### Concurrency Design
-We will refactor the tool loop in `run_ai_stage_raw` to:
-1.  **Synchronously Check Duplicates & Log History:** Before spawning futures, synchronously perform duplicate checks on `self.action_history` to prevent multiple duplicate calls in the same batch.
-2.  **Spawn Concurrent Futures:** Package each tool call into an async future.
-3.  **Await All Concurrently:** Use `futures::future::join_all` to run all tool calls concurrently in parallel tokio tasks.
-4.  **Collect and Order Responses:** Reassemble the results into standard `AiMessage` structures in their original call order to preserve the conversation flow.
+The batch path in `StageSession::call_tools` works as follows:
+1.  **Group adjacent identical requests except builds:** Only the first group can continue the previous turn's last call. Warn on repeats in request order.
+2.  **Run each group in order:** Allow the first request to populate the toolbox cache before dispatching its repeats. On cache misses, same-batch retries share a deadline measured from the group's start using the existing command timeout. Cache hits remain available after the deadline.
+3.  **Run independent groups concurrently:** Use `futures_util::future::join_all` so different requests can proceed in parallel.
+4.  **Keep replies in request order:** Compare actual responses before adding warnings. Within a group, refer to the preceding result when the output is identical, keeping each call ID, error and board receipt explicit. Send the full result again on a new turn.
 
 ```
                 [ LLM Batched Tool Calls ]

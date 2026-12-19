@@ -35,7 +35,14 @@ We must distinguish between **productive iteration** (reading file A, then file 
 
 **Mechanism: Action History Hashing**
 We maintain a sliding window of the last $N$ tool calls (Name + Args).
-- **Exact Repetition**: If `Tool(Args)` is called identical to the immediate previous turn, it's blocked (unless it's a pagination request).
+- **Exact Repetition**: In a review stage, compare the tool name and arguments
+  in request order, including across turn boundaries. An immediate repeat is
+  a hint, not proof of a loop: a transient failure may have cleared. Dispatch
+  each requested call normally and annotate its own result with a warning.
+  Builds (`local_exec`) and polling (`read_board`) do not need a warning.
+  For a successful `post_message`, acknowledge the existing sequence number
+  on an immediate repeat instead of creating a second claim or release.
+  A failed post has no receipt and can be retried.
 - **Cyclic Repetition**: If the sequence `A -> B -> A -> B` is detected, we intervene.
 
 **Mechanism: Progress Heuristics**
@@ -83,8 +90,12 @@ The main loop in `run()` will change from a simple `loop` to a managed state mac
     *   Call LLM.
     *   Parse Tool Calls.
 3.  **Post-Turn Validation**:
-    *   If `ToolCall` is a duplicate of previous:
-        *   **Soft Block**: Don't execute. Return Tool Output: "Error: You just performed this exact action. Please change parameters or move to the next step."
+    *   For a repeated call, include the warning in the tool response, not a
+        separate conversation turn. Preserve each call ID, error and changed
+        output. If two adjacent calls in a batch return identical data,
+        refer to the preceding result instead of duplicating it in history.
+        Leave caching to the toolbox. Do not replay a prior tool response
+        at the stage level or issue an automatic retry.
     *   Update `budget` usage.
 
 ### 3.3. New Tools
@@ -111,8 +122,8 @@ Add to `src/worker/tools.rs`:
 1. `git_diff HEAD`
 2. `git_diff HEAD` (Accidental repeat)
 *Orchestrator*:
-- Intercepts step 2.
-- Returns Tool Error: "Duplicate action detected. You already checked HEAD diffs."
+- Returns the result for step 2 with a reminder to avoid repeating the
+  same call unless another attempt is needed.
 *Worker*:
 3. `git_blame ...` (Corrects course)
 

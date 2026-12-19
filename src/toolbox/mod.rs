@@ -222,6 +222,16 @@ impl ToolBox {
     /// It handles argument normalization, caching of final results, and dispatches
     /// the execution to the corresponding tool struct.
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
+        self.call_with_deadline(name, args, None).await
+    }
+
+    /// A same-batch retry deadline limits new work, not cache lookups.
+    pub(crate) async fn call_with_deadline(
+        &self,
+        name: &str,
+        args: Value,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Value> {
         let name_normalized = name.trim().to_lowercase();
         if !self.registry.contains(&name_normalized) {
             anyhow::bail!("Tool not found in registry: {}", name_normalized);
@@ -251,10 +261,18 @@ impl ToolBox {
             }
         }
 
-        let res = self
-            .registry
-            .call(&name_normalized, args, &self.context)
-            .await?;
+        let call = self.registry.call(&name_normalized, args, &self.context);
+        let res = if let Some(deadline) = deadline {
+            // An expired deadline must not start a new subprocess.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) =>
+                    anyhow::bail!("Time limit for repeated requests in this batch reached"),
+                result = call => result?,
+            }
+        } else {
+            call.await?
+        };
 
         let mut cache = self.cache.write().unwrap();
         cache.insert(key, res.clone());

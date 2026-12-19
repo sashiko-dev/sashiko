@@ -328,14 +328,29 @@ impl SwarmBoard {
 
     /// Dispatches a JSON tool call (`post_message` or `read_board`) for `agent`.
     pub fn call_tool(&self, agent: &str, name: &str, args: Value) -> Result<Value> {
+        self.call_tool_for_run(agent, name, args, &mut None)
+    }
+
+    /// The stage owns one post receipt per run of consecutive identical requests.
+    pub(crate) fn call_tool_for_run(
+        &self,
+        agent: &str,
+        name: &str,
+        args: Value,
+        post_seq: &mut Option<u64>,
+    ) -> Result<Value> {
         let args = normalize_json_numbers(args);
         match name {
             POST_MESSAGE_TOOL => {
+                if let Some(seq) = *post_seq {
+                    return Ok(json!({ "status": "already_posted", "seq": seq }));
+                }
                 let text = args
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("Missing required string parameter 'text'"))?;
                 let resp = self.post_message(agent, text)?;
+                *post_seq = Some(resp.seq);
                 Ok(serde_json::to_value(resp)?)
             }
             READ_BOARD_TOOL => {
