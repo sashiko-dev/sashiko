@@ -68,12 +68,10 @@ pub struct AcpError {
 }
 
 impl AcpError {
-    pub fn rate_limit(message: impl Into<String>) -> Self {
+    pub fn fatal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            class: AiErrorClass::RateLimit {
-                retry_after: DEFAULT_RETRY_AFTER,
-            },
+            class: AiErrorClass::Fatal,
         }
     }
 
@@ -298,7 +296,12 @@ impl AcpProcess {
             drop(stop);
             cleanup.await?;
             let (result, drained) = outcome.map_err(|_| {
-                AcpError::transient(format!("{} ACP request timed out", self.label))
+                // A configured deadline covers a complete agent run, including
+                // tools. Replaying it starts from scratch with the same limit.
+                AcpError::fatal(format!(
+                    "{} ACP request timed out (api_timeout_secs)",
+                    self.label
+                ))
             })?;
             // A descendant can retain stderr after the agent exits.
             if !drained {
