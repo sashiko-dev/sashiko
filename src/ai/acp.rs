@@ -165,7 +165,7 @@ impl Drop for Workspace {
 #[derive(Default)]
 pub(super) struct Options<'a> {
     pub workspace: Option<Workspace>,
-    pub deadline: Option<tokio::time::Instant>,
+    pub deadline: Option<(tokio::time::Instant, AcpError)>,
     pub conversation: Option<uuid::Uuid>,
     pub selections: Vec<(&'static str, &'a str)>,
     pub server: Option<McpServerHttp>,
@@ -215,11 +215,27 @@ fn resolve_choice(
 
 impl AcpProcess {
     pub fn transient_timeout(label: &str, seconds: u64) -> AcpError {
-        AcpError::transient(format!("{label} ACP timed out after {seconds} seconds"))
+        AcpError::transient(format!("{label} timed out after {seconds} seconds"))
     }
 
-    pub async fn run_prompt(&self, prompt: &str) -> Result<AcpPrompt> {
-        self.run_configured(prompt, Options::default()).await
+    pub async fn run_prompt(
+        &self,
+        prompt: &str,
+        workspace: Option<tempfile::TempDir>,
+        seconds: u64,
+    ) -> Result<AcpPrompt> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(seconds))
+            .context("invalid ACP timeout")?;
+        self.run_configured(
+            prompt,
+            Options {
+                workspace: workspace.map(|dir| Workspace(Some(dir))),
+                deadline: Some((deadline, Self::transient_timeout(&self.label, seconds))),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub(super) async fn run_configured(
@@ -253,7 +269,7 @@ impl AcpProcess {
                 let _ = workspace.close().await;
             }
         });
-        let deadline = options.deadline;
+        let deadline = options.deadline.take();
         let mut preview = String::new();
         let secret = options
             .server
@@ -290,19 +306,12 @@ impl AcpProcess {
                 }
             };
             let outcome = match deadline {
-                Some(at) => tokio::time::timeout_at(at, wait).await,
+                Some((at, error)) => tokio::time::timeout_at(at, wait).await.map_err(|_| error),
                 None => Ok(wait.await),
             };
             drop(stop);
             cleanup.await?;
-            let (result, drained) = outcome.map_err(|_| {
-                // A configured deadline covers a complete agent run, including
-                // tools. Replaying it starts from scratch with the same limit.
-                AcpError::fatal(format!(
-                    "{} ACP request timed out (api_timeout_secs)",
-                    self.label
-                ))
-            })?;
+            let (result, drained) = outcome?;
             // A descendant can retain stderr after the agent exits.
             if !drained {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
@@ -638,9 +647,15 @@ mod tests {
             .context("provider");
             assert_eq!(super::super::classify_ai_error(&wrapped), class);
         }
-        let timeout =
-            anyhow::Error::new(AcpProcess::transient_timeout("test", 5)).context("provider");
-        assert_eq!(super::super::classify_ai_error(&timeout), transient);
+        for label in ["kiro-cli ACP", "goose acp"] {
+            let timeout = AcpProcess::transient_timeout(label, 5);
+            assert_eq!(
+                timeout.to_string(),
+                format!("{label} timed out after 5 seconds")
+            );
+            let err = anyhow::Error::new(timeout).context("provider");
+            assert_eq!(super::super::classify_ai_error(&err), transient);
+        }
     }
 
     #[test]
@@ -661,6 +676,30 @@ mod tests {
         );
         assert!(resolve_choice(&select, "model", "shared").is_err());
         assert!(resolve_choice(&select, "model", "absent").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_prompt_reaps_child_and_removes_workspace_before_timeout_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_owned();
+        let process = AcpProcess {
+            label: "test".into(),
+            binary: "sh".into(),
+            args: vec!["-c".into(), "while read -r line; do :; done".into()],
+            working_dir: Some(cwd.clone()),
+            env: Default::default(),
+        };
+        let error = process
+            .run_prompt("prompt", Some(dir), 0)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            super::super::classify_ai_error(&error),
+            AiErrorClass::Transient { .. }
+        ));
+        assert!(!cwd.exists());
     }
 
     #[test]
