@@ -129,7 +129,7 @@ input_tokens                           -> AiUsage::prompt_tokens
 output_tokens                          -> AiUsage::completion_tokens
 total_tokens                           -> AiUsage::total_tokens
 input_tokens_details.cached_tokens     -> AiUsage::cached_tokens
-output_tokens_details.reasoning_tokens -> logged; no field today
+output_tokens_details.reasoning_tokens -> AiUsage::reasoning_tokens
 input_tokens_details.cache_write_tokens -> logged; no field today
 ```
 
