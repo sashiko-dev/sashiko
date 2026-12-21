@@ -46,3 +46,10 @@ Source: doc/hardware/porting/board_porting.rst (Flash and debug support).
 - Remember that the first `include()` in `board.cmake` sets the default flash or
   debug runner if not already set; verify runner ordering matches the board's
   documented default runner.
+
+## SoC MMU memory regions
+
+Source: doc/kernel/drivers/index.rst (Memory Mapping).
+
+- Prefer driver-managed `DEVICE_MMIO_*` mapping over hardcoding peripheral
+  regions in SoC `mmu_regions.c` files (`Low` severity).

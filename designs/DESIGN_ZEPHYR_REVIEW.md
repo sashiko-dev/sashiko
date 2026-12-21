@@ -71,6 +71,8 @@ post-verification states that a Kconfig or Devicetree logic error is not noise.
 | `cmake` | `CMakeLists.txt` and `*.cmake` files |
 | `execution-context` | `arch/`, `drivers/`, `kernel/`, `soc/`, or interrupt, timer, and callback symbols |
 | `synchronization` | `kernel/`, or lock, workqueue, and thread symbols |
+| `core-kernel` | `kernel/`, core kernel headers (`kernel.h`, `kernel_structs.h`, `spinlock.h`, `init.h`, `syscall*.h`), or internal scheduler/swap symbols (`arch_switch`, `z_pend_curr`, `z_sched_*`, `z_swap`, `z_try_abort_timeout`) |
+| `arm64` | `arch/arm64/`, `include/zephyr/arch/arm64/`, GICv3 files, or ARM64 backend symbols (`BASE_XLAT_LEVEL`, `PTE_BLOCK_DESC_*`, `PTE_SW_WRITABLE`, `SCTLR_EL*`, `z_arm64_*`) |
 | `device-drivers` | `drivers/`, `include/zephyr/drivers/`, or `DEVICE_*` symbols |
 | `devicetree` | `dts/`, `boards/`, `.dts`, `.dtsi`, and overlay files, or `DT_*` / `DEVICE_DT_GET*` symbols |
 | `kconfig` | Kconfig, `.conf`, and `_defconfig` files |
