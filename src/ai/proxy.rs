@@ -66,7 +66,7 @@ pub async fn handle_generate(
                         tokio::time::sleep(backoff).await;
                         continue;
                     }
-                    AiErrorClass::Fatal => {}
+                    AiErrorClass::Fatal | AiErrorClass::RetrySession => {}
                 }
 
                 error!("Gemini Proxy Error: {}", e);

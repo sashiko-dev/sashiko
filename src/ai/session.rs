@@ -377,6 +377,10 @@ impl<'a> SessionRunner<'a> {
             let resp = match result {
                 Ok(r) => r,
                 Err(e) => match classify_ai_error(&e) {
+                    AiErrorClass::RetrySession if agent_tools => {
+                        turns = turns.saturating_sub(1);
+                        continue;
+                    }
                     AiErrorClass::RateLimit { retry_after }
                     | AiErrorClass::Transient { retry_after } => {
                         transient_retries = transient_retries.saturating_add(1);
@@ -403,7 +407,7 @@ impl<'a> SessionRunner<'a> {
                         turns = turns.saturating_sub(1);
                         continue;
                     }
-                    AiErrorClass::Fatal => {
+                    AiErrorClass::Fatal | AiErrorClass::RetrySession => {
                         let has_active_tools = sent.tools.as_ref().is_some_and(|t| !t.is_empty());
                         match session.handle_provider_error(
                             &e,
@@ -784,6 +788,39 @@ mod tests {
         assert_eq!(ids.len(), 3, "tool turn, rejected answer, retry");
         assert!(ids[0].is_some(), "the runner assigns an ID");
         assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_backoff_does_not_sleep_again_or_use_session_retries() {
+        struct BackedOff(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl AiProvider for BackedOff {
+            fn uses_agent_tools(&self) -> bool {
+                true
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                RecordingProvider::new(vec![]).get_capabilities()
+            }
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                    return Err(crate::ai::RemoteAiError {
+                        message: "already waited".into(),
+                        class: AiErrorClass::RetrySession,
+                    }
+                    .into());
+                }
+                Ok(text_response("valid"))
+            }
+        }
+        let provider = BackedOff(Default::default());
+        let start = tokio::time::Instant::now();
+        let result = SessionRunner::new(&provider)
+            .with_max_transient_retries(0)
+            .run(&mut StrictSession)
+            .await
+            .unwrap();
+        assert_eq!(result.output, "valid");
+        assert!(start.elapsed().is_zero());
     }
 
     /// Waits until two requests arrive before answering either.

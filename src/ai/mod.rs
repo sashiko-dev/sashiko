@@ -407,6 +407,9 @@ impl AiResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "class", rename_all = "snake_case")]
 pub enum AiErrorClass {
+    /// The daemon has already waited under its review budget. Rebuild
+    /// the tool session request without a second delay or retry budget.
+    RetrySession,
     /// The request failed permanently and should not be retried.
     Fatal,
     /// The provider is rate limited until the specified backoff expires.
@@ -1966,6 +1969,10 @@ mod tests {
                     "class": "fatal"
                 }),
             ),
+            (
+                AiErrorClass::RetrySession,
+                json!({"message": "x", "class": "retry_session"}),
+            ),
         ] {
             let payload = RemoteAiErrorPayload::new("x".to_string(), class);
             let serialized = serde_json::to_value(&payload)?;
@@ -2032,6 +2039,7 @@ mod tests {
                 "remote transient",
             ),
             (AiErrorClass::Fatal, "remote fatal"),
+            (AiErrorClass::RetrySession, "remote retry handled by daemon"),
         ] {
             assert_ai_error_class(
                 RemoteAiError {
