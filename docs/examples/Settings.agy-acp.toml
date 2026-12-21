@@ -1,0 +1,16 @@
+# Sign in with agy as the account that runs Sashiko.
+# See "Antigravity ACP" in docs/llm-providers.md.
+[ai]
+provider = "agy-acp"
+model = "gemini-4-hydrogen"
+max_input_tokens = 120000
+api_timeout_secs = 300
+
+[ai.agy_acp]
+# binary = "agy"
+# effort = "xhigh"  # An advertised thought_level ID or display name.
+# context_window_size = 150000
+
+[review]
+# Each request starts its own local agent.
+concurrency = 2

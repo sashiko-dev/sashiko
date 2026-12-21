@@ -426,6 +426,22 @@ impl AiProvider for BackoffProvider {
                     if record_telemetry {
                         record_ai_error_class_metric(&err_class);
                     }
+                    // The agent may have executed tools before returning an
+                    // error. The session owns the updated history and budget;
+                    // retry there rather than replaying this stale request.
+                    if self.inner.uses_agent_tools()
+                        && request
+                            .tools
+                            .as_ref()
+                            .is_some_and(|tools| !tools.is_empty())
+                    {
+                        if let AiErrorClass::RateLimit { retry_after } = err_class {
+                            self.quota
+                                .report_quota_error(retry_after, classify_ai_error_detail(&e))
+                                .await;
+                        }
+                        return Err(e);
+                    }
                     if let Some(max) = self.max_attempts
                         && attempt >= max
                     {
@@ -483,6 +499,14 @@ impl AiProvider for BackoffProvider {
         }))
     }
 
+    fn uses_agent_tools(&self) -> bool {
+        self.inner.uses_agent_tools()
+    }
+
+    fn reports_agent_tool_usage(&self) -> bool {
+        self.inner.reports_agent_tool_usage()
+    }
+
     fn handles_warm_turn_gate(&self) -> bool {
         self.inner.handles_warm_turn_gate()
     }
@@ -526,6 +550,7 @@ mod tests {
     }
 
     struct MockProvider {
+        agent_tools: bool,
         calls: AtomicU32,
         fail_times: u32,
         behaviour: Behaviour,
@@ -534,6 +559,9 @@ mod tests {
 
     #[async_trait]
     impl AiProvider for MockProvider {
+        fn uses_agent_tools(&self) -> bool {
+            self.agent_tools
+        }
         async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n < self.fail_times {
@@ -570,6 +598,7 @@ mod tests {
         rate_limit_after: Duration,
     ) -> Arc<MockProvider> {
         Arc::new(MockProvider {
+            agent_tools: false,
             calls: AtomicU32::new(0),
             fail_times,
             behaviour,
@@ -587,6 +616,34 @@ mod tests {
             max_attempts: Some(MAX_ATTEMPTS),
             budget: None,
         }
+    }
+
+    #[tokio::test]
+    async fn agent_tools_leave_retries_to_the_session() {
+        for behaviour in [Behaviour::RateLimit, Behaviour::Transient] {
+            let mut inner = mock(behaviour, 1, Duration::from_secs(60));
+            Arc::get_mut(&mut inner).unwrap().agent_tools = true;
+            let provider = fast(inner.clone());
+            let mut request = dummy_request();
+            request.tools = Some(vec![crate::ai::AiTool {
+                name: "lookup".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }]);
+            assert!(provider.generate_content(request).await.is_err());
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                provider.quota.is_in_cooldown().await,
+                matches!(inner.behaviour, Behaviour::RateLimit)
+            );
+        }
+        let mut inner = mock(Behaviour::Transient, 1, Duration::ZERO);
+        Arc::get_mut(&mut inner).unwrap().agent_tools = true;
+        fast(inner.clone())
+            .generate_content(dummy_request())
+            .await
+            .unwrap();
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 
     fn dummy_request() -> AiRequest {

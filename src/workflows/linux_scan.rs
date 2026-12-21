@@ -2134,11 +2134,13 @@ Return ONLY a valid JSON object matching:
                 "error": "Duplicate tool call blocked. Please change parameters or use a different tool."
             }));
         }
-        self.last_tool_call = Some((name.to_string(), args.clone()));
-        match tb.call(name, args).await {
-            Ok(v) => Ok(v),
-            Err(e) => Ok(json!({ "error": e.to_string() })),
-        }
+        let completed_call = (name.to_string(), args.clone());
+        let result = match tb.call(name, args).await {
+            Ok(v) => v,
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        self.last_tool_call = Some(completed_call);
+        Ok(result)
     }
 
     async fn call_tools(
@@ -2150,10 +2152,10 @@ Return ONLY a valid JSON object matching:
         };
         let mut results: Vec<Option<(String, Value)>> = vec![None; calls.len()];
         let mut to_run = Vec::new();
+        let mut completed_call = self.last_tool_call.clone();
 
         for (idx, call) in calls.into_iter().enumerate() {
-            let repeated = self
-                .last_tool_call
+            let repeated = completed_call
                 .as_ref()
                 .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments);
             if repeated {
@@ -2169,7 +2171,7 @@ Return ONLY a valid JSON object matching:
                     }),
                 ));
             } else {
-                self.last_tool_call = Some((call.function_name.clone(), call.arguments.clone()));
+                completed_call = Some((call.function_name.clone(), call.arguments.clone()));
                 to_run.push((idx, call));
             }
         }
@@ -2187,6 +2189,7 @@ Return ONLY a valid JSON object matching:
         for (idx, res) in futures_util::future::join_all(futures).await {
             results[idx] = Some(res);
         }
+        self.last_tool_call = completed_call;
 
         Ok(results.into_iter().flatten().collect())
     }
@@ -2841,6 +2844,73 @@ F:\tfs/smb/
         let mut early_exit_state = state.clone();
         early_exit_state.planned_stages.clear();
         assert!(resolve_scan_analysis_stages_with_options(&early_exit_state, 4, 0.0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_cartographer_tools_do_not_poison_the_duplicate_guard() {
+        use crate::ai::session::LlmSession;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut toolbox = crate::toolbox::ToolBox::new(tmp.path().to_path_buf());
+            toolbox.register_tool(crate::toolbox::framework::PendingTool {
+                calls: calls.clone(),
+                release: release.clone(),
+            });
+            let mut session = ContractCartographerSession {
+                file_path: "fixture.c",
+                target_sha: "fixture",
+                maintainers_hint: None,
+                maintainer_notes: "",
+                external_docs: "",
+                numbered_full_source: "",
+                external_headers: "",
+                external_callers: "",
+                tools: Some(Arc::new(toolbox)),
+                last_tool_call: None,
+                temperature: 0.0,
+                effort: None,
+                context_tag: None,
+            };
+            let mut pending = Box::pin(async {
+                if batched {
+                    session
+                        .call_tools(vec![crate::ai::ToolCall {
+                            id: "cancelled".into(),
+                            function_name: "pending_tool".into(),
+                            arguments: json!({}),
+                            thought_signature: None,
+                        }])
+                        .await
+                        .map(|_| ())
+                } else {
+                    session
+                        .call_tool("pending_tool", json!({}))
+                        .await
+                        .map(|_| ())
+                }
+            });
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            drop(pending);
+            assert!(session.last_tool_call.is_none());
+            release.notify_one();
+            assert_eq!(
+                session.call_tool("pending_tool", json!({})).await.unwrap(),
+                json!({"ok":true})
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                session.last_tool_call,
+                Some(("pending_tool".into(), json!({})))
+            );
+        }
     }
 
     #[tokio::test]

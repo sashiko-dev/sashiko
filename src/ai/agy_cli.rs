@@ -175,12 +175,7 @@ fn resolve_effective_effort<'a>(
     if model_has_effort_suffix(model) {
         return None;
     }
-    match request_effort {
-        Some(ReasoningEffort::Low) => Some("low"),
-        Some(ReasoningEffort::Medium) => Some("medium"),
-        Some(ReasoningEffort::High) => Some("high"),
-        None => None,
-    }
+    request_effort.map(ReasoningEffort::as_agy_effort)
 }
 
 pub fn build_agy_args(model: &str, effort: Option<&str>, log_file: &Path) -> Vec<String> {

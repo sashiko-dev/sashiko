@@ -340,12 +340,24 @@ impl AiProvider for CachingAiProvider {
         }))
     }
 
+    fn uses_agent_tools(&self) -> bool {
+        self.inner.uses_agent_tools()
+    }
+
+    fn reports_agent_tool_usage(&self) -> bool {
+        self.inner.reports_agent_tool_usage()
+    }
+
     fn handles_warm_turn_gate(&self) -> bool {
         self.inner.handles_warm_turn_gate()
     }
 
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         self.inner.prepare().await?;
+        // Replaying just the final text skips the session's tool actions.
+        if self.uses_agent_tools() && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            return self.inner.generate_content(request).await;
+        }
         let canonical = Self::canonical_request_json(&request);
         let hash = Self::compute_cache_key_for_identity(&self.inner.cache_identity(), &canonical);
         let hash_prefix = &hash[..12];
@@ -495,6 +507,9 @@ impl AiProvider for CachingAiProvider {
     }
 
     async fn forget(&self, request: &AiRequest) {
+        if self.uses_agent_tools() && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            return self.inner.forget(request).await;
+        }
         if let Err(error) = self.inner.prepare().await {
             warn!(
                 "{}Cannot prepare response cache before forget: {error:#}",
@@ -546,6 +561,94 @@ mod tests {
     use crate::ai::ProviderCapabilities;
     use crate::ai::session::{LlmSession, SessionRunner, ValidationError};
     use serde_json::Value;
+
+    struct AgentToolAnswers {
+        calls: Arc<AtomicU64>,
+        forgotten: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl AiProvider for AgentToolAnswers {
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AiResponse {
+                content: Some("answer".into()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: None,
+                truncated: false,
+            })
+        }
+
+        fn uses_agent_tools(&self) -> bool {
+            true
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "agent-test".into(),
+                context_window_size: 100_000,
+            }
+        }
+
+        async fn forget(&self, _request: &AiRequest) {
+            self.forgotten.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_tools_bypass_cached_answers_and_forward_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let forgotten = Arc::new(AtomicU64::new(0));
+        let inner: Arc<dyn AiProvider> = Arc::new(AgentToolAnswers {
+            calls: calls.clone(),
+            forgotten: forgotten.clone(),
+        });
+        let cached: Arc<dyn AiProvider> = Arc::new(
+            CachingAiProvider::new(inner, dir.path().join("cache.db").to_str().unwrap(), 30)
+                .await
+                .unwrap(),
+        );
+        let logged: Arc<dyn AiProvider> =
+            Arc::new(super::super::logging_provider::LoggingProvider::new(cached));
+        let limited: Arc<dyn AiProvider> = Arc::new(
+            super::super::concurrency_limited_provider::ConcurrencyLimitedProvider::new(
+                logged,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            ),
+        );
+        let backed: Arc<dyn AiProvider> =
+            Arc::new(super::super::backoff_provider::BackoffProvider::new(
+                limited,
+                Arc::new(super::super::quota::QuotaManager::new()),
+                None,
+            ));
+        let provider = Arc::new(crate::workflow::warm_gate::WarmTurnGateProvider::new(
+            backed,
+        ));
+        assert!(provider.uses_agent_tools());
+
+        let plain = AiRequest::default();
+        provider.generate_content(plain.clone()).await.unwrap();
+        provider.generate_content(plain).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let with_tool = AiRequest {
+            tools: Some(vec![crate::ai::AiTool {
+                name: "lookup".into(),
+                description: "Read an item".into(),
+                parameters: serde_json::json!({"type":"object"}),
+            }]),
+            ..Default::default()
+        };
+        provider.generate_content(with_tool.clone()).await.unwrap();
+        provider.generate_content(with_tool.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        provider.forget(&with_tool).await;
+        assert_eq!(forgotten.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn canonical_request_ignores_schema_key_order() {

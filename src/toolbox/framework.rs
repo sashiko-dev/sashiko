@@ -125,3 +125,32 @@ impl<C> Default for ToolRegistry<C> {
         Self::new()
     }
 }
+
+#[cfg(test)]
+pub(crate) struct PendingTool {
+    pub calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl LlmTool<super::SashikoToolContext> for PendingTool {
+    fn name(&self) -> &'static str {
+        "pending_tool"
+    }
+
+    fn description(&self) -> &'static str {
+        "Wait until the test permits this call to complete."
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({"type":"object"})
+    }
+
+    async fn call(&self, _args: Value, _context: &super::SashikoToolContext) -> Result<Value> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.release.notified().await;
+        Ok(serde_json::json!({"ok":true}))
+    }
+}

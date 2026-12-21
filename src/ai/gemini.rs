@@ -1020,13 +1020,32 @@ impl GenAiClient for GeminiClient {
     }
 }
 
-// The registry and writer are process-wide, so holding them in fields would
-// only cache what the accessors already return.
-pub struct StdioGeminiClient;
+// The registry and writer are process-wide. The worker must know whether
+// the parent needs access to the live session during a request.
+pub struct StdioGeminiClient {
+    agent_tools: bool,
+}
 
 impl StdioGeminiClient {
     pub fn new() -> Self {
-        Self
+        Self { agent_tools: false }
+    }
+
+    pub(super) fn for_agent() -> Self {
+        Self { agent_tools: true }
+    }
+
+    fn envelope(&self, tx_id: u64, request: &AiRequest) -> Result<Value> {
+        let mut envelope = json!({
+            "type": "ai_request",
+            "tx_id": tx_id,
+            "payload": request
+        });
+        if self.agent_tools && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            envelope["agent_tools"] = super::agent_tools::ENDPOINT
+                .try_with(|endpoint| serde_json::to_value(endpoint))??;
+        }
+        Ok(envelope)
     }
 }
 
@@ -1043,11 +1062,7 @@ impl AiProvider for StdioGeminiClient {
 
         let registry = crate::ai::ipc_registry();
         let tx_id = registry.next_id();
-        let envelope = json!({
-            "type": "ai_request",
-            "tx_id": tx_id,
-            "payload": request
-        });
+        let envelope = self.envelope(tx_id, &request)?;
 
         let line = serde_json::to_string(&envelope)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1068,9 +1083,22 @@ impl AiProvider for StdioGeminiClient {
         true
     }
 
+    fn uses_agent_tools(&self) -> bool {
+        self.agent_tools
+    }
+
+    fn reports_agent_tool_usage(&self) -> bool {
+        self.agent_tools
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            model_name: "stdio-gemini".to_string(),
+            model_name: if self.agent_tools {
+                "stdio-agy-acp"
+            } else {
+                "stdio-gemini"
+            }
+            .to_string(),
             context_window_size: 1_000_000,
         }
     }
@@ -1622,6 +1650,33 @@ mod tests {
         DEFAULT_RETRY_AFTER, ToolCall,
     };
     use serde_json::json;
+
+    #[test]
+    fn agent_worker_sends_bridge_only_as_scoped_control_data() {
+        use crate::ai::agent_tools::{ENDPOINT, Endpoint};
+        let client = StdioGeminiClient::for_agent();
+        let req = AiRequest {
+            tools: Some(vec![AiTool {
+                name: "lookup".into(),
+                description: String::new(),
+                parameters: json!({}),
+            }]),
+            ..Default::default()
+        };
+        assert!(client.envelope(1, &req).is_err());
+        let data = json!({"port":12345,"secret":uuid::Uuid::new_v4()});
+        let endpoint: Endpoint = serde_json::from_value(data.clone()).unwrap();
+        ENDPOINT.sync_scope(endpoint, || {
+            let msg = client.envelope(1, &req).unwrap();
+            assert_eq!(msg["agent_tools"], data);
+            assert_eq!(msg["payload"], serde_json::to_value(&req).unwrap());
+            let normal = StdioGeminiClient::new().envelope(2, &req).unwrap();
+            assert!(normal.get("agent_tools").is_none());
+            let final_turn = client.envelope(3, &AiRequest::default()).unwrap();
+            assert!(final_turn.get("agent_tools").is_none());
+        });
+        assert!(client.envelope(4, &req).is_err());
+    }
 
     #[test]
     fn cache_identity_tracks_base_url_thinking_level_and_max_tokens() {

@@ -15,7 +15,8 @@
 use crate::ReviewStatus;
 use crate::ai::quota::QuotaManager;
 use crate::ai::{
-    AiProvider, AiRequest, AiUsage, RemoteAiErrorPayload, classify_ai_error, create_provider_cached,
+    AiProvider, AiRequest, AiResponse, AiUsage, RemoteAiErrorPayload, classify_ai_error,
+    create_provider_cached,
 };
 use crate::baseline::{BaselineRegistry, BaselineResolution, CommitId, extract_files_from_diff};
 use crate::db::{AiInteractionParams, Database, Finding, PatchsetRow, Severity};
@@ -4444,6 +4445,78 @@ async fn run_review_tool_with_cmd(
     .await
 }
 
+fn worker_ai_provider(configured: &str, agent_tools: bool) -> &'static str {
+    if agent_tools {
+        return "stdio-agy-acp";
+    }
+    match configured {
+        "claude" | "stdio-claude" | "claude-cli" | "codex-cli" | "copilot-cli" | "kiro-cli"
+        | "goose" | "goose-cli" => "stdio-claude",
+        _ => "stdio-gemini",
+    }
+}
+
+fn agent_tool_usage(
+    payload: &Value,
+    review_id: i64,
+    settings: &Settings,
+) -> Result<crate::db::ToolUsage> {
+    let name = payload["name"]
+        .as_str()
+        .context("missing agent tool name")?;
+    let arguments = payload["arguments"]
+        .as_object()
+        .context("missing agent tool arguments")?;
+    let output_length = payload["output_length"]
+        .as_u64()
+        .context("missing agent tool output length")?;
+    Ok(crate::db::ToolUsage {
+        review_id,
+        provider: settings.ai.provider.clone(),
+        model: settings.ai.model.clone(),
+        tool_name: name.to_owned(),
+        arguments: Some(Value::Object(arguments.clone()).to_string()),
+        output_length: i64::try_from(output_length)?,
+    })
+}
+
+async fn generate_for_worker(
+    provider: &dyn AiProvider,
+    request: &AiRequest,
+    endpoint: Option<Value>,
+    context_tag: String,
+) -> Result<AiResponse> {
+    let endpoint = if provider.uses_agent_tools() {
+        endpoint
+            .map(serde_json::from_value::<crate::ai::agent_tools::Endpoint>)
+            .transpose()?
+    } else {
+        None
+    };
+    if endpoint.as_ref().is_some_and(|e| !e.is_valid()) {
+        anyhow::bail!("invalid session tool bridge");
+    }
+    if provider.uses_agent_tools()
+        && request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+        && endpoint.is_none()
+    {
+        anyhow::bail!("missing session tool bridge");
+    }
+    let generation =
+        crate::ai::LOG_CONTEXT.scope(context_tag, provider.generate_content(request.clone()));
+    match endpoint {
+        Some(endpoint) => {
+            crate::ai::agent_tools::ENDPOINT
+                .scope(endpoint, generation)
+                .await
+        }
+        None => generation.await,
+    }
+}
+
 /// Configures worker CLI arguments and sanitized environment variables for a
 /// review subprocess before spawning.
 fn configure_worker_command(
@@ -4485,12 +4558,6 @@ fn configure_worker_command(
         // kernel prompts no matter what this daemon was started for.
         "--project",
         settings.project.kind.unwrap_or_default().as_str(),
-        "--ai-provider",
-        match settings.ai.provider.as_str() {
-            "claude" | "stdio-claude" | "claude-cli" | "codex-cli" | "copilot-cli" | "kiro-cli"
-            | "goose" | "goose-cli" => "stdio-claude",
-            _ => "stdio-gemini",
-        },
     ]);
 
     cmd.env_clear();
@@ -4608,6 +4675,10 @@ async fn run_review_tool_with_cmd_and_overrides(
         worktree_path,
         worker_overrides,
     );
+    cmd.args([
+        "--ai-provider",
+        worker_ai_provider(&settings.ai.provider, provider.uses_agent_tools()),
+    ]);
 
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -4627,6 +4698,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                     (WorkerStderrLevel::Warn, msg) => warn!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Info, msg) => info!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Debug, msg) => debug!("[review-bin] {}", msg),
+                    (WorkerStderrLevel::AcpTrace, msg) => {
+                        tracing::trace!(target: "sashiko::ai::acp_events", "[review-bin] {}", msg)
+                    }
                 }
             }
         });
@@ -4761,6 +4835,18 @@ async fn run_review_tool_with_cmd_and_overrides(
                         if let Ok(json_msg) = serde_json::from_str::<Value>(&line) {
                             if let Some(type_str) = json_msg.get("type").and_then(|v| v.as_str()) {
                                 match type_str {
+                                    "agent_tool_usage" if provider.uses_agent_tools() => {
+                                        match agent_tool_usage(&json_msg["payload"], review_id, settings) {
+                                            Ok(usage) => {
+                                                // Persist before reading the final result: completion
+                                                // closes the claim that guards this insert.
+                                                if let Err(error) = db.create_tool_usage(usage).await {
+                                                    warn!("Failed to record agent tool usage: {error}");
+                                                }
+                                            }
+                                            Err(error) => warn!("Ignoring malformed agent tool usage: {error}"),
+                                        }
+                                    }
                                     "ai_request" | "ai_request_with_cache" => {
                                         if !db.is_patchset_claim_active(patchset_id).await.unwrap_or(true) {
                                             debug!(
@@ -4789,6 +4875,7 @@ async fn run_review_tool_with_cmd_and_overrides(
 
                                         let tx_id = json_msg.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                         let payload = json_msg["payload"].clone();
+                                        let endpoint = json_msg.get("agent_tools").cloned();
 
                                         let db_clone = db.clone();
                                         let provider_clone = provider.clone();
@@ -4808,20 +4895,22 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                             };
 
-                                            let updates = extract_new_tool_output_updates(&req.messages);
-                                            if !updates.is_empty() {
-                                                let _ = db_clone
-                                                    .update_tool_usage_lengths_batch(
-                                                        review_id,
-                                                        &updates,
-                                                    )
-                                                    .await;
+                                            if !provider_clone.uses_agent_tools() {
+                                                let updates = extract_new_tool_output_updates(&req.messages);
+                                                if !updates.is_empty() {
+                                                    let _ = db_clone
+                                                        .update_tool_usage_lengths_batch(
+                                                            review_id,
+                                                            &updates,
+                                                        )
+                                                        .await;
+                                                }
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
-                                            let resp_payload = crate::ai::LOG_CONTEXT
-                                                .scope(ctx_tag, provider_clone.generate_content(req.clone()))
-                                                .await;
+                                            let resp_payload = generate_for_worker(
+                                                provider_clone.as_ref(), &req, endpoint, ctx_tag,
+                                            ).await;
 
                                             let reply = match resp_payload {
                                                 Ok(p) => {
@@ -6054,6 +6143,7 @@ struct PatchsetReplyContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerStderrLevel {
+    AcpTrace,
     Error,
     Warn,
     Info,
@@ -6072,6 +6162,9 @@ fn classify_worker_stderr_line(line: &str, log_turns: bool) -> (WorkerStderrLeve
         return (WorkerStderrLevel::Debug, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("TRACE ") {
+        if rest.starts_with("acp_event ") {
+            return (WorkerStderrLevel::AcpTrace, rest);
+        }
         return (WorkerStderrLevel::Debug, rest);
     }
     let body = trimmed.strip_prefix("INFO ").unwrap_or(line);
@@ -8362,6 +8455,162 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         Ok((output, db))
     }
 
+    struct MockAgentProvider;
+
+    #[async_trait]
+    impl AiProvider for MockAgentProvider {
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            assert!(
+                crate::ai::agent_tools::ENDPOINT
+                    .try_with(|endpoint| endpoint.is_valid())
+                    .unwrap_or(false)
+            );
+            Ok(AiResponse {
+                content: Some("ok".into()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: None,
+                truncated: false,
+            })
+        }
+
+        fn uses_agent_tools(&self) -> bool {
+            true
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "mock-agent".into(),
+                context_window_size: 1000,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_selects_and_scopes_agent_bridge() -> Result<()> {
+        let provider = MockAgentProvider;
+        assert_eq!(
+            worker_ai_provider("AGY-ACP", provider.uses_agent_tools()),
+            "stdio-agy-acp"
+        );
+        let request = AiRequest {
+            tools: Some(vec![crate::ai::AiTool {
+                name: "lookup".into(),
+                description: "Read".into(),
+                parameters: json!({"type":"object"}),
+            }]),
+            ..Default::default()
+        };
+        let endpoint = json!({
+            "port": 1234,
+            "secret": "60cfa6ac-2ae8-4fc0-b463-81e150968243"
+        });
+        let reply =
+            generate_for_worker(&provider, &request, Some(endpoint.clone()), String::new()).await?;
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert!(crate::ai::agent_tools::ENDPOINT.try_with(|_| ()).is_err());
+        assert!(
+            generate_for_worker(&provider, &request, None, String::new())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing session tool bridge")
+        );
+        let bad = json!({"port": 0, "secret": endpoint["secret"]});
+        assert!(
+            generate_for_worker(&provider, &request, Some(bad), String::new())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("invalid session tool bridge")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parent_ignores_agent_bridge_for_other_providers() -> Result<()> {
+        struct PlainProvider;
+        #[async_trait]
+        impl AiProvider for PlainProvider {
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                assert!(crate::ai::agent_tools::ENDPOINT.try_with(|_| ()).is_err());
+                Ok(AiResponse {
+                    content: None,
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "plain".into(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+        let provider = PlainProvider;
+        assert_eq!(
+            worker_ai_provider("gemini", provider.uses_agent_tools()),
+            "stdio-gemini"
+        );
+        generate_for_worker(
+            &provider,
+            &AiRequest::default(),
+            Some(json!({"invalid":true})),
+            String::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn parent_decodes_agent_tool_usage_without_a_child_process() -> Result<()> {
+        let mut settings = Settings::new()?;
+        settings.ai.provider = "AGY-ACP".into();
+        settings.ai.model = "gemini-4-hydrogen".into();
+        let row = agent_tool_usage(
+            &json!({"name":"lookup","arguments":{"id":1},"output_length":12}),
+            7,
+            &settings,
+        )?;
+        assert_eq!(row.review_id, 7);
+        assert_eq!(row.provider, "AGY-ACP");
+        assert_eq!(row.model, "gemini-4-hydrogen");
+        assert_eq!(row.tool_name, "lookup");
+        assert_eq!(row.arguments.as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(row.output_length, 12);
+        assert!(agent_tool_usage(&json!({"name":"lookup"}), 7, &settings).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parent_records_agent_usage_before_worker_completion() -> Result<()> {
+        let script = r#"#!/bin/sh
+read -r input || exit 1
+echo '{"type":"ai_request","tx_id":1,"agent_tools":{"port":1234,"secret":"60cfa6ac-2ae8-4fc0-b463-81e150968243"},"payload":{"messages":[],"tools":[{"name":"lookup","description":"Read","parameters":{}}]}}'
+read -r reply || exit 1
+echo '{"type":"agent_tool_usage","payload":{"name":"lookup","arguments":{"id":1},"output_length":13}}'
+printf '{"patchset_id":1,"reply":%s}\n' "$reply"
+"#;
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".into();
+        settings.ai.provider = "agy-acp".into();
+        let (output, db) = run_mock_child(settings, Arc::new(MockAgentProvider), script).await?;
+        assert_eq!(output["reply"]["payload"]["content"], "ok", "{output}");
+        let mut rows = db
+            .conn
+            .query("SELECT tool_name, output_length FROM tool_usages", ())
+            .await?;
+        let row = rows.next().await?.unwrap();
+        assert_eq!(row.get::<String>(0)?, "lookup");
+        assert_eq!(row.get::<i64>(1)?, 13);
+        assert!(rows.next().await?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn parent_preserves_per_model_usage_tool_attribution_and_error_chains() -> Result<()> {
         use crate::ai::{AiResponseProvenance, ToolCall};
@@ -10608,6 +10857,14 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert_eq!(
             classify_worker_stderr_line("DEBUG Sending prompt to Claude API", true),
             (WorkerStderrLevel::Debug, "Sending prompt to Claude API")
+        );
+        assert_eq!(
+            classify_worker_stderr_line("TRACE acp_event step=permission", false),
+            (WorkerStderrLevel::AcpTrace, "acp_event step=permission")
+        );
+        assert_eq!(
+            classify_worker_stderr_line("TRACE other", false),
+            (WorkerStderrLevel::Debug, "other")
         );
         assert_eq!(
             classify_worker_stderr_line("thread 'main' panicked at src/main.rs:10", false),
