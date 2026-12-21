@@ -45,6 +45,12 @@ use crate::ai::{
     ProviderCapabilities, classify_ai_error, classify_ai_error_detail, get_log_prefix,
 };
 
+/// A hard account limit, not a temporary 429. Cool down other callers
+/// but do not replay this request or tell the session to try it again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct QuotaPoolExhausted(pub &'static str);
+
 /// Maximum number of attempts (initial try plus retries) for a single call
 /// before the last error is propagated. Bounds wall-clock so a sustained
 /// outage cannot hang a review indefinitely; transient blips resolve well
@@ -359,9 +365,19 @@ pub(crate) fn record_ai_error_class_metric(err_class: &AiErrorClass) {
     }
 }
 
+fn metric_class(err: &anyhow::Error) -> AiErrorClass {
+    // Pool exhaustion is terminal for retries, but still a quota event.
+    if err.is::<QuotaPoolExhausted>() {
+        AiErrorClass::RateLimit {
+            retry_after: super::DEFAULT_RETRY_AFTER,
+        }
+    } else {
+        classify_ai_error(err)
+    }
+}
+
 pub(crate) fn record_ai_error_metric(err: &anyhow::Error) {
-    let err_class = classify_ai_error(err);
-    record_ai_error_class_metric(&err_class);
+    record_ai_error_class_metric(&metric_class(err));
 }
 
 #[async_trait]
@@ -421,6 +437,16 @@ impl AiProvider for BackoffProvider {
                     return Ok(response);
                 }
                 Err(e) => {
+                    if let Some(exhausted) = e.downcast_ref::<QuotaPoolExhausted>() {
+                        let retry_after = super::DEFAULT_RETRY_AFTER;
+                        if record_telemetry {
+                            record_ai_error_metric(&e);
+                        }
+                        self.quota
+                            .report_quota_error(retry_after, Some(exhausted.0))
+                            .await;
+                        return Err(e);
+                    }
                     attempt += 1;
                     let err_class = classify_ai_error(&e);
                     if record_telemetry {
@@ -542,6 +568,17 @@ mod tests {
     use crate::ai::gemini::GeminiError;
     use crate::ai::{AiMessage, AiRole};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn exhausted_pool_is_terminal_but_counted_as_a_rate_limit() {
+        let err = anyhow::Error::new(QuotaPoolExhausted("quota exhausted")).context("agent");
+        assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
+        assert!(matches!(metric_class(&err), AiErrorClass::RateLimit { .. }));
+        assert_eq!(
+            metric_class(&anyhow::anyhow!("failed")),
+            AiErrorClass::Fatal
+        );
+    }
 
     enum Behaviour {
         Transient,

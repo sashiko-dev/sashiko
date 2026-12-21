@@ -252,6 +252,14 @@ This provider is independent of the headless `agy-cli` provider.
   `[ai] api_timeout_secs` includes setup and tool execution. The workspace
   and CLI log are temporary; Antigravity can still save session history
   in its own data directory.
+- Allow enough time for a complete agent turn. A turn that reaches its
+  deadline or reports an exhausted quota pool is not retried by the
+  session. Pool exhaustion also puts other callers into shared backoff.
+  Temporary rate limits still use normal retries. The daemon can retry
+  a failed patch from the beginning. Setting `[review] max_retries = 0`
+  also disables retries for fetching git commits, ranges and pull requests,
+  updating Patchwork and delivering forge reviews. A single transient failure
+  can then prevent ingestion or delivery.
 - For stages with tools, the agent must advertise HTTP MCP support.
   Sashiko starts an authenticated loopback server for this request only,
   in the worker for daemon reviews. Only declared stage tools are served.

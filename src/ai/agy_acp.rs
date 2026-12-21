@@ -188,7 +188,7 @@ impl AgyAcpProvider {
             rest.trim_start_matches('\u{fe0f}').trim_start()
         });
         if notice == QUOTA_EXHAUSTED {
-            return Err(acp::AcpError::rate_limit(QUOTA_EXHAUSTED).into());
+            return Err(super::backoff_provider::QuotaPoolExhausted(QUOTA_EXHAUSTED).into());
         }
         if !reply.truncated && text.is_empty() {
             return Err(acp::AcpError::transient("empty agy-acp reply").into());
@@ -243,6 +243,7 @@ mod tests {
             "agy_acp":{"binary":binary}
         }))?;
         let mut provider = AgyAcpProvider::new(&ai)?;
+        let shared = std::sync::Arc::new(AgyAcpProvider::new(&ai)?);
         assert_eq!(provider.get_capabilities().model_name, "model");
         ai.agy_acp.as_mut().unwrap().effort = Some("high".into());
         assert_ne!(
@@ -272,18 +273,26 @@ mod tests {
                     json!({"result":{"stopReason":"end_turn"}}),
                 ],
             );
-            let result = provider.generate_content(AiRequest::default()).await;
             if text.starts_with('⚠') {
-                let err = result.unwrap_err();
-                assert!(matches!(
-                    classify_ai_error(&err),
-                    AiErrorClass::RateLimit { .. }
-                ));
-                assert_eq!(
-                    crate::ai::classify_ai_error_detail(&err),
-                    Some(QUOTA_EXHAUSTED)
+                let quota = std::sync::Arc::new(crate::ai::quota::QuotaManager::new());
+                let wrapped = crate::ai::backoff_provider::BackoffProvider::new(
+                    shared.clone(),
+                    quota.clone(),
+                    None,
                 );
-            } else if text.is_empty() {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    wrapped.generate_content(AiRequest::default()),
+                )
+                .await?;
+                let err = result.unwrap_err();
+                assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
+                assert_eq!(err.to_string(), QUOTA_EXHAUSTED);
+                assert!(quota.is_in_cooldown().await);
+                continue;
+            }
+            let result = provider.generate_content(AiRequest::default()).await;
+            if text.is_empty() {
                 let err = result.unwrap_err();
                 assert!(err.to_string().contains("empty agy-acp reply"));
                 assert!(matches!(
@@ -337,10 +346,7 @@ mod tests {
                 let err = pending.await.unwrap_err();
                 tokio::time::resume();
                 assert!(err.to_string().contains("timed out"));
-                assert!(matches!(
-                    classify_ai_error(&err),
-                    AiErrorClass::Transient { .. }
-                ));
+                assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
                 assert!(!path.exists());
             }
             std::fs::remove_file(&marker)?;

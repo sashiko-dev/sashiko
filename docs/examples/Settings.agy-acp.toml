@@ -4,7 +4,8 @@
 provider = "agy-acp"
 model = "gemini-4-hydrogen"
 max_input_tokens = 120000
-api_timeout_secs = 300
+# Includes setup and all agent tool calls.
+api_timeout_secs = 1800
 
 [ai.agy_acp]
 # binary = "agy"
@@ -13,4 +14,7 @@ api_timeout_secs = 300
 
 [review]
 # Each request starts its own local agent.
-concurrency = 2
+concurrency = 1
+# Setting this to zero also disables retries for daemon fetches,
+# Patchwork updates and forge deliveries, not just failed patch reviews.
+# max_retries = 0
