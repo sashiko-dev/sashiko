@@ -39,9 +39,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tempfile::TempDir;
-use tokio::time::timeout;
 use tracing::debug;
 
 use super::acp::{AcpProcess, AcpPrompt};
@@ -176,7 +174,9 @@ impl GooseCliProvider {
             ),
         };
 
-        process.run_prompt(prompt).await
+        process
+            .run_prompt(prompt, Some(home.tmp), self.timeout_secs)
+            .await
     }
 }
 
@@ -186,12 +186,7 @@ impl AiProvider for GooseCliProvider {
         let prompt = build_prompt(&request);
         debug!("goose prompt length: {} chars", prompt.len());
 
-        let reply = timeout(
-            Duration::from_secs(self.timeout_secs),
-            self.run_acp_prompt(&prompt),
-        )
-        .await
-        .map_err(|_| AcpProcess::transient_timeout("goose-cli", self.timeout_secs))??;
+        let reply = self.run_acp_prompt(&prompt).await?;
 
         reply.parse("goose-cli")
     }

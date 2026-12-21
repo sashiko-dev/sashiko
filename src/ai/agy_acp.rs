@@ -173,7 +173,11 @@ impl AgyAcpProvider {
                 &prompt,
                 acp::Options {
                     workspace: Some(workspace),
-                    deadline: Some(deadline),
+                    // Replaying an expired tool session repeats the work from scratch.
+                    deadline: Some((
+                        deadline,
+                        acp::AcpError::fatal("agy-acp request timed out (api_timeout_secs)"),
+                    )),
                     conversation: request.conversation_id,
                     selections,
                     server,

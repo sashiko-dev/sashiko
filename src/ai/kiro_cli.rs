@@ -22,9 +22,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
-use std::time::Duration;
 use tempfile::TempDir;
-use tokio::time::timeout;
 use tracing::debug;
 
 use super::acp::{AcpProcess, AcpPrompt};
@@ -101,17 +99,21 @@ impl KiroCliProvider {
         &self,
         prompt: &str,
         agent_name: &str,
-        isolated_workspace: Option<&TempDir>,
+        isolated_workspace: Option<TempDir>,
     ) -> Result<AcpPrompt> {
         let process = AcpProcess {
             label: "kiro-cli ACP".to_string(),
             binary: self.binary.clone(),
             args: build_args(&self.model, agent_name),
-            working_dir: isolated_workspace.map(|tmp| tmp.path().to_path_buf()),
+            working_dir: isolated_workspace
+                .as_ref()
+                .map(|tmp| tmp.path().to_path_buf()),
             env: BTreeMap::new(),
         };
 
-        process.run_prompt(prompt).await
+        process
+            .run_prompt(prompt, isolated_workspace, self.timeout_secs)
+            .await
     }
 }
 
@@ -129,12 +131,9 @@ impl AiProvider for KiroCliProvider {
             }
         };
 
-        let reply = timeout(
-            Duration::from_secs(self.timeout_secs),
-            self.run_acp_prompt(&prompt, &agent_name, isolated_workspace.as_ref()),
-        )
-        .await
-        .map_err(|_| AcpProcess::transient_timeout("kiro-cli", self.timeout_secs))??;
+        let reply = self
+            .run_acp_prompt(&prompt, &agent_name, isolated_workspace)
+            .await?;
 
         reply.parse("kiro-cli")
     }
