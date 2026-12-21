@@ -1246,6 +1246,79 @@ mod tests {
     }
 
     #[test]
+    fn test_zephyr_notes_for_core_kernel_and_arm64_patches() {
+        for file in [
+            "kernel/mutex.c",
+            "include/zephyr/kernel.h",
+            "include/zephyr/syscall_handler.h",
+        ] {
+            let selected = selected_notes(&[file], "");
+            assert!(
+                selected.iter().any(|n| n == "core-kernel"),
+                "{file}: {selected:?}"
+            );
+            assert!(
+                !selected.iter().any(|n| n == "arm64"),
+                "{file}: {selected:?}"
+            );
+        }
+
+        for file in [
+            "arch/arm64/core/vector_table.S",
+            "arch/arm64/core/mmu.c",
+            "drivers/interrupt_controller/intc_gicv3.c",
+            "include/zephyr/drivers/interrupt_controller/gicv3_its.h",
+        ] {
+            let selected = selected_notes(&[file], "");
+            assert!(
+                selected.iter().any(|n| n == "arm64"),
+                "{file}: {selected:?}"
+            );
+            assert!(
+                !selected.iter().any(|n| n == "core-kernel"),
+                "{file}: {selected:?}"
+            );
+        }
+
+        let driver = selected_notes(&["drivers/spi/spi_foo.c"], "");
+        assert!(
+            !driver.iter().any(|n| n == "core-kernel" || n == "arm64"),
+            "{driver:?}"
+        );
+
+        let tracing_subsys = selected_notes(
+            &["subsys/net/ip/net_core.c"],
+            "@@ -1,2 +1,3 @@\n+\tSYS_PORT_TRACING_OBJ_INIT(net_if, iface);\n+\t#ifdef CONFIG_OBJ_CORE\n",
+        );
+        assert!(
+            !tracing_subsys.iter().any(|n| n == "core-kernel"),
+            "{tracing_subsys:?}"
+        );
+
+        let arm32 = selected_notes(
+            &["arch/arm/core/cortex_a_r/cache.c"],
+            "@@ -1,2 +1,3 @@\n+\tval |= SCTLR_M_BIT | SCTLR_C_BIT;\n",
+        );
+        assert!(!arm32.iter().any(|n| n == "arm64"), "{arm32:?}");
+
+        let arm64_kconfig_user = selected_notes(
+            &["boards/qemu/cortex_a53/qemu_cortex_a53_defconfig"],
+            "@@ -1,2 +1,3 @@\n+CONFIG_ARM64_VA_BITS_40=y\n",
+        );
+        assert!(
+            !arm64_kconfig_user.iter().any(|n| n == "arm64"),
+            "{arm64_kconfig_user:?}"
+        );
+
+        let soc_mmu = selected_notes(
+            &["soc/nxp/imx/imx9/imx93/a55/mmu_regions.c"],
+            "@@ -1,2 +1,3 @@\n+\tMMU_REGION_FLAT_ENTRY(\"uart\", 0, 0x1000, MT_DEVICE_nGnRnE),\n",
+        );
+        assert!(soc_mmu.iter().any(|n| n == "boards"), "{soc_mmu:?}");
+        assert!(!soc_mmu.iter().any(|n| n == "arm64"), "{soc_mmu:?}");
+    }
+
+    #[test]
     fn test_zephyr_severity_guide_is_bundled_for_the_project() {
         let guide = crate::prompt_bundle::severity_guide(crate::project::ProjectId::Zephyr);
         assert!(guide.contains("# Severity Levels"));
