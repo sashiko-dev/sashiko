@@ -463,8 +463,8 @@ cp docs/examples/Settings.goose-cli.toml Settings.toml
   session database and the logs goose writes per request are discarded with
   the request instead of accumulating in the user's home directory, and
   concurrent reviews never share one session database
-- Token usage is taken from goose's own `session/prompt` accounting rather
-  than estimated
+- Token usage comes from goose's `session/prompt` accounting when available,
+  with an estimate for agents that omit it
 
 **Pointing goose at a local model:**
 

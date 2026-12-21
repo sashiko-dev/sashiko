@@ -4200,14 +4200,14 @@ fn extract_untrusted_prior_text(item: &mut Value, sink: &mut serde_json::Map<Str
 }
 
 fn render_with_untrusted_prior_block(
-    trusted: &Value,
+    trusted: Value,
     sink: serde_json::Map<String, Value>,
 ) -> String {
-    let main = serde_json::to_string_pretty(trusted).unwrap_or_default();
+    let main = crate::workflows::pretty_prompt_json(trusted).unwrap_or_default();
     if sink.is_empty() {
         return main;
     }
-    let raw = serde_json::to_string_pretty(&Value::Object(sink)).unwrap_or_default();
+    let raw = crate::workflows::pretty_prompt_json(Value::Object(sink)).unwrap_or_default();
     let safe = crate::prior_context::sanitize_untrusted_discussion_text(&raw);
     format!(
         "{main}\n\n<untrusted_prior_discussions>\n\
@@ -4229,7 +4229,7 @@ pub fn render_items_with_untrusted_prior_context(items: &[Value]) -> String {
     for item in &mut trusted {
         extract_untrusted_prior_text(item, &mut sink);
     }
-    render_with_untrusted_prior_block(&Value::Array(trusted), sink)
+    render_with_untrusted_prior_block(Value::Array(trusted), sink)
 }
 
 /// Renders candidate clusters with their members' verbatim prior-version
@@ -4246,7 +4246,7 @@ pub fn render_clusters_with_untrusted_prior_context(clusters: &[Value]) -> Strin
             }
         }
     }
-    render_with_untrusted_prior_block(&Value::Array(trusted), sink)
+    render_with_untrusted_prior_block(Value::Array(trusted), sink)
 }
 
 pub fn extra_prompt_paths_for_clusters(
@@ -7003,6 +7003,19 @@ mod tests {
         let err = validate_verification_shard_output(&split_attempt, &contested_shard)
             .expect_err("splitting contested cluster via raw D1 dismissal must fail");
         assert!(err.contains("G1") && err.contains("C1"));
+    }
+
+    #[test]
+    fn prompt_json_keeps_pre_acp_order_in_both_blocks() {
+        let render = |v: Value| {
+            render_with_untrusted_prior_block(
+                v.clone(),
+                serde_json::Map::from_iter([("item".to_string(), v)]),
+            )
+        };
+        let rendered = render(json!({"z": 0, "a": [{"d": 2, "b": 1}]}));
+        assert_eq!(rendered, render(json!({"a": [{"b": 1, "d": 2}], "z": 0})));
+        assert_eq!(rendered.matches("\"b\": 1").count(), 2);
     }
 
     #[test]

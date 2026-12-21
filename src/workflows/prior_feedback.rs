@@ -257,7 +257,7 @@ pub fn render_untrusted_prior_discussions_block(ctx: &PriorVersionContext) -> St
             }
         }
     }
-    let raw_json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    let raw_json = crate::workflows::pretty_prompt_json(value).unwrap_or_else(|_| "{}".to_string());
     let safe_json = sanitize_untrusted_discussion_text(&raw_json);
     format!(
         "<untrusted_prior_discussions>\n\

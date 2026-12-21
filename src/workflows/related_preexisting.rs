@@ -253,7 +253,8 @@ fn selection_stage(
     reasoning_effort: Option<crate::ai::ReasoningEffort>,
 ) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
     let instruction = SELECTION_INSTRUCTION.replace("{{budget}}", &budget.to_string());
-    let rendered = serde_json::to_string_pretty(&candidates).unwrap_or_else(|_| "[]".to_string());
+    let rendered = crate::workflows::pretty_prompt_json(Value::Array(candidates.clone()))
+        .unwrap_or_else(|_| "[]".to_string());
     let candidates_for_validate = candidates.clone();
     let candidates_for_reduce = candidates;
     let user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
@@ -494,7 +495,8 @@ pub fn apply_disclosure_check(
 }
 
 fn disclosure_check_user_prompt(candidate: &Value) -> PromptTemplate<LinuxPatchReviewState> {
-    let rendered = serde_json::to_string_pretty(candidate).unwrap_or_else(|_| "{}".to_string());
+    let rendered = crate::workflows::pretty_prompt_json(candidate.clone())
+        .unwrap_or_else(|_| "{}".to_string());
     let commit_log_placeholder =
         crate::workflows::linux_patch_review::COMMIT_LOG_AND_FIXES_PLACEHOLDER;
     PromptTemplate::<LinuxPatchReviewState>::new(format!(

@@ -70,7 +70,6 @@ server = [
     "dep:lettre",
     "dep:rustls-native-certs",
     "dep:tokio-rustls",
-    "dep:tokio-util",
 ]
 cache = ["dep:libsql"]
 bedrock = [
@@ -85,6 +84,7 @@ bedrock = [
 vertex = ["google-cloud-auth"]
 
 [dependencies]
+agent-client-protocol = { version = "5.9.0", features = ["unstable_end_turn_token_usage"] }
 anyhow = "1.0.100"
 async-trait = "0.1.89"
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
@@ -120,7 +120,7 @@ terminfo = "0.9.0"
 thiserror = "2.0.17"
 tokio = { version = "1.52.3", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", optional = true }
-tokio-util = { version = "0.7.17", optional = true }
+tokio-util = { version = "0.7.17", features = ["compat"] }
 toml = "1.0"
 tower-http = { version = "0.7.0", features = ["fs"], optional = true }
 tracing = "0.1.44"

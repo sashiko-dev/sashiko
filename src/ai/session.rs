@@ -489,7 +489,11 @@ impl<'a> SessionRunner<'a> {
                     for (call_id, result) in results {
                         let content = match result {
                             Value::String(s) => s,
-                            other => other.to_string(),
+                            mut other => {
+                                // Restore pre-ACP key order before this becomes opaque message text.
+                                other.sort_all_objects();
+                                other.to_string()
+                            }
                         };
                         let tool_msg = AiMessage {
                             role: AiRole::Tool,
@@ -621,6 +625,9 @@ mod tests {
         async fn call_tool(&mut self, name: &str, _args: Value) -> Result<Value> {
             if name == "fail" {
                 anyhow::bail!("Tool execution failed");
+            }
+            if name == "nested_json" {
+                return Ok(serde_json::json!({"z":1,"a":[{"y":2,"b":3}]}));
             }
             if name == "plain_text" {
                 return Ok(Value::String(
@@ -864,18 +871,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_runner_preserves_plain_text_tool_output_unescaped() {
+    async fn tool_messages_keep_plain_text_and_sort_nested_json() {
         let responses = vec![
             AiResponse {
                 content: None,
                 thought: None,
                 thought_signature: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_txt".to_string(),
-                    function_name: "plain_text".to_string(),
-                    arguments: serde_json::json!({}),
-                    thought_signature: None,
-                }]),
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: "nested".into(),
+                        function_name: "nested_json".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    },
+                    ToolCall {
+                        id: "call_txt".to_string(),
+                        function_name: "plain_text".to_string(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    },
+                ]),
                 usage: None,
                 truncated: false,
             },
@@ -894,9 +909,13 @@ mod tests {
         let mut session = DummySession;
 
         let res = runner.run(&mut session).await.unwrap();
-        let tool_msg = res.history.iter().find(|m| m.role == AiRole::Tool).unwrap();
+        let mut tools = res.history.iter().filter(|m| m.role == AiRole::Tool);
         assert_eq!(
-            tool_msg.content.as_deref(),
+            tools.next().unwrap().content.as_deref(),
+            Some(r#"{"a":[{"b":3,"y":2}],"z":1}"#)
+        );
+        assert_eq!(
+            tools.next().unwrap().content.as_deref(),
             Some("1: int main(void) {\n2:     return 0;\n3: }")
         );
     }

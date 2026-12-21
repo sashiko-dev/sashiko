@@ -401,7 +401,7 @@ impl Drop for GroupGuard {
 /// The group signal reaches the child too, but only where the child leads
 /// that group.  Signal it directly as well, so the wait cannot block on a
 /// child the group kill did not cover.
-async fn kill_and_reap(child: &mut Child, group: &mut GroupGuard) {
+pub(super) async fn kill_and_reap(child: &mut Child, group: &mut GroupGuard) {
     group.kill();
     let _ = child.start_kill();
     let _ = child.wait().await;

@@ -733,12 +733,12 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
         VERIFICATION.wants_series_context,
     )
     .with_var("aggregated_concerns", |s: &ZephyrPatchReviewState| {
-        serde_json::to_string_pretty(&s.all_concerns).unwrap_or_default()
+        crate::workflows::pretty_prompt_json(Value::Array(s.all_concerns.clone())).unwrap_or_default()
     })
     .with_var(
         "aggregated_dismissed_concerns",
         |s: &ZephyrPatchReviewState| {
-            serde_json::to_string_pretty(&s.all_dismissed_concerns).unwrap_or_default()
+            crate::workflows::pretty_prompt_json(Value::Array(s.all_dismissed_concerns.clone())).unwrap_or_default()
         },
     );
 
@@ -839,7 +839,8 @@ pub fn post_verification_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<ZephyrPatchReviewState, PostVerificationOutput> {
-    let candidate_json = serde_json::to_string_pretty(&batch).unwrap_or_default();
+    let candidate_json =
+        crate::workflows::pretty_prompt_json(Value::Array(batch.clone())).unwrap_or_default();
     let batch_for_prompts = batch.clone();
     let batch_for_validate = batch.clone();
     let batch_for_reduce = batch;
@@ -968,7 +969,8 @@ Return strictly plain text output (no markdown, no backticks, wrapped at 78 char
             ))
             .include_file("report-template.md")
             .with_var("findings", |s: &ZephyrPatchReviewState| {
-                serde_json::to_string_pretty(&s.findings).unwrap_or_default()
+                crate::workflows::pretty_prompt_json(Value::Array(s.findings.clone()))
+                    .unwrap_or_default()
             }),
         )
         .output_format(OutputFormat::text_with_validator(

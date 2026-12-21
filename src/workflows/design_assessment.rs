@@ -1064,7 +1064,7 @@ pub async fn run_design_assessment_pipeline(
 
     // Stage 2: Blind Alternatives (`blind_tb` — `read_series` is physically absent!)
     let blind_problem_json =
-        sanitize_untrusted_discussion_text(&serde_json::to_string_pretty(&json!({
+        sanitize_untrusted_discussion_text(&crate::workflows::pretty_prompt_json(json!({
             "neutral_problem": &stage1.neutral_problem,
             "symptom": &stage1.symptom,
             "constraints": &stage1.constraints,
@@ -1162,8 +1162,9 @@ pub async fn run_design_assessment_pipeline(
                 })
             })
             .collect();
-        let cands_json =
-            sanitize_untrusted_discussion_text(&serde_json::to_string_pretty(&indexed_cands)?);
+        let cands_json = sanitize_untrusted_discussion_text(&crate::workflows::pretty_prompt_json(
+            Value::Array(indexed_cands),
+        )?);
         let s4_template = format!(
             "{STAGE_4_INSTRUCTIONS}\n\n{OUT_OF_SCOPE_RULES}\n\n\
              Owners' expectations:\n\

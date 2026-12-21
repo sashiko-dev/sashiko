@@ -380,12 +380,11 @@ impl AiProvider for CodexCliProvider {
                 })
             })
             .collect::<Vec<_>>();
+        let mut identity_routes = Value::Array(identity_routes);
+        identity_routes.sort_all_objects();
         cache_identity_with(
             &primary_model,
-            &[(
-                "codex_cli_routes",
-                Some(&Value::Array(identity_routes).to_string()),
-            )],
+            &[("codex_cli_routes", Some(&identity_routes.to_string()))],
         )
     }
 

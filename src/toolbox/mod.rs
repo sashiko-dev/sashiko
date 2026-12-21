@@ -440,7 +440,10 @@ impl ToolBox {
         }
         let args = utils::normalize_json_numbers(args);
 
-        let normalized_args = self.registry.normalize_tool_args(&name_normalized, &args);
+        let mut normalized_args = self.registry.normalize_tool_args(&name_normalized, &args);
+        // The ACP SDK enables serde_json's preserve_order feature. Tool
+        // cache keys must ignore object insertion order, including defaults.
+        normalized_args.sort_all_objects();
 
         if name_normalized == "local_exec" {
             // Serialize builds, but never cache: an earlier allowlisted command

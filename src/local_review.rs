@@ -887,6 +887,18 @@ fn format_series_text_for_design(
     out
 }
 
+fn design_prior_context(
+    ctx: &crate::prior_context::PriorVersionContext,
+) -> serde_json::Result<String> {
+    let mut ctx = ctx.clone();
+    for finding in &mut ctx.prior_findings {
+        if let Some(locations) = finding.locations.as_mut() {
+            locations.sort_all_objects();
+        }
+    }
+    serde_json::to_string_pretty(&ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_design_assessment(
     worktree: &GitWorktree,
@@ -957,7 +969,7 @@ async fn run_local_design_assessment(
             p.prior_version_context
                 .as_ref()
                 .filter(|ctx| !ctx.is_empty_for_audit())
-                .and_then(|ctx| serde_json::to_string_pretty(ctx).ok())
+                .and_then(|ctx| design_prior_context(ctx).ok())
         })
         .collect();
     let prior_context_markdown = if prior_parts.is_empty() {
@@ -2347,6 +2359,49 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::sync::Arc;
+
+    #[test]
+    fn design_prior_context_ignores_location_key_order() {
+        use crate::prior_context::{
+            PriorAttribution, PriorFindingItem, PriorItemScope, PriorVersionContext,
+        };
+        let context = |locations| PriorVersionContext {
+            current_version: 2,
+            prior_findings: vec![PriorFindingItem {
+                id: "PF1".into(),
+                reviewed_in_version: 1,
+                scope: PriorItemScope::DirectPatchLineage,
+                severity: "Low".into(),
+                severity_explanation: None,
+                problem: "fixture".into(),
+                locations: Some(locations),
+                attribution: serde_json::from_value::<PriorAttribution>(serde_json::json!({
+                    "originally_raised_by":"Sashiko", "originally_raised_in_version":1,
+                    "origin_kind":"sashiko_review"
+                }))
+                .unwrap(),
+                source_message_id: None,
+            }],
+            ..Default::default()
+        };
+        let a = context(
+            serde_json::from_str(r#"[{"file":"a.c","nested":{"line":1,"side":"PARENT"}}]"#)
+                .unwrap(),
+        );
+        let b = context(
+            serde_json::from_str(r#"[{"nested":{"side":"PARENT","line":1},"file":"a.c"}]"#)
+                .unwrap(),
+        );
+        assert_eq!(
+            design_prior_context(&a).unwrap(),
+            design_prior_context(&b).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<PriorVersionContext>(&design_prior_context(&a).unwrap())
+                .unwrap(),
+            a
+        );
+    }
 
     #[test]
     fn local_exec_is_offered_only_for_a_head_review_of_the_checkout_with_an_allowlist() {
