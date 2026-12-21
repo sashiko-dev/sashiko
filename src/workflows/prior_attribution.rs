@@ -708,7 +708,7 @@ pub fn report_findings_with_related_json(
         filtered.push(Value::Object(entry));
     }
 
-    serde_json::to_string_pretty(&filtered).unwrap_or_default()
+    crate::workflows::pretty_prompt_json(Value::Array(filtered)).unwrap_or_default()
 }
 
 /// Returns `true` when the review has prior context worth citing.
@@ -790,7 +790,7 @@ fn render_batch_findings(state: &LinuxPatchReviewState, batch: &AttributionBatch
             }))
         })
         .collect();
-    serde_json::to_string_pretty(&items).unwrap_or_default()
+    crate::workflows::pretty_prompt_json(Value::Array(items)).unwrap_or_default()
 }
 
 fn quoted_context(body: &str) -> String {

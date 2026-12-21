@@ -151,6 +151,8 @@ impl CachingAiProvider {
             }
         }
         super::scrub_thought_signatures(&mut val);
+        // Restore deterministic object order even with preserve_order.
+        val.sort_all_objects();
         serde_json::to_string(&val).unwrap_or_default()
     }
 
@@ -544,6 +546,22 @@ mod tests {
     use crate::ai::ProviderCapabilities;
     use crate::ai::session::{LlmSession, SessionRunner, ValidationError};
     use serde_json::Value;
+
+    #[test]
+    fn canonical_request_ignores_schema_key_order() {
+        let canonical = |schema| {
+            CachingAiProvider::canonical_request_json(&AiRequest {
+                response_format: Some(crate::ai::AiResponseFormat::Json {
+                    schema: Some(schema),
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            canonical(serde_json::json!({"type":"object","properties":{}})),
+            canonical(serde_json::json!({"properties":{},"type":"object"})),
+        );
+    }
 
     /// Answers every request with text the session below rejects, and counts
     /// how often it was actually asked.
@@ -1235,20 +1253,15 @@ mod tests {
             })
         };
 
-        let mut legacy = serde_json::to_value(AiRequest {
-            system: Some("Review this.".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        let fields = legacy.as_object_mut().unwrap();
-        fields.remove("context_tag");
-        fields.remove("conversation_id");
+        // The pre-ACP-SDK serializer sorted object keys. Pin the legacy
+        // bytes independently of serde_json's active feature flags.
+        let legacy = r#"{"messages":[],"system":"Review this."}"#;
         let eligible = key(Some(uuid::Uuid::new_v4()));
         assert_eq!(
             eligible,
             CachingAiProvider::compute_cache_key_for_identity(
                 &provider.inner.cache_identity(),
-                &legacy.to_string()
+                legacy
             )
         );
         assert_eq!(key(Some(uuid::Uuid::new_v4())), eligible);

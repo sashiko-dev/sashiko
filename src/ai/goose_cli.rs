@@ -36,7 +36,6 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,10 +44,9 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 use tracing::debug;
 
-use super::acp::AcpProcess;
-use super::cli_common::{build_prompt, parse_inner_response};
-use super::token_budget::TokenBudget;
-use crate::ai::{AiProvider, AiRequest, AiResponse, AiUsage, ProviderCapabilities};
+use super::acp::{AcpProcess, AcpPrompt};
+use super::cli_common::build_prompt;
+use crate::ai::{AiProvider, AiRequest, AiResponse, ProviderCapabilities};
 
 pub struct GooseCliProvider {
     /// Model identifier passed to goose as GOOSE_MODEL.
@@ -160,25 +158,8 @@ fn build_env(
     env
 }
 
-/// Reads goose's own token accounting out of a `session/prompt` result.
-fn usage_from_result(result: &Value) -> Option<AiUsage> {
-    let usage = result.get("usage")?;
-    let field = |name: &str| usage.get(name).and_then(Value::as_u64).map(|v| v as usize);
-
-    let prompt_tokens = field("inputTokens")?;
-    let completion_tokens = field("outputTokens")?;
-    let total_tokens = field("totalTokens").unwrap_or(prompt_tokens + completion_tokens);
-
-    Some(AiUsage {
-        prompt_tokens,
-        completion_tokens,
-        total_tokens,
-        cached_tokens: None,
-    })
-}
-
 impl GooseCliProvider {
-    async fn run_acp_prompt(&self, prompt: &str) -> Result<(String, Value)> {
+    async fn run_acp_prompt(&self, prompt: &str) -> Result<AcpPrompt> {
         let home = IsolatedHome::create()?;
 
         let process = AcpProcess {
@@ -193,11 +174,9 @@ impl GooseCliProvider {
                 &home,
                 &self.env,
             ),
-            session_cwd: home.root().to_string_lossy().to_string(),
         };
 
-        let prompt = process.run_prompt(prompt).await?;
-        Ok((prompt.text, prompt.result))
+        process.run_prompt(prompt).await
     }
 }
 
@@ -207,29 +186,14 @@ impl AiProvider for GooseCliProvider {
         let prompt = build_prompt(&request);
         debug!("goose prompt length: {} chars", prompt.len());
 
-        let (text, result) = timeout(
+        let reply = timeout(
             Duration::from_secs(self.timeout_secs),
             self.run_acp_prompt(&prompt),
         )
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("goose acp timed out after {} seconds", self.timeout_secs)
-        })??;
+        .map_err(|_| AcpProcess::transient_timeout("goose-cli", self.timeout_secs))??;
 
-        // goose reports its own token counts; fall back to estimates when a
-        // build omits them.
-        let usage = usage_from_result(&result).or_else(|| {
-            let prompt_tokens = TokenBudget::approximate_tokens(&prompt);
-            let completion_tokens = TokenBudget::approximate_tokens(&text);
-            Some(AiUsage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
-                cached_tokens: None,
-            })
-        });
-
-        parse_inner_response("goose-cli", &text, usage)
+        reply.parse("goose-cli")
     }
 
     fn get_capabilities(&self) -> ProviderCapabilities {
@@ -297,7 +261,7 @@ mod tests {
             goose_provider: goose_provider.to_string(),
             env: BTreeMap::new(),
             context_window_size: 8192,
-            timeout_secs: 60,
+            timeout_secs: 5,
         }
     }
 
@@ -442,24 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_read_from_prompt_result() {
-        let result = serde_json::json!({
-            "stopReason": "end_turn",
-            "usage": {"totalTokens": 5114, "inputTokens": 4992, "outputTokens": 122}
-        });
-        let usage = usage_from_result(&result).unwrap();
-        assert_eq!(usage.prompt_tokens, 4992);
-        assert_eq!(usage.completion_tokens, 122);
-        assert_eq!(usage.total_tokens, 5114);
-    }
-
-    #[test]
-    fn usage_is_absent_without_counts() {
-        let result = serde_json::json!({"stopReason": "end_turn"});
-        assert!(usage_from_result(&result).is_none());
-    }
-
-    #[test]
     fn factory_creates_provider() {
         let mut settings = Settings::new().expect("Failed to load settings");
         settings.ai.provider = "goose".to_string();
@@ -479,12 +425,14 @@ mod tests {
             r#"#!/bin/sh
 i=0
 while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
   case "$i" in
-    0) printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
-    1) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"20260911_1"}}' ;;
+    0) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1}}' ;;
+    1) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"20260911_1"}}' ;;
     2)
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"20260911_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"content\":\"ok\"}"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"totalTokens":30,"inputTokens":20,"outputTokens":10}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"totalTokens":30,"inputTokens":20,"outputTokens":10}}}'
       exit 0
       ;;
   esac
@@ -521,7 +469,6 @@ done
             r#"#!/bin/sh
 printf '%s\n' 'provider rejected request api_key=abc123' >&2
 IFS= read -r line
-sleep 0.1
 exit 2
 "#,
         );
@@ -532,7 +479,7 @@ exit 2
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("goose acp exited before response 0"));
+        assert!(err.contains("goose acp:"));
         assert!(err.contains("api_key=[REDACTED]"));
         assert!(!err.contains("abc123"));
     }

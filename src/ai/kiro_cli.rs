@@ -27,10 +27,9 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 use tracing::debug;
 
-use super::acp::AcpProcess;
-use super::cli_common::{build_prompt, parse_inner_response};
-use super::token_budget::TokenBudget;
-use crate::ai::{AiProvider, AiRequest, AiResponse, AiUsage, ProviderCapabilities};
+use super::acp::{AcpProcess, AcpPrompt};
+use super::cli_common::build_prompt;
+use crate::ai::{AiProvider, AiRequest, AiResponse, ProviderCapabilities};
 
 pub struct KiroCliProvider {
     pub model: String,
@@ -103,17 +102,16 @@ impl KiroCliProvider {
         prompt: &str,
         agent_name: &str,
         isolated_workspace: Option<&TempDir>,
-    ) -> Result<String> {
+    ) -> Result<AcpPrompt> {
         let process = AcpProcess {
             label: "kiro-cli ACP".to_string(),
             binary: self.binary.clone(),
             args: build_args(&self.model, agent_name),
             working_dir: isolated_workspace.map(|tmp| tmp.path().to_path_buf()),
             env: BTreeMap::new(),
-            session_cwd: ".".to_string(),
         };
 
-        Ok(process.run_prompt(prompt).await?.text)
+        process.run_prompt(prompt).await
     }
 }
 
@@ -131,27 +129,14 @@ impl AiProvider for KiroCliProvider {
             }
         };
 
-        let text = timeout(
+        let reply = timeout(
             Duration::from_secs(self.timeout_secs),
             self.run_acp_prompt(&prompt, &agent_name, isolated_workspace.as_ref()),
         )
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("kiro-cli ACP timed out after {} seconds", self.timeout_secs)
-        })??;
+        .map_err(|_| AcpProcess::transient_timeout("kiro-cli", self.timeout_secs))??;
 
-        // Synthesize usage from token estimates since kiro-cli does not
-        // expose provider token counts.
-        let prompt_tokens = TokenBudget::approximate_tokens(&prompt);
-        let completion_tokens = TokenBudget::approximate_tokens(&text);
-        let usage = Some(AiUsage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            cached_tokens: None,
-        });
-
-        parse_inner_response("kiro-cli", &text, usage)
+        reply.parse("kiro-cli")
     }
 
     fn get_capabilities(&self) -> ProviderCapabilities {
@@ -180,7 +165,7 @@ mod tests {
             binary: "kiro-cli".to_string(),
             agent: agent.map(str::to_string),
             context_window_size: 200_000,
-            timeout_secs: 60,
+            timeout_secs: 5,
         }
     }
 
@@ -304,12 +289,14 @@ mod tests {
             r#"#!/bin/sh
 i=0
 while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
   case "$i" in
-    0) printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
-    1) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}' ;;
+    0) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1}}' ;;
+    1) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s1"}}' ;;
     2)
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"content\":\"ok\"}"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
       exit 0
       ;;
   esac
@@ -342,7 +329,6 @@ done
             r#"#!/bin/sh
 printf '%s\n' 'authentication failed token=abc123' >&2
 IFS= read -r line
-sleep 0.1
 exit 2
 "#,
         );
@@ -360,7 +346,7 @@ exit 2
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("kiro-cli ACP exited before response 0"));
+        assert!(err.contains("kiro-cli ACP:"));
         assert!(err.contains("stderr: authentication failed token=[REDACTED]"));
         assert!(!err.contains("abc123"));
     }

@@ -502,6 +502,9 @@ pub(crate) fn is_permanent_transport_error(e: &reqwest::Error) -> bool {
 /// Both the class and the detail are read through this, so the list of types
 /// that can be classified exists once.
 fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
+    if let Some(e) = error.downcast_ref::<acp::AcpError>() {
+        return Some(e);
+    }
     if let Some(e) = error.downcast_ref::<RemoteAiError>() {
         return Some(e);
     }

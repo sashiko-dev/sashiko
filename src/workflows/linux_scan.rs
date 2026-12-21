@@ -1781,10 +1781,10 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns' (MUST be []),
         scan_kernel_threat_model_severity_section,
     )
     .with_var("aggregated_concerns", |s: &LinuxScanState| {
-        serde_json::to_string_pretty(&s.all_concerns).unwrap_or_default()
+        crate::workflows::pretty_prompt_json(Value::Array(s.all_concerns.clone())).unwrap_or_default()
     })
     .with_var("aggregated_dismissed_concerns", |s: &LinuxScanState| {
-        serde_json::to_string_pretty(&s.all_dismissed_concerns).unwrap_or_default()
+        crate::workflows::pretty_prompt_json(Value::Array(s.all_dismissed_concerns.clone())).unwrap_or_default()
     });
 
     Stage::builder(SCAN_VERIFICATION.name)
@@ -1834,7 +1834,8 @@ pub fn scan_post_verification_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxScanState, PostVerificationOutput> {
-    let candidate_json = serde_json::to_string_pretty(&batch).unwrap_or_default();
+    let candidate_json =
+        crate::workflows::pretty_prompt_json(Value::Array(batch.clone())).unwrap_or_default();
     let batch_for_prompts = batch.clone();
     let batch_for_validate = batch.clone();
     let batch_for_reduce = batch;

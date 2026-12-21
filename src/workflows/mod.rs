@@ -14,6 +14,14 @@
 
 use crate::project::ProjectId;
 
+// ACP enables serde_json's preserve_order feature across the workspace.
+// Once embedded in a prompt, objects are opaque to cache canonicalization.
+// Sort only dynamic JSON; typed structs retain their field declaration order.
+fn pretty_prompt_json(mut value: serde_json::Value) -> serde_json::Result<String> {
+    value.sort_all_objects();
+    serde_json::to_string_pretty(&value)
+}
+
 pub mod binutils_gdb_patch_review;
 pub mod code_notes;
 pub mod design_assessment;

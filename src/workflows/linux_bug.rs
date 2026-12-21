@@ -231,7 +231,7 @@ impl LlmSession for VerifySession<'_> {
     fn initial_user_prompt(&self) -> String {
         let loc_str = self
             .locations
-            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
             .unwrap_or_else(|| "[]".to_string());
 
         let prefetch_block = if self.prefetched_context.is_empty() {
@@ -1459,7 +1459,9 @@ impl LlmSession for DedupSession<'_> {
     fn initial_user_prompt(&self) -> String {
         let loc_str = self
             .candidate_locations
-            .map(|v| serde_json::to_string_pretty(v).unwrap_or_else(|_| "[]".to_string()))
+            .map(|v| {
+                crate::workflows::pretty_prompt_json(v.clone()).unwrap_or_else(|_| "[]".to_string())
+            })
             .unwrap_or_else(|| "[]".to_string());
 
         let mut known_list = String::new();
@@ -2241,7 +2243,7 @@ impl LlmSession for ReportSession<'_> {
     fn initial_user_prompt(&self) -> String {
         let loc_str = self
             .locations
-            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
             .unwrap_or_else(|| "[]".to_string());
 
         let intro_str = self
@@ -3512,7 +3514,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
 
     let raw_locations_str = effective_locations
         .as_ref()
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
+        .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
         .unwrap_or_else(|| "[]".to_string());
 
     let canonical_desc_candidate = input
@@ -3653,7 +3655,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
         .or_else(|| input.locations.clone());
     let verified_locations_str = verified_locations
         .as_ref()
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
+        .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
         .unwrap_or_else(|| "[]".to_string());
 
     debug!("--- {} ---", BugStage::OriginTracing.title());
@@ -4178,7 +4180,7 @@ pub async fn process_issue_worker_with_min_severity(
 
     let raw_locations_str = effective_locations
         .as_ref()
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
+        .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
         .unwrap_or_else(|| "[]".to_string());
 
     let git_only_tools = bug_git_only_tools(tools.as_ref());
@@ -4313,7 +4315,7 @@ pub async fn process_issue_worker_with_min_severity(
         .or_else(|| input.locations.clone());
     let verified_locations_str = verified_locations
         .as_ref()
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
+        .and_then(|v| crate::workflows::pretty_prompt_json(v.clone()).ok())
         .unwrap_or_else(|| "[]".to_string());
 
     // Deduplication confirmation, under BUG_DEDUP_LOCK + cross-process lease.
@@ -5288,7 +5290,7 @@ impl LlmSession for VerifyUpstreamFixSession<'_> {
         let locations_str = self
             .bug
             .locations()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .and_then(|v| crate::workflows::pretty_prompt_json(v).ok())
             .unwrap_or_else(|| "[]".to_string());
         let files_str = self.affected_files.join(", ");
         let intro_str = self
@@ -6272,7 +6274,7 @@ impl LlmSession for SecurityEvalSession<'_> {
         let locations_str = self
             .bug
             .locations()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .and_then(|v| crate::workflows::pretty_prompt_json(v).ok())
             .unwrap_or_else(|| "[]".to_string());
         let files_str = if self.affected_files.is_empty() {
             "none recorded".to_string()
