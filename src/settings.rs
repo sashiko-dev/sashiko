@@ -879,6 +879,17 @@ pub struct AgyCliSettings {
     pub cleanup_conversations: bool,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AgyAcpSettings {
+    #[serde(default = "default_agy_cli_binary")]
+    pub binary: String,
+    /// A thought_level offered by the selected model in session/new.
+    pub effort: Option<String>,
+    #[serde(default = "default_agy_cli_context_window")]
+    pub context_window_size: usize,
+}
+
 fn default_agy_cli_binary() -> String {
     "agy".to_string()
 }
@@ -959,6 +970,7 @@ pub struct AiSettings {
     pub codex_cli: Option<CodexCliSettings>,
     pub devin_cli: Option<DevinCliSettings>,
     pub agy_cli: Option<AgyCliSettings>,
+    pub agy_acp: Option<AgyAcpSettings>,
 }
 
 impl AiSettings {
@@ -1648,8 +1660,8 @@ pub struct ReviewSettings {
     pub skip_unchanged_clean_require_same_baseline: bool,
     #[serde(skip)]
     pub stages: Option<Vec<String>>,
-    /// Set when `apply_overrides` switches `ai.provider` to `stdio-gemini` or
-    /// `stdio-claude`, making the `--effort` CLI flag passed by the parent
+    /// Set when `apply_overrides` selects an internal stdio provider,
+    /// making the `--effort` CLI flag passed by the parent
     /// daemon/benchmark process authoritative inside the worker subprocess.
     #[serde(skip)]
     pub stdio_worker_authoritative: bool,
@@ -1939,7 +1951,9 @@ impl Settings {
         self.review.design |= overrides.design;
         self.review.local_exec |= overrides.allow_local_exec;
         let is_stdio_worker = overrides.ai_provider.as_deref().is_some_and(|p| {
-            p.eq_ignore_ascii_case("stdio-gemini") || p.eq_ignore_ascii_case("stdio-claude")
+            p.eq_ignore_ascii_case("stdio-gemini")
+                || p.eq_ignore_ascii_case("stdio-claude")
+                || p.eq_ignore_ascii_case("stdio-agy-acp")
         });
         if let Some(provider) = overrides.ai_provider {
             self.ai.provider = provider;

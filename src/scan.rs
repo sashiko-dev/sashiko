@@ -2587,6 +2587,14 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
         Ok(resp)
     }
 
+    fn uses_agent_tools(&self) -> bool {
+        self.inner.uses_agent_tools()
+    }
+
+    fn reports_agent_tool_usage(&self) -> bool {
+        self.inner.reports_agent_tool_usage()
+    }
+
     fn handles_active_budget(&self) -> bool {
         self.inner.handles_active_budget()
     }

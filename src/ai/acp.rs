@@ -68,6 +68,15 @@ pub struct AcpError {
 }
 
 impl AcpError {
+    pub fn rate_limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            class: AiErrorClass::RateLimit {
+                retry_after: DEFAULT_RETRY_AFTER,
+            },
+        }
+    }
+
     pub fn transient(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -81,6 +90,10 @@ impl AcpError {
 impl ClassifyAiError for AcpError {
     fn ai_error_class(&self) -> AiErrorClass {
         self.class
+    }
+
+    fn ai_error_detail(&self) -> Option<&str> {
+        matches!(self.class, AiErrorClass::RateLimit { .. }).then_some(&self.message)
     }
 }
 
@@ -119,11 +132,46 @@ impl AcpPrompt {
     }
 }
 
+type PermissionCheck<'a> =
+    dyn Fn(&RequestPermissionRequest) -> Result<(), &'static str> + Sync + 'a;
+
+// Creation can also be cancelled before the agent starts.
+pub(super) struct Workspace(Option<tempfile::TempDir>);
+
+impl Workspace {
+    pub async fn create() -> Result<(Self, PathBuf)> {
+        tokio::task::spawn_blocking(|| {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().to_owned();
+            Ok((Self(Some(dir)), path))
+        })
+        .await?
+    }
+
+    fn close(&mut self) -> tokio::task::JoinHandle<()> {
+        let dir = self.0.take();
+        tokio::task::spawn_blocking(move || drop(dir))
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Shutdown may drop the cleanup task outside an entered runtime.
+        // In that case let the TempDir field clean itself up inline.
+        if self.0.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.close());
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Options<'a> {
+    pub workspace: Option<Workspace>,
+    pub deadline: Option<tokio::time::Instant>,
+    pub conversation: Option<uuid::Uuid>,
     pub selections: Vec<(&'static str, &'a str)>,
     pub server: Option<McpServerHttp>,
-    pub allow_once: Option<&'a (dyn Fn(&RequestPermissionRequest) -> bool + Sync)>,
+    pub allow_once: Option<&'a PermissionCheck<'a>>,
 }
 
 fn selector<'a>(options: &'a [SessionConfigOption], key: &str) -> Result<&'a SessionConfigSelect> {
@@ -179,7 +227,7 @@ impl AcpProcess {
     pub(super) async fn run_configured(
         &self,
         prompt: &str,
-        options: Options<'_>,
+        mut options: Options<'_>,
     ) -> Result<AcpPrompt> {
         let cwd = std::path::absolute(self.working_dir.as_deref().unwrap_or(".".as_ref()))?;
         let mut cmd = Command::new(&self.binary);
@@ -196,6 +244,18 @@ impl AcpProcess {
         let stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = child.stdout.take().context("missing ACP stdout")?;
         let stderr = child.stderr.take().context("missing ACP stderr")?;
+        // Dropping the sender on cancellation must still reap the agent
+        // before releasing its workspace.
+        let workspace = options.workspace.take();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let cleanup = tokio::spawn(async move {
+            let _ = stopped.await;
+            kill_and_reap(&mut child, &mut group).await;
+            if let Some(mut workspace) = workspace {
+                let _ = workspace.close().await;
+            }
+        });
+        let deadline = options.deadline;
         let mut preview = String::new();
         let secret = options
             .server
@@ -216,19 +276,30 @@ impl AcpProcess {
             };
             let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
             // The SDK's protocol-level traces can include complete prompts.
+            let diagnostics = tracing::dispatcher::get_default(Clone::clone);
             let run = Client
                 .v1()
                 .connect_with(streams, async |cx: ConnectionTo<Agent>| {
-                    Ok(exchange(cx, cwd, prompt, options).await)
+                    Ok(exchange(cx, cwd, prompt, options, &diagnostics).await)
                 })
                 .with_subscriber(tracing::subscriber::NoSubscriber::default());
             tokio::pin!(run);
             tokio::pin!(drain);
-            let (result, drained) = tokio::select! {
-                () = &mut drain => (run.await, true),
-                result = &mut run => (result, false),
+            let wait = async {
+                tokio::select! {
+                    () = &mut drain => (run.await, true),
+                    result = &mut run => (result, false),
+                }
             };
-            kill_and_reap(&mut child, &mut group).await;
+            let outcome = match deadline {
+                Some(at) => tokio::time::timeout_at(at, wait).await,
+                None => Ok(wait.await),
+            };
+            drop(stop);
+            cleanup.await?;
+            let (result, drained) = outcome.map_err(|_| {
+                AcpError::transient(format!("{} ACP request timed out", self.label))
+            })?;
             // A descendant can retain stderr after the agent exits.
             if !drained {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
@@ -258,20 +329,23 @@ fn permission_outcome(
     req: RequestPermissionRequest,
     active: &agent_client_protocol::v1::schema::SessionId,
     agent_tools: bool,
-    allow_once: Option<&(dyn Fn(&RequestPermissionRequest) -> bool + Sync)>,
-) -> RequestPermissionOutcome {
-    if agent_tools
-        && req.session_id == *active
-        && allow_once.is_some_and(|allow| allow(&req))
-        && let Some(option) = req
-            .options
-            .into_iter()
-            .find(|o| o.kind == PermissionOptionKind::AllowOnce)
-    {
-        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option.option_id))
-    } else {
-        RequestPermissionOutcome::Cancelled
+    allow_once: Option<&PermissionCheck<'_>>,
+) -> Result<RequestPermissionOutcome, &'static str> {
+    if !agent_tools {
+        return Err("no tool bridge");
     }
+    if req.session_id != *active {
+        return Err("session mismatch");
+    }
+    allow_once.ok_or("no permission handler")?(&req)?;
+    let option = req
+        .options
+        .into_iter()
+        .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+        .ok_or("no allow_once option")?;
+    Ok(RequestPermissionOutcome::Selected(
+        SelectedPermissionOutcome::new(option.option_id),
+    ))
 }
 
 async fn exchange(
@@ -279,7 +353,18 @@ async fn exchange(
     cwd: PathBuf,
     prompt: &str,
     options: Options<'_>,
+    diagnostics: &tracing::Dispatch,
 ) -> Result<AcpPrompt> {
+    // Restore the caller's subscriber only for our metadata, never for SDK traffic.
+    let started = std::time::Instant::now();
+    let conversation = options.conversation.unwrap_or_else(uuid::Uuid::new_v4);
+    let event = |step: &'static str, detail: &'static str| {
+        tracing::dispatcher::with_default(diagnostics, || {
+            tracing::trace!(target: "sashiko::ai::acp_events", %conversation,
+                elapsed_ms = started.elapsed().as_millis(), step, detail, "acp_event");
+        });
+    };
+    event("initialize", "start");
     let init = InitializeRequest::new(ProtocolVersion::V1)
         .client_info(Implementation::new("sashiko", env!("CARGO_PKG_VERSION")));
     let peer = cx
@@ -296,6 +381,10 @@ async fn exchange(
         options.server.is_none() || peer.agent_capabilities.mcp_capabilities.http,
         "agent does not support HTTP MCP servers"
     );
+    event(
+        "session/new",
+        if agent_tools { "http_mcp" } else { "no_bridge" },
+    );
     let servers = options.server.into_iter().map(McpServer::Http).collect();
     let setup = cx
         .build_session_from(NewSessionRequest::new(cwd).mcp_servers(servers))
@@ -307,6 +396,7 @@ async fn exchange(
     let mut config = setup.response.config_options.unwrap_or_default();
     let mut selected = Vec::new();
     for (key, wanted) in options.selections {
+        event("configure", key);
         let select = selector(&config, key)?;
         let value = resolve_choice(select, key, wanted)?;
         if select.current_value != value {
@@ -331,6 +421,7 @@ async fn exchange(
             "agent did not apply {key}"
         );
     }
+    event("prompt", "start");
     session.send_prompt(prompt)?;
     let mut text = String::new();
     let response = loop {
@@ -346,7 +437,7 @@ async fn exchange(
                 }
             }
             SessionMessage::Message(other) => {
-                let mut denied = false;
+                let mut denied = None;
                 MatchDispatch::new(other.into_raw())
                     .if_request(async |req: RequestPermissionRequest, responder| {
                         let decision = permission_outcome(
@@ -355,15 +446,18 @@ async fn exchange(
                             agent_tools,
                             options.allow_once,
                         );
-                        denied = matches!(decision, RequestPermissionOutcome::Cancelled);
+                        denied = decision.as_ref().err().copied();
+                        event("permission", denied.unwrap_or("allow_once"));
+                        let decision = decision.unwrap_or(RequestPermissionOutcome::Cancelled);
                         responder.respond(RequestPermissionResponse::new(decision))
                     })
                     .await
                     .otherwise_ignore()?;
-                ensure!(
-                    !agent_tools || !denied,
-                    "agent requested an unsupported interactive permission"
-                );
+                if agent_tools && let Some(reason) = denied {
+                    anyhow::bail!(
+                        "agent requested an unsupported interactive permission: {reason}"
+                    );
+                }
             }
             SessionMessage::PromptResponse(response) => {
                 break response.context("session/prompt")?;
@@ -371,6 +465,7 @@ async fn exchange(
             _ => continue,
         }
     };
+    event("prompt", "response");
     let truncated = match response.stop_reason {
         StopReason::EndTurn => false,
         StopReason::MaxTokens => true,
@@ -489,6 +584,7 @@ pub(super) fn fake_agent(path: &std::path::Path, replies: &[Value]) {
         } else {
             script.push_str(
                 r#"IFS= read -r line
+printf '%s\n' "$line" >> "$0.requests"
 id=${line#*'"id":'}
 id=${id%%,*}
 "#,
@@ -565,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn workspace_drop_without_runtime_removes_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        drop(Workspace(Some(dir)));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn permissions_require_the_active_session_and_allow_once() {
         let active = agent_client_protocol::v1::schema::SessionId::new("active");
         for id in ["active", "other"] {
@@ -573,7 +677,11 @@ mod tests {
                 "options":[{"optionId":"always","name":"Always","kind":"allow_always"},
                            {"optionId":"once","name":"Once","kind":"allow_once"}]}))
                 .unwrap();
-            let decision = permission_outcome(req, &active, true, Some(&|_| true));
+            let decision = permission_outcome(req, &active, true, Some(&|_| Ok(())));
+            if id != "active" {
+                assert_eq!(decision.as_ref().unwrap_err(), &"session mismatch");
+            }
+            let decision = decision.unwrap_or(RequestPermissionOutcome::Cancelled);
             let value = serde_json::to_value(decision).unwrap();
             if id == "active" {
                 assert_eq!(value["optionId"], "once");
@@ -662,7 +770,14 @@ mod tests {
         let driver = Client
             .v1()
             .connect_with(streams, async |cx: ConnectionTo<Agent>| {
-                Ok(exchange(cx, PathBuf::from("/tmp"), "task", Options::default()).await)
+                Ok(exchange(
+                    cx,
+                    PathBuf::from("/tmp"),
+                    "task",
+                    Options::default(),
+                    &tracing::Dispatch::none(),
+                )
+                .await)
             });
         let peer = async {
             let (read, mut write) = tokio::io::split(agent);
@@ -791,7 +906,25 @@ mod tests {
         }
         replies.push(json!({"result":{"stopReason":"end_turn"}}));
         fake_agent(&path, &replies);
-        assert_eq!(run().await?.text, "after [REDACTED]");
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("sashiko::ai::acp_events=trace")
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(log.reopen()?)
+            .finish();
+        assert_eq!(
+            run().with_subscriber(subscriber).await?.text,
+            "after [REDACTED]"
+        );
+        let events = std::fs::read_to_string(log.path())?;
+        assert!(events.contains("TRACE acp_event "), "{events}");
+        assert!(events.contains("thought_level"));
+        assert!(events.contains("response"));
+        for private in ["task", "private-test-token", "before", "after", "127.0.0.1"] {
+            assert!(!events.contains(private));
+        }
         Ok(())
     }
 
@@ -837,7 +970,7 @@ mod tests {
             let (client, agent) = duplex(8192);
             let (read, write) = tokio::io::split(client);
             let streams = ByteStreams::new(write.compat_write(), read.compat());
-            let allow = |_request: &RequestPermissionRequest| false;
+            let allow = |_request: &RequestPermissionRequest| Err("undeclared tool");
             let server = McpServerHttp::new("stage", "http://127.0.0.1:1234/mcp");
             let driver = Client
                 .v1()
@@ -851,6 +984,7 @@ mod tests {
                             allow_once: Some(&allow),
                             ..Default::default()
                         },
+                        &tracing::Dispatch::none(),
                     )
                     .await)
                 });
@@ -924,7 +1058,7 @@ mod tests {
             let error = result.unwrap().err().unwrap();
             assert!(
                 error.to_string().contains(if http {
-                    "unsupported interactive permission"
+                    "unsupported interactive permission: undeclared tool"
                 } else {
                     "does not support HTTP MCP"
                 }),

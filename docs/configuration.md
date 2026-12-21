@@ -145,7 +145,7 @@ Core AI settings that apply to all providers.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
+| `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `agy-acp`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
 | `model` | string | -- | Model identifier (provider-specific). |
 | `max_input_tokens` | integer | `150000` | Maximum input tokens per request. |
 | `max_interactions` | integer | `100` | Maximum tool-call rounds per review turn. |
@@ -189,6 +189,20 @@ Settings for the Google Antigravity CLI provider (`provider = "agy-cli"`).
 | `effort` | string | -- | Reasoning effort passed via `--effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Leave unset on base model names (such as `"gemini-4-carbon"`) to use per-stage `[review] effort`. |
 | `context_window_size` | integer | `150000` | Context window size advertised to Sashiko's token budgeter. Keep `max_input_tokens` below this (e.g. `120000`) to fit within `agy`'s internal trajectory serializer budget. |
 | `cleanup_conversations` | bool | `true` | Delete each temporary CLI conversation after completion via `agy conversations clean`. |
+
+#### `[ai.agy_acp]`
+
+Settings for Antigravity's ACP provider (`provider = "agy-acp"`). The
+agent receives only the current stage's tools through a request-scoped
+loopback MCP server. A binary path supplied by a reviewed checkout is
+ignored; configure a non-default binary in a trusted settings file or
+environment variable.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary` | string | `"agy"` | Antigravity executable used with the `acp` subcommand. |
+| `effort` | string | -- | ACP `thought_level` selector; if set, overrides per-stage `[review] effort`. |
+| `context_window_size` | integer | `150000` | Context window advertised to Sashiko's token budgeter. |
 
 #### `[ai.codex_cli]`
 
@@ -515,7 +529,7 @@ pass.
 | `skip_unchanged_clean_max_age_days` | integer | `90` | Only a clean review completed within this many days is reused. |
 | `skip_unchanged_clean_any_model` | bool | `false` | Reuse a clean review produced by a different model or prompt set. Off by default so a model or prompt change re-reviews everything. Does not extend to a `cheap` or `--stages` review. |
 | `skip_unchanged_clean_require_same_baseline` | bool | `false` | Reuse a clean review only when it ran against the same tree: the same baseline commit, with the patches ahead of it in the series unchanged as well. Off by default because a reposted series nearly always lands on a newer tip. |
-| `effort` | string | `"mid"` (Gemini 4+) | Reasoning effort mode for Gemini models and the `claude-cli` provider (defaults to `"mid"` on Gemini 4+ when unset, always honored on Gemini and `claude-cli` when explicitly set, and ignored on other providers). Options: `"low"` (uniform `Low` effort across all stages), `"mid"` (alias `"medium"`; uniform `Medium` effort across all stages, default), `"high"` (`High` effort across screening, planning, analysis, and verification stages; `Medium` for report formatting), or `"dynamic"` (`Low` for screening/planning/summary, planned `Medium` or `High` per analysis stage, `High` for verification stages, `Medium` for report formatting). Can also be set via `--effort`. |
+| `effort` | string | `"mid"` (Gemini 4+) | Reasoning effort mode for Gemini models and the `claude-cli` and `agy-acp` providers (defaults to `"mid"` on Gemini 4+ when unset; explicitly set levels also apply to supported providers). Options: `"low"`, `"mid"` (alias `"medium"`), `"high"`, or `"dynamic"`. Can also be set via `--effort`. |
 | `cheap` | bool | `false` | Combine all exploratory analysis stages into a single `"analysis"` pass (skipping `planning`) while keeping consolidation and ground-truth verification intact. Reduces prompt-prefix token usage at some cost in deep specialist recall. Can also be enabled per run via `--cheap`. |
 | `design` | bool | `false` | Experimental (`sashiko review` only; ignored by the daemon). Run the four-stage series design assessment alongside bug review and append a separate Design Assessment section / `design_assessment` JSON field. Can also be enabled per run via `--design`. |
 | `local_exec` | bool | `false` | Allow the model to run build/compile commands in the review worktree through a restricted `local_exec` tool. Off by default (also enabled per run with `--allow-local-exec`) and only honoured for a single-commit local `sashiko review HEAD` against the operator's own checkout (`current_tree`); it is never offered for a range or a named branch, and the daemon ignores it with a warning. This is an allowlist, not a sandbox: it runs the reviewed tree's own build recipes as the operator (with a reduced environment), so reviewing an untrusted patch means running its code; whether the tree is trusted is the operator's responsibility. In a checkout that ships its own Settings.toml the user config is not read, so enable it via --settings with an absolute path outside the checkout, or SASHIKO_CONFIG. |

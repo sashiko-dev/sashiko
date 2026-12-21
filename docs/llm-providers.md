@@ -234,6 +234,44 @@ cp docs/examples/Settings.agy-cli.toml Settings.toml
 **Note:** Each review spawns many `agy` processes. Lower `review.concurrency`
 (for example, `concurrency = 2`) if you hit subscription rate limits.
 
+## Antigravity ACP
+
+Use [Antigravity's ACP server](https://antigravity.google/docs/cli/acp/)
+when you want the agent to call Sashiko tools directly. Sign in with
+`agy` as the account running Sashiko, check that `agy acp --help` works,
+then use [Settings.agy-acp.toml](examples/Settings.agy-acp.toml).
+This provider is independent of the headless `agy-cli` provider.
+
+- Set `[ai] model` to an ACP option ID or a unique display name. Sashiko
+  selects the model first, then looks up `[ai.agy_acp] effort` in the
+  updated `thought_level` choices. A fixed effort takes precedence over
+  per-stage effort. With neither set, the agent keeps its default.
+  Unsupported selections fail the request.
+- Each request starts `agy acp` in a temporary workspace with sandboxing
+  enabled and default customizations disabled. The deadline in
+  `[ai] api_timeout_secs` includes setup and tool execution. The workspace
+  and CLI log are temporary; Antigravity can still save session history
+  in its own data directory.
+- For stages with tools, the agent must advertise HTTP MCP support.
+  Sashiko starts an authenticated loopback server for this request only,
+  in the worker for daemon reviews. Only declared stage tools are served.
+  Sashiko grants a one-time ACP permission only for a matching tool
+  on that server. It does not grant permission for native commands or
+  filesystem operations. The agent's own settings still apply.
+- For diagnostics, set `RUST_LOG=warn,sashiko=info,sashiko::ai::acp_events=trace`.
+  Filter for `acp_event` and the conversation UUID to follow session setup,
+  permission decisions, tool timings and retries. These events omit prompts,
+  tool arguments, credentials and reply text.
+- The stage reserves its last turn for a final answer. Each MCP call
+  spends one of the remaining tool slots, including across retries.
+  Calls and results appear in the stage history. Tool-backed requests
+  skip response caching because replaying only the answer would skip
+  those calls.
+- As for Kiro and goose, Sashiko uses ACP token usage when reported.
+  Otherwise it estimates prompt and answer tokens, which cannot account
+  for the agent's internal turns. Leave room for agent overhead when
+  setting `max_input_tokens`.
+
 ## GitHub Copilot CLI
 
 Uses a local

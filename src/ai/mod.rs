@@ -136,6 +136,15 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// Antigravity uses lowercase IDs for both CLI and ACP selection.
+    fn as_agy_effort(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
     /// Returns the uppercase Gemini `thinkingConfig.thinkingLevel` string.
     pub fn as_gemini_thinking_level(self) -> &'static str {
         match self {
@@ -301,8 +310,8 @@ pub fn provider_accepts_per_stage_effort(provider: &str, model: &str) -> bool {
         "vertex" | "stdio-gemini" | "agy-cli" => {
             is_gemini_model_name(model) && !agy_cli::model_has_effort_suffix(model)
         }
-        // `claude --effort` takes the level per call, whatever the model.
-        "claude-cli" => !model.trim().is_empty(),
+        // CLI and ACP providers resolve the level per call.
+        "claude-cli" | "agy-acp" | "stdio-agy-acp" => !model.trim().is_empty(),
         _ => false,
     }
 }
@@ -788,6 +797,17 @@ pub trait AiProvider: Send + Sync {
         false
     }
 
+    /// The provider issues tool calls while generate_content is in flight,
+    /// not as a list of tool calls in the returned response.
+    fn uses_agent_tools(&self) -> bool {
+        false
+    }
+
+    /// Agent-owned tool calls are sent to a parent daemon over stdio.
+    fn reports_agent_tool_usage(&self) -> bool {
+        false
+    }
+
     /// Returns the capabilities and constraints of this provider.
     fn get_capabilities(&self) -> ProviderCapabilities;
 
@@ -999,6 +1019,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
             )))
         }
         "stdio-gemini" => Ok(Arc::new(gemini::StdioGeminiClient::new())),
+        "stdio-agy-acp" => Ok(Arc::new(gemini::StdioGeminiClient::for_agent())),
         "claude" => {
             let model = ai.model.clone();
             let enable_caching = ai.claude.as_ref().map(|c| c.prompt_caching).unwrap_or(true); // Default to enabled
@@ -1266,6 +1287,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                 cfg.and_then(|c| c.effort.clone()),
             )))
         }
+        "agy-acp" => Ok(Arc::new(agy_acp::AgyAcpProvider::new(ai)?)),
         "agy-cli" => {
             let cfg = ai.agy_cli.as_ref();
             Ok(Arc::new(agy_cli::AgyCliProvider {
@@ -1376,6 +1398,8 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     }
 }
 pub mod acp;
+pub(crate) mod agent_tools;
+pub mod agy_acp;
 pub mod agy_cli;
 pub mod backoff_provider;
 #[cfg(feature = "bedrock")]

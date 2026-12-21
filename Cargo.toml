@@ -101,11 +101,15 @@ google-cloud-auth = { version = "1.10", optional = true }
 fastrand = "2.4.1"
 flate2 = { version = "1.1.9", optional = true }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.12", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 lettre = { version = "0.11.7", default-features = false, features = ["aws-lc-rs", "builder", "hostname", "pool", "sendmail-transport", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots"], optional = true }
 libsql = { version = "0.10.0", default-features = false, features = ["core"], optional = true }
 mail-parser = "0.11.3"
 regex = "1.12.2"
 reqwest = { version = "0.13.1", default-features = false, features = ["default-tls", "http2", "system-proxy", "json", "query"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["transport-streamable-http-server"] }
 rustix = { version = "1.1.4", features = ["process", "termios"] }
 rustls-native-certs = { version = "0.8.4", optional = true }
 sashiko-linux-notes-6-18 = { version = "0.1.0", path = "projects/linux/prompts/notes/6.18" }
@@ -136,6 +140,7 @@ jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"], optional = true }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["transport-streamable-http-client-reqwest"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.dev]

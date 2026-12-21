@@ -305,6 +305,14 @@ impl AiProvider for WarmTurnGateProvider {
         self.inner.handles_request_telemetry()
     }
 
+    fn uses_agent_tools(&self) -> bool {
+        self.inner.uses_agent_tools()
+    }
+
+    fn reports_agent_tool_usage(&self) -> bool {
+        self.inner.reports_agent_tool_usage()
+    }
+
     fn handles_warm_turn_gate(&self) -> bool {
         true
     }

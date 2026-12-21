@@ -264,6 +264,8 @@ impl<'a> SessionRunner<'a> {
         }];
 
         let mut turns: usize = 0;
+        let agent_tools = self.provider.uses_agent_tools();
+        let mut remaining_calls = self.max_turns.saturating_sub(1);
         let mut validation_attempts = 0;
         // Requests whose answers were rejected, forgotten only if the stage
         // gives up.
@@ -329,7 +331,11 @@ impl<'a> SessionRunner<'a> {
                 log_history.push(final_prompt);
             }
 
-            let tools = if is_final_turn { None } else { session.tools() };
+            let tools = if is_final_turn || (agent_tools && remaining_calls == 0) {
+                None
+            } else {
+                session.tools()
+            };
 
             let request = AiRequest {
                 system: Some(session.system_prompt()),
@@ -344,7 +350,31 @@ impl<'a> SessionRunner<'a> {
 
             // Kept so that a rejected answer can be forgotten below.
             let sent = request.clone();
-            let resp = match self.provider.generate_content(request).await {
+            let generation = self.provider.generate_content(request);
+            let result =
+                if agent_tools && let Some(tools) = sent.tools.as_ref().filter(|t| !t.is_empty()) {
+                    let first = history.len();
+                    let result = super::agent_tools::generate(
+                        conversation_id,
+                        session,
+                        tools.clone(),
+                        &mut remaining_calls,
+                        &mut history,
+                        self.provider.reports_agent_tool_usage(),
+                        generation,
+                    )
+                    .await;
+                    log_history.extend_from_slice(&history[first..]);
+                    result
+                } else {
+                    generation.await
+                };
+            if agent_tools && let Err(error) = &result {
+                tracing::trace!(target: "sashiko::ai::acp_events", %conversation_id,
+                    class = ?classify_ai_error(error), transient_retries, limit = self.max_transient_retries,
+                    "acp_event generation failed");
+            }
+            let resp = match result {
                 Ok(r) => r,
                 Err(e) => match classify_ai_error(&e) {
                     AiErrorClass::RateLimit { retry_after }
@@ -529,6 +559,10 @@ impl<'a> SessionRunner<'a> {
                     crate::metrics::inc_ai_error(crate::metrics::AiErrorKind::FormatViolation);
                     rejected.push(sent);
                     validation_attempts += 1;
+                    if agent_tools {
+                        tracing::trace!(target: "sashiko::ai::acp_events", %conversation_id,
+                            validation_attempts, limit = self.max_validation_attempts, "acp_event validation failed");
+                    }
                     if validation_attempts >= self.max_validation_attempts {
                         // Giving up: forget the rejected answers, or a
                         // retry would be handed them and fail the same way.

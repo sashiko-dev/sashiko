@@ -440,8 +440,9 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
                 "error": "Duplicate tool call blocked. Please change parameters or use a different tool."
             }));
         }
-        self.last_tool_call = Some((name.to_string(), args.clone()));
+        let completed_call = (name.to_string(), args.clone());
         if !self.stage_allows_tool(name) {
+            self.last_tool_call = Some(completed_call);
             return Ok(json!({
                 "error": format!(
                     "Tool '{}' is not permitted in stage '{}'.",
@@ -449,7 +450,7 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
                 )
             }));
         }
-        Ok(dispatch_tool_call(
+        let result = dispatch_tool_call(
             &self.tools,
             self.swarm_board.as_deref(),
             self.stage.name,
@@ -457,16 +458,18 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             name,
             args,
         )
-        .await)
+        .await;
+        self.last_tool_call = Some(completed_call);
+        Ok(result)
     }
 
     async fn call_tools(&mut self, calls: Vec<ToolCall>) -> Result<Vec<(String, Value)>> {
         let mut results: Vec<Option<(String, Value)>> = vec![None; calls.len()];
         let mut to_run = Vec::new();
+        let mut completed_call = self.last_tool_call.clone();
 
         for (idx, call) in calls.into_iter().enumerate() {
-            let repeated = self
-                .last_tool_call
+            let repeated = completed_call
                 .as_ref()
                 .is_some_and(|last| last.0 == call.function_name && last.1 == call.arguments)
                 && !is_repeatable_tool(&call.function_name);
@@ -483,7 +486,7 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
                     }),
                 ));
             } else {
-                self.last_tool_call = Some((call.function_name.clone(), call.arguments.clone()));
+                completed_call = Some((call.function_name.clone(), call.arguments.clone()));
                 if !self.stage_allows_tool(&call.function_name) {
                     results[idx] = Some((
                         call.id,
@@ -525,6 +528,7 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
         for (idx, res) in futures_util::future::join_all(futures).await {
             results[idx] = Some(res);
         }
+        self.last_tool_call = completed_call;
 
         Ok(results.into_iter().flatten().collect())
     }
@@ -735,6 +739,72 @@ mod tests {
 
     #[derive(Default, Clone)]
     struct EmptyState;
+
+    #[tokio::test]
+    async fn cancelled_tools_do_not_poison_the_duplicate_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut toolbox = ToolBox::new(tmp.path().to_path_buf());
+            toolbox.register_tool(crate::toolbox::framework::PendingTool {
+                calls: calls.clone(),
+                release: release.clone(),
+            });
+            let stage: Stage<EmptyState, String> = Stage::builder("cancel_tool")
+                .user_prompt(PromptTemplate::new("go"))
+                .output_format(OutputFormat::text())
+                .reduce(|_: &mut EmptyState, _: String| {})
+                .build();
+            let mut session = StageSession {
+                stage: &stage,
+                state: &EmptyState,
+                tools: Arc::new(toolbox),
+                swarm_board: None,
+                system_prompt: String::new(),
+                user_prompt: String::new(),
+                log_user_prompt: String::new(),
+                context_tag: None,
+                recitation_fallback_active: false,
+                last_tool_call: None,
+            };
+            let mut pending = Box::pin(async {
+                if batched {
+                    session
+                        .call_tools(vec![ToolCall {
+                            id: "cancelled".into(),
+                            function_name: "pending_tool".into(),
+                            arguments: json!({}),
+                            thought_signature: None,
+                        }])
+                        .await
+                        .map(|_| ())
+                } else {
+                    session
+                        .call_tool("pending_tool", json!({}))
+                        .await
+                        .map(|_| ())
+                }
+            });
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            drop(pending);
+            assert!(session.last_tool_call.is_none());
+
+            release.notify_one();
+            assert_eq!(
+                session.call_tool("pending_tool", json!({})).await.unwrap(),
+                json!({"ok":true})
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                session.last_tool_call,
+                Some(("pending_tool".into(), json!({})))
+            );
+        }
+    }
 
     /// Calls a tool on its first turn, then answers. Records every request so a
     /// test can check what the model was told about the tool call.

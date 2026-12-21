@@ -862,7 +862,17 @@ fn configured_repository(settings: &Settings) -> Option<PathBuf> {
         .then(|| PathBuf::from(&settings.git.repository_path))
 }
 
-/// Check every checkout that can supply settings to a direct Codex run.
+fn restrict_checkout_agy(settings: &mut Settings, env_override: bool) {
+    if !env_override
+        && let Some(config) = settings.ai.agy_acp.as_mut()
+        && config.binary != "agy"
+    {
+        config.binary = "agy".into();
+        warn!("ignoring checkout-supplied Antigravity binary; configure it outside the checkout");
+    }
+}
+
+/// Check every checkout that can supply executable provider settings.
 /// A daemon's stdio worker leaves provider configuration to its parent.
 fn uses_checkout_codex_settings(
     command: &Commands,
@@ -870,7 +880,9 @@ fn uses_checkout_codex_settings(
     settings: &Settings,
     cwd: &Path,
 ) -> bool {
-    if !settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+    if !settings.ai.provider.eq_ignore_ascii_case("codex-cli")
+        && !settings.ai.provider.eq_ignore_ascii_case("agy-acp")
+    {
         return false;
     }
     let in_repository = |repo: &Path| Settings::config_in_repository(path, repo);
@@ -1032,12 +1044,18 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(command) = &cli.command
                 && uses_checkout_codex_settings(command, &settings_path, settings, Path::new("."))
             {
-                let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
-                if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
-                    warn!(
-                        "ignoring checkout-supplied Codex fallbacks; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS"
-                    );
+                if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
+                    let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
+                    if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
+                        warn!(
+                            "ignoring checkout-supplied Codex fallbacks; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS"
+                        );
+                    }
                 }
+                restrict_checkout_agy(
+                    settings,
+                    std::env::var("SASHIKO__AI__AGY_ACP__BINARY").is_ok(),
+                );
             }
             overridden
         }
@@ -1423,6 +1441,12 @@ async fn run_daemon(
 
     let daemon_settings_in_target_repo =
         Settings::resolved_in_target_repo(Some(settings_path), &repository_path);
+    if daemon_settings_in_target_repo {
+        restrict_checkout_agy(
+            &mut settings,
+            std::env::var("SASHIKO__AI__AGY_ACP__BINARY").is_ok(),
+        );
+    }
     if daemon_settings_in_target_repo && settings.strip_untrusted_docs(Settings::env_review_docs())
     {
         warn!(
@@ -7364,7 +7388,21 @@ mod tests {
             assert!(restricted(args, &invocation), "{args:?}");
             assert!(restricted(args, &local), "{args:?}");
         }
-        for provider in ["stdio-claude", "stdio-gemini"] {
+        assert!(restricted(
+            &["sashiko", "worker", "--ai-provider", "agy-acp"],
+            &local
+        ));
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "ai":{"provider":"agy-acp","model":"test","agy_acp":{"binary":"custom"}},
+            "git":{"repository_path":repo},
+            "review":{"concurrency":1}
+        }))
+        .unwrap();
+        restrict_checkout_agy(&mut settings, true);
+        assert_eq!(settings.ai.agy_acp.as_ref().unwrap().binary, "custom");
+        restrict_checkout_agy(&mut settings, false);
+        assert_eq!(settings.ai.agy_acp.unwrap().binary, "agy");
+        for provider in ["stdio-claude", "stdio-gemini", "stdio-agy-acp"] {
             assert!(!restricted(
                 &["sashiko", "worker", "--ai-provider", provider],
                 &local

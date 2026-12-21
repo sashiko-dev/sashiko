@@ -5709,11 +5709,13 @@ async fn execute_session_tool_call(
             "error": "Duplicate tool call blocked. Please change parameters or use a different tool."
         }));
     }
-    *last_turn_tool_calls = vec![(name.to_string(), args.clone())];
-    match tools.call(name, args).await {
-        Ok(v) => Ok(v),
-        Err(e) => Ok(json!({ "error": e.to_string() })),
-    }
+    let completed_call = (name.to_string(), args.clone());
+    let result = match tools.call(name, args).await {
+        Ok(v) => v,
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+    *last_turn_tool_calls = vec![completed_call];
+    Ok(result)
 }
 
 #[cfg(feature = "server")]
@@ -5752,10 +5754,6 @@ async fn execute_session_tool_calls(
             to_run.push((idx, call));
         }
     }
-    if !current_turn_calls.is_empty() {
-        *last_turn_tool_calls = current_turn_calls;
-    }
-
     let futures = to_run.into_iter().map(|(idx, call)| {
         let tools = tools.clone();
         async move {
@@ -5768,6 +5766,10 @@ async fn execute_session_tool_calls(
     });
     for (idx, res) in futures_util::future::join_all(futures).await {
         results[idx] = Some(res);
+    }
+
+    if !current_turn_calls.is_empty() {
+        *last_turn_tool_calls = current_turn_calls;
     }
 
     Ok(results.into_iter().flatten().collect())
@@ -6544,6 +6546,57 @@ mod tests {
     use crate::ai::{AiRequest, ProviderCapabilities};
     use crate::db::{BugEnrichment, SubsystemSource};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelled_bug_tools_preserve_the_completed_call_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut toolbox = ToolBox::new(tmp.path().to_path_buf());
+            toolbox.register_tool(crate::toolbox::framework::PendingTool {
+                calls: calls.clone(),
+                release: release.clone(),
+            });
+            let tools = Some(Arc::new(toolbox));
+            let prior = vec![("prior_tool".to_string(), json!({}))];
+            let mut last = prior.clone();
+            let mut pending = Box::pin(async {
+                if batched {
+                    execute_session_tool_calls(
+                        &tools,
+                        &mut last,
+                        vec![ToolCall {
+                            id: "cancelled".into(),
+                            function_name: "pending_tool".into(),
+                            arguments: json!({}),
+                            thought_signature: None,
+                        }],
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    execute_session_tool_call(&tools, &mut last, "pending_tool", json!({}))
+                        .await
+                        .map(|_| ())
+                }
+            });
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            drop(pending);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(last, prior);
+            release.notify_one();
+            assert_eq!(
+                execute_session_tool_call(&tools, &mut last, "pending_tool", json!({}))
+                    .await
+                    .unwrap(),
+                json!({"ok":true})
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(last, vec![("pending_tool".into(), json!({}))]);
+        }
+    }
 
     struct MockAiProvider {
         response_text: String,
