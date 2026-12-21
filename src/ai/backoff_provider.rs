@@ -333,6 +333,25 @@ pub struct BackoffProvider {
 }
 
 impl BackoffProvider {
+    async fn wait_for_quota(&self, cooldown_only: bool) -> Result<()> {
+        let slept = {
+            let _wait_guard = self.budget.as_ref().map(|b| {
+                b.on_wait_start();
+                QuotaWaitGuard(b.as_ref())
+            });
+            if cooldown_only {
+                self.quota.wait_for_cooldown().await
+            } else {
+                self.quota.wait_for_access().await
+            }
+        };
+        if let Some(budget) = &self.budget {
+            budget.credit_wait(slept);
+            budget.check()?;
+        }
+        Ok(())
+    }
+
     /// With a `budget`, retries until it reports the caller's deadline has
     /// passed. Without one, falls back to a fixed attempt ceiling, which bounds
     /// wall-clock for callers that have no deadline of their own.
@@ -353,6 +372,7 @@ impl BackoffProvider {
 
 pub(crate) fn record_ai_error_class_metric(err_class: &AiErrorClass) {
     match err_class {
+        AiErrorClass::RetrySession => {} // Already counted before backoff.
         AiErrorClass::RateLimit { .. } => {
             crate::metrics::inc_ai_error(crate::metrics::AiErrorKind::RateLimit);
         }
@@ -397,21 +417,8 @@ impl AiProvider for BackoffProvider {
         loop {
             // Honour any active global rate-limit window before trying. The
             // wait is reported so a caller can keep it off its own deadline.
-            let slept = {
-                let _wait_guard = self.budget.as_ref().map(|b| {
-                    b.on_wait_start();
-                    QuotaWaitGuard(b.as_ref())
-                });
-                if self.inner.handles_dispatch_gate() {
-                    self.quota.wait_for_cooldown().await
-                } else {
-                    self.quota.wait_for_access().await
-                }
-            };
-            if let Some(budget) = &self.budget {
-                budget.credit_wait(slept);
-                budget.check()?;
-            }
+            self.wait_for_quota(self.inner.handles_dispatch_gate())
+                .await?;
 
             let call_started = record_telemetry.then(std::time::Instant::now);
             let response_res = {
@@ -455,12 +462,13 @@ impl AiProvider for BackoffProvider {
                     // The agent may have executed tools before returning an
                     // error. The session owns the updated history and budget;
                     // retry there rather than replaying this stale request.
-                    if self.inner.uses_agent_tools()
+                    let rebuild = self.inner.uses_agent_tools()
                         && request
                             .tools
                             .as_ref()
-                            .is_some_and(|tools| !tools.is_empty())
-                    {
+                            .is_some_and(|tools| !tools.is_empty());
+                    // Without a deadline the session must retain its finite retry cap.
+                    if rebuild && self.budget.is_none() {
                         if let AiErrorClass::RateLimit { retry_after } = err_class {
                             self.quota
                                 .report_quota_error(retry_after, classify_ai_error_detail(&e))
@@ -504,7 +512,16 @@ impl AiProvider for BackoffProvider {
                             );
                             sleep(jittered).await;
                         }
-                        AiErrorClass::Fatal => return Err(e),
+                        AiErrorClass::Fatal | AiErrorClass::RetrySession => return Err(e),
+                    }
+                    if rebuild {
+                        // Don't reserve a dispatch slot for the stale request.
+                        self.wait_for_quota(true).await?;
+                        return Err(super::RemoteAiError {
+                            message: e.to_string(),
+                            class: AiErrorClass::RetrySession,
+                        }
+                        .into());
                     }
                 }
             }
@@ -681,6 +698,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budgeted_agent_waits_once_and_does_not_replay_tool_requests() {
+        let mut inner = mock(Behaviour::RateLimit, 6, Duration::from_secs(60));
+        Arc::get_mut(&mut inner).unwrap().agent_tools = true;
+        let start = tokio::time::Instant::now();
+        let deadline = Arc::new(std::sync::Mutex::new(start + Duration::from_secs(10)));
+        let budget = Arc::new(DeadlineBudget::new(deadline.clone()));
+        let provider =
+            BackoffProvider::new(inner.clone(), Arc::new(QuotaManager::new()), Some(budget));
+        let mut request = dummy_request();
+        request.tools = Some(vec![crate::ai::AiTool {
+            name: "lookup".into(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        }]);
+        for attempt in 1..=6 {
+            let error = provider
+                .generate_content(request.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(classify_ai_error(&error), AiErrorClass::RetrySession);
+            assert_eq!(inner.calls.load(Ordering::SeqCst), attempt);
+            assert!(!provider.quota.is_in_cooldown().await);
+        }
+        provider.generate_content(request).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(360));
+        assert_eq!(*deadline.lock().unwrap(), start + Duration::from_secs(370));
     }
 
     fn dummy_request() -> AiRequest {
