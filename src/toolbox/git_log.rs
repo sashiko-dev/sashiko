@@ -162,7 +162,7 @@ fn unscoped_pickaxe_error(range: &str, max_commits: usize) -> anyhow::Error {
         "git_log pickaxe (-S/-G) without concrete 'paths' or 'line_range' is limited to {max_commits} \
          commits, and range '{range}' is broader or unbounded. To keep searches fast, pass concrete \
          non-wildcard 'paths' (e.g. ['drivers/net/']) or 'line_range' to search deeper history, or \
-         narrow 'range' to at most {max_commits} commits (e.g. 'HEAD~200..HEAD')."
+         narrow 'range' to an explicit SHA range of at most {max_commits} commits."
     )
 }
 
@@ -469,6 +469,7 @@ mod tests {
         assert!(err.contains("paths"), "{err}");
         assert!(err.contains("line_range"), "{err}");
         assert!(err.contains("3 commits"), "{err}");
+        assert!(!err.contains("HEAD~200..HEAD"), "{err}");
 
         // Wide explicit A..B range without paths also returns an actionable error.
         let wide_err = execute_git_log(
