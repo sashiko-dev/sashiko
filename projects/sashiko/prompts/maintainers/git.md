@@ -40,6 +40,7 @@ symbols = [
   both their filesystem directory and git's worktree administrative registration
   on drop or teardown, and serialize repository-level mutations that contend on
   git refs or index locks. Do not report a "leaked worktree directory on panic
-  or cancellation" finding against callers of `GitWorktree::new`
-  unless the diff removes or bypasses `TempDir` ownership
-  (for example via `TempDir::keep`, `disable_cleanup`, or `GitWorktree::from_path`).
+  or cancellation" finding against callers of `GitWorktree::new` or
+  `GitWorktree::new_no_checkout` unless the diff removes or bypasses `TempDir`
+  ownership (for example via `TempDir::keep`, `disable_cleanup`, or
+  `GitWorktree::from_path`).
