@@ -302,19 +302,18 @@ type SectionHits = Vec<(usize, usize)>;
 /// buckets patterns by the directory they are anchored to, so a file is only
 /// compared with patterns anchored at one of its ancestor directories. Its
 /// results are identical to `match_file`.
-pub struct FileMatcher<'a> {
-    sections: &'a [MaintainerSection],
-    exact: HashMap<&'a str, SectionHits>,
-    prefix_dirs: HashMap<&'a str, SectionHits>,
-    single_level: HashMap<&'a str, SectionHits>,
-    globs: HashMap<&'a str, Vec<(usize, &'a Regex, usize)>>,
+#[derive(Debug)]
+struct FileMatcherBuckets {
+    exact: HashMap<String, SectionHits>,
+    prefix_dirs: HashMap<String, SectionHits>,
+    single_level: HashMap<String, SectionHits>,
+    globs: HashMap<String, Vec<(usize, Regex, usize)>>,
     with_regexes: Vec<usize>,
 }
 
-impl<'a> FileMatcher<'a> {
-    fn new(sections: &'a [MaintainerSection]) -> Self {
-        let mut matcher = Self {
-            sections,
+impl FileMatcherBuckets {
+    fn new(sections: &[MaintainerSection]) -> Self {
+        let mut buckets = Self {
             exact: HashMap::new(),
             prefix_dirs: HashMap::new(),
             single_level: HashMap::new(),
@@ -323,44 +322,46 @@ impl<'a> FileMatcher<'a> {
         };
         for (idx, section) in sections.iter().enumerate() {
             if !section.regexes.is_empty() {
-                matcher.with_regexes.push(idx);
+                buckets.with_regexes.push(idx);
             }
             for pattern in &section.files {
                 let depth = pattern.depth();
                 match pattern {
                     CompiledPattern::ExactFile { path, .. } => {
-                        matcher.exact.entry(path).or_default().push((idx, depth));
+                        buckets
+                            .exact
+                            .entry(path.clone())
+                            .or_default()
+                            .push((idx, depth));
                     }
                     CompiledPattern::PrefixDir { prefix, .. } => {
-                        matcher
+                        buckets
                             .prefix_dirs
-                            .entry(prefix)
+                            .entry(prefix.clone())
                             .or_default()
                             .push((idx, depth));
                     }
                     CompiledPattern::DirSingleLevel { dir_prefix, .. } => {
-                        matcher
+                        buckets
                             .single_level
-                            .entry(dir_prefix)
+                            .entry(dir_prefix.clone())
                             .or_default()
                             .push((idx, depth));
                     }
                     CompiledPattern::Glob { regex, anchor, .. } => {
-                        matcher
-                            .globs
-                            .entry(anchor)
-                            .or_default()
-                            .push((idx, regex, depth));
+                        buckets.globs.entry(anchor.clone()).or_default().push((
+                            idx,
+                            regex.clone(),
+                            depth,
+                        ));
                     }
                 }
             }
         }
-        matcher
+        buckets
     }
 
-    /// Matched section names for `file_path`, most specific first, exactly
-    /// as [`MaintainersIndex::match_file`] returns them.
-    pub fn match_file(&self, file_path: &str) -> Vec<String> {
+    fn match_file(&self, sections: &[MaintainerSection], file_path: &str) -> Vec<String> {
         let path = file_path.trim_start_matches("./");
         let mut best: HashMap<usize, usize> = HashMap::new();
         let mut record = |idx: usize, depth: usize| {
@@ -390,22 +391,19 @@ impl<'a> FileMatcher<'a> {
             for &(idx, depth) in self.prefix_dirs.get(prefix).into_iter().flatten() {
                 record(idx, depth);
             }
-            for &(idx, regex, depth) in self.globs.get(prefix).into_iter().flatten() {
+            for (idx, regex, depth) in self.globs.get(prefix).into_iter().flatten() {
                 if regex.is_match(path) {
-                    record(idx, depth);
+                    record(*idx, *depth);
                 }
             }
         }
 
-        let excluded = |idx: usize| self.sections[idx].excludes.iter().any(|x| x.is_match(path));
+        let excluded = |idx: usize| sections[idx].excludes.iter().any(|x| x.is_match(path));
         best.retain(|idx, _| !excluded(*idx));
         for &idx in &self.with_regexes {
             if !best.contains_key(&idx)
                 && !excluded(idx)
-                && self.sections[idx]
-                    .regexes
-                    .iter()
-                    .any(|re| re.is_match(path))
+                && sections[idx].regexes.iter().any(|re| re.is_match(path))
             {
                 best.insert(idx, 0);
             }
@@ -413,7 +411,7 @@ impl<'a> FileMatcher<'a> {
 
         let mut matches: Vec<(&MaintainerSection, usize)> = best
             .into_iter()
-            .map(|(idx, depth)| (&self.sections[idx], depth))
+            .map(|(idx, depth)| (&sections[idx], depth))
             .collect();
         matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         matches
@@ -422,8 +420,7 @@ impl<'a> FileMatcher<'a> {
             .collect()
     }
 
-    /// Deduplicated union of [`Self::match_file`] across `file_paths`.
-    pub fn match_files<I, S>(&self, file_paths: I) -> Vec<String>
+    fn match_files<I, S>(&self, sections: &[MaintainerSection], file_paths: I) -> Vec<String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -431,13 +428,73 @@ impl<'a> FileMatcher<'a> {
         let mut matched_names = Vec::new();
         let mut seen = HashSet::new();
         for file_path in file_paths {
-            for sub in self.match_file(file_path.as_ref()) {
+            for sub in self.match_file(sections, file_path.as_ref()) {
                 if seen.insert(sub.clone()) {
                     matched_names.push(sub);
                 }
             }
         }
         matched_names
+    }
+}
+
+pub struct FileMatcher<'a> {
+    sections: &'a [MaintainerSection],
+    buckets: FileMatcherBuckets,
+}
+
+impl<'a> FileMatcher<'a> {
+    fn new(sections: &'a [MaintainerSection]) -> Self {
+        Self {
+            sections,
+            buckets: FileMatcherBuckets::new(sections),
+        }
+    }
+
+    /// Matched section names for `file_path`, most specific first, exactly
+    /// as [`MaintainersIndex::match_file`] returns them.
+    pub fn match_file(&self, file_path: &str) -> Vec<String> {
+        self.buckets.match_file(self.sections, file_path)
+    }
+
+    /// Deduplicated union of [`Self::match_file`] across `file_paths`.
+    pub fn match_files<I, S>(&self, file_paths: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.buckets.match_files(self.sections, file_paths)
+    }
+}
+
+/// Owned counterpart to [`FileMatcher`] backed by `Arc<MaintainersIndex>`,
+/// suitable for sharing across `tokio::task::spawn_blocking` pages without
+/// rebuilding pattern buckets.
+#[derive(Debug)]
+pub struct OwnedFileMatcher {
+    index: Arc<MaintainersIndex>,
+    buckets: FileMatcherBuckets,
+}
+
+impl OwnedFileMatcher {
+    fn new(index: Arc<MaintainersIndex>) -> Self {
+        let buckets = FileMatcherBuckets::new(&index.sections);
+        Self { index, buckets }
+    }
+
+    /// Matched section names for `file_path`, most specific first, exactly
+    /// as [`MaintainersIndex::match_file`] returns them.
+    pub fn match_file(&self, file_path: &str) -> Vec<String> {
+        self.buckets.match_file(&self.index.sections, file_path)
+    }
+
+    /// Deduplicated union of [`Self::match_file`] across `file_paths`.
+    pub fn match_files<I, S>(&self, file_paths: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.buckets.match_files(&self.index.sections, file_paths)
     }
 }
 
@@ -1476,6 +1533,11 @@ impl MaintainersIndex {
         FileMatcher::new(&self.sections)
     }
 
+    /// Builds an [`OwnedFileMatcher`] backed by this `Arc<MaintainersIndex>`.
+    pub fn owned_file_matcher(self: &Arc<Self>) -> OwnedFileMatcher {
+        OwnedFileMatcher::new(Arc::clone(self))
+    }
+
     /// Matches a single file path against all MAINTAINERS sections.
     /// Returns matched section names ordered by pattern specificity (deepest match first).
     pub fn match_file(&self, file_path: &str) -> Vec<String> {
@@ -1673,8 +1735,9 @@ M:\tF <f@example.com>
 F:\t*
 F:\t*/
 ";
-        let index = MaintainersIndex::from_reader(maintainers.as_bytes()).unwrap();
+        let index = Arc::new(MaintainersIndex::from_reader(maintainers.as_bytes()).unwrap());
         let matcher = index.file_matcher();
+        let owned_matcher = index.owned_file_matcher();
         let paths = [
             "arch/arm/kernel/setup.c",
             "arch/arm/boot/dts/foo.dts",
@@ -1698,10 +1761,16 @@ F:\t*/
             "kernel/fork.c",
         ];
         for path in paths {
+            let expected = index.match_file(path);
             assert_eq!(
                 matcher.match_file(path),
-                index.match_file(path),
+                expected,
                 "matchers disagree for {path}"
+            );
+            assert_eq!(
+                owned_matcher.match_file(path),
+                expected,
+                "owned matcher disagrees for {path}"
             );
         }
         assert!(

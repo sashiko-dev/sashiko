@@ -20,7 +20,8 @@
 //! from a git tree and cannot be consulted from SQL.
 
 use crate::db::{AttributedSubsystem, Database};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 /// Marks the attribution walk as finished, so it happens once per database
@@ -129,20 +130,34 @@ const UPSTREAM_GRANTS_FINGERPRINT_KEY: &str = "upstream_grants_fingerprint";
 /// `bug_subsystems` (`source = 'maintainers_section'`) rows were derived from.
 const MAINTAINERS_SECTIONS_FINGERPRINT_KEY: &str = "maintainers_sections_fingerprint";
 
+static RECONCILE_MAINTAINERS_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn reconcile_maintainers_lock() -> &'static tokio::sync::Mutex<()> {
+    RECONCILE_MAINTAINERS_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Re-derives stored `bug_subsystems` (`source = 'maintainers_section'`) rows
 /// whenever the loaded `MAINTAINERS` section-to-file rules change (for example
 /// after upstream renames or splits a section).
 ///
 /// Runs only when a non-empty `MAINTAINERS` index is loaded and its
 /// `maintainers_sections_fingerprint()` differs from the last completed walk.
-/// Bugs without recorded `attributable_files()` are skipped rather than wiped.
+/// Serializes concurrent startup and sync-worker callers via a process-wide
+/// lock so only one walk executes per fingerprint change. Bugs without
+/// recorded `attributable_files()` are skipped rather than wiped.
 pub async fn reconcile_bug_maintainer_sections(db: &Database) -> Result<()> {
+    let _guard = reconcile_maintainers_lock().lock().await;
     let Some(index) = crate::maintainers::get_global_maintainers()
         .filter(|i| i.is_ready_for_reconcile() && !i.sections().is_empty())
     else {
         return Ok(());
     };
-    let fingerprint = index.maintainers_sections_fingerprint();
+    let index_for_fp = Arc::clone(&index);
+    let fingerprint =
+        tokio::task::spawn_blocking(move || index_for_fp.maintainers_sections_fingerprint())
+            .await
+            .context("MAINTAINERS fingerprint task panicked")?;
     if db
         .get_meta(MAINTAINERS_SECTIONS_FINGERPRINT_KEY)
         .await?
@@ -152,7 +167,11 @@ pub async fn reconcile_bug_maintainer_sections(db: &Database) -> Result<()> {
         return Ok(());
     }
 
-    let matcher = index.file_matcher();
+    let index_for_matcher = Arc::clone(&index);
+    let matcher =
+        tokio::task::spawn_blocking(move || Arc::new(index_for_matcher.owned_file_matcher()))
+            .await
+            .context("MAINTAINERS file matcher build task panicked")?;
     let (mut after_id, mut walked, mut updated, mut skipped) = (0i64, 0usize, 0usize, 0usize);
     loop {
         let ids = db.bug_ids_after(after_id, PAGE).await?;
@@ -160,18 +179,26 @@ pub async fn reconcile_bug_maintainer_sections(db: &Database) -> Result<()> {
             break;
         };
         after_id = last;
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(bug) = db.get_bug(id).await? else {
-                continue;
-            };
-            walked += 1;
-            let Some(files) = bug.attributable_files().filter(|f| !f.is_empty()) else {
-                skipped += 1;
-                continue;
-            };
-            rows.push((id, matcher.match_files(&files)));
-        }
+        let bugs = db.get_bugs_by_ids(&ids).await?;
+        let matcher_for_page = Arc::clone(&matcher);
+        let (rows, page_walked, page_skipped) = tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::with_capacity(bugs.len());
+            let mut page_walked = 0usize;
+            let mut page_skipped = 0usize;
+            for bug in bugs {
+                page_walked += 1;
+                let Some(files) = bug.attributable_files().filter(|f| !f.is_empty()) else {
+                    page_skipped += 1;
+                    continue;
+                };
+                rows.push((bug.id, matcher_for_page.match_files(&files)));
+            }
+            (rows, page_walked, page_skipped)
+        })
+        .await
+        .context("MAINTAINERS bug section matching task panicked")?;
+        walked += page_walked;
+        skipped += page_skipped;
         updated += db.reconcile_bug_maintainer_sections_batch(&rows).await?;
     }
 
@@ -237,7 +264,7 @@ pub async fn reconcile_upstream_grant_sections(db: &Database) -> Result<()> {
 /// Returns how many bugs were walked and how many had no recorded files.
 async fn reconcile_bugs(
     db: &Database,
-    index: &crate::maintainers::MaintainersIndex,
+    index: &Arc<crate::maintainers::MaintainersIndex>,
 ) -> Result<(usize, usize)> {
     let (mut after_id, mut walked, mut skipped) = (0i64, 0usize, 0usize);
     loop {
@@ -246,18 +273,26 @@ async fn reconcile_bugs(
             return Ok((walked, skipped));
         };
         after_id = last;
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(bug) = db.get_bug(id).await? else {
-                continue;
-            };
-            walked += 1;
-            let files = bug.attributable_files().unwrap_or_default();
-            if files.is_empty() {
-                skipped += 1;
+        let bugs = db.get_bugs_by_ids(&ids).await?;
+        let index_for_page = Arc::clone(index);
+        let (rows, page_walked, page_skipped) = tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::with_capacity(bugs.len());
+            let mut page_walked = 0usize;
+            let mut page_skipped = 0usize;
+            for bug in bugs {
+                page_walked += 1;
+                let files = bug.attributable_files().unwrap_or_default();
+                if files.is_empty() {
+                    page_skipped += 1;
+                }
+                rows.push((bug.id, index_for_page.bugs_access_sections(&files)));
             }
-            rows.push((id, index.bugs_access_sections(&files)));
-        }
+            (rows, page_walked, page_skipped)
+        })
+        .await
+        .context("bugs_access bug section matching task panicked")?;
+        walked += page_walked;
+        skipped += page_skipped;
         db.replace_bug_upstream_sections_batch(&rows).await?;
     }
 }
