@@ -419,6 +419,38 @@ impl Reviewer {
         Ok(claimed_count)
     }
 
+    /// Run a foreground benchmark with a dispatcher that also stops when
+    /// the caller drops the progress future on interrupt.
+    pub(crate) async fn run_until(self, progress: impl Future<Output = Result<()>>) -> Result<()> {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Subscribe before spawning and hold the subscription through
+        // shutdown so process cleanup waits for the patch workers too.
+        let mut shutdown = crate::worker::review_jobs::Shutdown::subscribe();
+        let mut task = tokio::spawn(async move {
+            let dispatcher = std::panic::AssertUnwindSafe(self.start());
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                _ = stopped => Ok(()),
+                result = futures_util::FutureExt::catch_unwind(dispatcher) => result,
+            };
+            self.shutdown().await;
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+        });
+        let result = tokio::select! {
+            result = progress => result,
+            stopped = &mut task => {
+                stopped?;
+                anyhow::bail!("Reviewer stopped before completing reviews");
+            }
+        };
+        drop(stop);
+        task.await?;
+        result
+    }
+
     /// Stop the dispatcher before calling this, then drain its active reviews
     /// before shutting down providers. Interrupted rows remain resumable.
     pub async fn shutdown(&self) {
@@ -10074,7 +10106,9 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
     }
 
     #[tokio::test]
-    async fn test_supervised_patchset_review_marks_failed_on_panic() -> Result<()> {
+    async fn supervised_review_fails_on_panic_but_not_benchmark_shutdown() -> Result<()> {
+        use crate::worker::review_jobs;
+
         let mut settings = Settings::new()?;
         settings.database.url = ":memory:".to_string();
 
@@ -10151,30 +10185,55 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
         db.rerun_patchset(ps_id).await?;
         assert!(db.claim_patchset_for_review(ps_id).await?);
-        let permit = semaphore.clone().acquire_owned().await?;
-        let stopped = CancellationToken::new();
-        let (started, running) = tokio::sync::oneshot::channel();
-        let handle = Reviewer::spawn_supervised_patchset_review(
-            &tasks,
-            stopped.clone(),
-            db.clone(),
-            permit,
-            ps_id,
-            async move {
-                let _ = started.send(());
-                std::future::pending::<()>().await;
-            },
-        );
-        running.await?;
-        stopped.cancel();
-        tasks.close();
-        tasks.wait().await;
-        handle.await?;
-        assert_eq!(
-            db.get_patchset_status(ps_id).await?.as_deref(),
-            Some(ReviewStatus::InReview.as_str())
-        );
-        assert_eq!(semaphore.available_permits(), 1);
+        let dir = tempdir()?;
+        run_git(dir.path(), &["init", "--quiet"])?;
+        settings.git.repository_path = dir.path().to_string_lossy().into_owned();
+        settings.ai.provider = "codex-cli".into();
+        for interrupt in [false, true] {
+            let reviewer = Reviewer::new(db.clone(), settings.clone()).await;
+            // The claim above represents a job started after startup recovery.
+            reviewer.initialized.store(true, Ordering::SeqCst);
+            let (started, running) = tokio::sync::oneshot::channel();
+            let handle = Reviewer::spawn_supervised_patchset_review(
+                &reviewer.review_tasks,
+                reviewer.stopping.clone(),
+                db.clone(),
+                semaphore.clone().acquire_owned().await?,
+                ps_id,
+                async move {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                },
+            );
+            running.await?;
+            if interrupt {
+                let stop = tokio::sync::watch::Sender::new(false);
+                let cleanup = review_jobs::TEST_STOP.scope(stop.clone(), async {
+                    let mut command = Box::pin(reviewer.run_until(std::future::pending()));
+                    assert!(futures_util::poll!(&mut command).is_pending());
+                    drop(command);
+                    assert_eq!(stop.receiver_count(), 1);
+                    review_jobs::shutdown().await;
+                });
+                tokio::time::timeout(Duration::from_secs(2), cleanup).await?;
+                // Provider cleanup starts here, without joining the review.
+                assert_eq!(stop.receiver_count(), 0);
+                assert_eq!(semaphore.available_permits(), 1);
+            } else {
+                let err = reviewer
+                    .run_until(async { anyhow::bail!("progress query failed") })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "progress query failed");
+                assert_eq!(semaphore.available_permits(), 1);
+            }
+            tokio::time::timeout(Duration::from_secs(2), handle).await??;
+            assert_eq!(
+                db.get_patchset_status(ps_id).await?.as_deref(),
+                Some(ReviewStatus::InReview.as_str())
+            );
+            assert_eq!(semaphore.available_permits(), 1);
+        }
 
         Ok(())
     }
