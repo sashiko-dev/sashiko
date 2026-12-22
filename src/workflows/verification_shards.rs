@@ -84,6 +84,10 @@ const UNIFIED_LINEAGE_RULES: &str = r#"Return ONLY a JSON object with 'findings'
 
 const INCONCLUSIVE_RULE: &str = r#"- Each object in 'inconclusive_concerns' MUST use the keys: "source_ids" (non-empty array of cluster G* IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (plain text, never use markdown backticks), "dismissal_arguments" (plain text, never use markdown backticks), "verification_question" (plain text, never use markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION")."#;
 
+pub(super) fn inconclusive_rule() -> &'static str {
+    INCONCLUSIVE_RULE
+}
+
 fn shard_user_template(profile: &VerificationShardProfile) -> String {
     let series_context = if profile.wants_series_context {
         SERIES_CONTEXT_PLACEHOLDER

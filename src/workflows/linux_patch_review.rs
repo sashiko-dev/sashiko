@@ -859,60 +859,65 @@ fn validate_inconclusive_concern_object(
     inconclusive_concern: &Value,
     idx: usize,
 ) -> Result<(), String> {
-    let has_type = inconclusive_concern
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_desc = inconclusive_concern
-        .get("description")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_severity = inconclusive_concern
+    let mut errors = Vec::new();
+    for field in [
+        "type",
+        "description",
+        "signal_reason",
+        "concern_arguments",
+        "verification_question",
+    ] {
+        if inconclusive_concern
+            .get(field)
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            errors.push(format!(
+                "inconclusive_concerns[{idx}].{field} must be a non-empty string."
+            ));
+        }
+    }
+    if !inconclusive_concern
         .get("estimated_severity")
         .and_then(Value::as_str)
-        .is_some_and(|s| matches!(s, "Low" | "Medium" | "High" | "Critical" | "Unknown"));
-    let has_signal_reason = inconclusive_concern
-        .get("signal_reason")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_args = inconclusive_concern
-        .get("concern_arguments")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_dismissal_args = inconclusive_concern
-        .get("dismissal_arguments")
-        .is_some_and(|v| v.is_string() || v.is_null());
-    let has_question = inconclusive_concern
-        .get("verification_question")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_preexisting = inconclusive_concern
-        .get("preexisting")
-        .is_some_and(Value::is_boolean);
-    let has_locations = inconclusive_concern
-        .get("locations")
-        .is_some_and(Value::is_array);
-    if !has_type
-        || !has_desc
-        || !has_severity
-        || !has_signal_reason
-        || !has_args
-        || !has_dismissal_args
-        || !has_question
-        || !has_preexisting
-        || !has_locations
+        .is_some_and(|s| matches!(s, "Low" | "Medium" | "High" | "Critical" | "Unknown"))
     {
-        return Err(format!(
-            "inconclusive_concerns[{idx}] must have non-empty 'type', 'description', 'signal_reason', 'concern_arguments', and 'verification_question' strings, valid 'estimated_severity' (Low, Medium, High, Critical, or Unknown), string 'dismissal_arguments', boolean 'preexisting', and a 'locations' array."
+        errors.push(format!(
+            "inconclusive_concerns[{idx}].estimated_severity must be Low, Medium, High, Critical, or Unknown."
         ));
     }
-    if let Some(locations) = inconclusive_concern
+    if !inconclusive_concern
+        .get("dismissal_arguments")
+        .is_some_and(|v| v.is_string() || v.is_null())
+    {
+        errors.push(format!(
+            "inconclusive_concerns[{idx}].dismissal_arguments must be a string or null."
+        ));
+    }
+    if !inconclusive_concern
+        .get("preexisting")
+        .is_some_and(Value::is_boolean)
+    {
+        errors.push(format!(
+            "inconclusive_concerns[{idx}].preexisting must be a boolean."
+        ));
+    }
+    match inconclusive_concern
         .get("locations")
         .and_then(Value::as_array)
     {
-        validate_locations_side(locations, "inconclusive_concerns", idx)?;
+        Some(locations) => {
+            errors.extend(validate_locations_side(locations, "inconclusive_concerns", idx).err())
+        }
+        None => errors.push(format!(
+            "inconclusive_concerns[{idx}].locations must be an array."
+        )),
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" "))
+    }
 }
 
 pub fn validate_deduplication_output(
@@ -1339,7 +1344,7 @@ pub fn format_verification_shard_feedback_for_mode(
     violation: &str,
     allow_direct_concern_dismissal: bool,
 ) -> String {
-    if allow_direct_concern_dismissal {
+    let feedback = if allow_direct_concern_dismissal {
         format!(
             "\n\nPrevious attempt was rejected: {}. Return ONLY a JSON object with 'findings', 'dismissed_concerns', 'inconclusive_concerns', and 'dismissed_ids' arrays accounting for every cluster ID in this shard.",
             violation
@@ -1349,7 +1354,11 @@ pub fn format_verification_shard_feedback_for_mode(
             "\n\nPrevious attempt was rejected: {}. Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_ids' arrays accounting for every cluster ID in this shard.",
             violation
         )
-    }
+    };
+    format!(
+        "{feedback}\n{}\nUse the original candidate evidence; never invent or default a classification to satisfy validation.",
+        super::verification_shards::inconclusive_rule()
+    )
 }
 
 pub fn validate_verification_stage_output(
@@ -6905,6 +6914,77 @@ mod tests {
             "preexisting": false,
             "locations": []
         })
+    }
+
+    #[test]
+    fn inconclusive_schema_errors_identify_the_exact_field_without_relaxing_validation() {
+        let valid = inconclusive_concern_for(json!(["G1"]));
+        assert!(validate_inconclusive_concern_object(&valid, 0).is_ok());
+        for field in [
+            "type",
+            "description",
+            "signal_reason",
+            "concern_arguments",
+            "verification_question",
+            "estimated_severity",
+            "dismissal_arguments",
+            "preexisting",
+            "locations",
+        ] {
+            for invalid in [None, Some(json!(1)), Some(json!(" "))] {
+                let mut concern = valid.clone();
+                if let Some(value) = invalid {
+                    concern[field] = value;
+                } else {
+                    concern.as_object_mut().unwrap().remove(field);
+                }
+                // Dismissal arguments may be an empty or whitespace string.
+                if field == "dismissal_arguments" && concern[field].is_string() {
+                    continue;
+                }
+                let error = validate_inconclusive_concern_object(&concern, 3).unwrap_err();
+                assert!(
+                    error.starts_with(&format!("inconclusive_concerns[3].{field} ")),
+                    "{error}"
+                );
+                for direct_dismissal in [false, true] {
+                    let feedback =
+                        format_verification_shard_feedback_for_mode(&error, direct_dismissal);
+                    assert!(feedback.contains(&error));
+                    assert!(
+                        feedback.contains(super::super::verification_shards::inconclusive_rule())
+                    );
+                    assert!(feedback.contains("never invent or default"));
+                }
+            }
+        }
+        let mut nullable = valid;
+        nullable["dismissal_arguments"] = Value::Null;
+        assert!(validate_inconclusive_concern_object(&nullable, 0).is_ok());
+        nullable["locations"] = json!([{"side":"INVALID"}]);
+        assert!(validate_inconclusive_concern_object(&nullable, 0).is_err());
+    }
+
+    #[test]
+    fn inconclusive_schema_errors_report_all_fields_and_locations_together() {
+        let mut concern = inconclusive_concern_for(json!(["G1"]));
+        concern["description"] = json!("");
+        concern["signal_reason"] = Value::Null;
+        concern["preexisting"] = json!("false");
+        concern["locations"] = json!([{"side":"UNKNOWN"}, {}]);
+        let error = validate_inconclusive_concern_object(&concern, 2).unwrap_err();
+        for field in [
+            "description",
+            "signal_reason",
+            "preexisting",
+            "locations[0]",
+            "locations[1]",
+        ] {
+            assert!(
+                error.contains(&format!("inconclusive_concerns[2].{field}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
