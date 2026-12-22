@@ -21,7 +21,7 @@ MCP server. Never approve persistent access.
 Collect only the active session's agent text, never thoughts or tool output.
 Only a completed turn can provide an answer. Propagate token-limit stops
 as truncated responses without executing partial tool calls. Count cached
-reads only as a subset of the reported input. Keep invalid configuration,
+reads only as a subset of normalized input. Keep invalid configuration,
 permission denials and explicit stops terminal. Report quota and temporary
 transport errors to the retry machinery; only the session owner can retry
 an agent tool turn with updated history and the remaining budget.
@@ -124,6 +124,13 @@ Antigravity executable.
 
 ## Token accounting
 
+Some agents report fresh input, cache reads and cache writes separately.
+Add the cache buckets to input only if all three counts plus output
+exactly match the reported total, checking for overflow. Otherwise keep
+the reported input. Only cached reads can reduce uncached usage, and
+only up to the normalized input count. Do not infer missing counters
+from the total. Trace the reported buckets alongside normalized input.
+
 Retain the agent's optional thought-token count as reasoning_tokens in the
 shared AiUsage record. Preserve an absent count as unknown, including for
 estimated usage; a reported zero remains a reported zero. Carry the count
@@ -160,6 +167,8 @@ records, accumulation across successful and failed stages, provider
 conversion and logging. Reasoning must not increase reported totals twice.
 When only some responses report reasoning, aggregated counts contain only
 that reported portion; per-turn logs retain the missing values.
+Exercise inclusive and separate input counts, reads larger than fresh
+input, writes, missing counters, inconsistent totals and overflow.
 
 Exercise standard append, Antigravity append, unsupported capabilities and
 session-setup rejection with fake agents. Include multi-hundred-kilobyte
