@@ -9028,16 +9028,6 @@ impl Database {
         })
     }
 
-    pub async fn parse_bug_row(&self, row: &libsql::Row) -> Result<Bug> {
-        let mut bug = Self::parse_bug_row_core(row)?;
-        bug.subsystems = self
-            .get_subsystems_for_bug(bug.id)
-            .await
-            .unwrap_or_default();
-        bug.enrichments = self.get_bug_enrichments(bug.id).await?;
-        Ok(bug)
-    }
-
     pub async fn get_timeline_stats(&self, subsystem_id: Option<i64>) -> Result<serde_json::Value> {
         self.get_timeline_stats_o1(subsystem_id).await
     }
