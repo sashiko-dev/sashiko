@@ -22,7 +22,7 @@ use agent_client_protocol::v1::schema::{
     NewSessionRequest, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOptions,
-    SessionConfigValueId, SetSessionConfigOptionRequest, StopReason, SystemPrompt,
+    SessionConfigValueId, SetSessionConfigOptionRequest, StopReason, SystemPrompt, Usage,
 };
 use agent_client_protocol::v1::{ConnectionTo, Dispatch, SessionMessage};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -593,6 +593,8 @@ async fn exchange(
             agent_tools,
             options.allow_once,
             &event,
+            diagnostics,
+            conversation,
         );
         let mut reply = match deadline.take() {
             Some((at, error)) => tokio::time::timeout_at(at, generate)
@@ -650,6 +652,8 @@ async fn prompt_turn(
     agent_tools: bool,
     allow_once: Option<&PermissionCheck<'_>>,
     event: &(impl Fn(&'static str, &'static str) + Sync),
+    diagnostics: &tracing::Dispatch,
+    conversation: uuid::Uuid,
 ) -> Result<AcpPrompt> {
     event("prompt", "start");
     session.send_prompt(prompt)?;
@@ -699,17 +703,27 @@ async fn prompt_turn(
     };
     let reported_usage = response.usage.is_some();
     let usage = match response.usage {
-        Some(usage) => AiUsage {
-            prompt_tokens: usage.input_tokens.try_into()?,
-            completion_tokens: usage.output_tokens.try_into()?,
-            total_tokens: usage.total_tokens.try_into()?,
-            reasoning_tokens: usage.thought_tokens.map(usize::try_from).transpose()?,
-            cached_tokens: usage
-                .cached_read_tokens
-                .filter(|tokens| *tokens > 0 && *tokens <= usage.input_tokens)
-                .map(usize::try_from)
-                .transpose()?,
-        },
+        Some(usage) => {
+            let input_tokens = inclusive_input_tokens(&usage);
+            tracing::dispatcher::with_default(diagnostics, || {
+                tracing::trace!(target: "sashiko::ai::acp_events", %conversation,
+                    native_session = %session.session_id(), input = usage.input_tokens,
+                    output = usage.output_tokens, total = usage.total_tokens,
+                    cached_read = ?usage.cached_read_tokens, cached_write = ?usage.cached_write_tokens,
+                    normalized_input = input_tokens, "acp_event reported usage");
+            });
+            AiUsage {
+                prompt_tokens: input_tokens.try_into()?,
+                completion_tokens: usage.output_tokens.try_into()?,
+                total_tokens: usage.total_tokens.try_into()?,
+                reasoning_tokens: usage.thought_tokens.map(usize::try_from).transpose()?,
+                cached_tokens: usage
+                    .cached_read_tokens
+                    .filter(|tokens| *tokens > 0 && *tokens <= input_tokens)
+                    .map(usize::try_from)
+                    .transpose()?,
+            }
+        }
         None => {
             let prompt_tokens = TokenBudget::approximate_tokens(prompt);
             let completion_tokens = TokenBudget::approximate_tokens(&text);
@@ -728,6 +742,19 @@ async fn prompt_turn(
         truncated,
         reported_usage,
     })
+}
+
+/// ACP v1 agents use both inclusive input and disjoint cache buckets.
+/// Reconcile the latter against the reported total before folding them in.
+fn inclusive_input_tokens(usage: &Usage) -> u64 {
+    let separate = usage
+        .input_tokens
+        .checked_add(usage.cached_read_tokens.unwrap_or(0))
+        .and_then(|input| input.checked_add(usage.cached_write_tokens.unwrap_or(0)));
+    match separate {
+        Some(input) if input.checked_add(usage.output_tokens) == Some(usage.total_tokens) => input,
+        _ => usage.input_tokens,
+    }
 }
 
 fn record_stderr_line(preview: &mut String, label: &str, line: &str) {
@@ -1088,6 +1115,21 @@ mod tests {
         thought_tokens: Option<u64>,
         usage_observer: Option<&UsageObserver<'_>>,
     ) -> Result<AcpPrompt> {
+        scripted_turn_usage(
+            stop,
+            Usage::new(25, 22, 3)
+                .cached_read_tokens(cached_read_tokens)
+                .thought_tokens(thought_tokens),
+            usage_observer,
+        )
+        .await
+    }
+
+    async fn scripted_turn_usage(
+        stop: &str,
+        usage: Usage,
+        usage_observer: Option<&UsageObserver<'_>>,
+    ) -> Result<AcpPrompt> {
         use tokio::io::{AsyncWriteExt, duplex};
 
         let (client, agent) = duplex(8192);
@@ -1155,9 +1197,7 @@ mod tests {
                 .await;
             }
             send(json!({"jsonrpc":"2.0", "id":turn["id"], "result":{
-                "stopReason":stop, "usage":{"totalTokens":25,"inputTokens":22,
-                    "outputTokens":3,"thoughtTokens":thought_tokens,
-                    "cachedReadTokens":cached_read_tokens}}}))
+                "stopReason":stop, "usage":usage}}))
             .await;
             write
         };
@@ -1234,7 +1274,10 @@ mod tests {
         ] {
             replies.push(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":update}}));
         }
-        replies.push(json!({"result":{"stopReason":"end_turn"}}));
+        replies.push(json!({"result":{"stopReason":"end_turn","usage":{
+            "totalTokens":25,"inputTokens":2,"outputTokens":3,
+            "cachedReadTokens":12,"cachedWriteTokens":8
+        }}}));
         fake_agent(&path, &replies);
         let log = tempfile::NamedTempFile::new()?;
         let subscriber = tracing_subscriber::fmt()
@@ -1252,6 +1295,7 @@ mod tests {
         assert!(events.contains("TRACE acp_event "), "{events}");
         assert!(events.contains("thought_level"));
         assert!(events.contains("response"));
+        assert!(events.contains("normalized_input=22"), "{events}");
         for private in ["task", "private-test-token", "before", "after", "127.0.0.1"] {
             assert!(!events.contains(private));
         }
@@ -1301,6 +1345,49 @@ mod tests {
                 .cached_tokens,
             None
         );
+    }
+
+    #[test]
+    fn usage_normalizes_only_reconciled_separate_cache_buckets() {
+        for (input, output, total, read, write, expected) in [
+            (22, 3, 25, Some(12), None, 22),
+            (43_958, 9_054, 62_262, Some(9_250), None, 53_208),
+            (2, 3, 25, Some(12), Some(8), 22),
+            (10, 3, 25, Some(12), None, 22),
+            (10, 3, 25, None, Some(12), 22),
+            (22, 3, 25, None, None, 22),
+            (22, 3, 25, Some(0), Some(0), 22),
+            (22, 3, 100, None, None, 22),
+            (22, 3, 100, Some(12), Some(8), 22),
+            (22, 3, 25, Some(23), None, 22),
+            (u64::MAX, 1, 0, Some(1), None, u64::MAX),
+            (0, 1, 0, Some(u64::MAX), Some(1), 0),
+            (0, 1, 0, Some(u64::MAX), None, 0),
+            (236_943, 76_292, 3_284_947, Some(2_971_712), None, 3_208_655),
+        ] {
+            let usage = Usage::new(total, input, output)
+                .cached_read_tokens(read)
+                .cached_write_tokens(write);
+            assert_eq!(inclusive_input_tokens(&usage), expected, "{usage:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_cache_usage_reaches_the_shared_accounting() -> Result<()> {
+        let reply = scripted_turn_usage(
+            "end_turn",
+            Usage::new(3_284_947, 236_943, 76_292).cached_read_tokens(2_971_712),
+            None,
+        )
+        .await?;
+        assert!(reply.reported_usage);
+        let usage = reply.into_response().usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 3_208_655);
+        assert_eq!(usage.cached_tokens, Some(2_971_712));
+        assert_eq!(usage.completion_tokens, 76_292);
+        assert_eq!(usage.total_tokens, 3_284_947);
+        assert_eq!(usage.uncached_tokens(), 313_235);
+        Ok(())
     }
 
     #[tokio::test]
