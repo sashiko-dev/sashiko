@@ -901,6 +901,10 @@ async fn main() {
         },
         &mut signals,
         async {
+            // Dropping the command requests cancellation. Give its workers
+            // time to stop before provider teardown can look like a failure.
+            #[cfg(feature = "server")]
+            sashiko::worker::review_jobs::shutdown().await;
             DISPLAY_TASKS.close();
             DISPLAY_TASKS.wait().await;
             shutdown_cli_sessions().await;
@@ -2446,6 +2450,8 @@ async fn run_daemon(
     reviewer_handle.abort();
     let _ = reviewer_handle.await;
     reviewer.shutdown().await;
+    // Stop detached reviews before waiting for the final metrics snapshot.
+    sashiko::worker::review_jobs::shutdown().await;
     // Serialize with any in-flight MetricsWorker flush before aborting it so
     // an already-committed DB write always updates FLUSH_WATERMARK before the
     // final shutdown flush reads it.
@@ -3850,6 +3856,7 @@ async fn handle_benchmark_command(
     let terminal = terminfo::Database::from_env().ok();
     let out_stream = OutputStream::detect(color, &std::io::stdout(), terminal.as_ref());
 
+    exit_on_interrupt(false);
     let report = sashiko::benchmark::run_benchmark(
         sashiko::benchmark::BenchmarkOptions {
             project,

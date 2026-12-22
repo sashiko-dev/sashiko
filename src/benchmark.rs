@@ -1615,14 +1615,6 @@ async fn persist_benchmark_patch(
     Ok(())
 }
 
-struct AbortTaskOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortTaskOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 async fn load_benchmark_skipped_patch_ids(db: &Database) -> Result<std::collections::HashSet<i64>> {
     let mut rows = db
         .read_conn()
@@ -1666,25 +1658,31 @@ async fn run_benchmark_reviews(
         // Each patchset's review sets this from the gate.
         related_preexisting: Default::default(),
     };
-    let reviewer = Arc::new(
-        Reviewer::new(db.clone(), settings.clone())
-            .await
-            .with_worker_overrides(worker_overrides),
-    );
-    let reviewer_task = {
-        let reviewer = reviewer.clone();
-        tokio::spawn(async move {
-            reviewer.start().await;
-        })
-    };
-    let _abort_guard = AbortTaskOnDrop(reviewer_task.abort_handle());
+    let reviewer = Reviewer::new(db.clone(), settings.clone())
+        .await
+        .with_worker_overrides(worker_overrides);
+    reviewer
+        .run_until(wait_for_reviews(db, unique_commits))
+        .await?;
 
+    if paths.worktree_dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&paths.worktree_dir)
+    {
+        warn!(
+            "Failed to remove temporary benchmark worktree dir {:?}: {}",
+            paths.worktree_dir, e
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_reviews(db: &Database, unique_commits: &[String]) -> Result<()> {
     let mut last_logged = (usize::MAX, usize::MAX);
     loop {
         let (completed, pending) = count_commit_review_progress(db, unique_commits).await?;
         if completed >= unique_commits.len() {
             info!("All {} unique commits have been reviewed.", completed);
-            break;
+            return Ok(());
         }
         if (completed, pending) != last_logged {
             info!(
@@ -1697,19 +1695,6 @@ async fn run_benchmark_reviews(
         }
         sleep(Duration::from_secs(2)).await;
     }
-
-    reviewer_task.abort();
-    let _ = reviewer_task.await;
-
-    if paths.worktree_dir.exists()
-        && let Err(e) = std::fs::remove_dir_all(&paths.worktree_dir)
-    {
-        warn!(
-            "Failed to remove temporary benchmark worktree dir {:?}: {}",
-            paths.worktree_dir, e
-        );
-    }
-    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

@@ -2,6 +2,7 @@ use crate::ai::AiProvider;
 use crate::api::BugInput;
 use crate::db::{AttributedSubsystem, Database, SubsystemSource};
 use crate::toolbox::ToolBox;
+use crate::worker::review_jobs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -654,7 +655,9 @@ impl BugWorker {
         let succeeded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let mut handles = Vec::with_capacity(worker_concurrency);
+        // Dropping the command must cancel the claim loops before provider
+        // shutdown wakes them with errors. Dropping JoinHandles detaches them.
+        let mut handles = tokio::task::JoinSet::new();
         for _ in 0..worker_concurrency {
             let worker = self.clone();
             let repo = repo_path.clone();
@@ -663,7 +666,7 @@ impl BugWorker {
             let succeeded = Arc::clone(&succeeded);
             let failed = Arc::clone(&failed);
 
-            handles.push(tokio::spawn(async move {
+            handles.spawn(review_jobs::track(async move {
                 loop {
                     let prev = claimed_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if prev >= max_bugs {
@@ -706,8 +709,8 @@ impl BugWorker {
             }));
         }
 
-        for handle in handles {
-            if let Err(e) = handle.await {
+        while let Some(result) = handles.join_next().await {
+            if let Err(e) = result {
                 error!("Security evaluation worker task panicked: {}", e);
             }
         }
@@ -915,6 +918,10 @@ impl BugWorker {
     }
 
     pub async fn run(&self) {
+        review_jobs::track(self.poll_bugs()).await;
+    }
+
+    async fn poll_bugs(&self) {
         let concurrency = self.settings.concurrency.max(1);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let lease_ttl_seconds = clamp_lease_ttl_seconds(self.settings.lease_ttl_seconds);
@@ -946,9 +953,9 @@ impl BugWorker {
             );
         }
         let mut last_fix_check: Option<tokio::time::Instant> = None;
-        let mut fix_check_handle: Option<tokio::task::JoinHandle<usize>> = None;
+        let mut fix_check_handle: Option<tokio::task::JoinHandle<Option<()>>> = None;
         let mut last_security_eval: Option<tokio::time::Instant> = None;
-        let mut security_eval_handle: Option<tokio::task::JoinHandle<(usize, usize)>> = None;
+        let mut security_eval_handle: Option<tokio::task::JoinHandle<Option<()>>> = None;
 
         loop {
             if fix_check_handle.as_ref().is_some_and(|h| h.is_finished())
@@ -966,8 +973,8 @@ impl BugWorker {
             {
                 last_fix_check = Some(tokio::time::Instant::now());
                 let worker = self.clone();
-                fix_check_handle = Some(tokio::spawn(async move {
-                    worker.check_open_bugs_upstream().await
+                fix_check_handle = Some(review_jobs::spawn(async move {
+                    worker.check_open_bugs_upstream().await;
                 }));
             }
 
@@ -988,10 +995,10 @@ impl BugWorker {
             {
                 last_security_eval = Some(tokio::time::Instant::now());
                 let worker = self.clone();
-                security_eval_handle = Some(tokio::spawn(async move {
+                security_eval_handle = Some(review_jobs::spawn(async move {
                     worker
                         .evaluate_bugs_security_batch(security_eval_batch_size, concurrency)
-                        .await
+                        .await;
                 }));
             }
 
@@ -1011,7 +1018,7 @@ impl BugWorker {
             {
                 Ok(Some(bug)) => {
                     let worker = self.clone();
-                    tokio::spawn(async move {
+                    review_jobs::spawn(async move {
                         let _permit = permit;
                         let _ = worker
                             .process_claimed_bug(bug, &claim_id, claim_started, lease_ttl_seconds)
@@ -1644,6 +1651,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct GatedProvider {
         active: std::sync::atomic::AtomicUsize,
         max_active: std::sync::atomic::AtomicUsize,
@@ -1657,13 +1665,20 @@ mod tests {
             &self,
             _req: crate::ai::AiRequest,
         ) -> anyhow::Result<crate::ai::AiResponse> {
+            struct ActiveCall<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for ActiveCall<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let _active = ActiveCall(&self.active);
             self.max_active.fetch_max(cur, Ordering::SeqCst);
             if cur >= 2 {
                 self.two_active_notify.notify_one();
             }
             self.release_gate.notified().await;
-            self.active.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("simulated provider failure after gate release")
         }
 
@@ -1712,12 +1727,7 @@ mod tests {
             bug_ids.push(id);
         }
 
-        let provider = Arc::new(GatedProvider {
-            active: std::sync::atomic::AtomicUsize::new(0),
-            max_active: std::sync::atomic::AtomicUsize::new(0),
-            two_active_notify: tokio::sync::Notify::new(),
-            release_gate: tokio::sync::Notify::new(),
-        });
+        let provider = Arc::new(GatedProvider::default());
         let two_active = provider.two_active_notify.notified();
 
         let worker = BugWorker::new(
@@ -1769,6 +1779,58 @@ mod tests {
 
         handle.abort();
         provider.release_gate.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn dropping_batch_stops_calls_without_failure_cooldown() -> anyhow::Result<()> {
+        let db = Arc::new(
+            Database::new(&crate::settings::DatabaseSettings {
+                url: ":memory:".into(),
+                token: String::new(),
+            })
+            .await?,
+        );
+        db.migrate().await?;
+        for i in 0..2 {
+            db.create_bug(&serde_json::from_value(serde_json::json!({
+                "bugid": format!("linux-cancel-{i}"),
+                "title": format!("Pending evaluation {i}"),
+                "lifecycle_status": "open",
+                "pipeline_state": "succeeded",
+            }))?)
+            .await?;
+        }
+
+        let provider = Arc::new(GatedProvider::default());
+        let worker = BugWorker::new(db.clone(), provider.clone(), String::new());
+        let stop = tokio::sync::watch::Sender::new(false);
+        let mut batch = Box::pin(
+            review_jobs::TEST_STOP.scope(stop.clone(), worker.evaluate_bugs_security_batch(2, 2)),
+        );
+        let active = provider.two_active_notify.notified();
+        tokio::select! {
+            result = &mut batch => panic!("batch finished before interrupt: {result:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), active) => started?,
+        }
+        assert_eq!(stop.receiver_count(), 2);
+        drop(batch);
+        // Dropping the JoinSet alone must stop both workers, without a
+        // process shutdown signal or a failure from the provider.
+        tokio::time::timeout(Duration::from_secs(2), stop.closed()).await?;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+
+        // A failure cooldown clears locked_by. Interrupted claims instead
+        // retain their original owner until the normal lease expires.
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM bugs
+                 WHERE locked_by IS NOT NULL AND lease_expires_at IS NOT NULL",
+                (),
+            )
+            .await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 2);
+        Ok(())
     }
 
     struct FailOnceThenRecordEffortProvider {
