@@ -70,6 +70,7 @@ pub struct GitWorktree {
     pub path: PathBuf,
     pub repo_path: PathBuf,
     pub is_managed: bool,
+    registration: Option<PathBuf>,
     needs_checkout: tokio::sync::Mutex<bool>,
 }
 
@@ -81,6 +82,7 @@ impl GitWorktree {
             path,
             repo_path,
             is_managed: false,
+            registration: None,
             needs_checkout: tokio::sync::Mutex::new(false),
         }
     }
@@ -117,92 +119,128 @@ impl GitWorktree {
         if commit_hash.is_empty() || commit_hash.starts_with('-') {
             return Err(anyhow!("Invalid commit revision: {}", commit_hash));
         }
+        let mut worktree = Self::allocate(repo_path, parent_dir).await?;
+        if let Err(error) = worktree.populate_with_checkout(commit_hash, checkout).await {
+            if let Err(cleanup_error) = worktree.remove().await {
+                warn!("Failed to clean up unpopulated worktree: {}", cleanup_error);
+            }
+            return Err(error);
+        }
+        Ok(worktree)
+    }
+
+    /// Allocate before starting cancellable Git operations so the caller can
+    /// retain ownership and explicitly clean up an interrupted checkout.
+    pub(crate) async fn allocate(repo_path: &Path, parent_dir: Option<&Path>) -> Result<Self> {
         let parent_owned = parent_dir.map(|p| p.to_path_buf());
         let temp_dir = tokio::task::spawn_blocking(move || -> Result<TempDir> {
+            // Use a Git-safe basename so the administrative directory
+            // has the same name even if add never writes its backlink.
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("sashiko-worktree-").rand_bytes(12);
             if let Some(parent) = parent_owned {
                 if !parent.exists() {
                     std::fs::create_dir_all(&parent)?;
                 }
-                Ok(tempfile::Builder::new()
-                    .prefix("sashiko-worktree-")
-                    .tempdir_in(parent)?)
+                Ok(builder.tempdir_in(parent)?)
             } else {
-                Ok(TempDir::new()?)
+                Ok(builder.tempdir()?)
             }
         })
         .await??;
         let path = temp_dir.path().to_path_buf();
-        // Wrap temp_dir in GitWorktree before the first await after creation so
-        // any error or cancellation during setup offloads TempDir cleanup (and
-        // worktree unregistration once registered) via Drop::drop.
-        let mut worktree = Self {
+        Ok(Self {
             dir: Some(temp_dir),
-            path: path.clone(),
+            path,
             repo_path: repo_path.to_path_buf(),
             is_managed: false,
+            registration: None,
             needs_checkout: tokio::sync::Mutex::new(true),
-        };
+        })
+    }
 
-        debug!("Creating worktree at {:?} (checkout={})", path, checkout);
+    /// Register and populate a newly allocated worktree. On error or future
+    /// cancellation, the owner must call remove before reusing its resources.
+    pub(crate) async fn populate(&mut self, commit_hash: &str) -> Result<()> {
+        self.populate_with_checkout(commit_hash, true).await
+    }
+
+    // Ask Git for the shared directory: the source may itself be bare or
+    // a linked checkout. A failed add need not leave a readable .git file.
+    async fn registration_path(&self) -> Result<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let out = crate::git_cmd::in_dir_async(&self.repo_path)
+            .args([
+                "-c",
+                "safe.bareRepository=all",
+                "rev-parse",
+                "--git-common-dir",
+            ])
+            .output()
+            .await?;
+        let common = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        if !out.status.success() || common.is_empty() {
+            return Err(anyhow!("Cannot resolve Git worktree metadata directory"));
+        }
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow!("Missing worktree name"))?;
+        Ok(self
+            .repo_path
+            .join(std::ffi::OsStr::from_bytes(common))
+            .join("worktrees")
+            .join(name))
+    }
+
+    async fn populate_with_checkout(&mut self, commit_hash: &str, checkout: bool) -> Result<()> {
+        if commit_hash.is_empty() || commit_hash.starts_with('-') {
+            return Err(anyhow!("Invalid commit revision: {}", commit_hash));
+        }
+        debug!("Creating worktree at {:?}", self.path);
+        let registration = self.registration_path().await?;
 
         // Split worktree creation into two phases:
         // 1) metadata update (under lock, fast)
-        // 2) optional file checkout (no lock, parallelizable)
-        let add_res = {
+        // 2) file checkout (no lock, parallelizable)
+        let output = {
             let lock = get_worktree_lock();
             let _guard = lock.lock().await;
-            worktree.is_managed = true;
-            crate::git_cmd::in_dir_async(repo_path)
+            // Git would append a suffix on collision. Do not assume we own
+            // the existing entry, even if it also looks half-initialized.
+            if metadata_if_present(&registration).await?.is_some() {
+                return Err(anyhow!("Worktree registration already exists"));
+            }
+            self.registration = Some(registration);
+            self.is_managed = true;
+            crate::git_cmd::in_dir_async(&self.repo_path)
+                // Cleanup recognizes only Git's literal "initializing" lock.
+                .env("LC_ALL", "C")
                 .args(["-c", "safe.bareRepository=all"])
                 .arg("worktree")
                 .arg("add")
                 .arg("--detach")
                 .arg("--no-checkout")
                 .arg("--")
-                .arg(&path)
+                .arg(&self.path)
                 .arg(commit_hash)
                 .output()
-                .await
-        };
-
-        let output = match add_res {
-            Ok(out) => out,
-            Err(e) => {
-                if let Err(cleanup_err) = worktree.remove().await {
-                    warn!(
-                        "Failed to clean up worktree {:?} after worktree add I/O error: {}",
-                        path, cleanup_err
-                    );
-                }
-                return Err(e.into());
-            }
+                .await?
         };
 
         if !output.status.success() {
-            let err = anyhow!(
+            return Err(anyhow!(
                 "Failed to create worktree: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            );
-            if let Err(cleanup_err) = worktree.remove().await {
-                warn!(
-                    "Failed to clean up worktree {:?} after failed add: {}",
-                    path, cleanup_err
-                );
-            }
-            return Err(err);
+            ));
         }
 
-        if checkout && let Err(err) = worktree.ensure_checked_out().await {
-            if let Err(cleanup_err) = worktree.remove().await {
-                warn!(
-                    "Failed to clean up worktree {:?} after failed checkout: {}",
-                    path, cleanup_err
-                );
-            }
-            return Err(err);
+        if checkout {
+            self.ensure_checked_out().await?;
         }
 
-        Ok(worktree)
+        Ok(())
     }
 
     /// Populates the working tree from `HEAD` if it was created with `--no-checkout`.
@@ -403,9 +441,9 @@ impl GitWorktree {
         // Delete the checkout directory on the blocking pool before acquiring
         // `get_worktree_lock()` so recursive filesystem deletion runs
         // concurrently without holding the global worktree mutex. Because
-        // `git worktree remove -f <path>` matches `<path>` against
+        // `git worktree remove -f -f <path>` matches `<path>` against
         // `$GIT_DIR/worktrees/*/gitdir` metadata without requiring `<path>` to
-        // exist on disk, the locked `git worktree remove -f` below succeeds
+        // exist on disk, the locked removal below normally succeeds
         // after `dir.close()` and only needs to unlink the small
         // `$GIT_DIR/worktrees/<name>` administrative entry.
         if let Some(dir) = self.dir.take() {
@@ -439,6 +477,7 @@ impl GitWorktree {
                 .arg("worktree")
                 .arg("remove")
                 .arg("-f")
+                .arg("-f")
                 .arg("--")
                 .arg(&self.path)
                 .output()
@@ -446,16 +485,23 @@ impl GitWorktree {
             if rm_out.status.success() {
                 rm_out
             } else {
-                // If `git worktree add` failed before completing registration
-                // (or only wrote a partial `$GIT_DIR/worktrees/<name>` entry),
-                // `git worktree remove` reports "is not a working tree". Since
-                // `self.dir` has already been deleted above, `git worktree prune`
-                // reclaims any half-registered administrative entry.
-                crate::git_cmd::in_dir_async(&self.repo_path)
+                // Before add writes gitdir, even remove -f -f cannot identify
+                // the entry by checkout path. Prune ignores a locked entry.
+                if let Some(entry) = &self.registration {
+                    clear_initializing_lock(entry).await?;
+                }
+                let result = crate::git_cmd::in_dir_async(&self.repo_path)
                     .args(["-c", "safe.bareRepository=all"])
                     .args(["worktree", "prune"])
                     .output()
-                    .await?
+                    .await?;
+                if result.status.success()
+                    && let Some(entry) = &self.registration
+                    && metadata_if_present(entry).await?.is_some()
+                {
+                    return Err(anyhow!("Git left the worktree registration behind"));
+                }
+                result
             }
         };
 
@@ -467,6 +513,40 @@ impl GitWorktree {
         }
         Ok(())
     }
+}
+
+async fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The entry was absent just before our add. Never follow an administrative
+/// directory symlink or remove a lock with a different purpose.
+async fn clear_initializing_lock(entry: &Path) -> Result<()> {
+    let Some(meta) = metadata_if_present(entry).await? else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Err(anyhow!("Invalid worktree registration"));
+    }
+    let lock = entry.join("locked");
+    let Some(meta) = metadata_if_present(&lock).await? else {
+        return Ok(());
+    };
+    if !meta.is_file() || meta.len() > b"initializing\n".len() as u64 {
+        return Err(anyhow!("Unexpected worktree lock"));
+    }
+    if !matches!(
+        tokio::fs::read(&lock).await?.as_slice(),
+        b"initializing" | b"initializing\n"
+    ) {
+        return Err(anyhow!("Unexpected worktree lock"));
+    }
+    tokio::fs::remove_file(lock).await?;
+    Ok(())
 }
 
 /// Matches a branch name against a list of branch patterns.
@@ -3013,6 +3093,104 @@ mod tests {
         run_test_git(repo.path(), &["add", "value.txt"]).await?;
         run_test_git(repo.path(), &["commit", "-q", "-s", "-m", "base"]).await?;
         Ok(repo)
+    }
+
+    #[tokio::test]
+    async fn allocated_worktree_survives_cancelled_population() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let parent = tempfile::tempdir()?;
+        let mut worktree = GitWorktree::allocate(repo.path(), Some(parent.path())).await?;
+        let path = worktree.path.clone();
+        let lock = get_worktree_lock();
+        let guard = lock.lock().await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                worktree.populate("HEAD"),
+            )
+            .await
+            .is_err()
+        );
+        drop(guard);
+        assert!(path.exists(), "the caller still owns the checkout");
+        worktree.remove().await?;
+        assert!(!path.exists());
+
+        let mut next = GitWorktree::allocate(repo.path(), Some(parent.path())).await?;
+        assert_ne!(path, next.path);
+        next.populate("HEAD").await?;
+        assert_eq!(
+            std::fs::read_to_string(next.path.join("value.txt"))?,
+            "base\n"
+        );
+        next.remove().await?;
+        assert_eq!(std::fs::read_dir(parent.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_add_cleans_only_its_own_initializing_lock() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let parent = tempfile::tempdir()?;
+        let admin = repo.path().join(".git/worktrees");
+        let other = admin.join("other");
+        std::fs::create_dir_all(&other)?;
+        std::fs::write(other.join("locked"), "initializing\n")?;
+
+        for complete in [true, false] {
+            let mut wt = GitWorktree::allocate(repo.path(), Some(parent.path())).await?;
+            wt.populate("HEAD").await?;
+            let entry = admin.join(wt.path.file_name().unwrap());
+            // Model cancellation after Git creates the lock, on either
+            // side of writing the backlink that lets remove find the entry.
+            if !complete {
+                std::fs::remove_file(entry.join("gitdir"))?;
+            }
+            std::fs::write(entry.join("locked"), "initializing\n")?;
+            wt.remove().await?;
+            assert!(
+                !entry.exists(),
+                "leaked worktree entry (gitdir: {complete})"
+            );
+            assert!(other.join("locked").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_add_preserves_unowned_registrations() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let mut wt = GitWorktree::allocate(repo.path(), None).await?;
+        let entry = wt.registration_path().await?;
+        std::fs::create_dir_all(&entry)?;
+        let lock = entry.join("locked");
+        std::fs::write(&lock, "initializing\n")?;
+        assert!(wt.populate("HEAD").await.is_err());
+        wt.remove().await?;
+        assert!(lock.exists());
+
+        let mut wt = GitWorktree::allocate(repo.path(), None).await?;
+        wt.populate("HEAD").await?;
+        let entry = wt.registration_path().await?;
+        std::fs::remove_file(entry.join("gitdir"))?;
+        std::fs::write(entry.join("locked"), "operator\n")?;
+        assert!(wt.remove().await.is_err());
+        assert_eq!(std::fs::read(entry.join("locked"))?, b"operator\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocated_worktree_cleans_up_population_error() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let parent = tempfile::tempdir()?;
+        let mut worktree = GitWorktree::allocate(repo.path(), Some(parent.path())).await?;
+        let path = worktree.path.clone();
+        assert!(worktree.populate("missing-ref").await.is_err());
+        worktree.remove().await?;
+        assert!(!path.exists());
+        let registered = run_test_git(repo.path(), &["worktree", "list", "--porcelain"]).await?;
+        assert!(!registered.contains(&path.to_string_lossy().to_string()));
+        Ok(())
     }
 
     #[tokio::test]
