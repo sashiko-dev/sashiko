@@ -1466,12 +1466,10 @@ async fn run_daemon(
         warn!("Patchset MAINTAINERS attribution backfill failed: {e}");
     }
 
-    // Brings stored MAINTAINERS bug sections and upstream grant rows in line
-    // with the index loaded now. A failure leaves the rows from the last
-    // complete walk in place, and the walk is retried on the next boot or sync.
-    if let Err(e) = sashiko::backfill::reconcile_bug_maintainer_sections(&db).await {
-        error!("MAINTAINERS bug section reconciliation failed: {e:#}");
-    }
+    // Brings stored upstream grant rows (bugs_access.toml) in line with the
+    // index loaded now before serving HTTP requests so removed grants stop
+    // conferring access immediately. MAINTAINERS bug section reconciliation
+    // runs asynchronously after the Web API binds (matching GitSyncWorker).
     if let Err(e) = sashiko::backfill::reconcile_upstream_grant_sections(&db).await {
         error!("Upstream grant reconciliation failed: {e:#}");
     }
@@ -2004,6 +2002,19 @@ async fn run_daemon(
         }
     });
 
+    // Bring stored MAINTAINERS bug sections in line with the loaded index in
+    // the background so upstream MAINTAINERS churn does not delay Web API
+    // startup. A failure leaves the rows from the last complete walk in place,
+    // and GitSyncWorker retries on the next sync cycle.
+    let maintainers_reconcile_db = db.clone();
+    let maintainers_reconcile_handle = tokio::spawn(async move {
+        if let Err(e) =
+            sashiko::backfill::reconcile_bug_maintainer_sections(&maintainers_reconcile_db).await
+        {
+            error!("MAINTAINERS bug section reconciliation failed: {e:#}");
+        }
+    });
+
     // Start Email Worker
     let email_handle = if let Some(smtp_settings) = settings.smtp.clone() {
         let mut email_worker = sashiko::worker::email::EmailWorker::new(
@@ -2341,6 +2352,7 @@ async fn run_daemon(
         h.abort();
     }
     commit_graph_handle.abort();
+    maintainers_reconcile_handle.abort();
     stats_backfill_handle.abort();
     sync_handle.abort();
     repack_handle.abort();
