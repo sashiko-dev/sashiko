@@ -2203,18 +2203,20 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        let mut rows = tx
-            .query(
-                "SELECT version FROM patchsets WHERE id = ?",
-                libsql::params![patchset_id],
-            )
-            .await?;
-        let Some(r) = rows.next().await? else {
-            tx.rollback().await?;
-            return Ok(false);
+        let ver: Option<i64> = {
+            let mut rows = tx
+                .query(
+                    "SELECT version FROM patchsets WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            let Some(r) = rows.next().await? else {
+                drop(rows);
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            r.get(0).ok()
         };
-        let ver: Option<i64> = r.get(0).ok();
-        drop(rows);
 
         let guard_key = format!("stats_rollup:ps_ing:{patchset_id}");
         let inserted = tx
@@ -2825,20 +2827,19 @@ async fn record_single_patchset_release_in_tx(
     event_ts: i64,
     now_ts: i64,
 ) -> Result<()> {
-    let mut ps_rows = tx
-        .query(
-            "SELECT COALESCE(status, 'Incomplete'), embargo_until, version
-             FROM patchsets WHERE id = ?",
-            libsql::params![patchset_id],
-        )
-        .await?;
-    let Some(ps_row) = ps_rows.next().await? else {
-        return Ok(());
+    let (status, embargo_until, version): (String, Option<i64>, Option<i64>) = {
+        let mut ps_rows = tx
+            .query(
+                "SELECT COALESCE(status, 'Incomplete'), embargo_until, version
+                 FROM patchsets WHERE id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        let Some(ps_row) = ps_rows.next().await? else {
+            return Ok(());
+        };
+        (ps_row.get(0)?, ps_row.get(1).ok(), ps_row.get(2).ok())
     };
-    let status: String = ps_row.get(0)?;
-    let embargo_until: Option<i64> = ps_row.get(1).ok();
-    let version: Option<i64> = ps_row.get(2).ok();
-    drop(ps_rows);
 
     if embargo_until.is_some_and(|u| u > now_ts)
         || !matches!(status.as_str(), "Reviewed" | "Failed" | "Failed To Apply")

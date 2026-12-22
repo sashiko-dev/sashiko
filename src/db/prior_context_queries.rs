@@ -1277,6 +1277,7 @@ impl Database {
                 created_at: r.get(11)?,
             });
         }
+        drop(rows);
         if raw_comments.is_empty() {
             return Ok(Vec::new());
         }
