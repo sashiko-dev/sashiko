@@ -27,6 +27,10 @@ use tracing::{debug, error, info, warn};
 mod apply_error;
 use apply_error::GitAmError;
 pub use apply_error::PatchApplyFailure;
+mod remote_writes;
+#[cfg(any(feature = "server", test))]
+pub(crate) use remote_writes::PendingWrites;
+use remote_writes::finish_write;
 
 pub const GIT_PROTOCOL_RESTRICTIONS: &[&str] = &[
     "-c",
@@ -73,6 +77,8 @@ pub struct GitWorktree {
     pub is_managed: bool,
     registration: Option<PathBuf>,
     needs_checkout: tokio::sync::Mutex<bool>,
+    // Directory deletion must wait for the last checkout writer to exit.
+    population: Arc<AsyncMutex<()>>,
 }
 
 impl GitWorktree {
@@ -85,6 +91,7 @@ impl GitWorktree {
             is_managed: false,
             registration: None,
             needs_checkout: tokio::sync::Mutex::new(false),
+            population: Arc::default(),
         }
     }
 
@@ -121,7 +128,12 @@ impl GitWorktree {
             return Err(anyhow!("Invalid commit revision: {}", commit_hash));
         }
         let mut worktree = Self::allocate(repo_path, parent_dir).await?;
-        if let Err(error) = worktree.populate_with_checkout(commit_hash, checkout).await {
+        let result = if checkout {
+            worktree.populate(commit_hash).await
+        } else {
+            worktree.populate_no_checkout(commit_hash).await
+        };
+        if let Err(error) = result {
             if let Err(cleanup_error) = worktree.remove().await {
                 warn!("Failed to clean up unpopulated worktree: {}", cleanup_error);
             }
@@ -157,6 +169,7 @@ impl GitWorktree {
             is_managed: false,
             registration: None,
             needs_checkout: tokio::sync::Mutex::new(true),
+            population: Arc::default(),
         })
     }
 
@@ -164,6 +177,11 @@ impl GitWorktree {
     /// cancellation, the owner must call remove before reusing its resources.
     pub(crate) async fn populate(&mut self, commit_hash: &str) -> Result<()> {
         self.populate_with_checkout(commit_hash, true).await
+    }
+
+    /// Register an owned worktree while deferring its file checkout.
+    pub(crate) async fn populate_no_checkout(&mut self, commit_hash: &str) -> Result<()> {
+        self.populate_with_checkout(commit_hash, false).await
     }
 
     // Ask Git for the shared directory: the source may itself be bare or
@@ -206,8 +224,8 @@ impl GitWorktree {
         // 1) metadata update (under lock, fast)
         // 2) file checkout (no lock, parallelizable)
         let output = {
-            let lock = get_worktree_lock();
-            let _guard = lock.lock().await;
+            let guard = get_worktree_lock().lock_owned().await;
+            let population = self.population.clone().lock_owned().await;
             // Git would append a suffix on collision. Do not assume we own
             // the existing entry, even if it also looks half-initialized.
             if metadata_if_present(&registration).await?.is_some() {
@@ -215,19 +233,22 @@ impl GitWorktree {
             }
             self.registration = Some(registration);
             self.is_managed = true;
-            crate::git_cmd::in_dir_async(&self.repo_path)
+            let mut command = crate::git_cmd::in_dir_async(&self.repo_path);
+            command
                 // Cleanup recognizes only Git's literal "initializing" lock.
                 .env("LC_ALL", "C")
-                .args(["-c", "safe.bareRepository=all"])
-                .arg("worktree")
-                .arg("add")
-                .arg("--detach")
-                .arg("--no-checkout")
-                .arg("--")
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    "--",
+                ])
                 .arg(&self.path)
-                .arg(commit_hash)
-                .output_cancellable()
-                .await?
+                .arg(commit_hash);
+            run_owned_git(command, (guard, population), None).await?
         };
 
         if !output.status.success() {
@@ -250,11 +271,11 @@ impl GitWorktree {
         if !*pending {
             return Ok(());
         }
-        let output = crate::git_cmd::in_dir_async(&self.path)
+        let mut command = crate::git_cmd::in_dir_async(&self.path);
+        command
             .args(["-c", "safe.bareRepository=all"])
-            .args(["reset", "--hard", "HEAD", "--"])
-            .output_cancellable()
-            .await?;
+            .args(["reset", "--hard", "HEAD", "--"]);
+        let output = self.write_checkout(command, None).await?;
         if !output.status.success() {
             return Err(anyhow!(
                 "Failed to populate worktree: {}",
@@ -263,6 +284,17 @@ impl GitWorktree {
         }
         *pending = false;
         Ok(())
+    }
+
+    // Keep the directory alive until the writer has been reaped, even if
+    // preparation times out while feeding a patch or running a Git hook.
+    async fn write_checkout(
+        &self,
+        command: Command,
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output> {
+        let population = self.population.clone().lock_owned().await;
+        run_owned_git(command, population, input.map(<[u8]>::to_vec)).await
     }
 
     async fn run_git_am(
@@ -281,16 +313,14 @@ impl GitWorktree {
         if three_way {
             cmd.arg("--3way");
         }
-        Ok(crate::git_cmd::output(&mut cmd, Some(patch_content.as_bytes())).await?)
+        self.write_checkout(cmd, Some(patch_content.as_bytes()))
+            .await
     }
 
     async fn abort_git_am(&self) {
-        let _ = crate::git_cmd::in_dir_async(&self.path)
-            .args(["-c", "safe.bareRepository=all"])
-            .arg("am")
-            .arg("--abort")
-            .output_cancellable()
-            .await;
+        let mut cmd = crate::git_cmd::in_dir_async(&self.path);
+        cmd.args(["-c", "safe.bareRepository=all", "am", "--abort"]);
+        let _ = self.write_checkout(cmd, None).await;
     }
 
     #[allow(dead_code)]
@@ -396,10 +426,9 @@ impl GitWorktree {
 
     pub async fn reset_hard(&self, ref_name: &str) -> Result<()> {
         debug!("Resetting worktree to {}", ref_name);
-        let output = crate::git_cmd::in_dir_async(&self.path)
-            .args(["reset", "--hard", ref_name])
-            .output_cancellable()
-            .await?;
+        let mut cmd = crate::git_cmd::in_dir_async(&self.path);
+        cmd.args(["reset", "--hard", ref_name]);
+        let output = self.write_checkout(cmd, None).await?;
 
         if !output.status.success() {
             return Err(anyhow!(
@@ -409,10 +438,9 @@ impl GitWorktree {
         }
 
         // Also clean untracked files to be safe
-        let clean_output = crate::git_cmd::in_dir_async(&self.path)
-            .args(["clean", "-fdx"])
-            .output_cancellable()
-            .await?;
+        let mut clean = crate::git_cmd::in_dir_async(&self.path);
+        clean.args(["clean", "-fdx"]);
+        let clean_output = self.write_checkout(clean, None).await?;
 
         if !clean_output.status.success() {
             return Err(anyhow!(
@@ -426,6 +454,7 @@ impl GitWorktree {
     }
 
     pub(crate) async fn remove_directory(&mut self) -> Result<()> {
+        let _idle = self.population.lock().await;
         // Delete the checkout directory on the blocking pool before acquiring
         // `get_worktree_lock()` so recursive filesystem deletion runs
         // concurrently without holding the global worktree mutex. Because
@@ -465,47 +494,42 @@ impl GitWorktree {
             return Ok(());
         }
         debug!("Removing worktree at {:?}", self.path);
-        let lock = get_worktree_lock();
-        let output = {
-            let _guard = lock.lock().await;
-            let rm_out = crate::git_cmd::in_dir_async(&self.repo_path)
-                .args(["-c", "safe.bareRepository=all"])
-                .arg("worktree")
-                .arg("remove")
-                .arg("-f")
-                .arg("-f")
-                .arg("--")
-                .arg(&self.path)
-                .output_cancellable()
-                .await?;
-            if rm_out.status.success() {
-                rm_out
-            } else {
-                // Before add writes gitdir, even remove -f -f cannot identify
-                // the entry by checkout path. Prune ignores a locked entry.
-                if let Some(entry) = &self.registration {
-                    clear_initializing_lock(entry).await?;
-                }
-                let result = crate::git_cmd::in_dir_async(&self.repo_path)
-                    .args(["-c", "safe.bareRepository=all"])
-                    .args(["worktree", "prune"])
-                    .output_cancellable()
-                    .await?;
-                if result.status.success()
-                    && let Some(entry) = &self.registration
-                    && metadata_if_present(entry).await?.is_some()
-                {
-                    return Err(anyhow!("Git left the worktree registration behind"));
-                }
-                result
-            }
-        };
-
+        // Keep the lock across the fallback, but let each child receive
+        // cancellation and retain its own guard until it has been reaped.
+        let guard = Arc::new(get_worktree_lock().lock_owned().await);
+        let mut remove = crate::git_cmd::in_dir_async(&self.repo_path);
+        remove
+            .args([
+                "-c",
+                "safe.bareRepository=all",
+                "worktree",
+                "remove",
+                "-f",
+                "-f",
+                "--",
+            ])
+            .arg(&self.path);
+        let output = run_owned_git(remove, guard.clone(), None).await?;
         if !output.status.success() {
-            return Err(anyhow!(
-                "Failed to remove worktree: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            // Before add writes gitdir, even remove -f -f cannot identify
+            // the entry by checkout path. Prune ignores a locked entry.
+            if let Some(entry) = &self.registration {
+                clear_initializing_lock(entry).await?;
+            }
+            let mut prune = crate::git_cmd::in_dir_async(&self.repo_path);
+            prune.args(["-c", "safe.bareRepository=all", "worktree", "prune"]);
+            let output = run_owned_git(prune, guard.clone(), None).await?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "git worktree prune failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            if let Some(entry) = &self.registration
+                && metadata_if_present(entry).await?.is_some()
+            {
+                return Err(anyhow!("Git left the worktree registration behind"));
+            }
         }
         self.is_managed = false;
         Ok(())
@@ -1914,7 +1938,9 @@ impl Drop for GitWorktree {
         }
         if let Some(dir) = self.dir.take() {
             let path = self.path.clone();
+            let population = self.population.clone();
             let close_dir = move || {
+                let _idle = population.blocking_lock();
                 if let Err(e) = dir.close()
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -1951,6 +1977,210 @@ fn get_global_config_lock() -> Arc<AsyncMutex<()>> {
     GLOBAL_LOCK
         .get_or_init(|| Arc::new(AsyncMutex::new(())))
         .clone()
+}
+
+/// A cancelled caller must not kill a configuration writer while it owns
+/// config.lock. The task retains the mutex until Git finishes its atomic write.
+async fn finish_config_write<F, T>(write: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let guard = get_global_config_lock().lock_owned().await;
+    finish_write(async move {
+        let _guard = guard;
+        write.await
+    })
+    .await
+}
+
+struct RemoteConfigChanges {
+    just_added: bool,
+    refspecs_changed: bool,
+    url_changed: bool,
+    tags: TagFetch,
+}
+
+#[derive(Clone, Copy)]
+enum TagFetch {
+    Follow,
+    Explicit,
+    None,
+}
+
+fn tag_fetch(name: &str, url: &str, specs: &[String]) -> TagFetch {
+    if name == "origin" || url.contains("torvalds/linux.git") || url.contains("stable/linux.git") {
+        return TagFetch::Follow;
+    }
+    // --no-tags only disables auto-follow. A configured refspec can still
+    // update tags, including through a mirror mapping like refs/*:refs/*.
+    let tracking = format!("refs/remotes/{name}/");
+    if specs.iter().any(|spec| {
+        spec.split_once(':')
+            .is_some_and(|(_, dst)| !dst.starts_with(&tracking))
+    }) {
+        TagFetch::Explicit
+    } else {
+        TagFetch::None
+    }
+}
+
+async fn configure_remote(
+    repo_path: &Path,
+    name: &str,
+    url: &str,
+    refspecs: Option<&[String]>,
+) -> Result<RemoteConfigChanges> {
+    let mut just_added = false;
+    let mut refspecs_changed = false;
+    let mut url_changed = false;
+
+    let config_url_key = format!("remote.{}.url", name);
+    let check = crate::git_cmd::in_dir_async(repo_path)
+        .args(["config", "--get", &config_url_key])
+        .output_cancellable()
+        .await?;
+
+    let old_url = if check.status.success() {
+        let current_url = String::from_utf8_lossy(&check.stdout).trim().to_string();
+        if !are_git_urls_equivalent(&current_url, url) {
+            url_changed = true;
+        }
+        Some(current_url)
+    } else {
+        just_added = true;
+        None
+    };
+
+    // Configure fetch refspecs in .git/config. If selective refspecs are
+    // provided, configure them; otherwise ensure the default wildcard refspec
+    // is restored. Compare against current configuration to avoid unnecessary
+    // writes across await points.
+    let config_key = format!("remote.{}.fetch", name);
+    let current_out = crate::git_cmd::in_dir_async(repo_path)
+        .args(["config", "--get-all", &config_key])
+        .output_cancellable()
+        .await?;
+
+    let current_refspecs: Vec<String> = if current_out.status.success() {
+        String::from_utf8_lossy(&current_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let default_refspec = format!("+refs/heads/*:refs/remotes/{}/*", name);
+    let target_refspecs: Option<Vec<&str>> = match refspecs {
+        Some(specs) if !specs.is_empty() => Some(specs.iter().map(String::as_str).collect()),
+        Some(_) => Some(vec![default_refspec.as_str()]),
+        None => {
+            if current_refspecs.is_empty() {
+                Some(vec![default_refspec.as_str()])
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(target) = target_refspecs.as_ref() {
+        let target_refspecs_owned: Vec<String> = target.iter().map(|s| (*s).to_string()).collect();
+
+        if current_refspecs != target_refspecs_owned {
+            refspecs_changed = true;
+        }
+    }
+
+    // Delete old tracking refs and clear timestamps BEFORE updating config,
+    // so that a failure during deletion or task cancellation leaves the old config
+    // intact rather than leaving stale refs paired with new config.
+    // For 'origin', never delete tracking refs (e.g. mirror clone transitioning to upstream).
+    if (url_changed || refspecs_changed) && name != "origin" {
+        delete_remote_tracking_refs(repo_path, name).await?;
+    }
+    if url_changed || refspecs_changed {
+        let timestamp_dir = repo_path.join(".sashiko/fetch_timestamps");
+        let _ = tokio::fs::remove_file(timestamp_dir.join(name)).await;
+        let _ = tokio::fs::remove_file(timestamp_dir.join(format!("{}.fail", name))).await;
+    }
+
+    if just_added {
+        info!("Adding remote {} ({})", name, redact_secret(url));
+        let add = crate::git_cmd::in_dir_async(repo_path)
+            .args(["remote", "add", name, url])
+            .output_cancellable()
+            .await?;
+        if !add.status.success() {
+            let stderr = String::from_utf8_lossy(&add.stderr);
+            if !stderr.contains("already exists") {
+                return Err(anyhow!(
+                    "Failed to add remote: {}",
+                    redact_secret(stderr.trim())
+                ));
+            }
+        }
+    } else if url_changed {
+        if let Some(ref current_url) = old_url {
+            info!(
+                "Updating remote URL for {} from {} to {}",
+                name,
+                redact_secret(current_url),
+                redact_secret(url)
+            );
+        }
+        let update = crate::git_cmd::in_dir_async(repo_path)
+            .args(["remote", "set-url", name, url])
+            .output_cancellable()
+            .await?;
+        if !update.status.success() {
+            return Err(anyhow!(
+                "Failed to update remote URL: {}",
+                redact_secret(String::from_utf8_lossy(&update.stderr).trim())
+            ));
+        }
+    }
+
+    if refspecs_changed && let Some(target) = target_refspecs {
+        let unset = crate::git_cmd::in_dir_async(repo_path)
+            .args(["config", "--unset-all", &config_key])
+            .output_cancellable()
+            .await?;
+        if !unset.status.success()
+            && unset.status.code() != Some(5)
+            && unset.status.code() != Some(1)
+        {
+            let stderr = String::from_utf8_lossy(&unset.stderr);
+            return Err(anyhow!(
+                "Failed to reset fetch refspecs for {}: {}",
+                name,
+                redact_secret(stderr.trim())
+            ));
+        }
+        for spec in &target {
+            let add_spec = crate::git_cmd::in_dir_async(repo_path)
+                .args(["config", "--add", &config_key, spec])
+                .output_cancellable()
+                .await?;
+            if !add_spec.status.success() {
+                let stderr = String::from_utf8_lossy(&add_spec.stderr);
+                return Err(anyhow!(
+                    "Failed to configure fetch refspec for {}: {}",
+                    name,
+                    redact_secret(stderr.trim())
+                ));
+            }
+        }
+    }
+
+    Ok(RemoteConfigChanges {
+        just_added,
+        refspecs_changed,
+        url_changed,
+        tags: tag_fetch(name, url, refspecs.unwrap_or(&current_refspecs)),
+    })
 }
 
 pub(crate) fn get_worktree_lock() -> Arc<AsyncMutex<()>> {
@@ -2006,19 +2236,72 @@ pub fn is_stale_commit_graph(message: &str) -> bool {
 /// was, and the graph outlives the cycle.
 const GRAPH_RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Runs one fetch, returning git's complaint rather than an error
-/// value, since the caller decides which failures are worth a retry.
+/// Keep the lock in the reaper, even when the caller's deadline expires.
+/// Dropping the sender requests termination without dropping the child.
+pub(crate) async fn run_owned_git(
+    mut command: tokio::process::Command,
+    guard: impl Send + 'static,
+    input: Option<Vec<u8>>,
+) -> Result<std::process::Output> {
+    let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+    finish_write(async move {
+        let _guard = guard;
+        Ok(
+            crate::git_cmd::output_until_cancelled(&mut command, input.as_deref(), cancelled)
+                .await?,
+        )
+    })
+    .await
+}
+
+// Unlike tracking branches, refs/tags is shared by every remote. Take this
+// lock after the per-remote lock, and keep it in the Git reaper on timeout.
+pub(crate) static TAG_FETCH_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+#[cfg(any(feature = "server", test))]
+pub(crate) async fn fetch_tags(repo_path: &Path, remote: &str) -> Result<std::process::Output> {
+    // Fetch only tags, with no opportunistic tracking updates or pruning.
+    // Neither force nor group the updates: a local tag can conflict without
+    // preventing Git from installing an unrelated annotated tag.
+    let mut command = crate::git_cmd::in_dir_async(repo_path);
+    command.args(GIT_PROTOCOL_RESTRICTIONS).args([
+        "fetch",
+        "--no-write-fetch-head",
+        "--no-tags",
+        "--no-prune",
+        "--refmap=",
+        "--end-of-options",
+        remote,
+        "refs/tags/*:refs/tags/*",
+    ]);
+    run_owned_git(command, TAG_FETCH_LOCK.lock().await, None).await
+}
+
+/// Runs one fetch, returning git's complaint so the caller can decide whether to retry.
 async fn fetch_remote(
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
     repo_path: &Path,
     name: &str,
-    args: &[&str],
+    tags: TagFetch,
+    refspecs: Option<&[String]>,
     timeout: std::time::Duration,
 ) -> std::result::Result<(), String> {
     let mut command = crate::git_cmd::in_dir_async(repo_path);
-    let fetch_future = command
-        .args(GIT_PROTOCOL_RESTRICTIONS)
-        .args(args)
-        .output_cancellable();
+    command.args(GIT_PROTOCOL_RESTRICTIONS).args([
+        "fetch",
+        "--atomic",
+        "--no-write-fetch-head",
+        "--prune",
+    ]);
+    if !matches!(tags, TagFetch::Follow) {
+        command.args(["--no-tags", "--no-prune-tags"]);
+    }
+    let tag_guard = match tags {
+        TagFetch::Follow | TagFetch::Explicit => Some(TAG_FETCH_LOCK.lock().await),
+        TagFetch::None => None,
+    };
+    command.arg(name).args(refspecs.unwrap_or_default());
+    let fetch_future = run_owned_git(command, (guard, tag_guard), None);
 
     match tokio::time::timeout(timeout, fetch_future).await {
         Ok(Ok(fetch)) => {
@@ -2198,19 +2481,10 @@ pub fn is_valid_branch_name(name: &str) -> bool {
 
 /// Checks whether any ref exists under refs/remotes/<name>/.
 async fn has_remote_refs(repo_path: &Path, name: &str) -> bool {
-    let head_ref = format!("refs/remotes/{}/HEAD", name);
-    if let Ok(status) = crate::git_cmd::in_dir_async(repo_path)
-        .args(["show-ref", "--verify", "-q", &head_ref])
-        .status()
-        .await
-        && status.success()
-    {
-        return true;
-    }
     let remote_pattern = format!("refs/remotes/{}/", name);
     if let Ok(output) = crate::git_cmd::in_dir_async(repo_path)
         .args(["for-each-ref", "--count=1", &remote_pattern])
-        .output()
+        .output_cancellable()
         .await
     {
         return output.status.success() && !output.stdout.is_empty();
@@ -2247,7 +2521,7 @@ async fn delete_remote_tracking_refs(repo_path: &Path, name: &str) -> Result<()>
     let prefix = format!("refs/remotes/{}/", name);
     let out = crate::git_cmd::in_dir_async(repo_path)
         .args(["for-each-ref", "--format=%(refname)", &prefix])
-        .output()
+        .output_cancellable()
         .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2266,18 +2540,9 @@ async fn delete_remote_tracking_refs(repo_path: &Path, name: &str) -> Result<()>
         }
     }
     if !stdin_input.is_empty() {
-        use tokio::io::AsyncWriteExt;
-        let mut child = crate::git_cmd::in_dir_async(repo_path)
-            .args(["update-ref", "--stdin", "--no-deref"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_input.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = child.wait_with_output().await?;
+        let mut command = crate::git_cmd::in_dir_async(repo_path);
+        command.args(["update-ref", "--stdin", "--no-deref"]);
+        let output = crate::git_cmd::output(&mut command, Some(stdin_input.as_bytes())).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!(
@@ -2293,8 +2558,7 @@ async fn delete_remote_tracking_refs(repo_path: &Path, name: &str) -> Result<()>
 /// Policy controlling when remote refresh initiates a network fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteFetchPolicy {
-    /// Only fetch if the remote is missing, its URL changed, or it has no local refs.
-    /// If the remote is already present locally with valid refs, skip network I/O.
+    /// Reuse local refs after initialization unless the URL or refspecs change.
     IfMissing,
     /// Standard sync policy: fetch if interval elapsed, remote is missing, or URL changed.
     IfIntervalElapsed,
@@ -2318,9 +2582,8 @@ pub async fn refresh_remote_with_refspecs(
     refresh_remote_with_policy(repo_path, name, url, policy, refspecs).await
 }
 
-/// Ensures a remote is configured locally and has refs available, fetching
-/// only if the remote is new, its URL changed, or no local refs exist yet.
-/// When refs already exist locally, skips network I/O completely.
+/// Reuse a configured remote's local refs when HEAD or a success timestamp
+/// indicates initialization completed.
 pub async fn ensure_remote_if_missing(
     repo_path: &Path,
     name: &str,
@@ -2347,7 +2610,13 @@ pub async fn refresh_remote_with_policy(
     refspecs: Option<&[String]>,
 ) -> Result<FetchOutcome> {
     // 1. Validate repo_path to prevent git from traversing up to parent repos
-    if !repo_path.join(".git").exists() && !repo_path.join("HEAD").exists() {
+    if !tokio::fs::try_exists(repo_path.join(".git"))
+        .await
+        .unwrap_or(false)
+        && !tokio::fs::try_exists(repo_path.join("HEAD"))
+            .await
+            .unwrap_or(false)
+    {
         return Err(anyhow::anyhow!(
             "{} is not a valid git repository. Run `sashiko repo sync` to clone it.",
             repo_path.display()
@@ -2355,174 +2624,44 @@ pub async fn refresh_remote_with_policy(
     }
 
     // acquire remote-specific lock
-    let lock = get_remote_lock(name);
-    let _guard = lock.lock().await;
+    let remote_guard = Arc::new(get_remote_lock(name).lock_owned().await);
 
-    let mut just_added = false;
-    let mut refspecs_changed = false;
-    let mut url_changed = false;
-
-    // 2. Check if exists (requires global config lock)
-    {
-        let global_lock = get_global_config_lock();
-        let _global_guard = global_lock.lock().await;
-
-        let config_url_key = format!("remote.{}.url", name);
-        let check = crate::git_cmd::in_dir_async(repo_path)
-            .args(["config", "--get", &config_url_key])
-            .output()
-            .await?;
-
-        let old_url = if check.status.success() {
-            let current_url = String::from_utf8_lossy(&check.stdout).trim().to_string();
-            if !are_git_urls_equivalent(&current_url, url) {
-                url_changed = true;
-            }
-            Some(current_url)
-        } else {
-            just_added = true;
-            None
-        };
-
-        // Configure fetch refspecs in .git/config. If selective refspecs are
-        // provided, configure them; otherwise ensure the default wildcard refspec
-        // is restored. Compare against current configuration to avoid unnecessary
-        // writes across await points.
-        let config_key = format!("remote.{}.fetch", name);
-        let current_out = crate::git_cmd::in_dir_async(repo_path)
-            .args(["config", "--get-all", &config_key])
-            .output()
-            .await?;
-
-        let current_refspecs: Vec<String> = if current_out.status.success() {
-            String::from_utf8_lossy(&current_out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let default_refspec = format!("+refs/heads/*:refs/remotes/{}/*", name);
-        let target_refspecs: Option<Vec<&str>> = match refspecs {
-            Some(specs) if !specs.is_empty() => Some(specs.iter().map(String::as_str).collect()),
-            Some(_) => Some(vec![default_refspec.as_str()]),
-            None => {
-                if current_refspecs.is_empty() {
-                    Some(vec![default_refspec.as_str()])
-                } else {
-                    None
-                }
-            }
-        };
-
-        if let Some(target) = target_refspecs.as_ref() {
-            let target_refspecs_owned: Vec<String> =
-                target.iter().map(|s| (*s).to_string()).collect();
-
-            if current_refspecs != target_refspecs_owned {
-                refspecs_changed = true;
-            }
-        }
-
-        // Delete old tracking refs and clear timestamps BEFORE updating config,
-        // so that a failure during deletion or task cancellation leaves the old config
-        // intact rather than leaving stale refs paired with new config.
-        // For 'origin', never delete tracking refs (e.g. mirror clone transitioning to upstream).
-        if (url_changed || refspecs_changed) && name != "origin" {
-            delete_remote_tracking_refs(repo_path, name).await?;
-        }
-        if url_changed || refspecs_changed {
-            let timestamp_dir = repo_path.join(".sashiko/fetch_timestamps");
-            let _ = std::fs::remove_file(timestamp_dir.join(name));
-            let _ = std::fs::remove_file(timestamp_dir.join(format!("{}.fail", name)));
-        }
-
-        if just_added {
-            info!("Adding remote {} ({})", name, redact_secret(url));
-            let add = crate::git_cmd::in_dir_async(repo_path)
-                .args(["remote", "add", name, url])
-                .output()
-                .await?;
-            if !add.status.success() {
-                let stderr = String::from_utf8_lossy(&add.stderr);
-                if !stderr.contains("already exists") {
-                    return Err(anyhow!(
-                        "Failed to add remote: {}",
-                        redact_secret(stderr.trim())
-                    ));
-                }
-            }
-        } else if url_changed {
-            if let Some(ref current_url) = old_url {
-                info!(
-                    "Updating remote URL for {} from {} to {}",
-                    name,
-                    redact_secret(current_url),
-                    redact_secret(url)
-                );
-            }
-            let update = crate::git_cmd::in_dir_async(repo_path)
-                .args(["remote", "set-url", name, url])
-                .output()
-                .await?;
-            if !update.status.success() {
-                return Err(anyhow!(
-                    "Failed to update remote URL: {}",
-                    redact_secret(String::from_utf8_lossy(&update.stderr).trim())
-                ));
-            }
-        }
-
-        if refspecs_changed && let Some(target) = target_refspecs {
-            let unset = crate::git_cmd::in_dir_async(repo_path)
-                .args(["config", "--unset-all", &config_key])
-                .output()
-                .await?;
-            if !unset.status.success()
-                && unset.status.code() != Some(5)
-                && unset.status.code() != Some(1)
-            {
-                let stderr = String::from_utf8_lossy(&unset.stderr);
-                return Err(anyhow!(
-                    "Failed to reset fetch refspecs for {}: {}",
-                    name,
-                    redact_secret(stderr.trim())
-                ));
-            }
-            for spec in &target {
-                let add_spec = crate::git_cmd::in_dir_async(repo_path)
-                    .args(["config", "--add", &config_key, spec])
-                    .output()
-                    .await?;
-                if !add_spec.status.success() {
-                    let stderr = String::from_utf8_lossy(&add_spec.stderr);
-                    return Err(anyhow!(
-                        "Failed to configure fetch refspec for {}: {}",
-                        name,
-                        redact_secret(stderr.trim())
-                    ));
-                }
-            }
-        }
-    } // Release global lock
+    // 2. Finish configuration changes even if the preparation is cancelled.
+    let (config_repo, config_name, config_url) =
+        (repo_path.to_owned(), name.to_owned(), url.to_owned());
+    let config_refspecs = refspecs.map(<[String]>::to_vec);
+    let config_guard = remote_guard.clone();
+    let RemoteConfigChanges {
+        just_added,
+        refspecs_changed,
+        url_changed,
+        tags,
+    } = finish_config_write(async move {
+        let _guard = config_guard;
+        configure_remote(
+            &config_repo,
+            &config_name,
+            &config_url,
+            config_refspecs.as_deref(),
+        )
+        .await
+    })
+    .await?;
 
     // 3. Lazy Fetch Check
     let timestamp_dir = repo_path.join(".sashiko/fetch_timestamps");
-    if !timestamp_dir.exists() {
-        std::fs::create_dir_all(&timestamp_dir)?;
-    }
+    tokio::fs::create_dir_all(&timestamp_dir).await?;
     let timestamp_file = timestamp_dir.join(name);
     let fail_file = timestamp_dir.join(format!("{}.fail", name));
 
-    let age = std::fs::metadata(&timestamp_file)
+    let age = tokio::fs::metadata(&timestamp_file)
+        .await
         .and_then(|m| m.modified())
         .ok()
         .and_then(|m| std::time::SystemTime::now().duration_since(m).ok());
 
-    let fail_age = std::fs::metadata(&fail_file)
+    let fail_age = tokio::fs::metadata(&fail_file)
+        .await
         .and_then(|m| m.modified())
         .ok()
         .and_then(|m| std::time::SystemTime::now().duration_since(m).ok());
@@ -2532,8 +2671,11 @@ pub async fn refresh_remote_with_policy(
         None => false,
     };
 
-    // Check if any remote refs exist locally
-    let has_refs = has_remote_refs(repo_path, name).await;
+    let has_head = remote_writes::ref_exists(repo_path, format!("refs/remotes/{name}/HEAD")).await;
+    let has_refs = has_head || has_remote_refs(repo_path, name).await;
+    // A cancelled initial fetch can have committed refs but not published
+    // HEAD or the success timestamp yet. Do not mistake it for a complete sync.
+    let incomplete = !has_head && age.is_none();
 
     // The local ref stands in for a fetch that fails, or is backed
     // off, only while it is recent enough, and neither refspecs nor URL have changed.
@@ -2552,7 +2694,9 @@ pub async fn refresh_remote_with_policy(
 
     let should_fetch = match policy {
         RemoteFetchPolicy::Force => true,
-        RemoteFetchPolicy::IfMissing => just_added || url_changed || refspecs_changed || !has_refs,
+        RemoteFetchPolicy::IfMissing => {
+            just_added || url_changed || refspecs_changed || !has_refs || incomplete
+        }
         RemoteFetchPolicy::IfIntervalElapsed => {
             if just_added || url_changed || refspecs_changed || !has_refs {
                 true
@@ -2591,6 +2735,11 @@ pub async fn refresh_remote_with_policy(
         }
         let reason = "failed recently, backing off";
         debug!("Skipping fetch for {} ({})", name, reason);
+        // A failed refresh of a mirror-seeded origin still leaves usable
+        // refs. Preserve the same fallback while the refresh is backed off.
+        if policy == RemoteFetchPolicy::IfMissing {
+            return Ok(FetchOutcome::StaleLocalRef(reason.into()));
+        }
         return Ok(FetchOutcome::BackedOff);
     }
 
@@ -2601,20 +2750,6 @@ pub async fn refresh_remote_with_policy(
     if should_fetch {
         debug!("Fetching remote {}", name);
 
-        let mut fetch_args = vec!["fetch", "--prune"];
-        if name != "origin"
-            && !url.contains("torvalds/linux.git")
-            && !url.contains("stable/linux.git")
-        {
-            fetch_args.push("--no-tags");
-        }
-        fetch_args.push(name);
-        if let Some(specs) = refspecs {
-            for spec in specs {
-                fetch_args.push(spec.as_str());
-            }
-        }
-
         // Dynamically scale timeout: 30 minutes for heavy initial fetches, 5 minutes for routine updates
         let timeout_duration = if just_added || !has_refs {
             std::time::Duration::from_secs(1800)
@@ -2623,7 +2758,15 @@ pub async fn refresh_remote_with_policy(
         };
 
         let started = std::time::Instant::now();
-        let mut attempt = fetch_remote(repo_path, name, &fetch_args, timeout_duration).await;
+        let mut attempt = fetch_remote(
+            remote_guard.clone(),
+            repo_path,
+            name,
+            tags,
+            refspecs,
+            timeout_duration,
+        )
+        .await;
 
         // Git reads the commit-graph before it opens a connection, so
         // a graph naming lost objects fails every remote in the same
@@ -2645,7 +2788,15 @@ pub async fn refresh_remote_with_policy(
                     let remaining = timeout_duration
                         .saturating_sub(started.elapsed())
                         .max(GRAPH_RETRY_FLOOR);
-                    attempt = fetch_remote(repo_path, name, &fetch_args, remaining).await;
+                    attempt = fetch_remote(
+                        remote_guard.clone(),
+                        repo_path,
+                        name,
+                        tags,
+                        refspecs,
+                        remaining,
+                    )
+                    .await;
                     match &attempt {
                         Ok(()) => info!(
                             "Fetch for {} succeeded once the commit-graph was gone",
@@ -2668,12 +2819,31 @@ pub async fn refresh_remote_with_policy(
             Err(message) => error_msg = message,
         }
 
-        if !fetch_ok {
-            // Record failure timestamp for backoff
-            if let Ok(file) = std::fs::File::create(&fail_file) {
-                let _ = file.set_len(0);
+        // A retry can skip fetching after HEAD is published. Own post-fetch
+        // finalization so cancellation cannot skip HEAD initialization. Keep
+        // bounded network discovery outside the global configuration lock,
+        // and retain remote serialization through the filesystem writes.
+        let (completion_repo, completion_name) = (repo_path.to_owned(), name.to_owned());
+        finish_write(async move {
+            let _guard = remote_guard.clone();
+            if fetch_ok {
+                let head = remote_writes::discover_head(&completion_repo, &completion_name).await;
+                finish_config_write(async move {
+                    let _guard = remote_guard;
+                    remote_writes::update_refs(&completion_repo, &completion_name, head.as_deref())
+                        .await
+                })
+                .await?;
+                let _ = tokio::fs::remove_file(&fail_file).await;
+                let _ = tokio::fs::write(&timestamp_file, []).await;
+            } else {
+                let _ = tokio::fs::write(&fail_file, []).await;
             }
+            Ok(())
+        })
+        .await?;
 
+        if !fetch_ok {
             if can_fallback {
                 warn!(
                     "Fetch failed for {} ({}), but local ref exists and is fresh enough (age: {:?}). Falling back to local ref.",
@@ -2683,87 +2853,6 @@ pub async fn refresh_remote_with_policy(
             } else {
                 error!("{}", error_msg);
                 return Err(anyhow::anyhow!(error_msg));
-            }
-        } else {
-            // Clear any failure file and update success timestamp
-            let _ = std::fs::remove_file(&fail_file);
-            if let Ok(file) = std::fs::File::create(&timestamp_file) {
-                let _ = file.set_len(0);
-            }
-        }
-    }
-
-    // Ensure HEAD is set correctly (if we fetched successfully)
-    if should_fetch && fetch_ok {
-        // Requires global config lock
-        let global_lock = get_global_config_lock();
-        let _global_guard = global_lock.lock().await;
-
-        let set_head = crate::git_cmd::in_dir_async(repo_path)
-            .args(GIT_PROTOCOL_RESTRICTIONS)
-            .args(["remote", "set-head", name, "--auto"])
-            .output()
-            .await?;
-
-        if !set_head.status.success() {
-            // Try common default branch names if --auto could not determine HEAD
-            let mut head_resolved = false;
-            for branch in ["master", "main", "for-next", "for-linus"] {
-                let branch_ref = format!("refs/remotes/{}/{}", name, branch);
-                let branch_exists = crate::git_cmd::in_dir_async(repo_path)
-                    .args(["show-ref", "--verify", "-q", &branch_ref])
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-
-                if branch_exists {
-                    let set_explicit = crate::git_cmd::in_dir_async(repo_path)
-                        .args(GIT_PROTOCOL_RESTRICTIONS)
-                        .args(["remote", "set-head", name, branch])
-                        .output()
-                        .await?;
-                    if set_explicit.status.success() {
-                        head_resolved = true;
-                        break;
-                    }
-                }
-            }
-
-            if !head_resolved {
-                tracing::debug!(
-                    "Could not set default HEAD for remote {}: {}",
-                    name,
-                    redact_secret(String::from_utf8_lossy(&set_head.stderr).trim())
-                );
-            }
-        }
-
-        // If we fetched 'origin', also keep local tracking branches (master/main) in sync
-        // with origin so local branches do not become stale over time.
-        if name == "origin" {
-            for default_branch in ["master", "main"] {
-                let remote_ref = format!("refs/remotes/origin/{}", default_branch);
-                let local_ref = format!("refs/heads/{}", default_branch);
-                let remote_exists = crate::git_cmd::in_dir_async(repo_path)
-                    .args(["show-ref", "--verify", "-q", &remote_ref])
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                let local_exists = crate::git_cmd::in_dir_async(repo_path)
-                    .args(["show-ref", "--verify", "-q", &local_ref])
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-
-                if remote_exists && local_exists {
-                    let _ = crate::git_cmd::in_dir_async(repo_path)
-                        .args(["update-ref", &local_ref, &remote_ref])
-                        .output()
-                        .await;
-                }
             }
         }
     }
@@ -3093,6 +3182,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tag_writers_wait_for_each_other_but_branch_fetches_can_proceed() -> Result<()> {
+        use futures_util::FutureExt;
+        use std::time::Duration;
+
+        let upstream = commit_resolution_repo().await?;
+        let local = commit_resolution_repo().await?;
+        let repo = local.path();
+        let url = upstream.path().to_str().unwrap();
+        run_test_git(upstream.path(), &["tag", "release"]).await?;
+        run_test_git(repo, &["remote", "add", "topic", url]).await?;
+        run_test_git(repo, &["config", "fetch.pruneTags", "true"]).await?;
+
+        let remote = Arc::new(get_remote_lock("tag-writer-test").lock_owned().await);
+        let budget = Duration::from_secs(30);
+        let _tags = TAG_FETCH_LOCK.lock().await;
+        let pending = PendingWrites::default();
+        // Poll once without yielding to the current-thread runtime. A fetch
+        // that bypasses the lock will already have registered a writer.
+        for (name, source, specs) in [
+            ("origin", url, vec![]),
+            ("upstream", "/torvalds/linux.git", vec![]),
+            ("stable", "/stable/linux.git", vec![]),
+            ("mirror", url, vec!["+refs/*:refs/*".to_owned()]),
+            ("custom", url, vec!["refs/tags/*:refs/tags/*".to_owned()]),
+        ] {
+            let tags = tag_fetch(name, source, &specs);
+            let fetch = fetch_remote(remote.clone(), repo, name, tags, None, budget);
+            assert!(pending.scope(fetch).now_or_never().is_none(), "{name}");
+        }
+        assert!(
+            pending
+                .scope(fetch_tags(repo, "origin"))
+                .now_or_never()
+                .is_none()
+        );
+        assert!(matches!(pending.finish().now_or_never(), Some(Ok(()))));
+
+        let tags = tag_fetch(
+            "topic",
+            url,
+            &["+refs/heads/*:refs/remotes/topic/*".to_owned()],
+        );
+        tokio::time::timeout(
+            budget,
+            fetch_remote(remote, repo, "topic", tags, None, budget),
+        )
+        .await?
+        .map_err(anyhow::Error::msg)?;
+        run_test_git(repo, &["rev-parse", "--verify", "refs/remotes/topic/main"]).await?;
+        assert!(run_test_git(repo, &["tag", "--list"]).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_worktree_commands_reap_before_unlocking() -> Result<()> {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        let repo = commit_resolution_repo().await?;
+        let ready = repo.path().join("ready");
+        for action in ["add", "remove", "prune"] {
+            let bin = tempfile::tempdir()?;
+            crate::test_support::write_executable_script(
+                &bin.path().join("git"),
+                &format!(
+                    r#"#!/bin/sh
+while [ "$1" = -c ]; do shift 2; done
+if [ "$1 $2" = "rev-parse --git-common-dir" ]; then
+    echo .git
+    exit 0
+fi
+[ "$1 $2" = "worktree {action}" ] || exit 1
+[ "$2" != add ] || [ "$LC_ALL" = C ] || exit 1
+echo $$ > ready
+exec /bin/sleep 60
+"#
+                ),
+            );
+            let mut wt = GitWorktree::allocate(repo.path(), None).await?;
+            let pending = PendingWrites::default();
+            let operation = async {
+                if action == "add" {
+                    wt.populate_no_checkout("HEAD").await
+                } else {
+                    wt.is_managed = true;
+                    wt.remove_registration().await
+                }
+            };
+            // Cancel only once the child is running under the metadata lock.
+            let pid = tokio::select! {
+                result = crate::git_cmd::TEST_GIT_PATH.scope(bin.path().to_owned(),
+                    pending.scope(crate::git_cmd::with_isolated_processes(operation))) =>
+                    panic!("worktree {action} exited early: {result:?}"),
+                pid = timeout(Duration::from_secs(30), async {
+                    loop {
+                        if let Some(pid) = std::fs::read_to_string(&ready).ok()
+                            .and_then(|s| s.trim().parse::<i32>().ok()) {
+                            break pid;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }) => pid?,
+            };
+            timeout(Duration::from_secs(10), pending.finish()).await??;
+            assert!(
+                !crate::process_group::SHARED_WRITER_GROUPS
+                    .lock()
+                    .unwrap()
+                    .contains(&pid)
+            );
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+            assert!(wt.population.try_lock().is_ok());
+            std::fs::remove_file(&ready)?;
+            timeout(Duration::from_secs(30), wt.remove()).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_prune_reports_git_error_before_leftover_registration() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let mut wt = GitWorktree::allocate(repo.path(), None).await?;
+        wt.populate("HEAD").await?;
+        let bin = tempfile::tempdir()?;
+        crate::test_support::write_executable_script(
+            &bin.path().join("git"),
+            "#!/bin/sh\necho \"$* failed during test\" >&2\nexit 1\n",
+        );
+        let error = crate::git_cmd::TEST_GIT_PATH
+            .scope(bin.path().to_owned(), wt.remove())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("worktree prune failed during test")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn allocated_worktree_survives_cancelled_population() -> Result<()> {
         let repo = commit_resolution_repo().await?;
         let parent = tempfile::tempdir()?;
@@ -3209,6 +3439,444 @@ mod tests {
             let registered =
                 run_test_git(repo.path(), &["worktree", "list", "--porcelain"]).await?;
             assert!(!registered.contains(&path.to_string_lossy().to_string()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_config_writer_retains_its_lock_until_finished() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let path = repo.path().join("config.lock");
+        let writer_path = path.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, released) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(finish_config_write(async move {
+            tokio::fs::write(&writer_path, b"in progress").await?;
+            started.send(()).unwrap();
+            released.await?;
+            tokio::fs::remove_file(writer_path).await?;
+            Ok(())
+        }));
+        ready.await?;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(path.exists());
+        let lock = get_global_config_lock();
+        assert!(lock.try_lock().is_err());
+        finish.send(()).unwrap();
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(60), lock.lock()).await?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_remote_reconfiguration_finishes_under_owned_locks() -> Result<()> {
+        let repo = commit_resolution_repo().await?;
+        let name = "cancelled-reconfiguration";
+        let reference = format!("refs/remotes/{name}/main");
+        run_test_git(repo.path(), &["remote", "add", name, "./old-upstream"]).await?;
+        run_test_git(repo.path(), &["update-ref", &reference, "HEAD"]).await?;
+        let timestamp_dir = repo.path().join(".sashiko/fetch_timestamps");
+        std::fs::create_dir_all(&timestamp_dir)?;
+        std::fs::write(timestamp_dir.join(name), [])?;
+        std::fs::write(timestamp_dir.join(format!("{name}.fail")), [])?;
+
+        let ready = repo.path().join("writer-ready");
+        let release = repo.path().join("writer-release");
+        crate::test_support::write_executable_script(
+            &repo.path().join(".git/hooks/reference-transaction"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = prepared ]; then\n  touch '{}'\n  while [ ! -f '{}' ]; do sleep .01; done\nfi\nexit 0\n",
+                ready.display(),
+                release.display()
+            ),
+        );
+
+        let pending = PendingWrites::default();
+        let caller_pending = pending.clone();
+        let remote_lock = get_remote_lock(name);
+        let path = repo.path().to_owned();
+        let refspec = format!("+refs/heads/topic:refs/remotes/{name}/topic");
+        let caller_refspec = refspec.clone();
+        let caller = tokio::spawn(async move {
+            caller_pending
+                .scope(crate::git_cmd::with_isolated_processes(
+                    refresh_remote_with_policy(
+                        &path,
+                        name,
+                        "./new-upstream",
+                        RemoteFetchPolicy::IfMissing,
+                        Some(&[caller_refspec]),
+                    ),
+                ))
+                .await
+        });
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        caller.abort();
+        let result = caller.await;
+        let remote_still_locked = remote_lock.try_lock().is_err();
+        std::fs::write(release, [])?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), pending.finish()).await??;
+        started?;
+        assert!(result.unwrap_err().is_cancelled());
+        assert!(remote_still_locked);
+        assert!(remote_lock.try_lock().is_ok());
+        assert!(get_commit_hash(repo.path(), &reference).await.is_err());
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["config", "--get", &format!("remote.{name}.url")]
+            )
+            .await?,
+            "./new-upstream"
+        );
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["config", "--get-all", &format!("remote.{name}.fetch")]
+            )
+            .await?,
+            refspec
+        );
+        assert!(!timestamp_dir.join(name).exists());
+        assert!(!timestamp_dir.join(format!("{name}.fail")).exists());
+        assert!(!repo.path().join(".git/config.lock").exists());
+        assert!(!repo.path().join(format!(".git/{reference}.lock")).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_checkout_write_keeps_directory_until_term_handler_exits() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let parent = tempfile::tempdir()?;
+        let mut worktree = GitWorktree::allocate(parent.path(), Some(parent.path())).await?;
+        let path = worktree.path.clone();
+        let mut command = Command::new("sh");
+        command.current_dir(&path).args(["-c",
+            "trap 'touch stopping; while ! test -f release; do sleep .01; done; exit 0' TERM; touch ready; while :; do sleep 1; done"]);
+        let pending = PendingWrites::default();
+        let wait_for = |name: &'static str| {
+            let marker = path.join(name);
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let start = Instant::now();
+                while !marker.try_exists()? {
+                    anyhow::ensure!(start.elapsed() < Duration::from_secs(30), "missing {name}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            })
+        };
+        // A patch larger than the pipe must not prevent cancellation.
+        let input = vec![0; 2 * 1024 * 1024];
+        tokio::select! {
+            result = pending.scope(crate::git_cmd::with_isolated_processes(
+                worktree.write_checkout(command, Some(&input))
+            )) => panic!("checkout writer exited early: {result:?}"),
+            ready = wait_for("ready") => ready??,
+        }
+        // The reaper runs on this same thread. Freeze its escalation timer
+        // before yielding to it. The blocking marker wait prevents Tokio
+        // from auto-advancing time while the shell handles SIGTERM.
+        tokio::time::pause();
+        wait_for("stopping").await??;
+        let locked = worktree.population.try_lock().is_err();
+        std::fs::write(path.join("release"), [])?;
+        tokio::time::resume();
+        assert!(locked);
+        worktree.remove_directory().await?;
+        tokio::time::timeout(Duration::from_secs(10), pending.finish()).await??;
+        assert!(worktree.population.try_lock().is_ok());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_tracking_ref_alone_does_not_skip_fetch() -> Result<()> {
+        let upstream = commit_resolution_repo().await?;
+        let repo = commit_resolution_repo().await?;
+        let name = "unfinished";
+        let url = upstream.path().to_str().unwrap();
+        run_test_git(repo.path(), &["remote", "add", name, url]).await?;
+        run_test_git(
+            repo.path(),
+            &["update-ref", "refs/remotes/unfinished/main", "HEAD"],
+        )
+        .await?;
+        ensure_remote_if_missing(repo.path(), name, url, None).await?;
+        assert!(
+            repo.path()
+                .join(".sashiko/fetch_timestamps/unfinished")
+                .exists()
+        );
+        assert!(!repo.path().join(".git/FETCH_HEAD").exists());
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["symbolic-ref", "refs/remotes/unfinished/HEAD"]
+            )
+            .await?,
+            "refs/remotes/unfinished/main"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_fetch_finishes_head_initialization_before_retry() -> Result<()> {
+        let upstream = commit_resolution_repo().await?;
+        run_test_git(upstream.path(), &["branch", "-m", "topic"]).await?;
+        let repo = commit_resolution_repo().await?;
+        let name = "cancelled-head-finalization";
+        let url = upstream.path().to_str().unwrap().to_owned();
+        run_test_git(repo.path(), &["remote", "add", name, &url]).await?;
+        run_test_git(
+            repo.path(),
+            &[
+                "config",
+                &format!("remote.{name}.followRemoteHEAD"),
+                "never",
+            ],
+        )
+        .await?;
+        let upload_pack = repo.path().join("upload-pack");
+        let fetched = repo.path().join("upload-started");
+        let ready = repo.path().join("discovery-ready");
+        let release = repo.path().join("discovery-release");
+        crate::test_support::write_executable_script(
+            &upload_pack,
+            &format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then\n  touch '{}'\n  while [ ! -f '{}' ]; do sleep .01; done\nelse\n  touch '{}'\nfi\nexec git-upload-pack \"$@\"\n",
+                fetched.display(),
+                ready.display(),
+                release.display(),
+                fetched.display()
+            ),
+        );
+        run_test_git(
+            repo.path(),
+            &[
+                "config",
+                &format!("remote.{name}.uploadpack"),
+                upload_pack.to_str().unwrap(),
+            ],
+        )
+        .await?;
+
+        let pending = PendingWrites::default();
+        let caller_pending = pending.clone();
+        let remote_lock = get_remote_lock(name);
+        let path = repo.path().to_owned();
+        let caller_url = url.clone();
+        let caller = tokio::spawn(async move {
+            caller_pending
+                .scope(crate::git_cmd::with_isolated_processes(
+                    ensure_remote_if_missing(&path, name, &caller_url, None),
+                ))
+                .await
+        });
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        caller.abort();
+        let result = caller.await;
+        let remote_still_locked = remote_lock.try_lock().is_err();
+        std::fs::write(release, [])?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), pending.finish()).await??;
+        started?;
+        assert!(result.unwrap_err().is_cancelled());
+        assert!(remote_still_locked);
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["symbolic-ref", &format!("refs/remotes/{name}/HEAD")]
+            )
+            .await?,
+            format!("refs/remotes/{name}/topic")
+        );
+        // The completed initialization lets the retry use local refs without
+        // another fetch or HEAD advertisement, even with no working transport.
+        std::fs::remove_file(upload_pack)?;
+        assert!(matches!(
+            refresh_remote_with_policy(repo.path(), name, &url, RemoteFetchPolicy::IfMissing, None)
+                .await?,
+            FetchOutcome::Skipped
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_discovery_preserves_custom_heads_and_common_fallbacks() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let upstream = commit_resolution_repo().await?;
+        run_test_git(upstream.path(), &["branch", "-m", "topic"]).await?;
+        run_test_git(upstream.path(), &["branch", "main"]).await?;
+        let branch = crate::git_cmd::in_dir_async(upstream.path())
+            .arg("branch")
+            .arg(std::ffi::OsStr::from_bytes(b"unrelated-\xff"))
+            .output()
+            .await?;
+        assert!(branch.status.success());
+        let repo = commit_resolution_repo().await?;
+        ensure_remote(
+            repo.path(),
+            "custom-head",
+            upstream.path().to_str().unwrap(),
+            true,
+        )
+        .await?;
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["symbolic-ref", "refs/remotes/custom-head/HEAD"]
+            )
+            .await?,
+            "refs/remotes/custom-head/topic"
+        );
+        let changed = crate::git_cmd::in_dir_async(upstream.path())
+            .args(["symbolic-ref", "HEAD"])
+            .arg(std::ffi::OsStr::from_bytes(b"refs/heads/unrelated-\xff"))
+            .output()
+            .await?;
+        assert!(changed.status.success());
+        ensure_remote(
+            repo.path(),
+            "custom-head",
+            upstream.path().to_str().unwrap(),
+            true,
+        )
+        .await?;
+        let head = crate::git_cmd::in_dir_async(repo.path())
+            .args(["symbolic-ref", "refs/remotes/custom-head/HEAD"])
+            .output()
+            .await?;
+        assert!(head.status.success());
+        assert_eq!(head.stdout, b"refs/remotes/custom-head/unrelated-\xff\n");
+        run_test_git(
+            repo.path(),
+            &["update-ref", "refs/remotes/custom-head/main", "HEAD"],
+        )
+        .await?;
+        // Missing advertised branches retain the existing common-name fallback.
+        remote_writes::update_refs(
+            repo.path(),
+            "custom-head",
+            Some(std::ffi::OsStr::new("missing")),
+        )
+        .await?;
+        assert_eq!(
+            run_test_git(
+                repo.path(),
+                &["symbolic-ref", "refs/remotes/custom-head/HEAD"]
+            )
+            .await?,
+            "refs/remotes/custom-head/main"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_shared_ref_writes_finish_without_stranding_locks() -> Result<()> {
+        for reference in ["refs/heads/master", "refs/heads/main"] {
+            let repo = commit_resolution_repo().await?;
+            run_test_git(repo.path(), &["remote", "add", "origin", "."]).await?;
+            run_test_git(repo.path(), &["branch", "master"]).await?;
+            run_test_git(
+                repo.path(),
+                &["config", "remote.origin.followRemoteHEAD", "always"],
+            )
+            .await?;
+            run_test_git(
+                repo.path(),
+                &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            )
+            .await?;
+            run_test_git(
+                repo.path(),
+                &["update-ref", "refs/remotes/origin/master", "HEAD"],
+            )
+            .await?;
+            let ready = repo.path().join("writer-ready");
+            let release = repo.path().join("writer-release");
+            crate::test_support::write_executable_script(
+                &repo.path().join(".git/hooks/reference-transaction"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = prepared ] && grep -q ' {reference}$'; then\n  printf '%s' \"$PPID\" > '{}'\n  while [ ! -f '{}' ]; do sleep .01; done\nfi\nexit 0\n",
+                    ready.display(),
+                    release.display()
+                ),
+            );
+            let pending = PendingWrites::default();
+            let caller_pending = pending.clone();
+            let remote_lock = get_remote_lock("cancelled-shared-ref-test");
+            let guard = remote_lock.clone().lock_owned().await;
+            let path = repo.path().to_owned();
+            let caller = tokio::spawn(async move {
+                caller_pending
+                    .scope(crate::git_cmd::with_isolated_processes(
+                        finish_config_write(async move {
+                            let _guard = guard;
+                            remote_writes::update_refs(
+                                &path,
+                                "origin",
+                                Some(std::ffi::OsStr::new("main")),
+                            )
+                            .await
+                        }),
+                    ))
+                    .await
+            });
+            let pgid = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    if let Some(pgid) = std::fs::read_to_string(&ready)
+                        .ok()
+                        .and_then(|value| value.parse::<i32>().ok())
+                    {
+                        break pgid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            let lockfile = repo.path().join(format!(".git/{reference}.lock"));
+            assert!(lockfile.exists());
+            assert!(remote_lock.try_lock().is_err());
+            assert!(
+                crate::process_group::SHARED_WRITER_GROUPS
+                    .lock()
+                    .unwrap()
+                    .contains(&pgid)
+            );
+            if reference == "refs/heads/main" {
+                // Shutdown must let Git's signal handlers remove its locks,
+                // including when a reference hook prevents normal completion.
+                crate::process_group::terminate_group(pgid);
+            } else {
+                std::fs::write(release, [])?;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), pending.finish()).await??;
+            assert!(
+                !crate::process_group::SHARED_WRITER_GROUPS
+                    .lock()
+                    .unwrap()
+                    .contains(&pgid)
+            );
+            assert!(!lockfile.exists());
+            assert!(!repo.path().join(".git/config.lock").exists());
+            assert!(remote_lock.try_lock().is_ok());
+            assert_eq!(
+                run_test_git(repo.path(), &["symbolic-ref", "refs/remotes/origin/HEAD"]).await?,
+                "refs/remotes/origin/main"
+            );
         }
         Ok(())
     }
@@ -4392,6 +5060,15 @@ mod tests {
             ])
             .output()?;
 
+        run_test_git(
+            repo_path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/myremote/HEAD",
+                "refs/remotes/myremote/main",
+            ],
+        )
+        .await?;
         // ensure_remote_if_missing should succeed without network I/O because local ref exists
         let res = ensure_remote_if_missing(
             repo_path,
@@ -4442,6 +5119,15 @@ mod tests {
             ])
             .output()?;
 
+        run_test_git(
+            repo_path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/backed_off_remote/HEAD",
+                "refs/remotes/backed_off_remote/main",
+            ],
+        )
+        .await?;
         // Create a recent failure timestamp file to simulate a background sync failure
         let timestamp_dir = repo_path.join(".sashiko/fetch_timestamps");
         std::fs::create_dir_all(&timestamp_dir)?;

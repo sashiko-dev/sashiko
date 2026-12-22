@@ -466,6 +466,14 @@ pub enum FailedToApplyOutcome {
 }
 
 #[cfg(feature = "server")]
+pub(crate) struct FailedBaseline<'a> {
+    pub model_name: &'a str,
+    pub prompts_hash: &'a str,
+    pub provider: &'a str,
+    pub logs: &'a str,
+}
+
+#[cfg(feature = "server")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredPrerequisitePatch {
     pub(crate) git_patch_id: Option<String>,
@@ -13020,6 +13028,41 @@ impl Database {
         }
     }
 
+    /// The progress poll only needs the live queue state and the last
+    /// preparation record. Leave terminal status (including embargo handling)
+    /// to the normal patchset view, which the client refreshes on transition.
+    pub async fn get_patchset_preparation(&self, id: i64) -> Result<Option<serde_json::Value>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT CASE WHEN status IN ('Pending', 'In Review') THEN status END,
+                    CASE WHEN status = 'In Review' THEN baseline_logs END
+             FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        drop(rows);
+        let status: Option<String> = row.get(0)?;
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            preparation: Option<serde_json::Value>,
+        }
+        let preparation = crate::compression::get_compressed_string_opt(&row, 1)?
+            .and_then(|logs| serde_json::from_str::<Vec<Entry>>(&logs).ok())
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .rev()
+                    .find_map(|entry| entry.preparation)
+            });
+        Ok(Some(
+            serde_json::json!({"status": status, "preparation": preparation}),
+        ))
+    }
+
     pub async fn get_patchset_summary(
         &self,
         id: i64,
@@ -13314,12 +13357,7 @@ impl Database {
         }
     }
 
-    pub async fn get_patchset_details_by_slug(
-        &self,
-        slug: &str,
-        page: Option<u32>,
-        limit: Option<u32>,
-    ) -> Result<Option<serde_json::Value>> {
+    pub async fn find_patchset_id_by_slug(&self, slug: &str) -> Result<Option<i64>> {
         let mut rows = self
             .read_conn()
             .query(
@@ -13327,14 +13365,19 @@ impl Database {
                 libsql::params![slug],
             )
             .await?;
-        if let Ok(Some(row)) = rows.next().await {
-            let id: i64 = row.get(0)?;
-            drop(row);
-            drop(rows);
-            return self.get_patchset_details(id, page, limit).await;
-        }
+        Ok(rows.next().await?.map(|row| row.get(0)).transpose()?)
+    }
 
-        Ok(None)
+    pub async fn get_patchset_details_by_slug(
+        &self,
+        slug: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Option<serde_json::Value>> {
+        match self.find_patchset_id_by_slug(slug).await? {
+            Some(id) => self.get_patchset_details(id, page, limit).await,
+            None => Ok(None),
+        }
     }
 
     pub async fn get_patchset_summary_by_slug(
@@ -13343,21 +13386,10 @@ impl Database {
         page: Option<u32>,
         limit: Option<u32>,
     ) -> Result<Option<serde_json::Value>> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT id FROM patchsets WHERE slug = ?",
-                libsql::params![slug],
-            )
-            .await?;
-        if let Ok(Some(row)) = rows.next().await {
-            let id: i64 = row.get(0)?;
-            drop(row);
-            drop(rows);
-            return self.get_patchset_summary(id, page, limit).await;
+        match self.find_patchset_id_by_slug(slug).await? {
+            Some(id) => self.get_patchset_summary(id, page, limit).await,
+            None => Ok(None),
         }
-
-        Ok(None)
     }
 
     /// Fetches full details for a single review record by review ID, including
@@ -14485,12 +14517,32 @@ impl Database {
         started_subject: &str,
         started_had_body: bool,
     ) -> Result<FailedToApplyOutcome> {
+        self.complete_failed_to_apply_or_requeue_with_baseline(
+            id,
+            started_cover_id,
+            started_subject,
+            started_had_body,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_failed_to_apply_or_requeue_with_baseline(
+        &self,
+        id: i64,
+        started_cover_id: Option<&str>,
+        started_subject: &str,
+        started_had_body: bool,
+        baseline: Option<&FailedBaseline<'_>>,
+    ) -> Result<FailedToApplyOutcome> {
         if let Some(claim) = self.patchset_claim
             && claim.patchset_id != id
         {
             return Ok(FailedToApplyOutcome::Superseded);
         }
 
+        // Compress potentially large application logs before taking the write lock.
+        let logs = crate::compression::compress_opt_string_async(baseline.map(|b| b.logs)).await;
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
 
@@ -14563,9 +14615,30 @@ impl Database {
             }
         }
 
-        let updated = tx_db
-            .complete_patchset_review(id, ReviewStatus::FailedToApply.as_str(), None)
-            .await?;
+        // The generation and late-cover checks above are protected by this
+        // immediate transaction. Publish the result only for a terminal run.
+        let updated = if let Some(baseline) = baseline {
+            tx_db
+                .execute(
+                    "UPDATE patchsets
+                    SET status = 'Failed To Apply', failed_reason = NULL, baseline_id = NULL,
+                        model_name = ?, prompts_git_hash = ?, baseline_logs = ?, provider = ?
+                  WHERE id = ?",
+                    libsql::params![
+                        baseline.model_name,
+                        baseline.prompts_hash,
+                        logs,
+                        baseline.provider,
+                        id
+                    ],
+                )
+                .await?
+                > 0
+        } else {
+            tx_db
+                .complete_patchset_review(id, ReviewStatus::FailedToApply.as_str(), None)
+                .await?
+        };
         tx.commit().await?;
         Ok(if updated {
             FailedToApplyOutcome::MarkedFailedToApply
@@ -14586,6 +14659,19 @@ impl Database {
         status: &str,
         failed_reason: Option<&str>,
     ) -> Result<bool> {
+        self.complete_patchset_review_with_logs(id, status, failed_reason, None)
+            .await
+    }
+
+    /// Preparation failures publish their final progress in the same write
+    /// as the failure reason. Later review outcomes retain the ready logs.
+    pub(crate) async fn complete_patchset_review_with_logs(
+        &self,
+        id: i64,
+        status: &str,
+        failed_reason: Option<&str>,
+        preparation_logs: Option<&str>,
+    ) -> Result<bool> {
         if status == ReviewStatus::Cancelled.as_str() {
             let updated = self
                 .execute(
@@ -14595,34 +14681,32 @@ impl Database {
                 .await?;
             return Ok(updated > 0);
         }
-        if let Some(claim) = self.patchset_claim {
-            if claim.patchset_id != id {
-                return Ok(false);
-            }
-            let updated = self
-                .execute(
-                    "UPDATE patchsets
-                        SET status = ?, failed_reason = ?
-                      WHERE id = ?
-                        AND status = 'In Review'
-                        AND EXISTS (
+        let (claim_id, generation) = self.claim_params();
+        let logs = crate::compression::compress_opt_string_async(preparation_logs).await;
+        let updated = self
+            .execute(
+                "UPDATE patchsets
+                    SET status = ?, failed_reason = ?, baseline_logs = COALESCE(?, baseline_logs)
+                  WHERE id = ? AND status != 'Cancelled'
+                    AND (? IS NULL OR (
+                        id = ? AND status = 'In Review' AND EXISTS (
                             SELECT 1 FROM meta m
                              WHERE m.key = 'patchset_active_gen:' || CAST(patchsets.id AS TEXT)
                                AND CAST(m.value AS INTEGER) = ?
-                        )",
-                    libsql::params![status, failed_reason, id, claim.generation],
-                )
-                .await?;
-            Ok(updated > 0)
-        } else {
-            let updated = self
-                .execute(
-                    "UPDATE patchsets SET status = ?, failed_reason = ? WHERE id = ? AND status != 'Cancelled'",
-                    libsql::params![status, failed_reason, id],
-                )
-                .await?;
-            Ok(updated > 0)
-        }
+                        )
+                    ))",
+                libsql::params![
+                    status,
+                    failed_reason,
+                    logs,
+                    id,
+                    claim_id,
+                    claim_id,
+                    generation
+                ],
+            )
+            .await?;
+        Ok(updated > 0)
     }
 
     pub async fn update_patchset_status(&self, id: i64, status: &str) -> Result<()> {
@@ -14660,7 +14744,8 @@ impl Database {
         let tx_db = self.with_connection((*tx).clone());
         let count = tx_db
             .execute(
-                "UPDATE patchsets SET status = 'In Review', failed_reason = NULL WHERE id = ? AND status = 'Pending'",
+                "UPDATE patchsets SET status = 'In Review', failed_reason = NULL, baseline_logs = NULL
+                 WHERE id = ? AND status = 'Pending'",
                 libsql::params![id],
             )
             .await?;
@@ -14680,7 +14765,8 @@ impl Database {
         let tx_db = self.with_connection((*tx).clone());
         let count = tx_db
             .execute(
-                "UPDATE patchsets SET status = 'In Review' WHERE id = ? AND COALESCE(status, '') != 'Cancelled'",
+                "UPDATE patchsets SET status = 'In Review', failed_reason = NULL, baseline_logs = NULL
+                 WHERE id = ? AND COALESCE(status, '') != 'Cancelled'",
                 libsql::params![id],
             )
             .await?;
@@ -16282,10 +16368,10 @@ impl Database {
         let should_increment = current_status.as_deref() == Some("Reviewed");
 
         // 2. Reset patchset status to Pending; the new attempt records its
-        // own failure reason, if any.
+        // own progress and failure reason, if any.
         tx_db
             .execute(
-                "UPDATE patchsets SET status = 'Pending', failed_reason = NULL WHERE id = ?",
+                "UPDATE patchsets SET status = 'Pending', failed_reason = NULL, baseline_logs = NULL WHERE id = ?",
                 libsql::params![id],
             )
             .await?;
@@ -17092,7 +17178,9 @@ impl Database {
                         // fetch is already in flight so a concurrent caller cannot
                         // overwrite or hijack attribution.
                         tx_db.execute(
-                            "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?, mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
+                            "UPDATE patchsets SET status = 'Fetching', failed_reason = NULL, baseline_logs = NULL,
+                                    subject = ?, skip_filters = ?, only_filters = ?, mr_url = ?, mr_title = ?,
+                                    mr_number = ?, slug = ?, version = COALESCE(?, version) WHERE id = ?",
                             libsql::params![effective_subject, skip_filters_json.clone(), only_filters_json.clone(), mr_url, mr_title, mr_number, slug, effective_ver, id]
                         ).await?;
                     } else {
@@ -17105,6 +17193,7 @@ impl Database {
                             "UPDATE patchsets
                                 SET status = 'Fetching',
                                     failed_reason = NULL,
+                                    baseline_logs = NULL,
                                     subject = ?,
                                     skip_filters = ?,
                                     only_filters = ?,
@@ -17292,6 +17381,27 @@ impl Database {
         Ok(count)
     }
 
+    /// Publish preparation progress without replacing a forced baseline or
+    /// model metadata. A superseded attempt cannot overwrite the current run.
+    pub async fn update_patchset_preparation_logs(&self, id: i64, logs: &str) -> Result<()> {
+        let (claim_ps_id, claim_gen) = self.claim_params();
+        let compressed = crate::compression::compress_opt_string_async(Some(logs)).await;
+        self.execute(
+            "UPDATE patchsets SET baseline_logs = ?
+             WHERE id = ? AND status = 'In Review'
+               AND (? IS NULL OR (
+                   patchsets.id = ? AND EXISTS (
+                       SELECT 1 FROM meta m
+                       WHERE m.key = 'patchset_active_gen:' || CAST(patchsets.id AS TEXT)
+                         AND CAST(m.value AS INTEGER) = ?
+                   )
+               ))",
+            libsql::params![compressed, id, claim_ps_id, claim_ps_id, claim_gen],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_patchset_baseline_info(
         &self,
         id: i64,
@@ -17383,7 +17493,8 @@ impl Database {
         let count_ps = tx_db
             .execute(
                 format!(
-                    "UPDATE patchsets SET status = '{}' WHERE status IN ('In Review', 'Reviewing')",
+                    "UPDATE patchsets SET status = '{}', failed_reason = NULL, baseline_logs = NULL
+                     WHERE status IN ('In Review', 'Reviewing')",
                     status_pending
                 )
                 .as_str(),
@@ -41148,6 +41259,39 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .unwrap()
             .get(0)?;
         assert_eq!(summary_status, "Cancelled");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resubmitting_clears_preparation_logs_before_fetch() -> Result<()> {
+        let db = setup_db().await;
+        let mid = "refetch@sashiko.local";
+        let submit =
+            || db.create_fetching_patchset(mid, "resubmit", None, None, None, None, None, None);
+        let id = submit().await?;
+        for status in [
+            "Failed",
+            "Cancelled",
+            "Failed To Apply",
+            "FailedToApply",
+            "Fetching",
+        ] {
+            db.execute(
+                "UPDATE patchsets SET status = ?, failed_reason = 'old failure', baseline_logs = ? WHERE id = ?",
+                libsql::params![status, r#"[{"preparation":{"status":"failed"}}]"#, id],
+            )
+            .await?;
+            assert_eq!(submit().await?, id);
+            let row = db.get_patchset_summary(id, None, None).await?.unwrap();
+            assert_eq!(row["status"], "Fetching");
+            assert!(row["failed_reason"].is_null());
+            assert!(row["baseline_logs"].is_null());
+        }
+        db.fail_fetching_patchset(mid, "fetch failed").await?;
+        let row = db.get_patchset_summary(id, None, None).await?.unwrap();
+        assert_eq!(row["status"], "Failed");
+        assert_eq!(row["failed_reason"], "fetch failed");
+        assert!(row["baseline_logs"].is_null());
         Ok(())
     }
 

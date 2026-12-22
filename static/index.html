@@ -2462,12 +2462,151 @@
             `;
         }
 
+        // Older rows can still have baseline logs from a previous submission.
+        function awaitingPreparation(data) {
+            return data.status === 'Fetching' || data.status === 'Pending';
+        }
+
+        function preparationProgress(data) {
+            if (awaitingPreparation(data)) return null;
+            // The lightweight progress response omits the baseline log.
+            if ('preparation' in data) return data.preparation;
+            try {
+                const entries = JSON.parse(data.baseline_logs || 'null');
+                if (!Array.isArray(entries)) return null;
+                return entries.findLast(entry => entry?.preparation)?.preparation || null;
+            } catch (_) { return null; }
+        }
+
+        function patchsetFailureTitle(data) {
+            const progress = preparationProgress(data);
+            if (progress) return progress.status === 'ready' ? 'Review Failed' : 'Review Preparation Failed';
+            return data.reviews?.length > 0 ? 'Review Failed' : 'Ingestion Failed';
+        }
+
+        function renderPreparationProgress(data, now = Date.now() / 1000) {
+            const progress = preparationProgress(data);
+            if (!progress) return '';
+            const number = value => Number.isFinite(Number(value)) ? Number(value) : 0;
+            const active = data.status === 'In Review' && ['running', 'retry_waiting'].includes(progress.status);
+            const labels = { running: 'Preparing', retry_waiting: 'Waiting to retry', ready: 'Ready for AI review', no_baseline: 'No applicable baseline', failed: 'Failed' };
+            const label = !active && ['running', 'retry_waiting'].includes(progress.status) ? 'Interrupted' : (labels[progress.status] || 'Unknown');
+            const end = active ? now : number(progress.finished_at);
+            const elapsed = end > 0 ? `${Math.max(0, Math.floor(end - number(progress.stage_started_at)))} seconds` : 'Not running';
+            const retry = active && progress.status === 'retry_waiting'
+                ? `<div class="kv"><div class="label">Retry in:</div><div>${Math.max(0, Math.ceil(number(progress.retry_at) - now))} seconds</div></div>` : '';
+            const history = Array.isArray(progress.timed_out_attempts) ? progress.timed_out_attempts.map(attempt =>
+                `<li>Attempt ${number(attempt.attempt)} timed out: ${escapeHtml(attempt.stage_label || 'Unknown stage')} (${escapeHtml(formatDate(attempt.timed_out_at, true))})</li>`
+            ).join('') : '';
+            return `<div class="section"><h2>Review preparation — ${escapeHtml(label)}</h2>
+                <div class="kv"><div class="label">Stage:</div><div>${escapeHtml(progress.stage_label || 'Unknown')}</div></div>
+                <div class="kv"><div class="label">Attempt:</div><div>${number(progress.attempt)} / ${number(progress.total_attempts)}</div></div>
+                <div class="kv"><div class="label">Stage started:</div><div>${escapeHtml(formatDate(progress.stage_started_at, true))}</div></div>
+                <div class="kv"><div class="label">Stage elapsed:</div><div>${elapsed}</div></div>
+                <div class="kv"><div class="label">Attempt timeout:</div><div>${number(progress.timeout_seconds)} seconds</div></div>
+                ${retry}${history ? `<h3>Earlier timeouts</h3><ul>${history}</ul>` : ''}
+                </div>`;
+        }
+
+        function needsPreparationPoll(data) {
+            // A pending rerun may still carry the previous run's logs.
+            if (data.status === 'Pending') return true;
+            if (data.status !== 'In Review') return false;
+            const progress = preparationProgress(data);
+            return !progress || ['running', 'retry_waiting'].includes(progress.status);
+        }
+
+        function pollPreparation(data, id, query) {
+            if (!needsPreparationPoll(data)) return;
+            const element = document.getElementById('preparation-progress');
+            if (!element) return;
+            const status = data.status;
+            const viewHash = window.location.hash;
+            const isCurrent = () => window.location.hash === viewHash &&
+                document.getElementById('preparation-progress') === element;
+            const interval = 10000;
+            let delay = interval;
+            function visible() {
+                if (!isCurrent()) return false;
+                if (!document.hidden) return true;
+                document.addEventListener('visibilitychange', refresh, { once: true });
+                return false;
+            }
+            async function refresh() {
+                if (!visible()) return;
+                try {
+                    const response = await fetch(`/api/patchset/preparation?id=${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(15000) });
+                    if ([401, 403, 404].includes(response.status)) return;
+                    if (!response.ok) throw new Error('Progress refresh failed');
+                    const current = await response.json();
+                    if (!visible()) return;
+                    if (current.status !== status || !needsPreparationPoll(current)) {
+                        await renderPatchsetView(id, query);
+                        return;
+                    }
+                    element.innerHTML = renderPreparationProgress(current);
+                    delay = interval;
+                } catch (_) {
+                    delay = Math.min(delay * 2, 120000);
+                }
+                if (isCurrent()) setTimeout(refresh, delay);
+            }
+            setTimeout(refresh, delay);
+        }
+
+        function renderBaselineSection(data) {
+            const baselineLogs = awaitingPreparation(data) ? null : data.baseline_logs;
+            let logs;
+            try { logs = JSON.parse(baselineLogs); } catch (_) {}
+
+            let contentHtml = '';
+            if (Array.isArray(logs)) {
+                // Preserve the original indexes used by the baseline log links.
+                const rows = logs.map((item, idx) => {
+                    if (!item || item.preparation) return '';
+                    const badgeCls = item.status === 'Applied' ? 'status-Applied' : item.status === 'Skipped' ? 'status-Skipped' : 'status-Failed';
+                    const badgeLabel = item.status === 'Applied' || item.status === 'Skipped' ? item.status : 'Failed';
+                    return `<tr><td class="bl-table-cell">${escapeHtml(item.baseline)}</td><td class="bl-table-cell"><span class="status-badge ${badgeCls}">${badgeLabel}</span></td><td class="bl-table-cell" style="text-align:right;"><a href="#/log/baseline/${encodeURIComponent(data.slug || data.message_id || data.id)}/${idx}" style="font-weight:600; color:var(--text-muted); text-decoration:none; font-size:0.85em;" onmouseover="this.style.color='var(--link)'" onmouseout="this.style.color='var(--text-muted)'">View Log</a></td></tr>`;
+                }).join('');
+                if (rows) contentHtml = `<table style="width:100%; border-collapse:collapse; margin-top:8px;"><thead><tr style="background:var(--code-bg);"><th class="bl-table-header">Baseline</th><th class="bl-table-header" style="width:100px;">Status</th><th class="bl-table-header" style="text-align:right; width:120px;">Log</th></tr></thead><tbody>${rows}</tbody></table>`;
+            } else if (baselineLogs) {
+                const formattedLogs = escapeHtml(baselineLogs)
+                    .replace(/ - passed/g, ' - <span class="text-success-bold">passed</span>')
+                    .replace(/ - failed/g, ' - <span class="text-error-bold">failed</span>')
+                    .replace(/Application successful./g, '<span class="text-success-bold">Application successful.</span>')
+                    .replace(/Application failed./g, '<span class="text-error-bold">Application failed.</span>');
+                contentHtml = `<div class="log-block" style="max-height:300px;">${formattedLogs}</div>`;
+            }
+            if (!contentHtml && !data.baseline) return '';
+
+            let baselineStr = '-';
+            if (data.baseline) {
+                const parts = [data.baseline.branch, data.baseline.commit ? data.baseline.commit.substring(0, 8) : ''].filter(Boolean);
+                if (parts.length > 0) baselineStr = parts.join(' / ');
+            }
+
+            const logId = 'baseline-logs-' + Math.random().toString(36).substr(2, 9);
+            return `
+                <div class="section">
+                    <h2 style="display:flex; align-items:center; gap:10px;">
+                        Baseline
+                        ${contentHtml ? `<button class="toggle-btn" onclick="toggleCollapsible('${logId}', this)" style="font-size:0.8em; font-weight:normal;">▶ Show Details</button>` : ''}
+                    </h2>
+                    <div class="kv"><div class="label">Selected:</div><div>${escapeHtml(baselineStr)}</div></div>
+                    ${contentHtml ? `<div id="${logId}" class="collapsible">${contentHtml}</div>` : ''}
+                </div>
+            `;
+        }
+
         async function renderPatchsetView(id, query = {}) {
+            const viewHash = window.location.hash;
             const page = parseInt(query.page) || 1;
             const limit = parseInt(query.limit) || 50;
             const res = await fetch(`/api/patchset?id=${encodeURIComponent(id)}&page=${page}&limit=${limit}`);
             if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
             const data = await res.json();
+
+            if (window.location.hash !== viewHash) return;
 
             state.patchsetId = id;
             state.patchsetPage = data.page || page;
@@ -2653,7 +2792,7 @@
             const threadHtml = isGitSubmission ? '' : renderThreadTree(data.thread);
             const mailingLists = data.mailing_lists || data.subsystems;
             const mailingListsHtml = mailingLists?.length > 0 ? mailingLists.map(s => `<span class="tag">${escapeHtml(s)}</span>`).join('') : '-';
-            const failureTitle = data.reviews?.length > 0 ? 'Review Failed' : 'Ingestion Failed';
+            const failureTitle = patchsetFailureTitle(data);
             const failureHtml = data.failed_reason ? `<div class="section error-banner" style="margin-bottom:16px;"><h3 style="margin-top:0; color:var(--error-title);">${failureTitle}</h3><div>${escapeHtml(data.failed_reason)}</div></div>` : '';
 
             const modelName = data.model_name || '-';
@@ -2661,50 +2800,7 @@
             const verSrc = data.prompts_git_hash || config.git_hash || config.version;
             const promptsHash = verSrc ? verSrc.substring(0, 8) : '-';
 
-            let baselineStr = '-';
-            if (data.baseline) {
-                const parts = [data.baseline.branch, data.baseline.commit ? data.baseline.commit.substring(0, 8) : ''].filter(Boolean);
-                if (parts.length > 0) baselineStr = parts.join(' / ');
-            }
-
-            let baselineLogsHtml = '';
-            if (data.baseline_logs && !isGitSubmission) {
-                const logId = 'baseline-logs-' + Math.random().toString(36).substr(2, 9);
-                let contentHtml = '';
-                let isJson = false;
-                try {
-                    const logs = JSON.parse(data.baseline_logs);
-                    if (Array.isArray(logs)) {
-                        isJson = true;
-                        const rows = logs.map((item, idx) => {
-                            const badgeCls = item.status === 'Applied' ? 'status-Applied' : item.status === 'Skipped' ? 'status-Skipped' : 'status-Failed';
-                            const badgeLabel = item.status === 'Applied' || item.status === 'Skipped' ? item.status : 'Failed';
-                            return `<tr><td class="bl-table-cell">${escapeHtml(item.baseline)}</td><td class="bl-table-cell"><span class="status-badge ${badgeCls}">${badgeLabel}</span></td><td class="bl-table-cell" style="text-align:right;"><a href="#/log/baseline/${encodeURIComponent(data.slug || data.message_id || data.id)}/${idx}" style="font-weight:600; color:var(--text-muted); text-decoration:none; font-size:0.85em;" onmouseover="this.style.color='var(--link)'" onmouseout="this.style.color='var(--text-muted)'">View Log</a></td></tr>`;
-                        }).join('');
-                        contentHtml = `<table style="width:100%; border-collapse:collapse; margin-top:8px;"><thead><tr style="background:var(--code-bg);"><th class="bl-table-header">Baseline</th><th class="bl-table-header" style="width:100px;">Status</th><th class="bl-table-header" style="text-align:right; width:120px;">Log</th></tr></thead><tbody>${rows}</tbody></table>`;
-                    }
-                } catch (e) {}
-
-                if (!isJson) {
-                    const formattedLogs = escapeHtml(data.baseline_logs)
-                        .replace(/ - passed/g, ' - <span class="text-success-bold">passed</span>')
-                        .replace(/ - failed/g, ' - <span class="text-error-bold">failed</span>')
-                        .replace(/Application successful./g, '<span class="text-success-bold">Application successful.</span>')
-                        .replace(/Application failed./g, '<span class="text-error-bold">Application failed.</span>');
-                    contentHtml = `<div class="log-block" style="max-height:300px;">${formattedLogs}</div>`;
-                }
-
-                baselineLogsHtml = `
-                    <div class="section">
-                        <h2 style="display:flex; align-items:center; gap:10px;">
-                            Baseline
-                            <button class="toggle-btn" onclick="toggleCollapsible('${logId}', this)" style="font-size:0.8em; font-weight:normal;">▶ Show Details</button>
-                        </h2>
-                        <div class="kv"><div class="label">Selected:</div><div>${escapeHtml(baselineStr)}</div></div>
-                        <div id="${logId}" class="collapsible">${contentHtml}</div>
-                    </div>
-                `;
-            }
+            const baselineLogsHtml = isGitSubmission ? '' : renderBaselineSection(data);
 
             let preexistingBugsHtml = '';
             if (data.bugs && Array.isArray(data.bugs) && data.bugs.length > 0) {
@@ -2782,6 +2878,7 @@
                 </div>
                 ${typeof data.mr_url === 'string' && /^https?:\/\//i.test(data.mr_url.trim()) ? `<div class="section"><h2>Merge Request</h2><div style="padding: 12px; background: var(--card-bg); border-radius: 6px; border: 1px solid var(--border);"><a href="${escapeHtml(data.mr_url.trim())}" target="_blank" rel="noopener noreferrer" style="color: var(--link); text-decoration: none; font-weight: 500;">${escapeHtml(data.mr_url.trim())} ↗</a></div></div>` : ''}
                 ${threadHtml ? `<div class="section"><h2>Thread</h2>${threadHtml}</div>` : ''}
+                <div id="preparation-progress">${renderPreparationProgress(data)}</div>
                 ${baselineLogsHtml}
                 ${preexistingBugsHtml}
                 <div class="section">
@@ -2792,6 +2889,7 @@
                 </div>
             `;
 
+            pollPreparation(data, id, query);
             if (query.patch || query.part) {
                 setTimeout(() => {
                     let el = query.part ? document.querySelector(`[data-part="${query.part}"]`) : null;
@@ -2831,7 +2929,7 @@
 
             let logContent = 'Log not found', baselineName = '-', status = '-';
             try {
-                const logs = JSON.parse(data.baseline_logs);
+                const logs = awaitingPreparation(data) ? null : JSON.parse(data.baseline_logs);
                 if (Array.isArray(logs) && logs[idx]) {
                     logContent = logs[idx].log || '(empty log)';
                     baselineName = logs[idx].baseline || '-';

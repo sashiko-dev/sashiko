@@ -1595,6 +1595,13 @@ pub struct ReviewSettings {
     pub worktree_dir: Option<String>,
     #[serde(default = "default_review_timeout")]
     pub timeout_seconds: u64,
+    /// Deadline for one daemon preparation attempt, separate from AI execution.
+    /// Cleanup pauses this deadline and has its own bounded budget.
+    #[serde(default = "default_preparation_timeout")]
+    pub preparation_timeout_seconds: std::num::NonZeroU64,
+    /// Additional fresh-worktree attempts after a preparation timeout.
+    #[serde(default = "default_max_retries")]
+    pub preparation_max_retries: u32,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
     #[serde(default = "default_max_lines_changed")]
@@ -1793,6 +1800,11 @@ fn default_max_files_touched() -> usize {
 
 fn default_review_timeout() -> u64 {
     3600
+}
+
+fn default_preparation_timeout() -> std::num::NonZeroU64 {
+    // The constant default is statically nonzero.
+    std::num::NonZeroU64::new(1800).expect("1800 is nonzero")
 }
 
 fn default_max_retries() -> u32 {
@@ -2941,6 +2953,8 @@ mod tests {
         assert_eq!(settings.review.concurrency, 8);
         // Defaults, as they do for the daemon.
         assert_eq!(settings.review.timeout_seconds, 3600);
+        assert_eq!(settings.review.preparation_timeout_seconds.get(), 1800);
+        assert_eq!(settings.review.preparation_max_retries, 3);
         assert_eq!(settings.server.port, 8080);
         // And the sections it does not have read as absent rather than as an
         // error. The daemon checks for them itself.
@@ -3005,6 +3019,19 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn preparation_settings_require_a_positive_timeout() {
+        let parse =
+            |extra: &str| toml::from_str::<ReviewSettings>(&format!("concurrency = 1\n{extra}"));
+        assert!(parse("preparation_timeout_seconds = 0").is_err());
+        assert!(parse("preparation_timeout_seconds = -1").is_err());
+        let settings =
+            parse("preparation_timeout_seconds = 60\npreparation_max_retries = 0").unwrap();
+        assert_eq!(settings.preparation_timeout_seconds.get(), 60);
+        assert_eq!(settings.preparation_max_retries, 0);
+        assert_eq!(settings.max_retries, 3);
     }
 
     /// The daemon cannot run on a file a local review is happy with, and says so
@@ -3158,12 +3185,14 @@ mod tests {
             .is_none_or(|(_, built)| *built)
     }
 
-    /// Every docs/examples/Settings*.toml loads through the real loader, so
+    const PREPARATION_EXAMPLE: &str = "review-preparation.example.toml";
+
+    /// Every settings example loads through the real loader, so
     /// a removed key or a value an enum no longer accepts fails here rather
     /// than in a user's copy. Provider examples are complete configurations
     /// that docs/llm-providers.md tells users to copy verbatim, and their
-    /// provider must be one the factory knows. The forge examples are
-    /// fragments and load merged over the shipped Settings.toml.
+    /// provider must be one the factory knows. The forge and preparation
+    /// fragments load merged over the shipped Settings.toml.
     #[test]
     fn test_every_example_settings_file_loads() {
         let temp = tempfile::tempdir().unwrap();
@@ -3173,7 +3202,9 @@ mod tests {
         for entry in std::fs::read_dir("docs/examples").unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.starts_with("Settings.") || !name.ends_with(".toml") {
+            if name != PREPARATION_EXAMPLE
+                && !(name.starts_with("Settings.") && name.ends_with(".toml"))
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
@@ -3196,11 +3227,20 @@ mod tests {
         let example: toml::Value =
             toml::from_str(text).unwrap_or_else(|e| panic!("{label} is not TOML: {e}"));
 
-        if name.starts_with("Settings.forge-") {
-            assert!(
-                example.get("ai").is_none() && example.get("review").is_none(),
-                "{label} is a fragment and must not carry [ai] or [review]"
-            );
+        if name == PREPARATION_EXAMPLE || name.starts_with("Settings.forge-") {
+            if name == PREPARATION_EXAMPLE {
+                assert!(
+                    example
+                        .as_table()
+                        .is_some_and(|t| t.len() == 1 && t.contains_key("review")),
+                    "{label} must contain only [review]"
+                );
+            } else {
+                assert!(
+                    example.get("ai").is_none() && example.get("review").is_none(),
+                    "{label} is a fragment and must not carry [ai] or [review]"
+                );
+            }
             let mut merged = base.clone();
             merge_toml(&mut merged, example);
             std::fs::write(copy, toml::to_string(&merged).unwrap()).unwrap();

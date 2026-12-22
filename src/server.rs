@@ -1089,6 +1089,7 @@ pub fn build_router(
         .route("/api/messages", get(list_messages))
         .route("/api/patch", get(get_patchset))
         .route("/api/patchset", get(get_patchset_summary))
+        .route("/api/patchset/preparation", get(get_patchset_preparation))
         .route("/api/message", get(get_message))
         .route("/api/review", get(get_review))
         .route("/api/review_log", get(get_review_log))
@@ -2039,6 +2040,49 @@ async fn attach_patchset_flags(
     Ok(())
 }
 
+async fn resolve_patchset_id(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthUser>,
+    key: &str,
+) -> Result<i64, StatusCode> {
+    if let Ok(id) = key.parse::<i64>() {
+        return is_authenticated_reader(state, headers, auth)
+            .then_some(id)
+            .ok_or(StatusCode::FORBIDDEN);
+    }
+    let id = if key.contains('-') && !key.contains('@') {
+        state.db.find_patchset_id_by_slug(key).await
+    } else {
+        state.db.find_patchset_id_by_msgid(key).await
+    };
+    id.map_err(|e| {
+        error!("Failed to resolve patchset: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn get_patchset_preparation(
+    auth: crate::auth::OptionalAuthUser,
+    OptionalPrincipal(_): OptionalPrincipal,
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PatchQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let id = resolve_patchset_id(&state, &headers, auth.0.as_ref(), &query.id).await?;
+    state
+        .db
+        .get_patchset_preparation(id)
+        .await
+        .map_err(|e| {
+            error!("Failed to load patchset preparation: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 async fn get_patchset(
     auth: crate::auth::OptionalAuthUser,
     OptionalPrincipal(principal): OptionalPrincipal,
@@ -2046,28 +2090,11 @@ async fn get_patchset(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PatchQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let result = if let Ok(id_val) = query.id.parse::<i64>() {
-        if !is_authenticated_reader(&state, &headers, auth.0.as_ref()) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        debug!("Fetching details for patchset id: {}", id_val);
-        state
-            .db
-            .get_patchset_details(id_val, query.page, query.page_size())
-            .await
-    } else if query.id.contains('-') && !query.id.contains('@') {
-        debug!("Fetching details for patchset slug: {}", query.id);
-        state
-            .db
-            .get_patchset_details_by_slug(&query.id, query.page, query.page_size())
-            .await
-    } else {
-        debug!("Fetching details for patchset msgid: {}", query.id);
-        state
-            .db
-            .get_patchset_details_by_msgid(&query.id, query.page, query.page_size())
-            .await
-    };
+    let id = resolve_patchset_id(&state, &headers, auth.0.as_ref(), &query.id).await?;
+    let result = state
+        .db
+        .get_patchset_details(id, query.page, query.page_size())
+        .await;
 
     match result {
         Ok(Some(mut details)) => {
@@ -2163,28 +2190,11 @@ async fn get_patchset_summary(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PatchQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let result = if let Ok(id_val) = query.id.parse::<i64>() {
-        if !is_authenticated_reader(&state, &headers, auth.0.as_ref()) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        debug!("Fetching summary for patchset id: {}", id_val);
-        state
-            .db
-            .get_patchset_summary(id_val, query.page, query.page_size())
-            .await
-    } else if query.id.contains('-') && !query.id.contains('@') {
-        debug!("Fetching summary for patchset slug: {}", query.id);
-        state
-            .db
-            .get_patchset_summary_by_slug(&query.id, query.page, query.page_size())
-            .await
-    } else {
-        debug!("Fetching summary for patchset msgid: {}", query.id);
-        state
-            .db
-            .get_patchset_summary_by_msgid(&query.id, query.page, query.page_size())
-            .await
-    };
+    let id = resolve_patchset_id(&state, &headers, auth.0.as_ref(), &query.id).await?;
+    let result = state
+        .db
+        .get_patchset_summary(id, query.page, query.page_size())
+        .await;
 
     match result {
         Ok(Some(mut details)) => {
@@ -5622,6 +5632,84 @@ mod tests {
         let id = generate_synthetic_id("test");
         assert!(id.starts_with("sashiko-test-"));
         assert!(id.ends_with("@sashiko.local"));
+    }
+
+    #[tokio::test]
+    async fn preparation_poll_only_returns_live_progress() -> anyhow::Result<()> {
+        let mut settings = crate::settings::Settings::new()?;
+        settings.database.url = ":memory:".into();
+        settings.server.testing_mode = false;
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        db.execute(
+            "INSERT INTO messages (message_id, subject, author, date, body)
+             VALUES ('cover@example.org', '[PATCH] test', 'Dev <dev@example.org>', 1000, 'body')",
+            (),
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO patchsets (id, cover_letter_message_id, slug, status)
+             VALUES (1, 'cover@example.org', 'poll-1', 'In Review')",
+            (),
+        )
+        .await?;
+        let progress = serde_json::json!({"status":"running", "attempt":1});
+        let logs = serde_json::json!([{"log":"baseline details"}, {"preparation": progress}]);
+        db.update_patchset_preparation_logs(1, &logs.to_string())
+            .await?;
+        let (events, _rx) = mpsc::channel(1);
+        let (fetch, _fetch_rx) = mpsc::channel(1);
+        let app = build_router(
+            Arc::new(settings),
+            db.clone(),
+            events,
+            fetch,
+            ServerOptions::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let poll =
+            |id: &str| reqwest::get(format!("http://{addr}/api/patchset/preparation?id={id}"));
+        for id in ["cover@example.org", "poll-1"] {
+            let result = poll(id)
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            assert_eq!(
+                result,
+                serde_json::json!({"status":"In Review", "preparation": progress})
+            );
+        }
+        assert_eq!(poll("1").await?.status(), StatusCode::FORBIDDEN);
+        let invalid = reqwest::Client::new()
+            .get(format!("http://{addr}/api/patchset/preparation?id=poll-1"))
+            .bearer_auth("invalid")
+            .send()
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(poll("absent-1").await?.status(), StatusCode::NOT_FOUND);
+        for (status, visible) in [("Pending", Some("Pending")), ("Reviewed", None)] {
+            db.update_patchset_status(1, status).await?;
+            let result = poll("poll-1")
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            assert_eq!(
+                result,
+                serde_json::json!({"status": visible, "preparation": null})
+            );
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
