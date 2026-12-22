@@ -1106,6 +1106,22 @@ impl AiProvider for StdioGeminiClient {
     async fn forget(&self, request: &AiRequest) {
         crate::ai::ipc_forget(request).await
     }
+
+    async fn checkpoint_conversation(
+        &self,
+        checkpoint: super::conversation::Checkpoint,
+    ) -> Result<()> {
+        if self.uses_agent_tools() {
+            super::conversation::send(super::conversation::Event::Checkpoint(checkpoint)).await?;
+        }
+        Ok(())
+    }
+
+    fn close_conversation(&self, id: uuid::Uuid) {
+        if self.uses_agent_tools() {
+            super::conversation::close_remote(id);
+        }
+    }
 }
 
 // --- Translation Helpers ---
@@ -1664,7 +1680,7 @@ mod tests {
             ..Default::default()
         };
         assert!(client.envelope(1, &req).is_err());
-        let data = json!({"port":12345,"secret":uuid::Uuid::new_v4()});
+        let data = json!({"port":12345,"secret":uuid::Uuid::new_v4(),"id":uuid::Uuid::new_v4()});
         let endpoint: Endpoint = serde_json::from_value(data.clone()).unwrap();
         ENDPOINT.sync_scope(endpoint, || {
             let msg = client.envelope(1, &req).unwrap();

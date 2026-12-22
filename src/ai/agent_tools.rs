@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A stateless, request-scoped MCP endpoint for agents that own their tool
+//! A stage-scoped MCP endpoint for agents that own their tool
 //! loop. Only the stage owner can actually run a tool. In daemon mode that
 //! is the worker, not the process hosting the AI provider.
 
-use std::{convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use agent_client_protocol::v1::schema::{HttpHeader, McpServerHttp};
 use anyhow::{Result, bail};
@@ -55,11 +60,13 @@ use super::{AiMessage, AiResponse, AiRole, AiTool, ToolCall, session::LlmSession
 
 // Separate from AiRequest: local credentials do not belong in transcripts,
 // cache keys, debug output, or provider requests to a model.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Endpoint {
     port: u16,
     secret: Uuid,
+    #[serde(default = "Uuid::new_v4")]
+    id: Uuid,
 }
 
 tokio::task_local! {
@@ -72,6 +79,7 @@ impl Endpoint {
         Self {
             port: 1234,
             secret: Uuid::new_v4(),
+            id: Uuid::new_v4(),
         }
     }
 
@@ -86,13 +94,14 @@ impl Endpoint {
 
     pub(super) fn server(&self) -> McpServerHttp {
         // Keep parallel sessions and the user's own MCP servers separate.
-        let name = format!("sashiko_{:016x}", Uuid::new_v4().as_u64_pair().0);
+        let name = format!("sashiko_{}", self.id.simple());
         McpServerHttp::new(name, format!("http://127.0.0.1:{}/mcp", self.port))
             .headers(vec![HttpHeader::new("Authorization", self.authorization())])
     }
 }
 
 struct Invocation {
+    epoch: Uuid,
     call: ToolCall,
     reply: oneshot::Sender<Value>,
 }
@@ -100,6 +109,7 @@ struct Invocation {
 struct Bridge {
     tools: Vec<Tool>,
     calls: mpsc::Sender<Invocation>,
+    active: Arc<Mutex<Option<Uuid>>>,
 }
 
 const MAX_CONNECTIONS: usize = 32;
@@ -107,6 +117,98 @@ const FRAMING_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 type McpService = StreamableHttpService<Arc<Bridge>, NeverSessionManager>;
 
+/// The endpoint and its public tool namespace belong to a stage, not a turn.
+pub(super) struct Stage {
+    endpoint: Endpoint,
+    active: Arc<Mutex<Option<Uuid>>>,
+    calls: mpsc::Receiver<Invocation>,
+    server: tokio::task::JoinHandle<anyhow::Error>,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct Active(Arc<Mutex<Option<Uuid>>>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Stage {
+    pub async fn new(conversation_id: Uuid, tools: Vec<AiTool>) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = Endpoint {
+            port: listener.local_addr()?.port(),
+            secret: Uuid::new_v4(),
+            id: conversation_id,
+        };
+        let tools = tools
+            .into_iter()
+            .map(|tool| {
+                let Value::Object(schema) = tool.parameters else {
+                    bail!("agent tool {} has a non-object input schema", tool.name);
+                };
+                Ok(Tool::new(tool.name, tool.description, schema))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (calls, rx) = mpsc::channel(1);
+        let active = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(Bridge {
+            tools,
+            calls,
+            active: active.clone(),
+        });
+        let factory = bridge.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(factory.clone()),
+            Arc::new(NeverSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_max_request_body_bytes(MAX_BODY_BYTES)
+                .enforce_origin_validation(),
+        );
+
+        let server = tokio::spawn(serve(listener, endpoint.clone(), service));
+        Ok(Self {
+            endpoint,
+            active,
+            calls: rx,
+            server,
+        })
+    }
+
+    pub async fn generate(
+        &mut self,
+        conversation_id: Uuid,
+        session: &mut impl LlmSession,
+        remaining: &mut usize,
+        history: &mut Vec<AiMessage>,
+        report_usage: bool,
+        generate: impl Future<Output = Result<AiResponse>>,
+    ) -> Result<AiResponse> {
+        let epoch = Uuid::new_v4();
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(epoch);
+        let _active = Active(self.active.clone());
+        let mut usage = Vec::new();
+        let result = tokio::select! {
+            result = ENDPOINT.scope(self.endpoint.clone(), generate) => result,
+            err = &mut self.server => Err(err?),
+            err = run_tools(conversation_id, epoch, session, &mut self.calls, remaining, history,
+                report_usage.then_some(&mut usage)) => Err(err),
+        };
+        for event in usage {
+            super::ipc_writer().write_line(&event).await?;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn generate(
     conversation_id: Uuid,
     session: &mut impl LlmSession,
@@ -116,56 +218,38 @@ pub(super) async fn generate(
     report_usage: bool,
     generate: impl Future<Output = Result<AiResponse>>,
 ) -> Result<AiResponse> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let endpoint = Endpoint {
-        port: listener.local_addr()?.port(),
-        secret: Uuid::new_v4(),
-    };
-    let tools = tools
-        .into_iter()
-        .map(|tool| {
-            let Value::Object(schema) = tool.parameters else {
-                bail!("agent tool {} has a non-object input schema", tool.name);
-            };
-            Ok(Tool::new(tool.name, tool.description, schema))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let (calls, rx) = mpsc::channel(1);
-    let bridge = Arc::new(Bridge { tools, calls });
-    let factory = bridge.clone();
-    let service = StreamableHttpService::new(
-        move || Ok(factory.clone()),
-        Arc::new(NeverSessionManager::default()),
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_max_request_body_bytes(MAX_BODY_BYTES)
-            .enforce_origin_validation(),
-    );
-    // Dropping the futures shuts down all connections and the in-progress
-    // call as well as the listener, including on cancellation or timeout.
-    let mut usage = Vec::new();
-    let result = tokio::select! {
-        result = ENDPOINT.scope(endpoint.clone(), generate) => result,
-        err = serve(listener, endpoint, service) => Err(err),
-        err = run_tools(conversation_id, session, rx, remaining, history, report_usage.then_some(&mut usage)) => Err(err),
-    };
-    // Completing the model turn must not cancel a partially written IPC line.
-    for event in usage {
-        super::ipc_writer().write_line(&event).await?;
-    }
-    result
+    Stage::new(conversation_id, tools)
+        .await?
+        .generate(
+            conversation_id,
+            session,
+            remaining,
+            history,
+            report_usage,
+            generate,
+        )
+        .await
 }
 
 async fn run_tools(
     conversation_id: Uuid,
+    epoch: Uuid,
     session: &mut impl LlmSession,
-    mut rx: mpsc::Receiver<Invocation>,
+    rx: &mut mpsc::Receiver<Invocation>,
     remaining: &mut usize,
     history: &mut Vec<AiMessage>,
     mut usage: Option<&mut Vec<String>>,
 ) -> anyhow::Error {
-    while let Some(Invocation { call, reply }) = rx.recv().await {
+    while let Some(Invocation {
+        epoch: started_in,
+        call,
+        reply,
+    }) = rx.recv().await
+    {
+        if started_in != epoch {
+            let _ = reply.send(json!({"error":"The originating turn ended"}));
+            continue;
+        }
         if reply.is_closed() {
             continue;
         }
@@ -247,6 +331,11 @@ impl ServerHandler for Bridge {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let epoch = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| ErrorData::invalid_request("No active stage turn", None))?;
         if !self.tools.iter().any(|tool| tool.name == request.name) {
             return Err(ErrorData::invalid_params(
                 "Unknown tool for this stage",
@@ -261,7 +350,7 @@ impl ServerHandler for Bridge {
         };
         let (reply, rx) = oneshot::channel();
         self.calls
-            .send(Invocation { call, reply })
+            .send(Invocation { epoch, call, reply })
             .await
             .map_err(|_| ErrorData::internal_error("Stage ended", None))?;
         let value = rx
@@ -354,8 +443,10 @@ mod tests {
         },
     };
 
+    #[derive(Default)]
     struct Stage {
         calls: usize,
+        wait: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait]
@@ -385,11 +476,14 @@ mod tests {
         async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
             assert_eq!(name, "lookup");
             assert_eq!(args, json!({"id":1}));
+            self.calls += 1;
+            if let Some(wait) = &self.wait {
+                wait.notified().await;
+            }
             // A valid tool can take longer than the HTTP framing deadline.
             tokio::time::pause();
             tokio::time::advance(FRAMING_TIMEOUT + Duration::from_secs(1)).await;
             tokio::time::resume();
-            self.calls += 1;
             Ok(json!("fixture value"))
         }
 
@@ -404,6 +498,122 @@ mod tests {
     struct Agent {
         turns: std::sync::atomic::AtomicUsize,
         fail: bool,
+        endpoint: Mutex<Option<Endpoint>>,
+    }
+
+    #[tokio::test]
+    async fn stale_calls_do_not_spend_the_next_turn_budget() -> Result<()> {
+        let epoch = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut stage = Stage::default();
+        let mut budget = 1;
+        let mut history = Vec::new();
+        let agent = async {
+            for (started_in, stale) in [(Uuid::new_v4(), true), (epoch, false)] {
+                let (reply, result) = oneshot::channel();
+                tx.send(Invocation {
+                    epoch: started_in,
+                    call: ToolCall {
+                        id: Uuid::new_v4().to_string(),
+                        function_name: "lookup".into(),
+                        arguments: json!({"id":1}),
+                        thought_signature: None,
+                    },
+                    reply,
+                })
+                .await?;
+                let result = result.await?;
+                if stale {
+                    assert_eq!(result["error"], "The originating turn ended");
+                } else {
+                    assert_eq!(result, json!("fixture value"));
+                }
+            }
+            drop(tx);
+            Ok::<_, anyhow::Error>(())
+        };
+        let tools = run_tools(
+            Uuid::new_v4(),
+            epoch,
+            &mut stage,
+            &mut rx,
+            &mut budget,
+            &mut history,
+            None,
+        );
+        let (agent, _) = tokio::join!(agent, tools);
+        agent?;
+        assert_eq!(stage.calls, 1);
+        assert_eq!(budget, 0);
+        assert_eq!(history.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_calls_preserve_the_budget_and_history() -> Result<()> {
+        let epoch = Uuid::new_v4();
+        let conversation = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(1);
+        let wait = Arc::new(tokio::sync::Notify::new());
+        let mut stage = Stage {
+            wait: Some(wait.clone()),
+            ..Default::default()
+        };
+        let mut budget = 1;
+        let mut history = Vec::new();
+        let call = || ToolCall {
+            id: Uuid::new_v4().to_string(),
+            function_name: "lookup".into(),
+            arguments: json!({"id":1}),
+            thought_signature: None,
+        };
+        let (reply, response) = oneshot::channel();
+        tx.send(Invocation {
+            epoch,
+            call: call(),
+            reply,
+        })
+        .await?;
+        let mut tools = Box::pin(run_tools(
+            conversation,
+            epoch,
+            &mut stage,
+            &mut rx,
+            &mut budget,
+            &mut history,
+            None,
+        ));
+        assert!(futures_util::poll!(&mut tools).is_pending());
+        drop(tools);
+        assert_eq!(stage.calls, 1);
+        assert!(response.await.is_err());
+        assert_eq!(budget, 1);
+        assert!(history.is_empty());
+
+        let (reply, response) = oneshot::channel();
+        tx.send(Invocation {
+            epoch,
+            call: call(),
+            reply,
+        })
+        .await?;
+        drop(tx);
+        wait.notify_one();
+        let _closed = run_tools(
+            conversation,
+            epoch,
+            &mut stage,
+            &mut rx,
+            &mut budget,
+            &mut history,
+            None,
+        )
+        .await;
+        assert_eq!(response.await?, json!("fixture value"));
+        assert_eq!(stage.calls, 2);
+        assert_eq!(budget, 0);
+        assert_eq!(history.len(), 2);
+        Ok(())
     }
 
     #[async_trait]
@@ -420,6 +630,16 @@ mod tests {
         }
 
         async fn generate_content(&self, request: crate::ai::AiRequest) -> Result<AiResponse> {
+            let current = ENDPOINT.with(Clone::clone);
+            {
+                let mut prior = self.endpoint.lock().unwrap();
+                if let Some(prior) = prior.as_ref() {
+                    assert!(prior == &current);
+                    assert_eq!(prior.server().name, current.server().name);
+                } else {
+                    *prior = Some(current);
+                }
+            }
             let turn = self
                 .turns
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -444,7 +664,7 @@ mod tests {
                 .into());
             }
             assert!(request.tools.is_none());
-            assert!(ENDPOINT.try_with(|_| ()).is_err());
+            assert!(ENDPOINT.try_with(|_| ()).is_ok());
             assert!(
                 request
                     .messages
@@ -476,8 +696,9 @@ mod tests {
             let agent = Agent {
                 turns: Default::default(),
                 fail,
+                endpoint: Default::default(),
             };
-            let mut stage = Stage { calls: 0 };
+            let mut stage = Stage::default();
             let result = SessionRunner::new(&agent)
                 .with_max_turns(2)
                 .with_max_validation_attempts(2)
@@ -534,7 +755,7 @@ mod tests {
             );
             return Ok(());
         }
-        let mut stage = Stage { calls: 0 };
+        let mut stage = Stage::default();
         let mut remaining = 1;
         let mut history = Vec::new();
         let tools = stage.tools().unwrap();

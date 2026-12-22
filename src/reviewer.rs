@@ -41,6 +41,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 use tracing::{debug, error, info, warn};
 
 #[derive(Clone, Debug, Default)]
@@ -64,6 +68,7 @@ pub struct WorkerSubprocessOverrides {
 
 #[derive(Clone)]
 struct ReviewContext {
+    review_tasks: TaskTracker,
     semaphore: Arc<Semaphore>,
     llm_semaphore: Arc<Semaphore>,
     db: Arc<Database>,
@@ -185,6 +190,8 @@ pub struct Reviewer {
     provider: Arc<dyn AiProvider>,
     worker_overrides: WorkerSubprocessOverrides,
     initialized: std::sync::atomic::AtomicBool,
+    review_tasks: TaskTracker,
+    stopping: CancellationToken,
 }
 
 impl Reviewer {
@@ -242,6 +249,8 @@ impl Reviewer {
             provider,
             worker_overrides: WorkerSubprocessOverrides::default(),
             initialized: std::sync::atomic::AtomicBool::new(false),
+            review_tasks: TaskTracker::new(),
+            stopping: CancellationToken::new(),
         }
     }
 
@@ -384,6 +393,7 @@ impl Reviewer {
 
             let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
             let context = ReviewContext {
+                review_tasks: self.review_tasks.clone(),
                 semaphore: self.semaphore.clone(),
                 llm_semaphore: self.llm_semaphore.clone(),
                 db: claimed_db.clone(),
@@ -397,6 +407,8 @@ impl Reviewer {
 
             let patchset_id = patchset.id;
             Self::spawn_supervised_patchset_review(
+                &self.review_tasks,
+                self.stopping.clone(),
                 claimed_db,
                 permit,
                 patchset_id,
@@ -405,6 +417,14 @@ impl Reviewer {
         }
 
         Ok(claimed_count)
+    }
+
+    /// Stop the dispatcher before calling this, then drain its active reviews
+    /// before shutting down providers. Interrupted rows remain resumable.
+    pub async fn shutdown(&self) {
+        self.stopping.cancel();
+        self.review_tasks.close();
+        self.review_tasks.wait().await;
     }
 
     /// Fails the patchset and its unfinished review rows with `reason`,
@@ -440,6 +460,8 @@ impl Reviewer {
     }
 
     fn spawn_supervised_patchset_review<F>(
+        tasks: &TaskTracker,
+        stopping: CancellationToken,
         db: Arc<Database>,
         permit: tokio::sync::OwnedSemaphorePermit,
         patchset_id: i64,
@@ -448,18 +470,27 @@ impl Reviewer {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
-            let inner = tokio::spawn(review_fut);
-            if let Err(join_err) = inner.await {
+            let result = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return,
+                result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(review_fut)) => result,
+            };
+            if let Err(payload) = result {
+                let reason = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "non-string panic payload".to_string());
                 error!(
-                    "Review task for patchset {} terminated abnormally ({}); marking as Failed",
-                    patchset_id, join_err
+                    "Review task for patchset {} panicked ({}); marking as Failed",
+                    patchset_id, reason
                 );
                 Self::mark_patchset_failed_unless_cancelled(
                     &db,
                     patchset_id,
-                    &join_err.to_string(),
+                    &format!("Review task panicked: {reason}"),
                 )
                 .await;
             }
@@ -488,6 +519,7 @@ impl Reviewer {
             debug!("Releasing embargo for patchset {}", patchset_id);
 
             let context = ReviewContext {
+                review_tasks: self.review_tasks.clone(),
                 semaphore: self.semaphore.clone(),
                 llm_semaphore: self.llm_semaphore.clone(),
                 db: self.db.clone(),
@@ -1464,7 +1496,7 @@ impl Reviewer {
                     let embargo_until_clone = patchset.embargo_until;
                     let worktree_path_clone = worktree_path.clone();
 
-                    let handle = tokio::spawn(async move {
+                    let handle = ctx.review_tasks.spawn(async move {
                         let failures = Self::drain_review_queue(
                             &ctx_clone,
                             &queue,
@@ -1481,7 +1513,7 @@ impl Reviewer {
                         drop(permit);
                         failures
                     });
-                    handles.push(handle);
+                    handles.push(AbortOnDropHandle::new(handle));
 
                     // Don't spawn more workers than remaining jobs
                     let remaining = {
@@ -4763,6 +4795,7 @@ async fn run_review_tool_with_cmd_and_overrides(
     });
 
     let mut spawned_tasks = Vec::new();
+    let conversations = crate::ai::conversation::Owned::new(provider.clone());
     let interaction_result =
         async {
             // Send initial payload
@@ -4876,6 +4909,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let tx_id = json_msg.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                         let payload = json_msg["payload"].clone();
                                         let endpoint = json_msg.get("agent_tools").cloned();
+                                        let conversation_stop = payload.get("conversation_id")
+                                            .and_then(|id| serde_json::from_value::<uuid::Uuid>(id.clone()).ok())
+                                            .map(|id| conversations.track(id));
 
                                         let db_clone = db.clone();
                                         let provider_clone = provider.clone();
@@ -4908,9 +4944,17 @@ async fn run_review_tool_with_cmd_and_overrides(
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
-                                            let resp_payload = generate_for_worker(
+                                            let generation = generate_for_worker(
                                                 provider_clone.as_ref(), &req, endpoint, ctx_tag,
-                                            ).await;
+                                            );
+                                            let resp_payload = match conversation_stop {
+                                                Some(stop) => tokio::select! {
+                                                    biased;
+                                                    _ = stop.cancelled() => return,
+                                                    result = generation => result,
+                                                },
+                                                None => generation.await,
+                                            };
 
                                             let reply = match resp_payload {
                                                 Ok(p) => {
@@ -5017,7 +5061,16 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                             }
                                         });
-                                        spawned_tasks.push(handle);
+                                        spawned_tasks.push(AbortOnDropHandle::new(handle));
+                                    }
+                                    "ai_conversation" => {
+                                        let result = match serde_json::from_value::<crate::ai::conversation::Event>(json_msg["payload"].clone()) {
+                                            Ok(event) => conversations.apply(event).await,
+                                            Err(error) => Err(error.into()),
+                                        };
+                                        if let Err(error) = result {
+                                            warn!(%error, "Rejected conversation lifecycle event");
+                                        }
                                     }
                                     "ai_forget" => {
                                         // The worker rejected, or was cut off in, an answer this
@@ -5050,8 +5103,8 @@ async fn run_review_tool_with_cmd_and_overrides(
                                 }
                             }
                         } else {
-                            // Non-JSON line. Log it.
-                            warn!("Review tool stdout: {}", line);
+                            // Malformed IPC can include tool credentials.
+                            warn!(bytes = line.len(), "Ignoring unrecognized review tool stdout");
                         }
                     }
                 }
@@ -5073,6 +5126,7 @@ async fn run_review_tool_with_cmd_and_overrides(
         .await;
 
     // Abort all spawned AI request tasks to drop their stdin clones
+    drop(conversations);
     for task in spawned_tasks {
         task.abort();
     }
@@ -6451,6 +6505,7 @@ mod tests {
         .await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -6558,6 +6613,7 @@ mod tests {
         let db = Arc::new(Database::new(&settings.database).await?);
         db.migrate().await?;
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db,
@@ -6701,6 +6757,7 @@ mod tests {
         let db = Arc::new(Database::new(&settings.database).await?);
         db.migrate().await?;
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -7205,6 +7262,7 @@ fi
         let db = Arc::new(Database::new(&settings.database).await?);
         db.migrate().await?;
         Ok(ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db,
@@ -7404,6 +7462,7 @@ fi
 
     fn reuse_test_ctx(settings: &Settings, db: &Arc<Database>) -> ReviewContext {
         ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(56)),
             db: db.clone(),
@@ -8048,6 +8107,7 @@ fi
         let db = Arc::new(Database::new(&settings.database).await?);
         db.migrate().await?;
         let mut ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -8158,6 +8218,7 @@ fi
         let provider = Arc::new(MockProvider);
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(56)),
             db: db.clone(),
@@ -8612,6 +8673,185 @@ printf '{"patchset_id":1,"reply":%s}\n' "$reply"
     }
 
     #[tokio::test]
+    async fn parent_forwards_lifecycle_cancels_inflight_and_closes_idle_on_eof() -> Result<()> {
+        use crate::ai::conversation::{Checkpoint, Event};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Cancelled(Arc<AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct Lifecycle {
+            closed: std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+            checkpoints: std::sync::Mutex<Vec<uuid::Uuid>>,
+            marker: std::path::PathBuf,
+            aborted: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl AiProvider for Lifecycle {
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                let wait =
+                    request.messages.first().and_then(|m| m.content.as_deref()) == Some("wait");
+                if wait {
+                    let _cancelled = Cancelled(self.aborted.clone());
+                    tokio::fs::write(&self.marker, b"started").await?;
+                    return std::future::pending().await;
+                }
+                Ok(AiResponse {
+                    content: Some("ok".into()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+            fn uses_agent_tools(&self) -> bool {
+                true
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "fixture".into(),
+                    context_window_size: 1000,
+                }
+            }
+            async fn checkpoint_conversation(&self, checkpoint: Checkpoint) -> Result<()> {
+                self.checkpoints.lock().unwrap().push(checkpoint.id);
+                Ok(())
+            }
+            fn close_conversation(&self, id: uuid::Uuid) {
+                self.closed.lock().unwrap().insert(id);
+            }
+        }
+        let temp = tempdir()?;
+        let provider = Arc::new(Lifecycle {
+            closed: Default::default(),
+            checkpoints: Default::default(),
+            marker: temp.path().join("inflight"),
+            aborted: Arc::new(AtomicBool::new(false)),
+        });
+        let ready = temp.path().join("waiting-for-assertions");
+        let release = temp.path().join("asserted-before-exit");
+        let ids = [
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        ];
+        let request = |id, wait| AiRequest {
+            conversation_id: Some(id),
+            messages: vec![crate::ai::AiMessage {
+                role: crate::ai::AiRole::User,
+                content: Some(if wait { "wait" } else { "start" }.into()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..Default::default()
+        };
+        let envelope =
+            |id, tx, wait| json!({"type":"ai_request","tx_id":tx,"payload":request(id,wait)});
+        let checkpoint = json!({"type":"ai_conversation","payload":Event::Checkpoint(
+            Checkpoint::new(&request(ids[0],false),&[])?) });
+        let close = |id| json!({"type":"ai_conversation","payload":Event::Close {id}});
+        let script = format!(
+            r#"#!/bin/sh
+read -r input || exit 1
+echo '{}'
+read -r reply || exit 1
+echo '{}'
+echo '{}'
+echo '{}'
+read -r reply || exit 1
+echo '{}'
+while ! test -e '{}'; do sleep 0.01; done
+echo '{}'
+echo '{}'
+read -r reply || exit 1
+touch '{}'
+while ! test -e '{}'; do sleep 0.01; done
+printf '{{"patchset_id":1,"reply":%s}}\n' "$reply"
+"#,
+            envelope(ids[0], 1, false),
+            checkpoint,
+            close(ids[0]),
+            envelope(ids[1], 2, false),
+            envelope(ids[1], 3, true),
+            provider.marker.display(),
+            close(ids[1]),
+            envelope(ids[2], 4, false),
+            ready.display(),
+            release.display(),
+        );
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".into();
+        settings.ai.provider = "agy-acp".into();
+        let assert_before_exit = async {
+            while !tokio::fs::try_exists(&ready).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            loop {
+                let handled = {
+                    let closed = provider.closed.lock().unwrap();
+                    let handled = closed.contains(&ids[0])
+                        && closed.contains(&ids[1])
+                        && provider.aborted.load(Ordering::Acquire);
+                    if handled {
+                        assert!(
+                            !closed.contains(&ids[2]),
+                            "idle conversation closed before EOF"
+                        );
+                    }
+                    handled
+                };
+                if handled {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            tokio::fs::write(&release, b"checked").await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let ((output, _), ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(
+                run_mock_child(settings.clone(), provider.clone(), &script),
+                assert_before_exit,
+            )
+        })
+        .await??;
+        assert_eq!(output["reply"]["tx_id"], 4);
+        assert_eq!(*provider.checkpoints.lock().unwrap(), vec![ids[0]]);
+        let closed = provider.closed.lock().unwrap().clone();
+        assert!(ids.iter().all(|id| closed.contains(id)), "{closed:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !provider.aborted.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let eof_id = uuid::Uuid::new_v4();
+        let eof_script = format!(
+            r#"#!/bin/sh
+read -r input || exit 1
+echo '{}'
+read -r reply || exit 1
+exit 0
+"#,
+            envelope(eof_id, 1, false)
+        );
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_mock_child(settings, provider.clone(), &eof_script),
+        )
+        .await?;
+        assert!(eof.is_err(), "missing final worker JSON was accepted");
+        assert!(provider.closed.lock().unwrap().contains(&eof_id));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn parent_preserves_per_model_usage_tool_attribution_and_error_chains() -> Result<()> {
         use crate::ai::{AiResponseProvenance, ToolCall};
 
@@ -8866,6 +9106,7 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
             .unwrap();
         let p_id = db.create_patch(ps_id, "msg_id_p1", 1, "diff").await?;
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -9236,6 +9477,7 @@ inline review content (previously raised in v1 [4]).
         let p_id_1 = db.create_patch(ps_id, "msg_id_p1", 1, "diff").await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(56)),
             db: db.clone(),
@@ -9568,6 +9810,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         let p_id_1 = db.create_patch(ps_id, "msg_id_p1", 1, "diff").await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(56)),
             db: db.clone(),
@@ -9734,6 +9977,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         let p_id_1 = db.create_patch(ps_id, "msg_pos_1", 1, "diff").await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(56)),
             db: db.clone(),
@@ -9857,15 +10101,49 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         let permit = semaphore.clone().acquire_owned().await?;
         assert_eq!(semaphore.available_permits(), 0);
 
-        let handle =
-            Reviewer::spawn_supervised_patchset_review(db.clone(), permit, ps_id, async move {
+        let tasks = TaskTracker::new();
+        let handle = Reviewer::spawn_supervised_patchset_review(
+            &tasks,
+            CancellationToken::new(),
+            db.clone(),
+            permit,
+            ps_id,
+            async move {
                 panic!("simulated worker panic");
-            });
+            },
+        );
         handle.await?;
 
         assert_eq!(
             db.get_patchset_status(ps_id).await?.as_deref(),
             Some(ReviewStatus::Failed.as_str())
+        );
+        assert_eq!(semaphore.available_permits(), 1);
+
+        db.rerun_patchset(ps_id).await?;
+        assert!(db.claim_patchset_for_review(ps_id).await?);
+        let permit = semaphore.clone().acquire_owned().await?;
+        let stopped = CancellationToken::new();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let handle = Reviewer::spawn_supervised_patchset_review(
+            &tasks,
+            stopped.clone(),
+            db.clone(),
+            permit,
+            ps_id,
+            async move {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            },
+        );
+        running.await?;
+        stopped.cancel();
+        tasks.close();
+        tasks.wait().await;
+        handle.await?;
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some(ReviewStatus::InReview.as_str())
         );
         assert_eq!(semaphore.available_permits(), 1);
 
@@ -9942,6 +10220,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert!(db.get_baseline_commit(baseline_id).await.is_err());
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -10068,6 +10347,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         .await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -10199,6 +10479,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             .await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: claimed_db.clone(),
@@ -10419,6 +10700,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         .await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -10554,6 +10836,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         let diffs = db.get_patch_diffs(ps_id).await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -10911,6 +11194,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.migrate().await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -11265,6 +11549,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.migrate().await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -11583,6 +11868,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.migrate().await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),
@@ -11840,6 +12126,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.migrate().await?;
 
         let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
             semaphore: Arc::new(Semaphore::new(1)),
             llm_semaphore: Arc::new(Semaphore::new(1)),
             db: db.clone(),

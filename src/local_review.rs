@@ -26,7 +26,6 @@ use futures_util::stream::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -2347,10 +2346,10 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
-pub fn print_worker_json(result: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string(result)?);
-    std::io::stdout().flush()?;
-    Ok(())
+pub async fn print_worker_json(result: &Value) -> Result<()> {
+    crate::ai::ipc_writer()
+        .write_line(&serde_json::to_string(result)?)
+        .await
 }
 
 #[cfg(test)]
