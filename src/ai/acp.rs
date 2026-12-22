@@ -174,6 +174,9 @@ impl AcpPrompt {
 type PermissionCheck<'a> =
     dyn Fn(&RequestPermissionRequest) -> Result<(), &'static str> + Sync + 'a;
 
+#[cfg(test)]
+type UsageObserver<'a> = dyn Fn(&AiUsage, bool) + Sync + 'a;
+
 struct SessionEnd<'a>(&'a (dyn Fn(&'static str, &'static str) + Sync));
 
 impl Drop for SessionEnd<'_> {
@@ -235,6 +238,8 @@ pub(super) struct Options<'a> {
     pub server: Option<McpServerHttp>,
     pub allow_once: Option<&'a PermissionCheck<'a>>,
     pub continuation: Option<Continuation>,
+    #[cfg(test)]
+    pub usage_observer: Option<&'a UsageObserver<'a>>,
 }
 
 fn append_instructions(
@@ -608,11 +613,16 @@ async fn exchange(
         if let Some(secret) = &secret {
             reply.text = reply.text.replace(secret, "[REDACTED]");
         }
+        #[cfg(test)]
+        if let Some(observe) = options.usage_observer {
+            observe(&reply.usage, reply.reported_usage);
+        }
         tracing::dispatcher::with_default(diagnostics, || {
             tracing::debug!(target: "sashiko::ai::usage", %conversation,
                 native_session = %session.session_id(),
                 usage_source = if reply.reported_usage { "acp" } else { "estimated" },
                 input = reply.usage.prompt_tokens, output = reply.usage.completion_tokens,
+                total = reply.usage.total_tokens, reasoning = ?reply.usage.reasoning_tokens,
                 cached = ?reply.usage.cached_tokens, "acp_usage");
         });
         let Some(continuation) = options.continuation.as_mut() else {
@@ -693,6 +703,7 @@ async fn prompt_turn(
             prompt_tokens: usage.input_tokens.try_into()?,
             completion_tokens: usage.output_tokens.try_into()?,
             total_tokens: usage.total_tokens.try_into()?,
+            reasoning_tokens: usage.thought_tokens.map(usize::try_from).transpose()?,
             cached_tokens: usage
                 .cached_read_tokens
                 .filter(|tokens| *tokens > 0 && *tokens <= usage.input_tokens)
@@ -707,6 +718,7 @@ async fn prompt_turn(
                 completion_tokens,
                 total_tokens: prompt_tokens.saturating_add(completion_tokens),
                 cached_tokens: None,
+                reasoning_tokens: None,
             }
         }
     };
@@ -1062,7 +1074,20 @@ mod tests {
         assert!(!context.contains("abc123"));
     }
 
-    async fn scripted_turn(stop: &str, cached_read_tokens: u64) -> Result<AcpPrompt> {
+    async fn scripted_turn(
+        stop: &str,
+        cached_read_tokens: u64,
+        thought_tokens: Option<u64>,
+    ) -> Result<AcpPrompt> {
+        scripted_turn_observed(stop, cached_read_tokens, thought_tokens, None).await
+    }
+
+    async fn scripted_turn_observed(
+        stop: &str,
+        cached_read_tokens: u64,
+        thought_tokens: Option<u64>,
+        usage_observer: Option<&UsageObserver<'_>>,
+    ) -> Result<AcpPrompt> {
         use tokio::io::{AsyncWriteExt, duplex};
 
         let (client, agent) = duplex(8192);
@@ -1075,8 +1100,11 @@ mod tests {
                     cx,
                     PathBuf::from("/tmp"),
                     "task",
-                    Options::default(),
-                    &tracing::Dispatch::none(),
+                    Options {
+                        usage_observer,
+                        ..Default::default()
+                    },
+                    &tracing::dispatcher::get_default(Clone::clone),
                 )
                 .await)
             });
@@ -1128,7 +1156,8 @@ mod tests {
             }
             send(json!({"jsonrpc":"2.0", "id":turn["id"], "result":{
                 "stopReason":stop, "usage":{"totalTokens":25,"inputTokens":22,
-                    "outputTokens":3,"cachedReadTokens":cached_read_tokens}}}))
+                    "outputTokens":3,"thoughtTokens":thought_tokens,
+                    "cachedReadTokens":cached_read_tokens}}}))
             .await;
             write
         };
@@ -1231,19 +1260,41 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_is_bidirectional_and_session_scoped() {
-        let reply = scripted_turn("end_turn", 12).await.unwrap();
+        let reply = scripted_turn("end_turn", 12, Some(2)).await.unwrap();
         assert_eq!(reply.text, "abcdef");
         assert_eq!(reply.usage.total_tokens, 25);
         assert_eq!(reply.usage.cached_tokens, Some(12));
+        assert_eq!(reply.usage.reasoning_tokens, Some(2));
+        assert_eq!(reply.usage.completion_tokens, 3);
+    }
+
+    #[tokio::test]
+    async fn reasoning_usage_is_optional_and_observed_without_changing_totals() -> Result<()> {
+        for count in [None, Some(0), Some(2)] {
+            let observed = std::sync::Mutex::new(Vec::new());
+            let observer = |usage: &AiUsage, reported| {
+                observed.lock().unwrap().push((usage.clone(), reported));
+            };
+            let reply = scripted_turn_observed("end_turn", 0, count, Some(&observer)).await?;
+            assert_eq!(reply.usage.reasoning_tokens, count.map(|c| c as usize));
+            assert_eq!(reply.usage.completion_tokens, 3);
+            assert_eq!(reply.usage.total_tokens, 25);
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].0.reasoning_tokens, count.map(|c| c as usize));
+            assert_eq!(observed[0].0.total_tokens, 25);
+            assert!(observed[0].1);
+        }
+        Ok(())
     }
 
     #[tokio::test]
     async fn truncation_and_bad_cache_counts_are_handled() {
-        let reply = scripted_turn("max_tokens", 0).await.unwrap();
+        let reply = scripted_turn("max_tokens", 0, None).await.unwrap();
         assert!(reply.truncated);
         assert!(reply.into_response().truncated);
         assert_eq!(
-            scripted_turn("end_turn", 23)
+            scripted_turn("end_turn", 23, None)
                 .await
                 .unwrap()
                 .usage
@@ -1255,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn partial_messages_are_not_successful_answers() {
         for reason in ["cancelled", "refusal", "max_turn_requests"] {
-            let err = scripted_turn(reason, 12).await.err().unwrap();
+            let err = scripted_turn(reason, 12, None).await.err().unwrap();
             assert!(
                 err.to_string().contains("session/prompt stopped"),
                 "{err:#}"

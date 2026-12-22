@@ -1292,6 +1292,7 @@ mod tests {
                     prompt_tokens: 15,
                     completion_tokens: 5,
                     total_tokens: 20,
+                    reasoning_tokens: Some(3),
                     cached_tokens: None,
                 }),
                 truncated: false,
@@ -1315,6 +1316,7 @@ mod tests {
                             prompt_tokens: 8,
                             completion_tokens: 2,
                             total_tokens: 10,
+                            reasoning_tokens: Some(1),
                             cached_tokens: None,
                         },
                     ),
@@ -1324,6 +1326,7 @@ mod tests {
                             prompt_tokens: 7,
                             completion_tokens: 3,
                             total_tokens: 10,
+                            reasoning_tokens: Some(2),
                             cached_tokens: None,
                         },
                     ),
@@ -1363,18 +1366,21 @@ mod tests {
             conversation_id: Some(uuid::Uuid::new_v4()),
             ..AiRequest::default()
         };
-        replay
+        let response = replay
             .generate_content(replay_request.clone())
             .await
             .unwrap();
+        assert_eq!(response.usage.unwrap().reasoning_tokens, Some(3));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(replay.response_model(&replay_request), "fallback");
         let provenance = replay.response_provenance(&replay_request).unwrap();
         assert_eq!(provenance.usage_by_model.len(), 2);
         assert_eq!(provenance.usage_by_model[0].0, "primary");
         assert_eq!(provenance.usage_by_model[0].1.total_tokens, 10);
+        assert_eq!(provenance.usage_by_model[0].1.reasoning_tokens, Some(1));
         assert_eq!(provenance.usage_by_model[1].0, "fallback");
         assert_eq!(provenance.usage_by_model[1].1.total_tokens, 10);
+        assert_eq!(provenance.usage_by_model[1].1.reasoning_tokens, Some(2));
     }
 
     #[tokio::test]
@@ -1536,6 +1542,7 @@ mod tests {
                         prompt_tokens: 100,
                         completion_tokens: 20,
                         total_tokens: 120,
+                        reasoning_tokens: None,
                         cached_tokens: None,
                     }),
                     truncated: false,

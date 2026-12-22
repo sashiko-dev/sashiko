@@ -579,6 +579,7 @@ fn parse_usage(event: &Value) -> Option<AiUsage> {
         prompt_tokens: input,
         completion_tokens: output,
         total_tokens: input.saturating_add(output),
+        reasoning_tokens: None,
         cached_tokens: (cached > 0).then_some(cached),
     })
 }

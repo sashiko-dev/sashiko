@@ -141,6 +141,7 @@ pub fn parse_jsonl_events(raw: &str) -> Result<AiResponse> {
                         prompt_tokens: 0,
                         completion_tokens: out_tokens as usize,
                         total_tokens: out_tokens as usize,
+                        reasoning_tokens: None,
                         cached_tokens: None,
                     });
                 }

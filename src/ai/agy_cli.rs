@@ -368,6 +368,7 @@ fn parse_usage(u: &Value) -> Option<AiUsage> {
         completion_tokens: output,
         total_tokens,
         cached_tokens,
+        reasoning_tokens: u["thinking_tokens"].as_u64().map(|tokens| tokens as usize),
     })
 }
 
@@ -631,6 +632,14 @@ mod tests {
         assert_eq!(parsed.completion_tokens, 32);
         assert_eq!(parsed.total_tokens, 2304);
         assert_eq!(parsed.cached_tokens, Some(1000));
+        assert_eq!(parsed.reasoning_tokens, Some(25));
+        for (thinking, expected) in [(Value::Null, None), (serde_json::json!(0), Some(0))] {
+            let mut next = u.clone();
+            next["thinking_tokens"] = thinking;
+            let parsed = parse_usage(&next).unwrap();
+            assert_eq!(parsed.reasoning_tokens, expected);
+            assert_eq!(parsed.total_tokens, 2304);
+        }
     }
 
     #[test]

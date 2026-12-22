@@ -8424,6 +8424,7 @@ fi
                     prompt_tokens: self.prompt_tokens,
                     completion_tokens: self.completion_tokens,
                     total_tokens: self.prompt_tokens + self.completion_tokens,
+                    reasoning_tokens: None,
                     cached_tokens: Some(self.cached_tokens),
                 }),
                 truncated: false,

@@ -204,6 +204,8 @@ impl Config {
                     server,
                     allow_once: Some(&allow),
                     continuation,
+                    #[cfg(test)]
+                    usage_observer: None,
                 },
             )
             .await?;

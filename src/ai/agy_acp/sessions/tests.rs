@@ -61,6 +61,7 @@ fn reply(text: &str, reported: bool) -> acp::AcpPrompt {
             prompt_tokens: 10,
             completion_tokens: 1,
             total_tokens: 11,
+            reasoning_tokens: reported.then_some(1),
             cached_tokens: Some(5),
         },
         truncated: false,
@@ -206,6 +207,7 @@ async fn only_new_feedback_is_sent_and_usage_is_not_fabricated() -> Result<()> {
         assert_eq!(response.usage.is_some(), reported);
         if let Some(usage) = &response.usage {
             assert_eq!(usage.cached_tokens, Some(5));
+            assert_eq!(usage.reasoning_tokens, Some(1));
         }
         let mut history = request.messages.clone();
         history.push(response.to_assistant_message());

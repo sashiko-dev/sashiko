@@ -110,9 +110,11 @@ impl AiProvider for LoggingProvider {
         }
         if let Some(usage) = &response.usage {
             info!(
-                "{tag}← Turn {turn} tokens: in={} out={} cached={}",
+                "{tag}← Turn {turn} tokens: in={} out={} total={} reasoning={:?} cached={}",
                 usage.prompt_tokens,
                 usage.completion_tokens,
+                usage.total_tokens,
+                usage.reasoning_tokens,
                 usage.cached_tokens.unwrap_or(0)
             );
         }

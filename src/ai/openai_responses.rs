@@ -228,8 +228,7 @@ pub struct ResponsesInputTokensDetails {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ResponsesOutputTokensDetails {
-    /// Part of `output_tokens`, and billed as output.  `AiUsage` has no
-    /// field for it, so it reaches the log and stops there.
+    /// Part of `output_tokens`, and billed as output.
     #[serde(default)]
     pub reasoning_tokens: Option<u32>,
 }
@@ -810,6 +809,10 @@ fn translate_usage(usage: ResponsesUsage) -> AiUsage {
         prompt_tokens: usage.input_tokens as usize,
         completion_tokens: usage.output_tokens as usize,
         total_tokens: usage.total_tokens as usize,
+        reasoning_tokens: usage
+            .output_tokens_details
+            .and_then(|details| details.reasoning_tokens)
+            .map(|tokens| tokens as usize),
         cached_tokens: if cached > 0 {
             Some(cached as usize)
         } else {
@@ -1341,6 +1344,7 @@ mod tests {
         assert_eq!(usage.completion_tokens, 267);
         assert_eq!(usage.total_tokens, 323);
         assert_eq!(usage.cached_tokens, None);
+        assert_eq!(usage.reasoning_tokens, Some(223));
 
         Ok(())
     }

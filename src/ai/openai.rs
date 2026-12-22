@@ -158,12 +158,24 @@ pub struct OpenAiUsage {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_tokens_details: Option<OpenAiCompletionTokensDetails>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct OpenAiPromptTokensDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct OpenAiCompletionTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1028,6 +1040,11 @@ fn translate_ai_response(resp: OpenAiResponse) -> Result<AiResponse> {
         prompt_tokens: resp.usage.prompt_tokens as usize,
         completion_tokens: resp.usage.completion_tokens as usize,
         total_tokens: resp.usage.total_tokens as usize,
+        reasoning_tokens: resp
+            .usage
+            .completion_tokens_details
+            .and_then(|details| details.reasoning_tokens)
+            .map(|tokens| tokens as usize),
         cached_tokens: if cached > 0 {
             Some(cached as usize)
         } else {
@@ -1657,6 +1674,7 @@ mod tests {
                 completion_tokens: 20,
                 total_tokens: 30,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
             },
             service_tier: None,
         };
@@ -1697,6 +1715,7 @@ mod tests {
                 prompt_tokens_details: Some(OpenAiPromptTokensDetails {
                     cached_tokens: Some(cached_tokens),
                 }),
+                completion_tokens_details: None,
             },
             service_tier: None,
         };
@@ -1793,6 +1812,7 @@ mod tests {
                 completion_tokens: 25,
                 total_tokens: 40,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
             },
             service_tier: None,
         };
@@ -1812,6 +1832,31 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_usage_is_optional_and_does_not_increase_output() -> Result<()> {
+        for details in [
+            Value::Null,
+            json!({}),
+            json!({"reasoning_tokens": 0}),
+            json!({"reasoning_tokens": 2}),
+            json!("unsupported"),
+        ] {
+            let response = serde_json::from_value(json!({
+                "choices": [{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage": {"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,
+                    "completion_tokens_details":details}
+            }))?;
+            let usage = translate_ai_response(response)?.usage.unwrap();
+            assert_eq!(
+                usage.reasoning_tokens,
+                details["reasoning_tokens"].as_u64().map(|t| t as usize)
+            );
+            assert_eq!(usage.completion_tokens, 5);
+            assert_eq!(usage.total_tokens, 15);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_translate_response_empty_choices() {
         let openai_resp = OpenAiResponse {
             choices: vec![],
@@ -1820,6 +1865,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 10,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
             },
             service_tier: None,
         };
