@@ -227,7 +227,9 @@ mod tests {
         SashikoToolContext {
             worktree_path: path,
             active_patch_files: RwLock::new(Vec::new()),
+            active_patch_identifiers: RwLock::new(std::collections::HashSet::new()),
             virtual_head: RwLock::new(None),
+            spec_corpus: None,
             cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
