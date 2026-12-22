@@ -687,8 +687,14 @@ pub struct AiUsage {
     pub prompt_tokens: usize,
     /// Number of tokens in the generated completion.
     pub completion_tokens: usize,
-    /// Total tokens used (prompt + completion).
+    /// Total tokens used, as reported by the provider.
     pub total_tokens: usize,
+    /// Reported reasoning/thought tokens, not an addend to output or total.
+    /// None means unreported; Some(0) means the provider reported zero.
+    /// Aggregates sum the available counts and can be partial when some
+    /// responses do not report a reasoning breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<usize>,
     /// Number of tokens served from cache.  A breakdown of `prompt_tokens`
     /// rather than an addend: a consumer subtracts it to get uncached input.
     /// A provider whose API reports the cached prefix outside its prompt
@@ -700,11 +706,18 @@ pub struct AiUsage {
 
 impl AiUsage {
     pub fn accumulate(&mut self, other: &AiUsage) {
-        self.prompt_tokens += other.prompt_tokens;
-        self.completion_tokens += other.completion_tokens;
-        self.total_tokens += other.total_tokens;
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        if let Some(other_reasoning) = other.reasoning_tokens {
+            let reasoning = self.reasoning_tokens.get_or_insert(0);
+            *reasoning = reasoning.saturating_add(other_reasoning);
+        }
         if let Some(other_cached) = other.cached_tokens {
-            *self.cached_tokens.get_or_insert(0) += other_cached;
+            let cached = self.cached_tokens.get_or_insert(0);
+            *cached = cached.saturating_add(other_cached);
         }
     }
 
@@ -1733,6 +1746,7 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             cached_tokens: Some(40),
+            reasoning_tokens: Some(30),
         };
         assert_eq!(usage.uncached_tokens(), 110);
 
@@ -1741,6 +1755,7 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             cached_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(uncached.uncached_tokens(), 150);
 
@@ -1749,6 +1764,7 @@ mod tests {
             completion_tokens: 0,
             total_tokens: 42,
             cached_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(fallback_only.uncached_tokens(), 42);
     }
@@ -2387,30 +2403,61 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             cached_tokens: Some(30),
+            reasoning_tokens: Some(40),
         };
         let u2 = AiUsage {
             prompt_tokens: 200,
             completion_tokens: 80,
             total_tokens: 280,
             cached_tokens: Some(70),
+            reasoning_tokens: Some(60),
         };
         u1.accumulate(&u2);
         assert_eq!(u1.prompt_tokens, 300);
         assert_eq!(u1.completion_tokens, 130);
         assert_eq!(u1.total_tokens, 430);
         assert_eq!(u1.cached_tokens, Some(100));
+        assert_eq!(u1.reasoning_tokens, Some(100));
 
         let u3 = AiUsage {
             prompt_tokens: 50,
             completion_tokens: 20,
             total_tokens: 70,
             cached_tokens: None,
+            reasoning_tokens: None,
         };
         u1.accumulate(&u3);
         assert_eq!(u1.prompt_tokens, 350);
         assert_eq!(u1.completion_tokens, 150);
         assert_eq!(u1.total_tokens, 500);
         assert_eq!(u1.cached_tokens, Some(100));
+        assert_eq!(u1.reasoning_tokens, Some(100));
+    }
+
+    #[test]
+    fn usage_reasoning_is_optional_and_survives_serialization() {
+        let legacy = json!({"prompt_tokens": 10, "completion_tokens": 5,
+            "total_tokens": 15});
+        let mut usage: AiUsage = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(usage.reasoning_tokens.is_none());
+        assert_eq!(serde_json::to_value(&usage).unwrap(), legacy);
+        usage.accumulate(&AiUsage::default());
+        assert!(usage.reasoning_tokens.is_none());
+        for reasoning in [0, 3] {
+            usage.reasoning_tokens = Some(reasoning);
+            let encoded = serde_json::to_value(&usage).unwrap();
+            assert_eq!(encoded["reasoning_tokens"], reasoning);
+            let decoded: AiUsage = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.reasoning_tokens, Some(reasoning));
+            assert_eq!(decoded.total_tokens, 15);
+            assert_eq!(decoded.uncached_tokens(), 15);
+        }
+        let mut total = AiUsage::default();
+        total.accumulate(&AiUsage {
+            reasoning_tokens: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(total.reasoning_tokens, Some(0));
     }
 
     #[cfg(feature = "cache")]

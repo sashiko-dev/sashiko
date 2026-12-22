@@ -687,6 +687,7 @@ fn translate_response(response: ResponsesResponse) -> Result<AiResponse> {
         prompt_tokens: usage.input_tokens as usize,
         completion_tokens: usage.output_tokens as usize,
         total_tokens: usage.total_tokens as usize,
+        reasoning_tokens: None,
         cached_tokens: usage
             .input_tokens_details
             .and_then(|details| details.cached_tokens)

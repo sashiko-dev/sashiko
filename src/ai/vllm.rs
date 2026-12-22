@@ -586,6 +586,7 @@ fn translate_vllm_response(resp: VllmResponse) -> Result<AiResponse> {
         prompt_tokens: resp.usage.prompt_tokens as usize,
         completion_tokens: resp.usage.completion_tokens as usize,
         total_tokens: resp.usage.total_tokens as usize,
+        reasoning_tokens: None,
         cached_tokens: None,
     });
 

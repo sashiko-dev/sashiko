@@ -777,6 +777,7 @@ pub fn translate_ai_response(resp: &ClaudeResponse) -> Result<AiResponse> {
         prompt_tokens: total_input as usize,
         completion_tokens: resp.usage.output_tokens as usize,
         total_tokens: (total_input + resp.usage.output_tokens) as usize,
+        reasoning_tokens: None,
         cached_tokens: if cache_read > 0 {
             Some(cache_read as usize)
         } else {

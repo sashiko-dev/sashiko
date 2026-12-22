@@ -696,6 +696,7 @@ fn parse_usage(outer: &Value) -> Option<AiUsage> {
         prompt_tokens: total_input,
         completion_tokens: output,
         total_tokens: total_input + output,
+        reasoning_tokens: None,
         cached_tokens: if cache_read > 0 {
             Some(cache_read)
         } else {

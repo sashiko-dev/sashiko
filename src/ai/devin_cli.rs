@@ -147,6 +147,7 @@ impl AiProvider for DevinCliProvider {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            reasoning_tokens: None,
             cached_tokens: None,
         });
 

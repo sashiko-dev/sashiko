@@ -332,6 +332,7 @@ fn translate_ollama_response(resp: OllamaResponse) -> Result<AiResponse> {
         prompt_tokens: resp.prompt_eval_count as usize,
         completion_tokens: resp.eval_count as usize,
         total_tokens: (resp.prompt_eval_count + resp.eval_count) as usize,
+        reasoning_tokens: None,
         cached_tokens: None,
     });
 

@@ -285,27 +285,19 @@ impl<'a> SessionRunner<'a> {
         let mut transient_retries: usize = 0;
         let mut provider_error_retries = 0;
         let mut pushed_final_turn_prompt = false;
-        let mut total_prompt_tokens = 0;
-        let mut total_completion_tokens = 0;
-        let mut total_cached_tokens = 0;
-
-        let make_failure = |message: String,
-                            history: Vec<AiMessage>,
-                            prompt_tokens: usize,
-                            completion_tokens: usize,
-                            cached_tokens: usize|
-         -> anyhow::Error {
-            anyhow::Error::new(SessionFailure {
-                message,
-                history,
-                usage: AiUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
-                    cached_tokens: Some(cached_tokens),
-                },
-            })
+        let mut total_usage = AiUsage {
+            cached_tokens: Some(0),
+            ..Default::default()
         };
+
+        let make_failure =
+            |message: String, history: Vec<AiMessage>, usage: &AiUsage| -> anyhow::Error {
+                anyhow::Error::new(SessionFailure {
+                    message,
+                    history,
+                    usage: usage.clone(),
+                })
+            };
 
         loop {
             turns = turns.saturating_add(1);
@@ -313,9 +305,7 @@ impl<'a> SessionRunner<'a> {
                 return Err(make_failure(
                     format!("Session exceeded max turns limit ({})", self.max_turns),
                     log_history,
-                    total_prompt_tokens,
-                    total_completion_tokens,
-                    total_cached_tokens,
+                    &total_usage,
                 ));
             }
             if let Some(ref cb) = self.on_turn {
@@ -405,9 +395,7 @@ impl<'a> SessionRunner<'a> {
                                     self.max_transient_retries, e
                                 ),
                                 log_history,
-                                total_prompt_tokens,
-                                total_completion_tokens,
-                                total_cached_tokens,
+                                &total_usage,
                             ));
                         }
                         tracing::warn!(
@@ -440,9 +428,7 @@ impl<'a> SessionRunner<'a> {
                                             self.max_provider_error_retries, e
                                         ),
                                         log_history,
-                                        total_prompt_tokens,
-                                        total_completion_tokens,
-                                        total_cached_tokens,
+                                        &total_usage,
                                     ));
                                 }
                                 // A corrected retry is explicitly requested
@@ -477,19 +463,17 @@ impl<'a> SessionRunner<'a> {
                                 return Err(e.context(SessionFailure {
                                     message,
                                     history: log_history,
-                                    usage: AiUsage {
-                                        prompt_tokens: total_prompt_tokens,
-                                        completion_tokens: total_completion_tokens,
-                                        total_tokens: total_prompt_tokens
-                                            .saturating_add(total_completion_tokens),
-                                        cached_tokens: Some(total_cached_tokens),
-                                    },
+                                    usage: total_usage,
                                 }));
                             }
                         }
                     }
                 },
             };
+
+            if let Some(usage) = &resp.usage {
+                total_usage.accumulate(usage);
+            }
 
             if resp.truncated {
                 // Giving up, as when the answers are rejected below: forget
@@ -501,18 +485,8 @@ impl<'a> SessionRunner<'a> {
                 return Err(make_failure(
                     "LLM output was truncated by provider (e.g. hit max tokens)".to_string(),
                     log_history,
-                    total_prompt_tokens,
-                    total_completion_tokens,
-                    total_cached_tokens,
+                    &total_usage,
                 ));
-            }
-
-            if let Some(usage) = &resp.usage {
-                total_prompt_tokens = total_prompt_tokens.saturating_add(usage.prompt_tokens);
-                total_completion_tokens =
-                    total_completion_tokens.saturating_add(usage.completion_tokens);
-                total_cached_tokens =
-                    total_cached_tokens.saturating_add(usage.cached_tokens.unwrap_or(0));
             }
 
             let assistant_msg = resp.to_assistant_message();
@@ -525,9 +499,7 @@ impl<'a> SessionRunner<'a> {
                     return Err(make_failure(
                         format!("Native conversation checkpoint failed: {error:#}"),
                         log_history,
-                        total_prompt_tokens,
-                        total_completion_tokens,
-                        total_cached_tokens,
+                        &total_usage,
                     ));
                 }
             }
@@ -548,13 +520,7 @@ impl<'a> SessionRunner<'a> {
                             return Err(e.context(SessionFailure {
                                 message,
                                 history: log_history,
-                                usage: AiUsage {
-                                    prompt_tokens: total_prompt_tokens,
-                                    completion_tokens: total_completion_tokens,
-                                    total_tokens: total_prompt_tokens
-                                        .saturating_add(total_completion_tokens),
-                                    cached_tokens: Some(total_cached_tokens),
-                                },
+                                usage: total_usage,
                             }));
                         }
                     };
@@ -585,16 +551,10 @@ impl<'a> SessionRunner<'a> {
             // No tool calls: validate response
             match session.validate(&resp) {
                 Result::Ok(output) => {
-                    let usage = AiUsage {
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
-                        total_tokens: total_prompt_tokens.saturating_add(total_completion_tokens),
-                        cached_tokens: Some(total_cached_tokens),
-                    };
                     return Ok(SessionResult {
                         output,
                         history: log_history,
-                        usage,
+                        usage: total_usage,
                     });
                 }
                 Result::Err(ValidationError::FormatViolation(violation)) => {
@@ -617,9 +577,7 @@ impl<'a> SessionRunner<'a> {
                                 self.max_validation_attempts, violation
                             ),
                             log_history,
-                            total_prompt_tokens,
-                            total_completion_tokens,
-                            total_cached_tokens,
+                            &total_usage,
                         ));
                     }
                     let feedback = session.format_validation_feedback(&violation);
@@ -639,9 +597,7 @@ impl<'a> SessionRunner<'a> {
                     return Err(make_failure(
                         format!("Fatal validation error: {}", err),
                         log_history,
-                        total_prompt_tokens,
-                        total_completion_tokens,
-                        total_cached_tokens,
+                        &total_usage,
                     ));
                 }
             }
@@ -826,6 +782,50 @@ mod tests {
         assert_eq!(ids.len(), 3, "tool turn, rejected answer, retry");
         assert!(ids[0].is_some(), "the runner assigns an ID");
         assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_usage_preserves_reasoning_and_reported_totals_on_success_and_failure() {
+        let response = |content: &str, reasoning, truncated| AiResponse {
+            usage: Some(AiUsage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 17,
+                cached_tokens: Some(4),
+                reasoning_tokens: Some(reasoning),
+            }),
+            truncated,
+            ..text_response(content)
+        };
+        for final_answer in ["valid", "invalid", "truncated"] {
+            let provider = RecordingProvider::new(vec![
+                response("rejected", 2, false),
+                response(final_answer, 3, final_answer == "truncated"),
+            ]);
+            let result = SessionRunner::new(&provider)
+                .with_max_validation_attempts(2)
+                .run(&mut StrictSession)
+                .await;
+            let usage = match result {
+                Ok(result) => {
+                    assert_eq!(final_answer, "valid");
+                    result.usage
+                }
+                Err(error) => {
+                    assert_ne!(final_answer, "valid");
+                    error
+                        .downcast_ref::<SessionFailure>()
+                        .unwrap()
+                        .usage
+                        .clone()
+                }
+            };
+            assert_eq!(usage.prompt_tokens, 20);
+            assert_eq!(usage.completion_tokens, 10);
+            assert_eq!(usage.total_tokens, 34);
+            assert_eq!(usage.cached_tokens, Some(8));
+            assert_eq!(usage.reasoning_tokens, Some(5));
+        }
     }
 
     #[tokio::test(start_paused = true)]

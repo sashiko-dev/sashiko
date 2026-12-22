@@ -71,8 +71,12 @@ async fn sdk_retains_one_session_across_corrected_prompts() -> Result<()> {
             assert_eq!(prompt["params"]["prompt"][0]["text"], *expected);
             send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"retained",
                 "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("reply{index} fixture-secret")}}}})).await;
-            send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn",
-                "usage":{"inputTokens":10,"outputTokens":1,"totalTokens":11,"cachedReadTokens":5}}})).await;
+            send(
+                json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn",
+                "usage":{"inputTokens":10,"outputTokens":1,"totalTokens":11,
+                "thoughtTokens":index,"cachedReadTokens":5}}}),
+            )
+            .await;
         }
         write
     };
@@ -81,6 +85,7 @@ async fn sdk_retains_one_session_across_corrected_prompts() -> Result<()> {
         assert_eq!(first.text, "reply0 [REDACTED]");
         assert!(first.reported_usage);
         assert_eq!(first.usage.cached_tokens, Some(5));
+        assert_eq!(first.usage.reasoning_tokens, Some(0));
         for (index, prompt) in ["correct JSON once", "correct JSON twice"]
             .iter()
             .enumerate()
@@ -95,10 +100,10 @@ async fn sdk_retains_one_session_across_corrected_prompts() -> Result<()> {
                 reply,
             })
             .await?;
-            assert_eq!(
-                response.await??.text,
-                format!("reply{} [REDACTED]", index + 1)
-            );
+            let response = response.await??;
+            assert_eq!(response.text, format!("reply{} [REDACTED]", index + 1));
+            assert_eq!(response.usage.reasoning_tokens, Some(index + 1));
+            assert_eq!(response.usage.total_tokens, 11);
         }
         drop(next);
         Ok::<_, anyhow::Error>(())

@@ -1592,6 +1592,7 @@ pub(crate) fn translate_ai_response(resp: GenerateContentResponse) -> Result<AiR
         completion_tokens: m.output_token_count() as usize,
         total_tokens: m.total_token_count as usize,
         cached_tokens: m.cached_content_token_count.map(|c| c as usize),
+        reasoning_tokens: m.thoughts_token_count.map(|c| c as usize),
     });
 
     Ok(AiResponse {
@@ -2478,6 +2479,24 @@ mod tests {
             .collect();
         assert_eq!(sigs, vec![Some(SKIP_THOUGHT_SIGNATURE), None]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_usage_is_an_optional_breakdown_of_completion() -> Result<()> {
+        for thoughts in [None, Some(0), Some(7)] {
+            let output = 3 + thoughts.unwrap_or(0);
+            let response = serde_json::from_value(json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                    "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3,
+                    "thoughtsTokenCount": thoughts, "totalTokenCount": 10 + output}
+            }))?;
+            let usage = translate_ai_response(response)?.usage.unwrap();
+            assert_eq!(usage.reasoning_tokens, thoughts.map(|t| t as usize));
+            assert_eq!(usage.completion_tokens, output as usize);
+            assert_eq!(usage.total_tokens, (10 + output) as usize);
+        }
         Ok(())
     }
 

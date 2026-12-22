@@ -505,6 +505,7 @@ fn translate_response(
             prompt_tokens: total_input as usize,
             completion_tokens: u.output_tokens() as usize,
             total_tokens: (total_input + u.output_tokens()) as usize,
+            reasoning_tokens: None,
             cached_tokens: if cache_read > 0 {
                 Some(cache_read as usize)
             } else {
