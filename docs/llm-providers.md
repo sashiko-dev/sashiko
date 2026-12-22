@@ -247,38 +247,55 @@ This provider is independent of the headless `agy-cli` provider.
   updated `thought_level` choices. A fixed effort takes precedence over
   per-stage effort. With neither set, the agent keeps its default.
   Unsupported selections fail the request.
-- Each request starts `agy acp` in a temporary workspace with sandboxing
-  enabled and default customizations disabled. The deadline in
-  `[ai] api_timeout_secs` includes setup and tool execution. The workspace
-  and CLI log are temporary; Antigravity can still save session history
-  in its own data directory.
+- The agent must advertise session-level system prompt append support,
+  either the standard ACP capability or Antigravity's metadata extension.
+  Sashiko sends the full initial task and response contract during session
+  setup, with a short user message to start the turn. This avoids the
+  truncation applied to large user messages. An unsupported agent fails
+  before generation instead of silently losing review context. Append
+  preserves the agent's built-in tool and protocol instructions.
+- Each review stage retains one `agy acp` process, native session and
+  temporary workspace, with sandboxing enabled and default customizations
+  disabled. Validation corrections send only new feedback; earlier
+  context and tool results remain in the agent's conversation. The
+  deadline in `[ai] api_timeout_secs` applies to each turn, including
+  initial setup and tool execution. Stage completion, cancellation and
+  worker exit release the process before deleting its workspace. The
+  CLI log is temporary; Antigravity can still save session history in
+  its own data directory.
 - Allow enough time for a complete agent turn. A turn that reaches its
   deadline or reports an exhausted quota pool is not retried by the
   session. Pool exhaustion also puts other callers into shared backoff.
+  Temporary provider failures retain their error class for normal backoff.
+  A retry starts a replacement only after the failed agent has exited,
+  carrying forward recorded tool results and the remaining stage budget.
   Temporary rate limits still use normal retries. The daemon can retry
   a failed patch from the beginning. Setting `[review] max_retries = 0`
   also disables retries for fetching git commits, ranges and pull requests,
   updating Patchwork and delivering forge reviews. A single transient failure
   can then prevent ingestion or delivery.
 - For stages with tools, the agent must advertise HTTP MCP support.
-  Sashiko starts an authenticated loopback server for this request only,
+  Sashiko keeps an authenticated loopback server for this stage,
   in the worker for daemon reviews. Only declared stage tools are served.
   Sashiko grants a one-time ACP permission only for a matching tool
   on that server. It does not grant permission for native commands or
   filesystem operations. The agent's own settings still apply.
 - For diagnostics, set `RUST_LOG=warn,sashiko=info,sashiko::ai::acp_events=trace`.
   Filter for `acp_event` and the conversation UUID to follow session setup,
-  permission decisions, tool timings and retries. These events omit prompts,
+  native session IDs, continuation decisions, permission decisions, tool timings
+  and retries. These events omit prompts,
   tool arguments, credentials and reply text.
 - The stage reserves its last turn for a final answer. Each MCP call
   spends one of the remaining tool slots, including across retries.
   Calls and results appear in the stage history. Tool-backed requests
   skip response caching because replaying only the answer would skip
   those calls.
-- As for Kiro and goose, Sashiko uses ACP token usage when reported.
-  Otherwise it estimates prompt and answer tokens, which cannot account
-  for the agent's internal turns. Leave room for agent overhead when
-  setting `max_input_tokens`.
+- ACP-reported input, output and cached usage are recorded when supplied.
+  If the agent omits usage, native review usage is unknown: a count of
+  the transmitted feedback would omit retained context and internal
+  tool turns. Diagnostic `acp_usage` events label estimates explicitly.
+  Session reuse is not a guarantee of a provider cache hit. Leave room
+  for agent overhead when setting `max_input_tokens`.
 
 ## GitHub Copilot CLI
 

@@ -2542,11 +2542,23 @@ async fn scan_single_chunk(
 }
 
 #[cfg(feature = "server")]
-struct TokenAccountingProvider {
+pub(crate) struct TokenAccountingProvider {
     inner: std::sync::Arc<dyn crate::ai::AiProvider>,
     tokens_in: std::sync::atomic::AtomicUsize,
     tokens_out: std::sync::atomic::AtomicUsize,
     tokens_cached: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "server")]
+impl TokenAccountingProvider {
+    pub(crate) fn new(inner: std::sync::Arc<dyn crate::ai::AiProvider>) -> Self {
+        Self {
+            inner,
+            tokens_in: Default::default(),
+            tokens_out: Default::default(),
+            tokens_cached: Default::default(),
+        }
+    }
 }
 
 #[cfg(feature = "server")]
@@ -2622,6 +2634,17 @@ impl crate::ai::AiProvider for TokenAccountingProvider {
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
     }
+
+    async fn checkpoint_conversation(
+        &self,
+        checkpoint: crate::ai::conversation::Checkpoint,
+    ) -> Result<()> {
+        self.inner.checkpoint_conversation(checkpoint).await
+    }
+
+    fn close_conversation(&self, id: uuid::Uuid) {
+        self.inner.close_conversation(id);
+    }
 }
 
 #[cfg(feature = "server")]
@@ -2661,12 +2684,7 @@ async fn submit_scan_candidates(
     if candidate_bugs.is_empty() {
         return;
     }
-    let accounting_provider = std::sync::Arc::new(TokenAccountingProvider {
-        inner: provider.clone(),
-        tokens_in: std::sync::atomic::AtomicUsize::new(0),
-        tokens_out: std::sync::atomic::AtomicUsize::new(0),
-        tokens_cached: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let accounting_provider = std::sync::Arc::new(TokenAccountingProvider::new(provider.clone()));
     let attributed_db = db.with_bug_actor(
         "sashiko",
         "sashiko:linux_scan",

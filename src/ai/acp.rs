@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One isolated ACP v1 session per provider request. The SDK handles
-//! bidirectional JSON-RPC and routes updates to the active session.
+//! Isolated ACP v1 sessions, optionally retained across a stage's turns.
+//! The SDK handles bidirectional JSON-RPC and routes session updates.
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::schema::{
-    Implementation, InitializeRequest, McpServer, McpServerHttp, NewSessionRequest,
-    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    AgentCapabilities, ContentBlock, Implementation, InitializeRequest, McpServer, McpServerHttp,
+    NewSessionRequest, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOptions,
-    SessionConfigValueId, SetSessionConfigOptionRequest, StopReason,
+    SessionConfigValueId, SetSessionConfigOptionRequest, StopReason, SystemPrompt,
 };
 use agent_client_protocol::v1::{ConnectionTo, Dispatch, SessionMessage};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -31,9 +31,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 use tracing::debug;
 use tracing::instrument::WithSubscriber;
 
@@ -43,7 +48,28 @@ use super::token_budget::TokenBudget;
 use super::{AiErrorClass, ClassifyAiError, DEFAULT_RETRY_AFTER};
 use crate::utils::redact_secret;
 
+mod continuation;
+pub(super) use continuation::{Continuation, Followup};
+
 const STDERR_PREVIEW_LIMIT: usize = 4096;
+
+pub(super) static TASKS: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+pub(super) static SHUTDOWN: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+
+pub(super) fn ensure_running() -> Result<()> {
+    if SHUTDOWN.is_cancelled() {
+        return Err(AcpError::shutdown().into());
+    }
+    Ok(())
+}
+
+/// Drain retained actors and workspace removals before the CLI exits.
+/// This is process shutdown, not a per-review or per-conversation operation.
+pub async fn shutdown() {
+    SHUTDOWN.cancel();
+    TASKS.close();
+    TASKS.wait().await;
+}
 
 /// One ACP subprocess invocation.
 pub struct AcpProcess {
@@ -54,13 +80,15 @@ pub struct AcpProcess {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Clone)]
 pub struct AcpPrompt {
     pub text: String,
     pub usage: AiUsage,
     pub truncated: bool,
+    pub reported_usage: bool,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct AcpError {
     message: String,
@@ -68,6 +96,10 @@ pub struct AcpError {
 }
 
 impl AcpError {
+    pub(super) fn shutdown() -> Self {
+        Self::fatal("ACP provider is shutting down")
+    }
+
     pub fn fatal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -111,6 +143,15 @@ fn classify_acp_failure(error: &anyhow::Error) -> AiErrorClass {
 }
 
 impl AcpPrompt {
+    pub fn into_native_response(self) -> super::AiResponse {
+        let reported = self.reported_usage;
+        let mut response = self.into_response();
+        if !reported {
+            response.usage = None;
+        }
+        response
+    }
+
     pub fn into_response(self) -> super::AiResponse {
         super::AiResponse {
             content: Some(self.text),
@@ -133,22 +174,44 @@ impl AcpPrompt {
 type PermissionCheck<'a> =
     dyn Fn(&RequestPermissionRequest) -> Result<(), &'static str> + Sync + 'a;
 
+struct SessionEnd<'a>(&'a (dyn Fn(&'static str, &'static str) + Sync));
+
+impl Drop for SessionEnd<'_> {
+    fn drop(&mut self) {
+        (self.0)("session", "closed");
+    }
+}
+
 // Creation can also be cancelled before the agent starts.
-pub(super) struct Workspace(Option<tempfile::TempDir>);
+pub(super) struct Workspace {
+    directory: Option<tempfile::TempDir>,
+    // Keep cancellation during creation tracked until removal is scheduled.
+    _lifetime: TaskTrackerToken,
+}
 
 impl Workspace {
+    fn new(dir: tempfile::TempDir) -> Self {
+        Self {
+            directory: Some(dir),
+            _lifetime: TASKS.token(),
+        }
+    }
+
     pub async fn create() -> Result<(Self, PathBuf)> {
-        tokio::task::spawn_blocking(|| {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().to_owned();
-            Ok((Self(Some(dir)), path))
-        })
-        .await?
+        ensure_running()?;
+        TASKS
+            .spawn_blocking(|| {
+                ensure_running()?;
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().to_owned();
+                Ok((Self::new(dir), path))
+            })
+            .await?
     }
 
     fn close(&mut self) -> tokio::task::JoinHandle<()> {
-        let dir = self.0.take();
-        tokio::task::spawn_blocking(move || drop(dir))
+        let dir = self.directory.take();
+        TASKS.spawn_blocking(move || drop(dir))
     }
 }
 
@@ -156,7 +219,7 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         // Shutdown may drop the cleanup task outside an entered runtime.
         // In that case let the TempDir field clean itself up inline.
-        if self.0.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+        if self.directory.is_some() && tokio::runtime::Handle::try_current().is_ok() {
             drop(self.close());
         }
     }
@@ -165,11 +228,43 @@ impl Drop for Workspace {
 #[derive(Default)]
 pub(super) struct Options<'a> {
     pub workspace: Option<Workspace>,
+    pub instructions: Option<&'a str>,
     pub deadline: Option<(tokio::time::Instant, AcpError)>,
     pub conversation: Option<uuid::Uuid>,
     pub selections: Vec<(&'static str, &'a str)>,
     pub server: Option<McpServerHttp>,
     pub allow_once: Option<&'a PermissionCheck<'a>>,
+    pub continuation: Option<Continuation>,
+}
+
+fn append_instructions(
+    mut request: NewSessionRequest,
+    capabilities: &AgentCapabilities,
+    instructions: &str,
+) -> Result<NewSessionRequest> {
+    if capabilities.session_capabilities.system_prompt.is_some() {
+        return Ok(
+            request.system_prompt(SystemPrompt::new(vec![ContentBlock::from(
+                instructions.to_owned(),
+            )])),
+        );
+    }
+    ensure!(
+        capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("antigravity"))
+            .and_then(|agy| agy.get("systemPrompt"))
+            .and_then(|prompt| prompt.get("append"))
+            .and_then(Value::as_bool)
+            == Some(true),
+        "ACP agent does not advertise session-level system prompt append support"
+    );
+    request.meta.get_or_insert_default().insert(
+        "antigravity".into(),
+        serde_json::json!({"systemPrompt":{"append":instructions}}),
+    );
+    Ok(request)
 }
 
 fn selector<'a>(options: &'a [SessionConfigOption], key: &str) -> Result<&'a SessionConfigSelect> {
@@ -230,7 +325,7 @@ impl AcpProcess {
         self.run_configured(
             prompt,
             Options {
-                workspace: workspace.map(|dir| Workspace(Some(dir))),
+                workspace: workspace.map(Workspace::new),
                 deadline: Some((deadline, Self::transient_timeout(&self.label, seconds))),
                 ..Default::default()
             },
@@ -243,6 +338,10 @@ impl AcpProcess {
         prompt: &str,
         mut options: Options<'_>,
     ) -> Result<AcpPrompt> {
+        // Registration precedes the flag check: shutdown must either see
+        // this admission or reject it before any subprocess can start.
+        let _admission = TASKS.token();
+        ensure_running()?;
         let cwd = std::path::absolute(self.working_dir.as_deref().unwrap_or(".".as_ref()))?;
         let mut cmd = Command::new(&self.binary);
         cmd.args(&self.args)
@@ -262,14 +361,18 @@ impl AcpProcess {
         // before releasing its workspace.
         let workspace = options.workspace.take();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let cleanup = tokio::spawn(async move {
+        let cleanup = TASKS.spawn(async move {
             let _ = stopped.await;
             kill_and_reap(&mut child, &mut group).await;
             if let Some(mut workspace) = workspace {
                 let _ = workspace.close().await;
             }
         });
-        let deadline = options.deadline.take();
+        let deadline = if options.continuation.is_none() {
+            options.deadline.take()
+        } else {
+            None
+        };
         let mut preview = String::new();
         let secret = options
             .server
@@ -305,9 +408,15 @@ impl AcpProcess {
                     result = &mut run => (result, false),
                 }
             };
-            let outcome = match deadline {
-                Some((at, error)) => tokio::time::timeout_at(at, wait).await.map_err(|_| error),
-                None => Ok(wait.await),
+            let outcome = tokio::select! {
+                biased;
+                _ = SHUTDOWN.cancelled() => Err(AcpError::shutdown()),
+                outcome = async {
+                    match deadline {
+                        Some((at, error)) => tokio::time::timeout_at(at, wait).await.map_err(|_| error),
+                        None => Ok(wait.await),
+                    }
+                } => outcome,
             };
             drop(stop);
             cleanup.await?;
@@ -359,15 +468,13 @@ fn permission_outcome(
         SelectedPermissionOutcome::new(option.option_id),
     ))
 }
-
 async fn exchange(
     cx: ConnectionTo<Agent>,
     cwd: PathBuf,
     prompt: &str,
-    options: Options<'_>,
+    mut options: Options<'_>,
     diagnostics: &tracing::Dispatch,
 ) -> Result<AcpPrompt> {
-    // Restore the caller's subscriber only for our metadata, never for SDK traffic.
     let started = std::time::Instant::now();
     let conversation = options.conversation.unwrap_or_else(uuid::Uuid::new_v4);
     let event = |step: &'static str, detail: &'static str| {
@@ -376,63 +483,164 @@ async fn exchange(
                 elapsed_ms = started.elapsed().as_millis(), step, detail, "acp_event");
         });
     };
-    event("initialize", "start");
-    let init = InitializeRequest::new(ProtocolVersion::V1)
-        .client_info(Implementation::new("sashiko", env!("CARGO_PKG_VERSION")));
-    let peer = cx
-        .send_request(init)
-        .block_task()
-        .await
-        .context("initialize")?;
-    ensure!(
-        peer.protocol_version == ProtocolVersion::V1,
-        "unsupported ACP version"
-    );
+    let _end = SessionEnd(&event);
     let agent_tools = options.server.is_some();
-    ensure!(
-        options.server.is_none() || peer.agent_capabilities.mcp_capabilities.http,
-        "agent does not support HTTP MCP servers"
-    );
-    event(
-        "session/new",
-        if agent_tools { "http_mcp" } else { "no_bridge" },
-    );
-    let servers = options.server.into_iter().map(McpServer::Http).collect();
-    let setup = cx
-        .build_session_from(NewSessionRequest::new(cwd).mcp_servers(servers))
-        .block_task()
-        .start_session()
-        .await
-        .context("session/new")?;
-    let mut session = setup.session;
-    let mut config = setup.response.config_options.unwrap_or_default();
-    let mut selected = Vec::new();
-    for (key, wanted) in options.selections {
-        event("configure", key);
-        let select = selector(&config, key)?;
-        let value = resolve_choice(select, key, wanted)?;
-        if select.current_value != value {
-            // Setting the model can change the available effort levels.
-            let change = SetSessionConfigOptionRequest::new(
-                session.session_id().clone(),
-                key,
-                SessionConfigOptionValue::value_id(value.clone()),
-            );
-            config = cx
-                .send_request(change)
-                .block_task()
-                .await
-                .with_context(|| format!("session/set_config_option: {key}"))?
-                .config_options;
-        }
-        selected.push((key, value));
-    }
-    for (key, expected) in selected {
+    let secret = options
+        .server
+        .as_ref()
+        .and_then(|server| server.headers.first())
+        .and_then(|header| header.value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let deadline = options.deadline.take();
+    let setup = async {
+        event("initialize", "start");
+        let init = InitializeRequest::new(ProtocolVersion::V1)
+            .client_info(Implementation::new("sashiko", env!("CARGO_PKG_VERSION")));
+        let peer = cx
+            .send_request(init)
+            .block_task()
+            .await
+            .context("initialize")?;
         ensure!(
-            selector(&config, key)?.current_value == expected,
-            "agent did not apply {key}"
+            peer.protocol_version == ProtocolVersion::V1,
+            "unsupported ACP version"
         );
+        ensure!(
+            options.server.is_none() || peer.agent_capabilities.mcp_capabilities.http,
+            "agent does not support HTTP MCP servers"
+        );
+        event(
+            "session/new",
+            if agent_tools { "http_mcp" } else { "no_bridge" },
+        );
+        let servers = options
+            .server
+            .take()
+            .into_iter()
+            .map(McpServer::Http)
+            .collect();
+        let mut request = NewSessionRequest::new(cwd).mcp_servers(servers);
+        if let Some(instructions) = options.instructions {
+            request = append_instructions(request, &peer.agent_capabilities, instructions)?;
+            event(
+                "instructions",
+                if request.system_prompt.is_some() {
+                    "standard_append"
+                } else {
+                    "antigravity_append"
+                },
+            );
+        }
+        let setup = cx
+            .build_session_from(request)
+            .block_task()
+            .start_session()
+            .await
+            .context("session/new")?;
+        let session = setup.session;
+        let mut config = setup.response.config_options.unwrap_or_default();
+        let mut selected = Vec::new();
+        for (key, wanted) in options.selections.drain(..) {
+            event("configure", key);
+            let select = selector(&config, key)?;
+            let value = resolve_choice(select, key, wanted)?;
+            if select.current_value != value {
+                // Setting the model can change the available effort levels.
+                let change = SetSessionConfigOptionRequest::new(
+                    session.session_id().clone(),
+                    key,
+                    SessionConfigOptionValue::value_id(value.clone()),
+                );
+                config = cx
+                    .send_request(change)
+                    .block_task()
+                    .await
+                    .with_context(|| format!("session/set_config_option: {key}"))?
+                    .config_options;
+            }
+            selected.push((key, value));
+        }
+        for (key, expected) in selected {
+            ensure!(
+                selector(&config, key)?.current_value == expected,
+                "agent did not apply {key}"
+            );
+        }
+
+        Ok::<_, anyhow::Error>(session)
+    };
+    let mut session = match deadline.as_ref() {
+        Some((at, error)) => tokio::time::timeout_at(*at, setup)
+            .await
+            .map_err(|_| error.clone())??,
+        None => setup.await?,
+    };
+    tracing::dispatcher::with_default(diagnostics, || {
+        tracing::trace!(target: "sashiko::ai::acp_events", %conversation,
+            native_session = %session.session_id(), "acp_event native session");
+    });
+    let mut input = prompt.to_owned();
+    let mut deadline = deadline;
+    loop {
+        let generate = prompt_turn(
+            &mut session,
+            &input,
+            agent_tools,
+            options.allow_once,
+            &event,
+        );
+        let mut reply = match deadline.take() {
+            Some((at, error)) => tokio::time::timeout_at(at, generate)
+                .await
+                .map_err(|_| error)??,
+            None => generate.await?,
+        };
+        if !reply.reported_usage {
+            let instructions = options
+                .instructions
+                .map(TokenBudget::approximate_tokens)
+                .unwrap_or_default();
+            reply.usage.prompt_tokens = reply.usage.prompt_tokens.saturating_add(instructions);
+            reply.usage.total_tokens = reply.usage.total_tokens.saturating_add(instructions);
+        }
+        // Persistent replies leave through their turn channel before the
+        // process-level response scrubber runs.
+        if let Some(secret) = &secret {
+            reply.text = reply.text.replace(secret, "[REDACTED]");
+        }
+        tracing::dispatcher::with_default(diagnostics, || {
+            tracing::debug!(target: "sashiko::ai::usage", %conversation,
+                native_session = %session.session_id(),
+                usage_source = if reply.reported_usage { "acp" } else { "estimated" },
+                input = reply.usage.prompt_tokens, output = reply.usage.completion_tokens,
+                cached = ?reply.usage.cached_tokens, "acp_usage");
+        });
+        let Some(continuation) = options.continuation.as_mut() else {
+            return Ok(reply);
+        };
+        continuation.reply.complete(Ok(reply))?;
+        let Some(next) = continuation.requests.recv().await else {
+            return Ok(AcpPrompt {
+                text: String::new(),
+                usage: AiUsage::default(),
+                truncated: false,
+                reported_usage: false,
+            });
+        };
+        continuation.reply.replace(next.reply)?;
+        input = next.prompt;
+        deadline = Some(next.deadline);
+        event("continue", "delta");
     }
+}
+
+async fn prompt_turn(
+    session: &mut agent_client_protocol::v1::ActiveSession<'_, Agent>,
+    prompt: &str,
+    agent_tools: bool,
+    allow_once: Option<&PermissionCheck<'_>>,
+    event: &(impl Fn(&'static str, &'static str) + Sync),
+) -> Result<AcpPrompt> {
     event("prompt", "start");
     session.send_prompt(prompt)?;
     let mut text = String::new();
@@ -452,12 +660,8 @@ async fn exchange(
                 let mut denied = None;
                 MatchDispatch::new(other.into_raw())
                     .if_request(async |req: RequestPermissionRequest, responder| {
-                        let decision = permission_outcome(
-                            req,
-                            session.session_id(),
-                            agent_tools,
-                            options.allow_once,
-                        );
+                        let decision =
+                            permission_outcome(req, session.session_id(), agent_tools, allow_once);
                         denied = decision.as_ref().err().copied();
                         event("permission", denied.unwrap_or("allow_once"));
                         let decision = decision.unwrap_or(RequestPermissionOutcome::Cancelled);
@@ -483,6 +687,7 @@ async fn exchange(
         StopReason::MaxTokens => true,
         other => anyhow::bail!("session/prompt stopped: {other:?}"),
     };
+    let reported_usage = response.usage.is_some();
     let usage = match response.usage {
         Some(usage) => AiUsage {
             prompt_tokens: usage.input_tokens.try_into()?,
@@ -509,6 +714,7 @@ async fn exchange(
         text,
         usage,
         truncated,
+        reported_usage,
     })
 }
 
@@ -619,6 +825,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn system_instructions_require_advertised_append_and_preserve_the_full_payload() {
+        let instructions = format!(
+            "review instructions\n{}\nCandidate G1: final evidence and response contract",
+            "Unicode context Ω🧪\n".repeat(25_000)
+        );
+        assert!(instructions.len() > 300_000);
+        for capabilities in [
+            json!({"sessionCapabilities":{"systemPrompt":{}}}),
+            json!({"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}),
+            json!({"sessionCapabilities":{"systemPrompt":{}},
+                "_meta":{"antigravity":{"systemPrompt":{"append":true}}}}),
+        ] {
+            let capabilities: AgentCapabilities = serde_json::from_value(capabilities).unwrap();
+            let standard = capabilities.session_capabilities.system_prompt.is_some();
+            let request = append_instructions(
+                NewSessionRequest::new(PathBuf::from("/isolated")).mcp_servers(vec![
+                    McpServer::Http(McpServerHttp::new("stage", "http://127.0.0.1/mcp")),
+                ]),
+                &capabilities,
+                &instructions,
+            )
+            .unwrap();
+            let request = serde_json::to_value(request).unwrap();
+            let delivered = if standard {
+                assert_eq!(request["systemPrompt"]["mode"], "append");
+                assert!(request["_meta"].is_null());
+                &request["systemPrompt"]["content"][0]["text"]
+            } else {
+                assert!(request["systemPrompt"].is_null());
+                &request["_meta"]["antigravity"]["systemPrompt"]["append"]
+            };
+            assert_eq!(delivered.as_str(), Some(instructions.as_str()));
+            assert_eq!(request["cwd"], "/isolated");
+            assert_eq!(request["mcpServers"][0]["name"], "stage");
+        }
+        for unsupported in [
+            json!({}),
+            json!({"_meta":{"antigravity":{"systemPrompt":{"append":false}}}}),
+            json!({"_meta":{"antigravity":{"systemPrompt":{"append":"true"}}}}),
+            json!({"_meta":{"antigravity":{"systemPrompt":{"override":true}}}}),
+        ] {
+            let error = append_instructions(
+                NewSessionRequest::new(PathBuf::from("/isolated")),
+                &serde_json::from_value(unsupported).unwrap(),
+                &instructions,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("does not advertise"));
+            assert_eq!(classify_acp_failure(&error), AiErrorClass::Fatal);
+        }
+    }
+
+    #[test]
     fn failures_retain_retry_class_through_context() {
         let transient = AiErrorClass::Transient {
             retry_after: DEFAULT_RETRY_AFTER,
@@ -706,7 +965,7 @@ mod tests {
     fn workspace_drop_without_runtime_removes_directory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
-        drop(Workspace(Some(dir)));
+        drop(Workspace::new(dir));
         assert!(!path.exists());
     }
 
@@ -1109,3 +1368,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod continuation_tests;

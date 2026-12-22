@@ -32,7 +32,15 @@ use crate::settings::AiSettings;
 const QUOTA_EXHAUSTED: &str =
     "Quota pool exhausted. Contact your administrator to enable overages.";
 
+mod sessions;
+
 pub struct AgyAcpProvider {
+    config: Config,
+    sessions: sessions::Sessions,
+}
+
+#[derive(Clone)]
+struct Config {
     model: String,
     binary: String,
     effort: Option<String>,
@@ -88,19 +96,30 @@ impl AgyAcpProvider {
             "agy-acp requires a positive api_timeout_secs"
         );
         Ok(Self {
-            model: ai.model.trim().to_owned(),
-            binary: cfg.map_or_else(|| "agy".into(), |c| c.binary.clone()),
-            effort: cfg
-                .and_then(|c| c.effort.as_deref())
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .map(str::to_owned),
-            context_window_size: cfg.map_or(150_000, |c| c.context_window_size),
-            timeout: Duration::from_secs(ai.api_timeout_secs),
+            config: Config {
+                model: ai.model.trim().to_owned(),
+                binary: cfg.map_or_else(|| "agy".into(), |c| c.binary.clone()),
+                effort: cfg
+                    .and_then(|c| c.effort.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_owned),
+                context_window_size: cfg.map_or(150_000, |c| c.context_window_size),
+                timeout: Duration::from_secs(ai.api_timeout_secs),
+            },
+            sessions: Default::default(),
         })
     }
+}
 
-    async fn run(&self, request: AiRequest) -> Result<AiResponse> {
+impl Config {
+    async fn run(
+        &self,
+        request: AiRequest,
+        continuation: Option<acp::Continuation>,
+    ) -> Result<Option<AiResponse>> {
+        acp::ensure_running()?;
+        let persistent = continuation.is_some();
         let deadline = tokio::time::Instant::now()
             .checked_add(self.timeout)
             .context("invalid ACP timeout")?;
@@ -167,12 +186,14 @@ impl AgyAcpProvider {
             )
         };
         tracing::trace!(target: "sashiko::ai::acp_events", conversation = ?request.conversation_id,
-            ?selections, tools = request.tools.as_ref().map_or(0, Vec::len), "acp_event configuration");
+            ?selections, tools = request.tools.as_ref().map_or(0, Vec::len),
+            instructions_bytes = prompt.len(), "acp_event configuration");
         let reply = agent
             .run_configured(
-                &prompt,
+                "Follow the task and output contract in your session instructions.",
                 acp::Options {
                     workspace: Some(workspace),
+                    instructions: Some(&prompt),
                     // Replaying an expired tool session repeats the work from scratch.
                     deadline: Some((
                         deadline,
@@ -182,29 +203,55 @@ impl AgyAcpProvider {
                     selections,
                     server,
                     allow_once: Some(&allow),
+                    continuation,
                 },
             )
             .await?;
-        // agy can report quota exhaustion as a successful end_turn.
-        // Match the whole notification, not text quoted in a review.
-        let text = reply.text.trim();
-        let notice = text.strip_prefix('⚠').map_or(text, |rest| {
-            rest.trim_start_matches('\u{fe0f}').trim_start()
-        });
-        if notice == QUOTA_EXHAUSTED {
-            return Err(super::backoff_provider::QuotaPoolExhausted(QUOTA_EXHAUSTED).into());
+        if persistent {
+            return Ok(None);
         }
-        if !reply.truncated && text.is_empty() {
-            return Err(acp::AcpError::transient("empty agy-acp reply").into());
-        }
-        Ok(reply.into_response())
+        check_reply(reply).map(Some)
     }
+}
+
+fn check_reply(reply: acp::AcpPrompt) -> Result<AiResponse> {
+    // agy can report quota exhaustion as a successful end_turn.
+    // Match the whole notification, not text quoted in a review.
+    let text = reply.text.trim();
+    let notice = text.strip_prefix('⚠').map_or(text, |rest| {
+        rest.trim_start_matches('\u{fe0f}').trim_start()
+    });
+    if notice == QUOTA_EXHAUSTED {
+        return Err(super::backoff_provider::QuotaPoolExhausted(QUOTA_EXHAUSTED).into());
+    }
+    if !reply.truncated && text.is_empty() {
+        return Err(acp::AcpError::transient("empty agy-acp reply").into());
+    }
+    Ok(reply.into_native_response())
 }
 
 #[async_trait]
 impl AiProvider for AgyAcpProvider {
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
-        self.run(request).await
+        if request.conversation_id.is_some() {
+            self.sessions.generate(&self.config, request).await
+        } else {
+            self.config
+                .run(request, None)
+                .await?
+                .context("ACP request returned no answer")
+        }
+    }
+
+    async fn checkpoint_conversation(
+        &self,
+        checkpoint: super::conversation::Checkpoint,
+    ) -> Result<()> {
+        self.sessions.checkpoint(checkpoint).await
+    }
+
+    fn close_conversation(&self, id: uuid::Uuid) {
+        self.sessions.close(id);
     }
 
     fn uses_agent_tools(&self) -> bool {
@@ -213,18 +260,19 @@ impl AiProvider for AgyAcpProvider {
 
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            model_name: self.model.clone(),
-            context_window_size: self.context_window_size,
+            model_name: self.config.model.clone(),
+            context_window_size: self.config.context_window_size,
         }
     }
 
     fn cache_identity(&self) -> String {
         cache_identity_with(
-            &self.model,
+            &self.config.model,
             &[
                 ("provider", Some("agy-acp")),
-                ("binary", Some(self.binary.as_str())),
-                ("effort", self.effort.as_deref()),
+                ("instructions", Some("session-append")),
+                ("binary", Some(self.config.binary.as_str())),
+                ("effort", self.config.effort.as_deref()),
             ],
         )
     }
@@ -259,6 +307,19 @@ mod tests {
         ai.api_timeout_secs = 1;
         ai.model.clear();
         assert!(AgyAcpProvider::new(&ai).is_err());
+        acp::fake_agent(&binary, &[json!({"result":{"protocolVersion":1}})]);
+        let error = provider
+            .generate_content(AiRequest::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not advertise"));
+        assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+        let frames = std::fs::read_to_string(binary.with_extension("requests"))?;
+        assert_eq!(
+            frames.lines().count(),
+            1,
+            "unsupported agent started a session"
+        );
         for text in [
             "done",
             "",
@@ -269,7 +330,7 @@ mod tests {
             acp::fake_agent(
                 &binary,
                 &[
-                    json!({"result":{"protocolVersion":1}}),
+                    json!({"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}),
                     json!({"result":{"sessionId":"active","configOptions":[{"type":"select","id":"model","name":"Model",
                     "currentValue":"model","options":[{"value":"model","name":"Model"}]}]}}),
                     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{
@@ -314,46 +375,55 @@ mod tests {
         // Advance the deadline only after the child has published its
         // workspace. The shell can create the file before pwd writes it.
         let marker = binary.with_extension("cwd");
-        provider.timeout = Duration::from_secs(30);
-        for cancel in [true, false] {
-            let mut pending = Box::pin(provider.generate_content(AiRequest::default()));
-            let start = std::time::Instant::now();
-            let path = loop {
-                tokio::select! {
-                    result = &mut pending => panic!("unexpected reply: {result:?}"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                if let Ok(cwd) = std::fs::read_to_string(&marker)
-                    && cwd.ends_with('\n')
-                    && !cwd.trim().is_empty()
-                {
-                    break std::path::PathBuf::from(cwd.trim());
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "agent did not start"
-                );
-            };
-            assert!(path.is_dir());
-            if cancel {
-                drop(pending);
-                while path.exists() {
+        provider.config.timeout = Duration::from_secs(30);
+        for persistent in [false, true] {
+            for cancel in [true, false] {
+                let id = persistent.then(uuid::Uuid::new_v4);
+                let mut pending = Box::pin(provider.generate_content(AiRequest {
+                    conversation_id: id,
+                    ..Default::default()
+                }));
+                let start = std::time::Instant::now();
+                let path = loop {
+                    tokio::select! {
+                        result = &mut pending => panic!("unexpected reply: {result:?}"),
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                    if let Ok(cwd) = std::fs::read_to_string(&marker)
+                        && cwd.ends_with('\n')
+                        && !cwd.trim().is_empty()
+                    {
+                        break std::path::PathBuf::from(cwd.trim());
+                    }
                     assert!(
-                        start.elapsed() < Duration::from_secs(15),
-                        "workspace not removed"
+                        start.elapsed() < Duration::from_secs(10),
+                        "agent did not start"
                     );
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                };
+                assert!(path.is_dir());
+                if cancel {
+                    drop(pending);
+                    while path.exists() {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(15),
+                            "workspace not removed"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } else {
+                    tokio::time::pause();
+                    tokio::time::advance(provider.config.timeout).await;
+                    let err = pending.await.unwrap_err();
+                    tokio::time::resume();
+                    assert!(err.to_string().contains("timed out"));
+                    assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
+                    assert!(!path.exists());
                 }
-            } else {
-                tokio::time::pause();
-                tokio::time::advance(provider.timeout).await;
-                let err = pending.await.unwrap_err();
-                tokio::time::resume();
-                assert!(err.to_string().contains("timed out"));
-                assert_eq!(classify_ai_error(&err), AiErrorClass::Fatal);
-                assert!(!path.exists());
+                std::fs::remove_file(&marker)?;
+                if let Some(id) = id {
+                    provider.close_conversation(id);
+                }
             }
-            std::fs::remove_file(&marker)?;
         }
         Ok(())
     }
@@ -386,7 +456,7 @@ mod tests {
             acp::fake_agent(
                 &binary,
                 &[
-                    json!({"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}),
+                    json!({"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}),
                     json!({"result":{"sessionId":"active","configOptions":[
                         {"type":"select","id":"model","name":"Model","currentValue":"model","options":[{"value":"model","name":"Model"}]},
                         {"type":"select","id":"thought_level","name":"Effort","currentValue":expected,
@@ -408,8 +478,13 @@ mod tests {
             let server = &setup["params"]["mcpServers"][0];
             assert_eq!(server["url"], "http://127.0.0.1:1234/mcp");
             assert_eq!(server["headers"][0]["name"], "Authorization");
+            let instructions = setup["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_str()
+                .unwrap();
+            assert!(instructions.contains(server["name"].as_str().unwrap()));
+            assert!(instructions.contains("lookup"));
             let prompt = frames.lines().last().unwrap();
-            assert!(prompt.contains(server["name"].as_str().unwrap()) && prompt.contains("lookup"));
+            assert!(!prompt.contains("lookup"));
         }
         Ok(())
     }

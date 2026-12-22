@@ -41,7 +41,9 @@ use std::sync::Arc;
 use termcolor::{Buffer, BufferWriter, Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
 use tokio::signal::unix::{SignalKind, signal};
 #[cfg(feature = "server")]
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 #[cfg(feature = "server")]
 use tracing::error;
 use tracing::{debug, info, warn};
@@ -692,12 +694,13 @@ fn cli_overrides(cli: &Cli) -> Overrides {
 
 /// Ends a worker that failed, reporting why on stdout, where the daemon reads
 /// a worker's result whether it succeeded or not.
-fn exit_worker_with_error(error: String) -> ! {
+async fn exit_worker_with_error(error: String) -> ! {
     let _ = print_worker_json(&serde_json::json!({
         "patchset_id": 0,
         "error": error
-    }));
-    exit_dropping_sessions(1);
+    }))
+    .await;
+    exit_dropping_sessions(1).await;
 }
 
 /// Formats a top-level CLI error chain using `Display` instead of `Debug`,
@@ -846,15 +849,71 @@ fn should_suppress_worker_docs_warn(command: Option<&Commands>) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CliInterrupt {
+    signal: i32,
+    release_region: bool,
+}
+
+static CLI_INTERRUPTS: std::sync::LazyLock<(
+    mpsc::UnboundedSender<CliInterrupt>,
+    tokio::sync::Mutex<mpsc::UnboundedReceiver<CliInterrupt>>,
+)> = std::sync::LazyLock::new(|| {
+    let (send, receive) = mpsc::unbounded_channel();
+    (send, tokio::sync::Mutex::new(receive))
+});
+static DISPLAY_TASKS: std::sync::LazyLock<TaskTracker> = std::sync::LazyLock::new(TaskTracker::new);
+
+async fn with_interrupts<T>(
+    work: impl std::future::Future<Output = T>,
+    signals: &mut mpsc::UnboundedReceiver<CliInterrupt>,
+    cleanup: impl std::future::Future<Output = ()>,
+) -> Result<T, CliInterrupt> {
+    let first = {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            Some(interrupt) = signals.recv() => interrupt,
+            result = &mut work => return Ok(result),
+        }
+    };
+    // The operation and its display guards are gone before provider teardown
+    // wakes any pending calls. Only this owner can print the signal exit.
+    tokio::pin!(cleanup);
+    tokio::select! {
+        biased;
+        Some(next) = signals.recv() => Err(CliInterrupt { signal: next.signal, ..first }),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => Err(first),
+        () = &mut cleanup => Err(first),
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    if let Err(err) = try_main().await {
-        eprintln!("Error: {}", format_cli_error(err.as_ref()));
-        exit_dropping_sessions(1);
+    let mut signals = CLI_INTERRUPTS.1.lock().await;
+    let result = with_interrupts(
+        async {
+            if let Err(err) = try_main().await {
+                eprintln!("Error: {}", format_cli_error(err.as_ref()));
+                exit_dropping_sessions(1).await;
+            }
+            shutdown_cli_sessions().await;
+        },
+        &mut signals,
+        async {
+            DISPLAY_TASKS.close();
+            DISPLAY_TASKS.wait().await;
+            shutdown_cli_sessions().await;
+        },
+    )
+    .await;
+    if let Err(interrupt) = result {
+        sashiko::ai::cli_common::kill_live_groups();
+        if interrupt.release_region {
+            let _ = std::io::stderr().write_all(b"\x1b7\x1b[r\x1b8\n");
+        }
+        std::process::exit(128 + interrupt.signal);
     }
-    // A provider dropped on the way out leaves its removals queued on the
-    // blocking pool, which the runtime may shut down before running them
-    sashiko::ai::claude_cli::remove_session_files();
 }
 
 fn configured_repository(settings: &Settings) -> Option<PathBuf> {
@@ -1204,7 +1263,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 let settings = match settings_result {
                     Ok(settings) => settings,
                     Err(e) => {
-                        exit_worker_with_error(format_settings_load_error(&settings_path, &e))
+                        exit_worker_with_error(format_settings_load_error(&settings_path, &e)).await
                     }
                 };
 
@@ -1239,10 +1298,12 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             obj.insert("format_violations".to_string(), serde_json::json!(fv));
                         }
-                        print_worker_json(&val).map_err(Box::<dyn std::error::Error>::from)?;
+                        print_worker_json(&val)
+                            .await
+                            .map_err(Box::<dyn std::error::Error>::from)?;
                         return Ok(());
                     }
-                    Err(e) => exit_worker_with_error(e.to_string()),
+                    Err(e) => exit_worker_with_error(e.to_string()).await,
                 }
             }
             Commands::Repo {
@@ -2263,8 +2324,9 @@ async fn run_daemon(
                 ..Default::default()
             }),
     );
+    let reviewer_service = reviewer.clone();
     let reviewer_handle = spawn_supervised_worker("Reviewer", move || {
-        let reviewer = Arc::clone(&reviewer);
+        let reviewer = Arc::clone(&reviewer_service);
         async move {
             reviewer.start().await;
         }
@@ -2381,6 +2443,8 @@ async fn run_daemon(
     sync_handle.abort();
     repack_handle.abort();
     reviewer_handle.abort();
+    let _ = reviewer_handle.await;
+    reviewer.shutdown().await;
     // Serialize with any in-flight MetricsWorker flush before aborting it so
     // an already-committed DB write always updates FLUSH_WATERMARK before the
     // final shutdown flush reads it.
@@ -2412,8 +2476,7 @@ async fn run_daemon(
 
     // Each CLI runs in a process group of its own, so the terminal's signal
     // never reached it, and exit() runs no destructor that would.
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
+    shutdown_cli_sessions().await;
     info!("Shutdown complete.");
     std::process::exit(0);
 }
@@ -2645,7 +2708,7 @@ fn watch_for_resize(
     state: Arc<std::sync::Mutex<ProgressState>>,
     stream: impl AsFd + Send + 'static,
     mut repaint: impl FnMut(&mut ProgressState) + Send + 'static,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<AbortOnDropHandle<()>> {
     window_size(&stream)?;
 
     let mut resized = match signal(SignalKind::window_change()) {
@@ -2669,7 +2732,7 @@ fn watch_for_resize(
         }
     }
 
-    Some(tokio::spawn(async move {
+    Some(AbortOnDropHandle::new(DISPLAY_TASKS.spawn(async move {
         while resized.recv().await.is_some() {
             // The signal is delivered to the process, not to a stream, so it
             // says only that something was resized. Ask what this stream is now
@@ -2687,7 +2750,7 @@ fn watch_for_resize(
             state.terminal_width = cols;
             repaint(&mut state);
         }
-    }))
+    })))
 }
 
 struct ProgressState {
@@ -2905,11 +2968,16 @@ fn release_region_on_panic() {
     }));
 }
 
-/// Exits with code once the work is done. std::process::exit drops nothing,
-/// so the claude-cli sessions the providers still hold would leave their
-/// transcripts behind
-fn exit_dropping_sessions(code: i32) -> ! {
+/// Reap CLI groups and remove their workspaces before runtime shutdown.
+async fn shutdown_cli_sessions() {
+    sashiko::ai::cli_common::kill_live_groups();
+    sashiko::ai::acp::shutdown().await;
     sashiko::ai::claude_cli::remove_session_files();
+}
+
+/// std::process::exit drops nothing, so drain detached provider cleanup first.
+async fn exit_dropping_sessions(code: i32) -> ! {
+    shutdown_cli_sessions().await;
     std::process::exit(code);
 }
 
@@ -2928,10 +2996,9 @@ fn exit_dropping_sessions(code: i32) -> ! {
 /// Saves and restores the cursor around the reset, as the panic hook does, or a
 /// review interrupted mid-frame reports from the top of the screen.
 ///
-/// Taking them replaces the default action, so the exit status is put back by
-/// hand: the shell that started the review still sees it die of the signal it
-/// sent. The reset is four bytes and the exit follows it, so the window where a
-/// second interrupt would find nothing listening is not one worth covering.
+/// Forward every signal to the main owner. It drops the command before
+/// cleanup, restores the terminal afterwards, and observes a second signal
+/// while waiting for providers to stop.
 fn exit_on_interrupt(release_region: bool) {
     for kind in [
         SignalKind::interrupt(),
@@ -2944,15 +3011,17 @@ fn exit_on_interrupt(release_region: bool) {
         };
 
         tokio::spawn(async move {
-            if signalled.recv().await.is_some() {
-                sashiko::ai::cli_common::kill_live_groups();
-                sashiko::ai::claude_cli::remove_session_files();
-                if release_region {
-                    // Scrolling back to the whole screen, leaving the cursor
-                    // where the output had reached, and a line to report from.
-                    let _ = std::io::stderr().write_all(b"\x1b7\x1b[r\x1b8\n");
+            while signalled.recv().await.is_some() {
+                if CLI_INTERRUPTS
+                    .0
+                    .send(CliInterrupt {
+                        signal: kind.as_raw_value(),
+                        release_region,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
-                std::process::exit(128 + kind.as_raw_value());
             }
         });
     }
@@ -3750,10 +3819,10 @@ async fn handle_review_command(
     }
 
     if result_is_incomplete(&result) {
-        exit_dropping_sessions(3);
+        exit_dropping_sessions(3).await;
     }
     if result_has_high_or_critical_findings(&result) {
-        exit_dropping_sessions(1);
+        exit_dropping_sessions(1).await;
     }
 
     Ok(())
@@ -4217,7 +4286,7 @@ async fn handle_scan_command(
 
     let code = scan_exit_code(&summary);
     if code != 0 {
-        exit_dropping_sessions(code);
+        exit_dropping_sessions(code).await;
     }
 
     Ok(())
@@ -4265,8 +4334,7 @@ async fn handle_bugs_evaluate_security_command(
 
     if let Some(bug_ref) = bug {
         let res = worker.evaluate_single_bug_security(&bug_ref).await;
-        sashiko::ai::cli_common::kill_live_groups();
-        sashiko::ai::claude_cli::remove_session_files();
+        shutdown_cli_sessions().await;
         let (updated_bug, evaluation) = res?;
         match format {
             OutputFormat::Json => {
@@ -4316,8 +4384,7 @@ async fn handle_bugs_evaluate_security_command(
     let (succeeded, failed) = worker
         .evaluate_bugs_security_batch(limit, concurrency)
         .await;
-    sashiko::ai::cli_common::kill_live_groups();
-    sashiko::ai::claude_cli::remove_session_files();
+    shutdown_cli_sessions().await;
     match format {
         OutputFormat::Json => {
             println!(
@@ -6031,6 +6098,99 @@ mod tests {
     mod api_injection;
 
     use super::*;
+
+    #[tokio::test]
+    async fn interrupt_drops_the_operation_before_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (send, mut receive) = mpsc::unbounded_channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let guard = Dropped(dropped.clone());
+        let work = async move {
+            let _guard = guard;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        };
+        let signals = async {
+            running.await.unwrap();
+            send.send(CliInterrupt {
+                signal: 2,
+                release_region: true,
+            })
+            .unwrap();
+        };
+        let cleanup = async {
+            assert!(dropped.load(Ordering::SeqCst));
+        };
+        let (result, ()) = tokio::join!(with_interrupts(work, &mut receive, cleanup), signals);
+        let result = result.unwrap_err();
+        assert_eq!(result.signal, 2);
+        assert!(result.release_region);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupt_cleanup_has_a_grace_period() {
+        let (send, mut receive) = mpsc::unbounded_channel();
+        send.send(CliInterrupt {
+            signal: 15,
+            release_region: false,
+        })
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let result = with_interrupts(
+            std::future::pending::<()>(),
+            &mut receive,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(result.signal, 15);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_interrupt_skips_slow_cleanup() {
+        let (send, mut receive) = mpsc::unbounded_channel();
+        send.send(CliInterrupt {
+            signal: 2,
+            release_region: true,
+        })
+        .unwrap();
+        let cleanup = async {
+            send.send(CliInterrupt {
+                signal: 15,
+                release_region: false,
+            })
+            .unwrap();
+            std::future::pending::<()>().await;
+        };
+        let started = tokio::time::Instant::now();
+        let result = with_interrupts(std::future::pending::<()>(), &mut receive, cleanup)
+            .await
+            .unwrap_err();
+        assert_eq!(result.signal, 15);
+        assert!(result.release_region);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn completed_operations_skip_interrupt_cleanup() {
+        let (_send, mut receive) = mpsc::unbounded_channel();
+        assert_eq!(
+            with_interrupts(async { 42 }, &mut receive, async {
+                panic!("unexpected signal cleanup")
+            })
+            .await
+            .unwrap(),
+            42
+        );
+    }
 
     #[test]
     fn preexisting_concerns_change_the_message_only_when_reported() {

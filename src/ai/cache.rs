@@ -40,6 +40,18 @@ const RESPONSE_PROVENANCE_IDLE_TTL: Duration = Duration::from_secs(12 * 60 * 60)
 const CACHE_PROVENANCE_KEY: &str = "_sashiko_response_provenance";
 
 impl CachingAiProvider {
+    fn needs_live_agent(&self, request: &AiRequest) -> bool {
+        self.inner.uses_agent_tools()
+            && (request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+                || request
+                    .messages
+                    .iter()
+                    .any(|message| message.role == crate::ai::AiRole::Assistant))
+    }
+
     pub async fn new(inner: Arc<dyn AiProvider>, cache_path: &str, ttl_days: u64) -> Result<Self> {
         let db = libsql::Builder::new_local(cache_path).build().await?;
         let conn = db.connect()?;
@@ -354,8 +366,15 @@ impl AiProvider for CachingAiProvider {
 
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         self.inner.prepare().await?;
-        // Replaying just the final text skips the session's tool actions.
-        if self.uses_agent_tools() && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+        // A cached continuation would not advance the native conversation,
+        // even when the remaining tool budget has reached zero.
+        if self.needs_live_agent(&request) {
+            if let Some(id) = request.conversation_id {
+                self.response_provenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
             return self.inner.generate_content(request).await;
         }
         let canonical = Self::canonical_request_json(&request);
@@ -506,8 +525,19 @@ impl AiProvider for CachingAiProvider {
         })
     }
 
+    async fn checkpoint_conversation(
+        &self,
+        checkpoint: crate::ai::conversation::Checkpoint,
+    ) -> anyhow::Result<()> {
+        self.inner.checkpoint_conversation(checkpoint).await
+    }
+
+    fn close_conversation(&self, id: uuid::Uuid) {
+        self.inner.close_conversation(id);
+    }
+
     async fn forget(&self, request: &AiRequest) {
-        if self.uses_agent_tools() && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+        if self.needs_live_agent(request) {
             return self.inner.forget(request).await;
         }
         if let Err(error) = self.inner.prepare().await {
@@ -648,6 +678,63 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         provider.forget(&with_tool).await;
         assert_eq!(forgotten.load(Ordering::SeqCst), 1);
+        let continued = AiRequest {
+            messages: vec![
+                serde_json::from_value(
+                    serde_json::json!({"role":"assistant","content":"previous answer"}),
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        provider.generate_content(continued.clone()).await.unwrap();
+        provider.generate_content(continued.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        provider.forget(&continued).await;
+        assert_eq!(forgotten.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn live_agent_turn_clears_prior_cached_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider = CachingAiProvider::new(
+            Arc::new(AgentToolAnswers {
+                calls: calls.clone(),
+                forgotten: Arc::new(AtomicU64::new(0)),
+            }),
+            dir.path().join("cache.db").to_str().unwrap(),
+            30,
+        )
+        .await
+        .unwrap();
+        for tool_using in [false, true] {
+            let first = AiRequest {
+                conversation_id: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            };
+            provider.generate_content(first.clone()).await.unwrap();
+            assert!(provider.last_provenance(&first).is_some());
+            let mut next = first;
+            if tool_using {
+                next.tools = Some(vec![crate::ai::AiTool {
+                    name: "lookup".into(),
+                    description: "Read an item".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]);
+            } else {
+                next.messages.push(
+                    serde_json::from_value(serde_json::json!({
+                        "role":"assistant", "content":"prior turn"
+                    }))
+                    .unwrap(),
+                );
+            }
+            let before = calls.load(Ordering::SeqCst);
+            provider.generate_content(next.clone()).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+            assert!(provider.response_provenance(&next).is_none());
+        }
     }
 
     #[test]

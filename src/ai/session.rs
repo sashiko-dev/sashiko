@@ -245,6 +245,11 @@ impl<'a> SessionRunner<'a> {
     where
         S: LlmSession,
     {
+        // Retain one native conversation through turns and validation retries.
+        let mut conversation_id = uuid::Uuid::new_v4();
+        let agent_tools = self.provider.uses_agent_tools();
+        let mut _conversation =
+            agent_tools.then(|| super::conversation::Guard::new(self.provider, conversation_id));
         let mut history = vec![AiMessage {
             role: AiRole::User,
             content: Some(session.initial_user_prompt()),
@@ -264,7 +269,14 @@ impl<'a> SessionRunner<'a> {
         }];
 
         let mut turns: usize = 0;
-        let agent_tools = self.provider.uses_agent_tools();
+        let mut bridge = if agent_tools {
+            match session.tools().filter(|tools| !tools.is_empty()) {
+                Some(tools) => Some(super::agent_tools::Stage::new(conversation_id, tools).await?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut remaining_calls = self.max_turns.saturating_sub(1);
         let mut validation_attempts = 0;
         // Requests whose answers were rejected, forgotten only if the stage
@@ -276,9 +288,6 @@ impl<'a> SessionRunner<'a> {
         let mut total_prompt_tokens = 0;
         let mut total_completion_tokens = 0;
         let mut total_cached_tokens = 0;
-        // Reuse one ID for all turns and retries so the provider can send
-        // them to the same replica.
-        let conversation_id = uuid::Uuid::new_v4();
 
         let make_failure = |message: String,
                             history: Vec<AiMessage>,
@@ -351,24 +360,29 @@ impl<'a> SessionRunner<'a> {
             // Kept so that a rejected answer can be forgotten below.
             let sent = request.clone();
             let generation = self.provider.generate_content(request);
-            let result =
-                if agent_tools && let Some(tools) = sent.tools.as_ref().filter(|t| !t.is_empty()) {
-                    let first = history.len();
-                    let result = super::agent_tools::generate(
+            let result = if let Some(bridge) = bridge.as_mut() {
+                let first = history.len();
+                let mut disabled = 0;
+                let remaining = if sent.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+                    &mut remaining_calls
+                } else {
+                    &mut disabled
+                };
+                let result = bridge
+                    .generate(
                         conversation_id,
                         session,
-                        tools.clone(),
-                        &mut remaining_calls,
+                        remaining,
                         &mut history,
                         self.provider.reports_agent_tool_usage(),
                         generation,
                     )
                     .await;
-                    log_history.extend_from_slice(&history[first..]);
-                    result
-                } else {
-                    generation.await
-                };
+                log_history.extend_from_slice(&history[first..]);
+                result
+            } else {
+                generation.await
+            };
             if agent_tools && let Err(error) = &result {
                 tracing::trace!(target: "sashiko::ai::acp_events", %conversation_id,
                     class = ?classify_ai_error(error), transient_retries, limit = self.max_transient_retries,
@@ -429,6 +443,17 @@ impl<'a> SessionRunner<'a> {
                                         total_prompt_tokens,
                                         total_completion_tokens,
                                         total_cached_tokens,
+                                    ));
+                                }
+                                // A corrected retry is explicitly requested
+                                // by the owner. Close the failed actor and use
+                                // a new ID, so a daemon close cannot cancel
+                                // the replacement's requests.
+                                if agent_tools {
+                                    conversation_id = uuid::Uuid::new_v4();
+                                    _conversation = Some(super::conversation::Guard::new(
+                                        self.provider,
+                                        conversation_id,
                                     ));
                                 }
                                 let msg = AiMessage {
@@ -493,6 +518,19 @@ impl<'a> SessionRunner<'a> {
             let assistant_msg = resp.to_assistant_message();
             history.push(assistant_msg.clone());
             log_history.push(assistant_msg);
+
+            if agent_tools {
+                let checkpoint = super::conversation::Checkpoint::new(&sent, &history)?;
+                if let Err(error) = self.provider.checkpoint_conversation(checkpoint).await {
+                    return Err(make_failure(
+                        format!("Native conversation checkpoint failed: {error:#}"),
+                        log_history,
+                        total_prompt_tokens,
+                        total_completion_tokens,
+                        total_cached_tokens,
+                    ));
+                }
+            }
 
             // Handle Tool Calls
             if let Some(tool_calls) = &resp.tool_calls

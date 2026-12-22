@@ -574,6 +574,17 @@ impl AiProvider for BackoffProvider {
         self.inner.cache_stats()
     }
 
+    async fn checkpoint_conversation(
+        &self,
+        checkpoint: crate::ai::conversation::Checkpoint,
+    ) -> anyhow::Result<()> {
+        self.inner.checkpoint_conversation(checkpoint).await
+    }
+
+    fn close_conversation(&self, id: uuid::Uuid) {
+        self.inner.close_conversation(id);
+    }
+
     async fn forget(&self, request: &AiRequest) {
         self.inner.forget(request).await
     }

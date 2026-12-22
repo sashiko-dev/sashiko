@@ -756,6 +756,15 @@ pub trait AiProvider: Send + Sync {
     /// Generates content based on the provided request.
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse>;
 
+    /// Acknowledge the canonical history after native tools and the answer
+    /// have been recorded, before validation can request another turn.
+    async fn checkpoint_conversation(&self, _checkpoint: conversation::Checkpoint) -> Result<()> {
+        Ok(())
+    }
+
+    /// Release a completed or cancelled stage's native resources.
+    fn close_conversation(&self, _id: uuid::Uuid) {}
+
     /// Resolve run-scoped capabilities before cache lookup or request pacing.
     /// Wrappers may call this repeatedly or concurrently, so share any setup
     /// across calls. Providers without a preflight step can use the default no-op.
@@ -1419,6 +1428,7 @@ pub mod claude_stream;
 pub mod cli_common;
 pub mod codex_cli;
 pub mod concurrency_limited_provider;
+pub mod conversation;
 pub mod copilot_cli;
 pub mod devin_cli;
 pub mod gemini;

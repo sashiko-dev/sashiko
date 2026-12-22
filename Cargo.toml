@@ -55,6 +55,11 @@ path = "src/main.rs"
 name = "sashiko-cli"
 path = "src/bin/sashiko-cli.rs"
 
+[[test]]
+name = "acp_conversations"
+path = "tests/acp_conversations.rs"
+harness = false
+
 [features]
 default = ["server"]
 server = [
@@ -124,7 +129,7 @@ terminfo = "0.9.0"
 thiserror = "2.0.17"
 tokio = { version = "1.52.3", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", optional = true }
-tokio-util = { version = "0.7.17", features = ["compat"] }
+tokio-util = { version = "0.7.17", features = ["compat", "rt"] }
 toml = "1.0"
 tower-http = { version = "0.7.0", features = ["fs"], optional = true }
 tracing = "0.1.44"
@@ -139,6 +144,7 @@ uuid = { version = "1.23.4", features = ["v4", "serde"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"], optional = true }
 
 [dev-dependencies]
+libtest-mimic = "0.8.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rmcp = { version = "3.16.0", default-features = false, features = ["transport-streamable-http-client-reqwest"] }
 tokio = { version = "1", features = ["test-util"] }
