@@ -4507,9 +4507,22 @@ fn agent_tool_usage(
         provider: settings.ai.provider.clone(),
         model: settings.ai.model.clone(),
         tool_name: name.to_owned(),
-        arguments: Some(Value::Object(arguments.clone()).to_string()),
+        arguments: Some(serde_json::to_string(arguments)?),
         output_length: i64::try_from(output_length)?,
     })
+}
+
+fn agent_tool_usages(
+    payload: &Value,
+    review_id: i64,
+    settings: &Settings,
+) -> Result<Vec<crate::db::ToolUsage>> {
+    payload
+        .as_array()
+        .context("missing agent tool usage batch")?
+        .iter()
+        .map(|usage| agent_tool_usage(usage, review_id, settings))
+        .collect()
 }
 
 async fn generate_for_worker(
@@ -4868,12 +4881,12 @@ async fn run_review_tool_with_cmd_and_overrides(
                         if let Ok(json_msg) = serde_json::from_str::<Value>(&line) {
                             if let Some(type_str) = json_msg.get("type").and_then(|v| v.as_str()) {
                                 match type_str {
-                                    "agent_tool_usage" if provider.uses_agent_tools() => {
-                                        match agent_tool_usage(&json_msg["payload"], review_id, settings) {
-                                            Ok(usage) => {
+                                    "agent_tool_usages" if provider.uses_agent_tools() => {
+                                        match agent_tool_usages(&json_msg["payload"], review_id, settings) {
+                                            Ok(usages) => {
                                                 // Persist before reading the final result: completion
                                                 // closes the claim that guards this insert.
-                                                if let Err(error) = db.create_tool_usage(usage).await {
+                                                if let Err(error) = db.create_tool_usages_batch(&usages).await {
                                                     warn!("Failed to record agent tool usage: {error}");
                                                 }
                                             }
@@ -8633,18 +8646,27 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         let mut settings = Settings::new()?;
         settings.ai.provider = "AGY-ACP".into();
         settings.ai.model = "gemini-4-hydrogen".into();
-        let row = agent_tool_usage(
-            &json!({"name":"lookup","arguments":{"id":1},"output_length":12}),
+        let rows = agent_tool_usages(
+            &json!([{"name":"lookup","arguments":{"id":1},"output_length":12}]),
             7,
             &settings,
         )?;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
         assert_eq!(row.review_id, 7);
         assert_eq!(row.provider, "AGY-ACP");
         assert_eq!(row.model, "gemini-4-hydrogen");
         assert_eq!(row.tool_name, "lookup");
         assert_eq!(row.arguments.as_deref(), Some(r#"{"id":1}"#));
         assert_eq!(row.output_length, 12);
-        assert!(agent_tool_usage(&json!({"name":"lookup"}), 7, &settings).is_err());
+        assert!(agent_tool_usages(&json!({"name":"lookup"}), 7, &settings).is_err());
+        assert!(agent_tool_usages(&json!([{"name":"lookup"}]), 7, &settings).is_err());
+        let invalid = json!([
+            {"name":"lookup","arguments":{"id":1},"output_length":12},
+            {"name":"other","arguments":{},"output_length":u64::MAX}
+        ]);
+        assert!(agent_tool_usages(&invalid, 7, &settings).is_err());
+        assert!(agent_tool_usages(&json!([]), 7, &settings)?.is_empty());
         Ok(())
     }
 
@@ -8654,7 +8676,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
 read -r input || exit 1
 echo '{"type":"ai_request","tx_id":1,"agent_tools":{"port":1234,"secret":"60cfa6ac-2ae8-4fc0-b463-81e150968243"},"payload":{"messages":[],"tools":[{"name":"lookup","description":"Read","parameters":{}}]}}'
 read -r reply || exit 1
-echo '{"type":"agent_tool_usage","payload":{"name":"lookup","arguments":{"id":1},"output_length":13}}'
+echo '{"type":"agent_tool_usages","payload":[{"name":"lookup","arguments":{"id":1},"output_length":13},{"name":"other","arguments":{},"output_length":7}]}'
 printf '{"patchset_id":1,"reply":%s}\n' "$reply"
 "#;
         let mut settings = Settings::new()?;
@@ -8664,11 +8686,17 @@ printf '{"patchset_id":1,"reply":%s}\n' "$reply"
         assert_eq!(output["reply"]["payload"]["content"], "ok", "{output}");
         let mut rows = db
             .conn
-            .query("SELECT tool_name, output_length FROM tool_usages", ())
+            .query(
+                "SELECT tool_name, output_length FROM tool_usages ORDER BY id",
+                (),
+            )
             .await?;
         let row = rows.next().await?.unwrap();
         assert_eq!(row.get::<String>(0)?, "lookup");
         assert_eq!(row.get::<i64>(1)?, 13);
+        let row = rows.next().await?.unwrap();
+        assert_eq!(row.get::<String>(0)?, "other");
+        assert_eq!(row.get::<i64>(1)?, 7);
         assert!(rows.next().await?.is_none());
         Ok(())
     }

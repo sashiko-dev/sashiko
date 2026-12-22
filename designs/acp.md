@@ -118,9 +118,10 @@ Do not replay cached answers in place of agent-managed tool execution or
 an active native continuation, even after its tool budget reaches zero.
 
 Only the process owning the mutable session executes calls. Daemon workers
-report each completed call over IPC, including its output length, without
-waiting for a subsequent turn. A reviewed checkout cannot select the
-Antigravity executable.
+report completed calls in one IPC batch per nonempty turn, including
+output lengths. Persist the batch in one transaction before processing
+the final review result, while the claim is active. A reviewed checkout
+cannot select the Antigravity executable.
 
 ## Token accounting
 
@@ -169,6 +170,7 @@ When only some responses report reasoning, aggregated counts contain only
 that reported portion; per-turn logs retain the missing values.
 Exercise inclusive and separate input counts, reads larger than fresh
 input, writes, missing counters, inconsistent totals and overflow.
+Exercise a multi-call usage batch and persistence before review completion.
 
 Exercise standard append, Antigravity append, unsupported capabilities and
 session-setup rejection with fake agents. Include multi-hundred-kilobyte

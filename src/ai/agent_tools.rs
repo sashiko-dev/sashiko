@@ -201,8 +201,10 @@ impl Stage {
             err = run_tools(conversation_id, epoch, session, &mut self.calls, remaining, history,
                 report_usage.then_some(&mut usage)) => Err(err),
         };
-        for event in usage {
-            super::ipc_writer().write_line(&event).await?;
+        if !usage.is_empty() {
+            let mut event = json!({"type": "agent_tool_usages"});
+            event["payload"] = Value::Array(usage);
+            super::ipc_writer().write_line(&event.to_string()).await?;
         }
         result
     }
@@ -238,7 +240,7 @@ async fn run_tools(
     rx: &mut mpsc::Receiver<Invocation>,
     remaining: &mut usize,
     history: &mut Vec<AiMessage>,
-    mut usage: Option<&mut Vec<String>>,
+    mut usage: Option<&mut Vec<Value>>,
 ) -> anyhow::Error {
     while let Some(Invocation {
         epoch: started_in,
@@ -290,15 +292,11 @@ async fn run_tools(
             tool_calls: None,
         });
         if let Some(usage) = usage.as_deref_mut() {
-            let event = json!({
-                "type": "agent_tool_usage",
-                "payload": {
-                    "name": call.function_name,
-                    "arguments": call.arguments,
-                    "output_length": tool_text(&value).len(),
-                },
-            });
-            usage.push(event.to_string());
+            usage.push(json!({
+                "name": call.function_name,
+                "arguments": call.arguments,
+                "output_length": tool_text(&value).len(),
+            }));
         }
         let _ = reply.send(value);
     }
@@ -749,14 +747,16 @@ mod tests {
                 .collect();
             assert_eq!(
                 events,
-                [json!({"type":"agent_tool_usage","payload":{
+                [json!({"type":"agent_tool_usages","payload":[{
                     "name":"lookup","arguments":{"id":1},"output_length":13
-                }})]
+                },{
+                    "name":"lookup","arguments":{"id":1},"output_length":13
+                }]})]
             );
             return Ok(());
         }
         let mut stage = Stage::default();
-        let mut remaining = 1;
+        let mut remaining = 2;
         let mut history = Vec::new();
         let tools = stage.tools().unwrap();
         let response = generate(
@@ -821,6 +821,10 @@ mod tests {
                     "fixture value"
                 );
                 assert_ne!(result.is_error, Some(true));
+                let second = client
+                    .call_tool(CallToolRequestParams::new("lookup").with_arguments(args.clone()))
+                    .await?;
+                assert_ne!(second.is_error, Some(true));
                 let exhausted = client
                     .call_tool(CallToolRequestParams::new("lookup").with_arguments(args))
                     .await?;
@@ -837,9 +841,9 @@ mod tests {
         )
         .await?;
         assert_eq!(response.content.as_deref(), Some("done"));
-        assert_eq!(stage.calls, 1);
+        assert_eq!(stage.calls, 2);
         assert_eq!(remaining, 0);
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 4);
         Ok(())
     }
 }
