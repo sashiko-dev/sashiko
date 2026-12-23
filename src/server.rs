@@ -2590,6 +2590,7 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
     if let Some(arr) = map.get_mut("concerns").and_then(|v| v.as_array_mut()) {
         let before = arr.len();
         changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, &private_ids));
+        changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         top_concerns_removed_count = before.saturating_sub(arr.len());
     }
 
@@ -2601,12 +2602,14 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
         let before = arr.len();
         changed |=
             strip_items_and_bugids(arr, |item| is_private_dismissal(item, false, &private_ids));
+        changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         top_dismissed_removed = arr.len() != before;
     }
 
     if let Some(arr) = map.get_mut("findings").and_then(|v| v.as_array_mut()) {
         changed |=
             strip_items_and_bugids(arr, |item| is_private_verified_finding(item, &private_ids));
+        changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
     }
 
     let mut raw_concerns_after: Option<usize> = None;
@@ -3223,10 +3226,12 @@ fn redact_review_map_json(
     for key in ["raw_concerns", "raw_dismissed_concerns"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
             changed |= strip_items_and_bugids(arr, |item| is_private_raw_item(item, private_ids));
+            changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         }
     }
     if let Some(arr) = rm.get_mut("threads").and_then(|v| v.as_array_mut()) {
         changed |= strip_items_and_bugids(arr, |item| is_private_thread(item, private_ids));
+        changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
     }
 
     for (section, is_post_verification) in [("verification", false), ("post_verification", true)] {
@@ -3235,6 +3240,7 @@ fn redact_review_map_json(
                 changed |= strip_items_and_bugids(arr, |item| {
                     is_private_verified_finding(item, private_ids)
                 });
+                changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
             }
             if !is_post_verification {
                 for ic_key in ["inconclusive_concerns", "hard_cases"] {
@@ -3242,6 +3248,7 @@ fn redact_review_map_json(
                         changed |= strip_items_and_bugids(arr, |item| {
                             is_private_inconclusive(item, private_ids)
                         });
+                        changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
                     }
                 }
             }
@@ -3252,6 +3259,7 @@ fn redact_review_map_json(
                 changed |= strip_items_and_bugids(arr, |item| {
                     is_private_dismissal(item, is_post_verification, private_ids)
                 });
+                changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
             }
         }
     }
@@ -3260,12 +3268,14 @@ fn redact_review_map_json(
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
             changed |=
                 strip_items_and_bugids(arr, |item| is_private_verified_finding(item, private_ids));
+            changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         }
     }
     for key in ["inconclusive_concerns", "hard_cases"] {
         if let Some(arr) = rm.get_mut(key).and_then(|v| v.as_array_mut()) {
             changed |=
                 strip_items_and_bugids(arr, |item| is_private_inconclusive(item, private_ids));
+            changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         }
     }
     for (key, is_post_verification) in [
@@ -3276,6 +3286,7 @@ fn redact_review_map_json(
             changed |= strip_items_and_bugids(arr, |item| {
                 is_private_dismissal(item, is_post_verification, private_ids)
             });
+            changed |= prune_related_cluster_links(arr, &private_ids.cluster_ids);
         }
     }
 
@@ -3304,6 +3315,9 @@ fn redact_review_map_json(
                         });
                     }
                 }
+            }
+            for key in ["related_clusters", "related_cluster_ids"] {
+                changed |= prune_string_array_key(cluster, key, &private_ids.cluster_ids);
             }
             true
         });
@@ -3483,6 +3497,47 @@ fn recompute_redacted_stage_counts(rm: &mut serde_json::Map<String, serde_json::
             obj.insert("dismissed_count".to_string(), serde_json::json!(count));
         }
     }
+}
+
+fn prune_string_array_key(
+    item: &mut serde_json::Value,
+    key: &str,
+    blocked: &std::collections::HashSet<String>,
+) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let Some(obj) = item.as_object_mut() else {
+        return false;
+    };
+    let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|v| !v.as_str().is_some_and(|s| blocked.contains(s.trim())));
+    if arr.len() == before {
+        return false;
+    }
+    if arr.is_empty() {
+        obj.remove(key);
+    }
+    true
+}
+
+fn prune_related_cluster_links(
+    items: &mut [serde_json::Value],
+    blocked: &std::collections::HashSet<String>,
+) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for item in items {
+        for key in ["related_clusters", "related_cluster_ids"] {
+            changed |= prune_string_array_key(item, key, blocked);
+        }
+    }
+    changed
 }
 
 fn strip_items_and_bugids(
@@ -10077,6 +10132,391 @@ F:\tdrivers/custom/
         assert!(!text.contains("Raw C3 feeding dismissed preexisting I3"));
         assert!(!text.contains("Legacy private finding"));
         assert!(!text.contains("Legacy private hard case"));
+    }
+
+    #[test]
+    fn test_redact_prunes_private_cluster_ids_from_related_links() {
+        let mut payload = serde_json::json!({
+            "findings": [
+                {
+                    "id": "VF1",
+                    "problem": "Public race in foo",
+                    "severity": "Medium",
+                    "preexisting": false,
+                    "source_ids": ["C1"],
+                    "cluster_ids": ["G1"]
+                }
+            ],
+            "concerns": [
+                {
+                    "id": "VF2",
+                    "description": "Private preexisting UAF in bar",
+                    "severity": "High",
+                    "preexisting": true,
+                    "source_ids": ["C2"],
+                    "cluster_ids": ["G2"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public race"},
+                    {"id": "C2", "description": "Private UAF"},
+                    {"id": "C3", "description": "Public leak"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Public dismissal"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Public race cluster",
+                        "source_ids": ["C1"],
+                        "concerns": [{"id": "C1", "description": "Public race"}],
+                        "related_clusters": ["G2", "G3"]
+                    },
+                    {
+                        "id": "G2",
+                        "title": "Private preexisting UAF cluster",
+                        "source_ids": ["C2"],
+                        "concerns": [{"id": "C2", "description": "Private UAF"}],
+                        "related_clusters": ["G1", "G3"]
+                    },
+                    {
+                        "id": "G3",
+                        "title": "Public dismissal cluster",
+                        "source_ids": ["D1"],
+                        "dismissed_concerns": [{"id": "D1", "description": "Public dismissal"}],
+                        "related_clusters": ["G2"]
+                    },
+                    {
+                        "id": "G4",
+                        "title": "Public leak cluster",
+                        "source_ids": ["C3"],
+                        "concerns": [{"id": "C3", "description": "Public leak"}]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"]
+                        },
+                        {
+                            "id": "VF2",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G2"]
+                        }
+                    ],
+                    "inconclusive_concerns": [
+                        {
+                            "id": "I1",
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"],
+                            "related_cluster_ids": ["G2", "G3"]
+                        },
+                        {
+                            "id": "I2",
+                            "source_ids": ["C3"],
+                            "cluster_ids": ["G4"],
+                            "related_cluster_ids": ["G2"]
+                        }
+                    ],
+                    "dismissed_concerns": []
+                },
+                "inconclusive_concerns": [
+                    {
+                        "id": "I3",
+                        "source_ids": ["C3"],
+                        "cluster_ids": ["G4"],
+                        "related_cluster_ids": ["G2", "G3"]
+                    }
+                ],
+                "post_verification": {"findings": [], "dismissed_concerns": []},
+                "threads": []
+            }
+        });
+
+        assert!(redact_review_output_json(&mut payload));
+
+        let rm = &payload["review_map"];
+        let clusters = rm["deduplicated_clusters"].as_array().unwrap();
+        let cluster_ids: Vec<&str> = clusters.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(cluster_ids, vec!["G1", "G3", "G4"]);
+        assert_eq!(clusters[0]["related_clusters"], serde_json::json!(["G3"]));
+        assert!(clusters[1].get("related_clusters").is_none());
+
+        let nested_ic = rm["verification"]["inconclusive_concerns"]
+            .as_array()
+            .unwrap();
+        assert_eq!(nested_ic.len(), 2);
+        assert_eq!(nested_ic[0]["id"], "I1");
+        assert_eq!(
+            nested_ic[0]["related_cluster_ids"],
+            serde_json::json!(["G3"])
+        );
+        assert_eq!(nested_ic[1]["id"], "I2");
+        assert!(nested_ic[1].get("related_cluster_ids").is_none());
+
+        let legacy_ic = rm["inconclusive_concerns"].as_array().unwrap();
+        assert_eq!(legacy_ic.len(), 1);
+        assert_eq!(
+            legacy_ic[0]["related_cluster_ids"],
+            serde_json::json!(["G3"])
+        );
+        assert!(!rm.to_string().contains("\"G2\""));
+    }
+
+    #[test]
+    fn test_redact_prunes_related_links_on_findings_and_dismissals() {
+        let mut payload = serde_json::json!({
+            "findings": [
+                {
+                    "id": "PVF1",
+                    "problem": "Public post-verif bug",
+                    "preexisting": false,
+                    "source_ids": ["I1"],
+                    "related_clusters": ["G2", "G3"],
+                    "related_cluster_ids": ["G2"]
+                }
+            ],
+            "dismissed_concerns": [
+                {
+                    "id": "PVD1",
+                    "description": "Public post-verif dismissal",
+                    "source_ids": ["I3"],
+                    "related_clusters": ["G2"],
+                    "related_cluster_ids": ["G2", "G3"]
+                },
+                {
+                    "id": "PVD_PRIV",
+                    "description": "Private dismissal echoing G3 link",
+                    "preexisting": true,
+                    "source_ids": ["I2"],
+                    "related_clusters": ["G3"],
+                    "related_cluster_ids": ["G3"]
+                }
+            ],
+            "review_map": {
+                "raw_concerns": [
+                    {"id": "C1", "description": "Public concern"},
+                    {"id": "C2", "description": "Private concern"}
+                ],
+                "raw_dismissed_concerns": [
+                    {"id": "D1", "description": "Public dismissal"}
+                ],
+                "deduplicated_clusters": [
+                    {
+                        "id": "G1",
+                        "title": "Public G1",
+                        "source_ids": ["C1"],
+                        "concerns": [{"id": "C1", "description": "Public concern"}]
+                    },
+                    {
+                        "id": "G2",
+                        "title": "Private G2",
+                        "source_ids": ["C2"],
+                        "concerns": [{"id": "C2", "description": "Private concern"}]
+                    },
+                    {
+                        "id": "G3",
+                        "title": "Public G3 linked from private item",
+                        "source_ids": ["D1"],
+                        "dismissed_concerns": [{"id": "D1", "description": "Public dismissal"}]
+                    }
+                ],
+                "verification": {
+                    "findings": [
+                        {
+                            "id": "VF1",
+                            "preexisting": false,
+                            "source_ids": ["C1"],
+                            "cluster_ids": ["G1"],
+                            "related_clusters": ["G2", "G3"],
+                            "related_cluster_ids": ["G2"]
+                        },
+                        {
+                            "id": "VF_PRIV",
+                            "preexisting": true,
+                            "source_ids": ["C2"],
+                            "cluster_ids": ["G2"],
+                            "related_clusters": ["G3"],
+                            "related_cluster_ids": ["G3"]
+                        }
+                    ],
+                    "inconclusive_concerns": [
+                        {"id": "I1", "source_ids": ["C1"], "cluster_ids": ["G1"]},
+                        {"id": "I2", "preexisting": true, "source_ids": ["C2"], "cluster_ids": ["G2"]},
+                        {"id": "I3", "source_ids": ["D1"], "cluster_ids": ["G3"]}
+                    ],
+                    "dismissed_concerns": [
+                        {
+                            "id": "VD1",
+                            "source_ids": ["D1"],
+                            "cluster_ids": ["G3"],
+                            "related_clusters": ["G2"],
+                            "related_cluster_ids": ["G2", "G1"]
+                        }
+                    ]
+                },
+                "post_verification": {
+                    "findings": [
+                        {
+                            "id": "PVF1",
+                            "preexisting": false,
+                            "source_ids": ["I1"],
+                            "related_clusters": ["G2", "G3"],
+                            "related_cluster_ids": ["G2"]
+                        }
+                    ],
+                    "dismissed_concerns": [
+                        {
+                            "id": "PVD1",
+                            "source_ids": ["I3"],
+                            "related_clusters": ["G2"],
+                            "related_cluster_ids": ["G2", "G3"]
+                        },
+                        {
+                            "id": "PVD_PRIV",
+                            "preexisting": true,
+                            "source_ids": ["I2"],
+                            "related_clusters": ["G3"],
+                            "related_cluster_ids": ["G3"]
+                        }
+                    ]
+                },
+                "verification_findings": [
+                    {
+                        "id": "VF1",
+                        "preexisting": false,
+                        "source_ids": ["C1"],
+                        "cluster_ids": ["G1"],
+                        "related_clusters": ["G2"],
+                        "related_cluster_ids": ["G2", "G3"]
+                    }
+                ],
+                "post_verification_findings": [
+                    {
+                        "id": "PVF1",
+                        "preexisting": false,
+                        "source_ids": ["I1"],
+                        "related_clusters": ["G2", "G3"],
+                        "related_cluster_ids": ["G2"]
+                    }
+                ],
+                "verification_dismissed": [
+                    {
+                        "id": "VD1",
+                        "source_ids": ["D1"],
+                        "cluster_ids": ["G3"],
+                        "related_clusters": ["G2", "G1"],
+                        "related_cluster_ids": ["G2"]
+                    }
+                ],
+                "post_verification_dismissed": [
+                    {
+                        "id": "PVD1",
+                        "source_ids": ["I3"],
+                        "related_clusters": ["G2"],
+                        "related_cluster_ids": ["G2", "G3"]
+                    }
+                ],
+                "threads": []
+            }
+        });
+
+        assert!(redact_review_output_json(&mut payload));
+
+        // Top-level findings & dismissed_concerns survive with G2 pruned and G3 kept.
+        assert_eq!(payload["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            payload["findings"][0]["related_clusters"],
+            serde_json::json!(["G3"])
+        );
+        assert!(payload["findings"][0].get("related_cluster_ids").is_none());
+
+        assert_eq!(payload["dismissed_concerns"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["dismissed_concerns"][0]["id"], "PVD1");
+        assert!(
+            payload["dismissed_concerns"][0]
+                .get("related_clusters")
+                .is_none()
+        );
+        assert_eq!(
+            payload["dismissed_concerns"][0]["related_cluster_ids"],
+            serde_json::json!(["G3"])
+        );
+
+        let rm = &payload["review_map"];
+        // G3 survives even though VF_PRIV / PVD_PRIV referenced it in related_clusters / related_cluster_ids.
+        let cids: Vec<&str> = rm["deduplicated_clusters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(cids, vec!["G1", "G3"]);
+
+        // Nested and legacy findings/dismissals retain G3/G1 and prune G2.
+        let vf = &rm["verification"]["findings"];
+        assert_eq!(vf.as_array().unwrap().len(), 1);
+        assert_eq!(vf[0]["related_clusters"], serde_json::json!(["G3"]));
+        assert!(vf[0].get("related_cluster_ids").is_none());
+
+        let vd = &rm["verification"]["dismissed_concerns"];
+        assert!(vd[0].get("related_clusters").is_none());
+        assert_eq!(vd[0]["related_cluster_ids"], serde_json::json!(["G1"]));
+
+        let pvf = &rm["post_verification"]["findings"];
+        assert_eq!(pvf.as_array().unwrap().len(), 1);
+        assert_eq!(pvf[0]["related_clusters"], serde_json::json!(["G3"]));
+        assert!(pvf[0].get("related_cluster_ids").is_none());
+
+        let pvd = &rm["post_verification"]["dismissed_concerns"];
+        assert_eq!(pvd.as_array().unwrap().len(), 1);
+        assert!(pvd[0].get("related_clusters").is_none());
+        assert_eq!(pvd[0]["related_cluster_ids"], serde_json::json!(["G3"]));
+
+        assert!(
+            rm["verification_findings"][0]
+                .get("related_clusters")
+                .is_none()
+        );
+        assert_eq!(
+            rm["verification_findings"][0]["related_cluster_ids"],
+            serde_json::json!(["G3"])
+        );
+        assert_eq!(
+            rm["post_verification_findings"][0]["related_clusters"],
+            serde_json::json!(["G3"])
+        );
+        assert!(
+            rm["post_verification_findings"][0]
+                .get("related_cluster_ids")
+                .is_none()
+        );
+        assert_eq!(
+            rm["verification_dismissed"][0]["related_clusters"],
+            serde_json::json!(["G1"])
+        );
+        assert!(
+            rm["verification_dismissed"][0]
+                .get("related_cluster_ids")
+                .is_none()
+        );
+        assert!(
+            rm["post_verification_dismissed"][0]
+                .get("related_clusters")
+                .is_none()
+        );
+        assert_eq!(
+            rm["post_verification_dismissed"][0]["related_cluster_ids"],
+            serde_json::json!(["G3"])
+        );
+
+        assert!(!payload.to_string().contains("\"G2\""));
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ fn pretty_prompt_json(mut value: serde_json::Value) -> serde_json::Result<String
 
 pub mod binutils_gdb_patch_review;
 pub mod code_notes;
+pub mod connected_verification;
 pub mod design_assessment;
 pub mod e2fsprogs_patch_review;
 pub mod gcc_patch_review;

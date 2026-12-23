@@ -1096,6 +1096,7 @@ pub fn post_verification_stage_with_effort(
     let candidate_json =
         crate::workflows::linux_patch_review::render_items_with_untrusted_prior_context(&batch);
     let batch_for_prompts = batch.clone();
+    let batch_for_linked = batch.clone();
     let batch_for_validate = batch.clone();
     let batch_for_reduce = batch;
     let series_context = series_context_placeholder(POST_VERIFICATION.wants_series_context);
@@ -1114,7 +1115,7 @@ pub fn post_verification_stage_with_effort(
 CRITICAL REVIEW DIRECTIVE: To dismiss a candidate issue as a false positive, you must find concrete evidence in the code that proves the issue is invalid (e.g., verifying with tools that all callers or callees prevent the exact failure mode) and quote that disproving code in `dismissed_concerns[].locations`. If you cannot find concrete proof of safety, you must validate and report the finding in `findings`.{series_context}
 
 Inconclusive Concern(s) to Verify:
-{{{{candidate_inconclusive_concerns}}}}
+{{{{candidate_inconclusive_concerns}}}}{{{{related_dismissed_context_block}}}}
 
 Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (ONLY if concrete code disproves the candidate; never return both empty arrays).
 - LINEAGE REQUIREMENT ('source_ids'): Every inconclusive concern in this batch has an "id" ("I1", "I2", ...). Every object in 'findings' and 'dismissed_concerns' MUST include a non-empty "source_ids" array of strings listing the exact candidate "I*" ID(s) from this batch that it resolves, and every candidate "I*" ID in this batch MUST be accounted for in at least one output item's "source_ids".
@@ -1130,7 +1131,16 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
     )
     .with_var("candidate_inconclusive_concerns", move |_: &BinutilsGdbPatchReviewState| {
         candidate_json.clone()
-    });
+    })
+    .with_var(
+        "related_dismissed_context_block",
+        move |s: &BinutilsGdbPatchReviewState| {
+            crate::workflows::linux_patch_review::render_related_dismissed_context_block(
+                s,
+                &batch_for_linked,
+            )
+        },
+    );
 
     Stage::builder(stage_name)
         .system_prompt(binutils_gdb_system_prompt(true))
