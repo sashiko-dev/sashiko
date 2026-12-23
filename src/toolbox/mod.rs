@@ -500,6 +500,10 @@ impl ToolBox {
         Ok(value)
     }
 
+    pub(crate) fn guards_repeats(&self, name: &str) -> bool {
+        self.registry.policy(name).guards_repeats()
+    }
+
     fn cache_key(&self, name: &str, args: &Value, stage: &str) -> Result<String> {
         let mut normalized = self.registry.normalize_tool_args(name, args);
         // The ACP SDK enables serde_json's preserve_order feature. Cache

@@ -1046,6 +1046,7 @@ mod tests {
         ] {
             let count = full_tb.cache.read().unwrap().len();
             let value = full_tb.call(name, args.clone()).await.unwrap();
+            assert!(full_tb.guards_repeats(name), "{name}");
             assert_eq!(blind_tb.cache.read().unwrap().len(), count + 1, "{name}");
             assert_eq!(blind_tb.call(name, args).await.unwrap(), value, "{name}");
             assert_eq!(full_tb.cache.read().unwrap().len(), count + 1, "{name}");

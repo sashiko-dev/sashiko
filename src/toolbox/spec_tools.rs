@@ -2924,6 +2924,7 @@ mod tests {
             .call_for_stage("hardware", "spec_list", json!({}))
             .await
             .unwrap();
+        assert!(tb.guards_repeats("spec_list"));
         assert!(tb.cache.read().unwrap().is_empty());
         let hw_sources: HashSet<&str> = hw_listed["specs"]
             .as_array()

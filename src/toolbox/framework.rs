@@ -31,6 +31,10 @@ pub enum CachePolicy<C> {
 }
 
 impl<C> CachePolicy<C> {
+    pub(crate) fn guards_repeats(&self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
     pub(super) fn cacheable(&self, context: &C, args: &Value) -> bool {
         match self {
             Self::Live | Self::StageOnly => false,
