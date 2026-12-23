@@ -2741,6 +2741,19 @@ pub async fn get_commit_hash(path: &Path, ref_name: &str) -> Result<String> {
     }
 }
 
+/// Pin a revision from existing review metadata when it is available.
+/// Keep an unavailable reference uncached rather than substituting HEAD.
+pub(crate) async fn canonical_commit_id(path: &Path, rev: &str) -> String {
+    if rev.is_empty()
+        || (matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return rev.to_owned();
+    }
+    get_commit_hash(path, rev)
+        .await
+        .unwrap_or_else(|_| rev.to_owned())
+}
+
 #[derive(Debug, Clone)]
 pub struct GitLogParams {
     pub repo_path: PathBuf,

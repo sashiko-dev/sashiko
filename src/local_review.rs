@@ -366,7 +366,7 @@ pub async fn run_worker(
         );
         (
             GitWorktree::from_path(repo_path.clone(), repo_path.clone()),
-            baseline_arg.clone(),
+            crate::git_ops::canonical_commit_id(&repo_path, &baseline_arg).await,
         )
     } else if let Some(path) = &options.reuse_worktree {
         let baseline_sha = get_commit_hash(&repo_path, &baseline_arg).await?;
@@ -1380,13 +1380,14 @@ async fn run_worker_in_worktree(
     let all_applied = if options.current_tree {
         for p in &patches {
             if let Some(sha) = &p.commit_id {
-                patch_shas.insert(p.index, sha.clone());
-                if let Ok(show) = worktree.get_commit_show(sha).await {
+                let oid = crate::git_ops::canonical_commit_id(&worktree.path, sha).await;
+                if let Ok(show) = worktree.get_commit_show(&oid).await {
                     patch_shows.insert(p.index, show);
                 }
-                if let Ok(msg) = worktree.get_commit_message(sha).await {
+                if let Ok(msg) = worktree.get_commit_message(&oid).await {
                     patch_messages.insert(p.index, msg);
                 }
+                patch_shas.insert(p.index, oid);
             }
             patch_results.push(json!({
                 "index": p.index,
@@ -1399,15 +1400,21 @@ async fn run_worker_in_worktree(
     } else if let Some(commit_hash) = &options.review_commit {
         debug!("Directly reviewing commit {}", commit_hash);
         for p in &patches {
-            if let Some(sha) = &p.commit_id {
-                patch_shas.insert(p.index, sha.clone());
+            if Some(p.index) != options.review_patch_index
+                && let Some(sha) = &p.commit_id
+            {
+                patch_shas.insert(
+                    p.index,
+                    crate::git_ops::canonical_commit_id(&worktree.path, sha).await,
+                );
             }
         }
         if let Some(idx) = options.review_patch_index {
-            patch_shas.insert(idx, commit_hash.clone());
-            if let Ok(show) = worktree.get_commit_show(commit_hash).await {
+            let oid = get_commit_hash(&worktree.path, commit_hash).await?;
+            if let Ok(show) = worktree.get_commit_show(&oid).await {
                 patch_shows.insert(idx, show);
             }
+            patch_shas.insert(idx, oid);
             let subject = patches
                 .iter()
                 .find(|p| p.index == idx)
@@ -2300,20 +2307,23 @@ async fn checkout_patch(
     patch_messages: &mut HashMap<i64, String>,
     patch_results: &mut Vec<Value>,
 ) -> bool {
-    let resolved = if skip_checkout {
-        get_commit_hash(&worktree.path, sha).await.map(|_| ())
-    } else {
-        worktree.reset_hard(sha).await
-    };
+    let resolved = async {
+        let oid = get_commit_hash(&worktree.path, sha).await?;
+        if !skip_checkout {
+            worktree.reset_hard(&oid).await?;
+        }
+        Ok::<_, anyhow::Error>(oid)
+    }
+    .await;
     match resolved {
-        Ok(_) => {
-            if let Ok(show) = worktree.get_commit_show(sha).await {
+        Ok(oid) => {
+            if let Ok(show) = worktree.get_commit_show(&oid).await {
                 patch_shows.insert(p.index, show);
             }
-            if let Ok(msg) = worktree.get_commit_message(sha).await {
+            if let Ok(msg) = worktree.get_commit_message(&oid).await {
                 patch_messages.insert(p.index, msg);
             }
-            patch_shas.insert(p.index, sha.to_string());
+            patch_shas.insert(p.index, oid);
             patch_results.push(json!({
                 "index": p.index,
                 "status": "applied",
@@ -2773,6 +2783,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_tree_baseline_resolves_names_and_preserves_missing_revisions() -> Result<()> {
+        use crate::git_ops::canonical_commit_id;
+
+        let (_temp, path, base, _) = test_repo().await?;
+        git(&path, &["tag", "-a", "baseline", "-m", "Base", &base])?;
+        for rev in ["HEAD^", "baseline", &base[..10], &base] {
+            assert_eq!(canonical_commit_id(&path, rev).await, base);
+        }
+        for rev in ["", "unknown-baseline"] {
+            assert_eq!(canonical_commit_id(&path, rev).await, rev);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_build_review_input_from_git_single_commit() -> Result<()> {
         let (_temp, repo_path, _initial_sha, feature_sha) = test_repo().await?;
         let (input, shas) = build_review_input_from_git(&repo_path, &feature_sha, None).await?;
@@ -2802,7 +2827,7 @@ mod tests {
             author: Some("Test User <test@example.com>".to_string()),
             date: None,
             message_id: Some("some-msg-id".to_string()),
-            commit_id: Some(feature_sha),
+            commit_id: Some(feature_sha[..10].to_owned()),
             prior_version_context: None,
         };
 
@@ -2822,6 +2847,7 @@ mod tests {
         .await;
 
         assert!(success);
+        assert_eq!(patch_shas.get(&1), Some(&feature_sha));
         assert_eq!(patch_results[0]["status"], "applied");
         assert_eq!(patch_results[0]["method"], "checkout");
         assert!(std::fs::read_to_string(worktree.path.join("file.txt"))?.contains("Change"));
@@ -2918,7 +2944,7 @@ mod tests {
             author: Some("Test User <test@example.com>".to_string()),
             date: None,
             message_id: Some("some-msg-id".to_string()),
-            commit_id: Some(feature_sha.clone()),
+            commit_id: Some(feature_sha[..10].to_owned()),
             prior_version_context: None,
         };
 
