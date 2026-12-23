@@ -1351,7 +1351,17 @@ impl Reviewer {
 
             let known_disclosures = Self::known_related_disclosures(&ctx, &diffs).await;
             let candidate_bugs = Self::candidate_related_bugs(&ctx, &diffs).await;
-            let input_payload = json!({
+            let cover_letter = match ctx.db.get_cover_letter_body(patchset_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        "Failed to look up the cover letter for patchset {}: {}",
+                        patchset_id, e
+                    );
+                    None
+                }
+            };
+            let mut input_payload = json!({
                 "id": patchset_id,
                 "message_id": patchset_msg_id,
                 "subject": patchset.subject.clone().unwrap_or("Unknown".to_string()),
@@ -1359,6 +1369,11 @@ impl Reviewer {
                 "known_disclosures": known_disclosures,
                 "candidate_bugs": candidate_bugs,
             });
+            // Left out when there is none, so the payload of a series without
+            // one stays as it was.
+            if let Some(cover_letter) = cover_letter {
+                input_payload["cover_letter"] = json!(cover_letter);
+            }
 
             let skip_filters: Vec<String> = patchset
                 .skip_filters

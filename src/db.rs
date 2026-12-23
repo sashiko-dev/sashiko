@@ -2209,6 +2209,21 @@ fn needs_lazy_lineage(
     previous_patchset_id.is_none() && !has_stored_version && mr_number.is_none()
 }
 
+/// Whether a message with this subject and author is the cover letter of a
+/// series of `total_parts` parts at `version`, written by `series_author`.
+#[cfg(feature = "server")]
+fn is_cover_letter_for(
+    subject: &str,
+    author: &str,
+    series_author: &str,
+    total_parts: u32,
+    version: u32,
+) -> bool {
+    crate::patch::parse_subject_index(subject) == (0, total_parts)
+        && crate::patch::parse_subject_version(subject).unwrap_or(1) == version
+        && crate::patch::authors_match(author, series_author)
+}
+
 #[cfg(feature = "server")]
 fn effective_version(stored: Option<u32>, subject: &str) -> u32 {
     stored
@@ -9721,12 +9736,55 @@ impl Database {
 
         let subject: String = row.get(0).unwrap_or_default();
         let candidate_author: String = row.get(1).unwrap_or_default();
-        let (index, total) = crate::patch::parse_subject_index(&subject);
+        Ok(is_cover_letter_for(
+            &subject,
+            &candidate_author,
+            author,
+            total_parts,
+            version.unwrap_or(1),
+        ))
+    }
 
-        Ok(index == 0
-            && total == total_parts
-            && crate::patch::parse_subject_version(&subject).unwrap_or(1) == version.unwrap_or(1)
-            && crate::patch::authors_match(&candidate_author, author))
+    /// Body of the cover letter of `patchset_id`, if it has one.
+    ///
+    /// `cover_letter_message_id` names the series, not necessarily a cover
+    /// letter: for a single patch or a series posted without one it is a
+    /// patch's own Message-ID, and for a git-fetched series it is synthetic.
+    /// A reply such as "Re: [PATCH 0/3]" can end up there too. Only a message
+    /// that passes [`is_cover_letter_for`] and has no reply prefix counts, and
+    /// only once it has been ingested with a non-empty body. A "(was: ...)"
+    /// note does not disqualify it, since a renamed series' cover letter
+    /// carries one.
+    pub async fn get_cover_letter_body(&self, patchset_id: i64) -> Result<Option<String>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT ps.author, ps.total_parts, ps.version, ps.subject,
+                        m.subject, m.author, m.body
+                 FROM patchsets ps
+                 JOIN messages m ON m.message_id = ps.cover_letter_message_id
+                 WHERE ps.id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let series_author: String = row.get(0).unwrap_or_default();
+        let total_parts: u32 = row.get(1).unwrap_or_default();
+        let stored_version: Option<u32> = row.get(2).unwrap_or_default();
+        let series_subject: String = row.get(3).unwrap_or_default();
+        let subject: String = row.get(4).unwrap_or_default();
+        let author: String = row.get(5).unwrap_or_default();
+        let version = effective_version(stored_version, &series_subject);
+        if Self::has_reply_prefix(&subject)
+            || !is_cover_letter_for(&subject, &author, &series_author, total_parts, version)
+        {
+            return Ok(None);
+        }
+        let body = crate::compression::get_compressed_string_opt(&row, 6)?;
+        Ok(body.filter(|b| !b.trim().is_empty()))
     }
 
     /// Check whether an in-thread reply carrying a diff is an updated version
@@ -10054,9 +10112,12 @@ impl Database {
     /// renamed thread rather than a canonical series/patch subject.
     fn is_reply_subject(subject: &str) -> bool {
         let lower = subject.to_ascii_lowercase();
-        if lower.contains("(was ") || lower.contains("(was:") {
-            return true;
-        }
+        lower.contains("(was ") || lower.contains("(was:") || Self::has_reply_prefix(subject)
+    }
+
+    /// Returns true if `subject` starts with a reply, forward or reproducer
+    /// prefix, possibly after bracketed tags such as "[EXTERNAL]".
+    fn has_reply_prefix(subject: &str) -> bool {
         let mut s = subject.trim_start();
         let mut stripped_bracket = false;
         while !s.is_empty() {
@@ -26390,6 +26451,178 @@ mod tests {
             Some(1),
             "a patch held by two patchsets resolves to the one that recorded it first"
         );
+    }
+
+    /// The daemon shows a series' cover letter to the reviewer, so only a
+    /// real, ingested part 0 from the series' author may come back, never a
+    /// patch standing in as the series identity or somebody's reply.
+    #[tokio::test]
+    async fn test_get_cover_letter_body_only_returns_a_real_cover_letter() {
+        let db = setup_db().await;
+        let author = "Author <a@example.com>";
+        let add_message_from =
+            |from: &'static str, id: &'static str, subject: &'static str, body: &'static str| {
+                let db = db.clone();
+                async move {
+                    let t = db.create_thread(id, subject, 1000).await.unwrap();
+                    db.create_message(id, t, None, from, subject, 1000, body, "", "", None, None)
+                        .await
+                        .unwrap();
+                    t
+                }
+            };
+        let add_message = |id: &'static str, subject: &'static str, body: &'static str| {
+            add_message_from(author, id, subject, body)
+        };
+        let stored_cover_id = |ps: i64| {
+            let db = db.clone();
+            async move {
+                let mut rows = db
+                    .conn
+                    .query(
+                        "SELECT cover_letter_message_id FROM patchsets WHERE id = ?",
+                        libsql::params![ps],
+                    )
+                    .await
+                    .unwrap();
+                let row = rows.next().await.unwrap().unwrap();
+                row.get::<String>(0).unwrap()
+            }
+        };
+        let add_patchset = |t: i64,
+                            cover: &'static str,
+                            subject: &'static str,
+                            total: u32,
+                            version: Option<u32>| {
+            let db = db.clone();
+            async move {
+                db.create_patchset(
+                    t,
+                    Some(cover),
+                    cover,
+                    subject,
+                    author,
+                    1000,
+                    total,
+                    0,
+                    "",
+                    "",
+                    version,
+                    0,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        };
+
+        // A series with a cover letter.
+        let letter = "Patch 2 relies on the helper patch 1 adds.\n";
+        let t = add_message("cover@example.com", "[PATCH 0/2] f: add x", letter).await;
+        let ps = add_patchset(t, "cover@example.com", "[PATCH 0/2] f: add x", 2, None).await;
+        assert_eq!(
+            db.get_cover_letter_body(ps).await.unwrap().as_deref(),
+            Some(letter)
+        );
+
+        // A single patch names the series after itself.
+        let t = add_message("single@example.com", "[PATCH] f: add y", "Adds y.\n").await;
+        let ps = add_patchset(t, "single@example.com", "[PATCH] f: add y", 1, None).await;
+        db.create_patch(ps, "single@example.com", 1, "diff")
+            .await
+            .unwrap();
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // A cover letter with nothing in it says nothing.
+        let t = add_message("empty@example.com", "[PATCH 0/3] f: add z", "  \n").await;
+        let ps = add_patchset(t, "empty@example.com", "[PATCH 0/3] f: add z", 3, None).await;
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // A reply to a cover letter announces part 0 too, but it is not one.
+        let subject = "Re: [PATCH 0/3] f: add w";
+        let t = add_message("reply@example.com", subject, "Looks fine to me.\n").await;
+        let ps = add_patchset(t, "reply@example.com", subject, 3, None).await;
+        assert_eq!(stored_cover_id(ps).await, "reply@example.com");
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // A renamed series says what it was called; that is still its cover
+        // letter.
+        let subject = "[PATCH v2 0/2] f: add u (was: f: add t)";
+        let renamed = "Renamed since v1.\n";
+        let t = add_message("renamed@example.com", subject, renamed).await;
+        let ps = add_patchset(t, "renamed@example.com", subject, 2, Some(2)).await;
+        assert_eq!(stored_cover_id(ps).await, "renamed@example.com");
+        assert_eq!(
+            db.get_cover_letter_body(ps).await.unwrap().as_deref(),
+            Some(renamed)
+        );
+
+        // Nor is a part 0 written by somebody other than the series' author.
+        let subject = "[PATCH 0/2] f: add v";
+        let t = add_message_from(
+            "Other <o@example.com>",
+            "other@example.com",
+            subject,
+            "Not the author's account.\n",
+        )
+        .await;
+        let ps = add_patchset(t, "other@example.com", subject, 2, None).await;
+        assert_eq!(stored_cover_id(ps).await, "other@example.com");
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // The cover letter of another version of the series is not this one's.
+        let subject = "[PATCH 0/2] f: add s";
+        let t = add_message("v1cover@example.com", subject, "The first version.\n").await;
+        let ps = add_patchset(t, "v1cover@example.com", subject, 2, Some(2)).await;
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // Nor is one that announces a different number of parts.
+        let subject = "[PATCH 0/3] f: add r";
+        let t = add_message("parts@example.com", subject, "Three parts.\n").await;
+        let ps = add_patchset(t, "parts@example.com", subject, 2, None).await;
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // A mail gateway's tag in front of the reply prefix changes nothing.
+        let subject = "[EXTERNAL] Re: [PATCH 0/3] f: add q";
+        let t = add_message("tagged-reply@example.com", subject, "Looks fine to me.\n").await;
+        let ps = add_patchset(t, "tagged-reply@example.com", subject, 3, None).await;
+        assert_eq!(stored_cover_id(ps).await, "tagged-reply@example.com");
+        assert_eq!(db.get_cover_letter_body(ps).await.unwrap(), None);
+
+        // The same tag on the cover letter itself does not hide it.
+        let subject = "[EXTERNAL] [PATCH 0/3] f: add p";
+        let tagged = "Three parts, through a gateway.\n";
+        let t = add_message("tagged@example.com", subject, tagged).await;
+        let ps = add_patchset(t, "tagged@example.com", subject, 3, None).await;
+        assert_eq!(
+            db.get_cover_letter_body(ps).await.unwrap().as_deref(),
+            Some(tagged)
+        );
+
+        // A patchset stored before versions were recorded has none, so its
+        // subject says which version it is.
+        let subject = "[PATCH v3 0/2] f: add o";
+        let old = "The third version.\n";
+        let t = add_message("old@example.com", subject, old).await;
+        let ps = add_patchset(t, "old@example.com", subject, 2, Some(3)).await;
+        db.conn
+            .execute(
+                "UPDATE patchsets SET version = NULL WHERE id = ?",
+                libsql::params![ps],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_cover_letter_body(ps).await.unwrap().as_deref(),
+            Some(old)
+        );
+
+        // A patchset that does not exist.
+        assert_eq!(db.get_cover_letter_body(ps + 1000).await.unwrap(), None);
     }
 
     /// A message only counts as a series' cover letter when it announces part

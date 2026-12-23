@@ -2892,6 +2892,120 @@ pub async fn resolve_git_range(repo_path: &Path, range: &str) -> Result<Vec<Stri
     Ok(shas)
 }
 
+/// A commit range split into the commits to review and the series' cover
+/// letter, when the range carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSeries {
+    /// The commits to review, in the order the range listed them.
+    pub shas: Vec<String>,
+    /// The cover letter's text, trimmed; never blank.
+    pub cover_letter: Option<String>,
+}
+
+async fn git_stdout(repo_path: &Path, args: &[&str]) -> Result<String> {
+    let output = crate::git_cmd::in_dir_async(repo_path)
+        .args(args)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn commit_parents(repo_path: &Path, sha: &str) -> Result<Vec<String>> {
+    let line = git_stdout(repo_path, &["rev-list", "--parents", "--max-count=1", sha]).await?;
+    Ok(line
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect())
+}
+
+async fn commit_body(repo_path: &Path, sha: &str) -> Result<String> {
+    git_stdout(repo_path, &["show", "--no-patch", "--format=%B", sha]).await
+}
+
+fn non_blank(text: String) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// A merge commit that git would have made on its own.
+struct CleanMerge {
+    first_parent: String,
+    second_parent: String,
+    message: String,
+}
+
+/// `tip` when it is a merge that git would have made on its own: two parents,
+/// and a tree equal to what `git merge-tree` produces for them without
+/// conflicts. A merge that resolved conflicts or carries changes of its own
+/// does not qualify, nor does one that cannot be checked.
+async fn clean_merge(repo_path: &Path, tip: &str) -> Option<CleanMerge> {
+    let parents = commit_parents(repo_path, tip).await.ok()?;
+    let [first, second] = parents.as_slice() else {
+        return None;
+    };
+    let merged = git_stdout(repo_path, &["merge-tree", "--write-tree", first, second])
+        .await
+        .ok()?;
+    let tree = git_stdout(repo_path, &["rev-parse", &format!("{tip}^{{tree}}")])
+        .await
+        .ok()?;
+    if merged.lines().next()?.trim() != tree.trim() {
+        return None;
+    }
+    let message = commit_body(repo_path, tip).await.ok()?;
+    Some(CleanMerge {
+        first_parent: first.clone(),
+        second_parent: second.clone(),
+        message,
+    })
+}
+
+/// Take a series merge off the tip of a commit range, and use its message as
+/// the series' cover letter.
+///
+/// The range must end in a merge commit with two parents, every other commit
+/// in the range must be on the merged side, `tip^1..tip^2`, and the merge's
+/// tree must be the one git's automatic merge of the parents gives. This is
+/// the shape of a series merged with `--no-ff`, whose merge message is its
+/// cover letter, as kernel trees record a series' or a pull's text. A merge
+/// with changes of its own, conflict resolutions included, stays in the
+/// review, and so does a range of fewer than two commits. Any other range is
+/// returned unchanged and without a cover letter.
+pub async fn split_merge_cover_letter(repo_path: &Path, shas: &[String]) -> RangeSeries {
+    let unchanged = RangeSeries {
+        shas: shas.to_vec(),
+        cover_letter: None,
+    };
+    let Some((tip, others)) = shas.split_last().filter(|(_, others)| !others.is_empty()) else {
+        return unchanged;
+    };
+    let Some(merge) = clean_merge(repo_path, tip).await else {
+        return unchanged;
+    };
+    let merged_side = format!("{}..{}", merge.first_parent, merge.second_parent);
+    let mut merged = resolve_git_range(repo_path, &merged_side)
+        .await
+        .unwrap_or_default();
+    merged.sort();
+    let mut others = others.to_vec();
+    others.sort();
+    if merged != others {
+        return unchanged;
+    }
+    RangeSeries {
+        shas: shas[..shas.len() - 1].to_vec(),
+        cover_letter: non_blank(merge.message),
+    }
+}
+
 /// Extract patch metadata from a commit using `git show`.
 pub async fn extract_patch_metadata(repo_path: &Path, commit: &str) -> Result<PatchMetadata> {
     // Resolve parent to use as base_commit

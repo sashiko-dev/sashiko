@@ -427,24 +427,28 @@ pub static DEDUPLICATION: ConsolidationStage = ConsolidationStage {
     name: "deduplication",
     short: "Deduplication",
     wants_series_context: false,
+    wants_cover_letter: false,
 };
 
 pub static VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "verification",
     short: "Verification",
     wants_series_context: true,
+    wants_cover_letter: false,
 };
 
 pub static POST_VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "post-verification",
     short: "Post-Verification",
     wants_series_context: true,
+    wants_cover_letter: false,
 };
 
 pub static REPORT: ConsolidationStage = ConsolidationStage {
     name: "report",
     short: "Report Generation",
     wants_series_context: false,
+    wants_cover_letter: false,
 };
 
 pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] =
@@ -964,6 +968,7 @@ pub static GCC_VERIFICATION_PROFILE:
         problem_rule: r#""problem" (a short naming string under 80 characters starting with a GCC component prefix like 'tree-optimization:', 'c++:', 'target:', 'middle-end:', 'rtl-optimization:', 'fortran:', 'ipa:', 'libstdc++:', 'c:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)"#,
         example_output: "",
         wants_series_context: true,
+        wants_cover_letter: false,
         commit_log_in_user_prompt: false,
         allow_direct_concern_dismissal: false,
         system_prompt: gcc_system_prompt,

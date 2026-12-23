@@ -1243,6 +1243,11 @@ fn is_valid_b4_change_id_token(token: &str) -> bool {
 pub struct B4TrackerCommit {
     pub change_id: Option<String>,
     pub edited_subject: Option<String>,
+    /// The cover letter as b4 would send it: the message above the tracking
+    /// marker, with comments stripped; see [`b4_cover_letter_text`]. Only an
+    /// edited cover has one, since b4 refuses to send a cover whose subject
+    /// is still a placeholder.
+    pub cover_letter: Option<String>,
 }
 
 /// Detect and parse a `b4 prep` empty tracking commit (`--- b4-submit-tracking ---`).
@@ -1279,10 +1284,44 @@ pub fn parse_b4_submit_tracking(
         Some(subject.trim().to_string())
     };
 
+    let cover_letter = if edited_subject.is_some() {
+        b4_cover_letter_text(message)
+    } else {
+        None
+    };
+
     Some(B4TrackerCommit {
         change_id,
         edited_subject,
+        cover_letter,
     })
+}
+
+/// The text above the tracking marker of a `b4 prep` cover commit, cleaned
+/// the way b4's `load_cover(strip_comments=True)` cleans it before sending:
+/// a line starting with `#` is blanked, a `>#` that escapes a markdown
+/// heading loses its `>`, and runs of blank lines shrink to one. `None` when
+/// nothing is left.
+fn b4_cover_letter_text(message: &str) -> Option<String> {
+    let mut letter = message
+        .lines()
+        .take_while(|l| l.trim() != "--- b4-submit-tracking ---")
+        .map(|l| {
+            if l.starts_with('#') {
+                ""
+            } else {
+                l.strip_prefix('>')
+                    .filter(|rest| rest.starts_with('#'))
+                    .unwrap_or(l)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    while letter.contains("\n\n\n") {
+        letter = letter.replace("\n\n\n", "\n\n");
+    }
+    let letter = letter.trim();
+    (!letter.is_empty()).then(|| letter.to_string())
 }
 
 /// Extract the `b4` `change-id` from a cover letter, patch body, or
@@ -2230,6 +2269,7 @@ diff --git a/file.c b/file.c";
             Some("20261012-b4-prep-11223344")
         );
         assert_eq!(unedited.edited_subject, None);
+        assert_eq!(unedited.cover_letter, None);
 
         let edited_msg = "# Comment line ignored\n># Architecture Overview\n\nExplain why patch 1 prepares the lock before patch 2 drops the old helper.\n\nSigned-off-by: Dev <dev@example.com>\n\n--- b4-submit-tracking ---\n{\"series\": {\"change-id\": \"20261012-b4-prep-11223344\", \"revision\": 2}}\n";
         let edited = parse_b4_submit_tracking("net: foo: refactor lock lifecycle", edited_msg, "")
@@ -2242,6 +2282,13 @@ diff --git a/file.c b/file.c";
             edited.edited_subject.as_deref(),
             Some("net: foo: refactor lock lifecycle")
         );
+        assert_eq!(
+            edited.cover_letter.as_deref(),
+            Some(
+                "# Architecture Overview\n\nExplain why patch 1 prepares the lock before patch 2 \
+                 drops the old helper.\n\nSigned-off-by: Dev <dev@example.com>"
+            )
+        );
 
         assert!(
             parse_b4_submit_tracking(
@@ -2250,6 +2297,20 @@ diff --git a/file.c b/file.c";
                 "diff --git a/foo.c b/foo.c\n"
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn test_b4_cover_letter_text_cleans_like_b4() {
+        let message = "# A comment b4 drops.\nIntro.\n\n\n\n># A heading\n # indented, kept\n\
+                       >> quoted, kept\n\n--- b4-submit-tracking ---\n{\"series\": {}}";
+        assert_eq!(
+            b4_cover_letter_text(message).as_deref(),
+            Some("Intro.\n\n# A heading\n # indented, kept\n>> quoted, kept")
+        );
+        assert_eq!(
+            b4_cover_letter_text("# only comments\n\n--- b4-submit-tracking ---\n{}"),
+            None
         );
     }
 

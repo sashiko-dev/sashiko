@@ -300,12 +300,14 @@ pub static SCAN_VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "verification",
     short: "Verification",
     wants_series_context: false,
+    wants_cover_letter: false,
 };
 
 pub static SCAN_POST_VERIFICATION: ConsolidationStage = ConsolidationStage {
     name: "post-verification",
     short: "Post-Verification",
     wants_series_context: false,
+    wants_cover_letter: false,
 };
 
 pub static SCAN_CONSOLIDATION_STAGES: &[&ConsolidationStage] =

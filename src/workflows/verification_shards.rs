@@ -26,10 +26,10 @@ use crate::workflows::linux_patch_review::{
     AnalysisStage, COMMIT_LOG_AND_FIXES_PLACEHOLDER, KERNEL_THREAT_MODEL_PLACEHOLDER,
     LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, VERIFICATION_STAGE_NAMES,
     VerificationOutput, apply_verification_shard_output, batch_clusters_for_verification,
-    effective_clusters, extra_prompt_paths_for_clusters, format_verification_shard_feedback,
-    format_verification_shard_feedback_for_mode, kernel_threat_model_severity_section,
-    render_clusters_with_untrusted_prior_context,
-    validate_verification_shard_output_with_direct_dismissal,
+    cover_letter_placeholder, effective_clusters, extra_prompt_paths_for_clusters,
+    format_verification_shard_feedback, format_verification_shard_feedback_for_mode,
+    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
+    validate_verification_shard_output_with_direct_dismissal, with_cover_letter,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -44,6 +44,9 @@ pub struct VerificationShardProfile {
     /// Optional example output appended to the schema (may be empty).
     pub example_output: &'static str,
     pub wants_series_context: bool,
+    /// Whether the prompt carries the series' cover letter. See
+    /// [`crate::workflows::linux_patch_review::COVER_LETTER_PLACEHOLDER`].
+    pub wants_cover_letter: bool,
     /// Whether commit message and `<fixes_context>` belong in the user prompt
     /// (true for workflows whose system prompt is unified across stages).
     pub commit_log_in_user_prompt: bool,
@@ -94,6 +97,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
     } else {
         ""
     };
+    let cover_letter = cover_letter_placeholder(profile.wants_cover_letter);
     let commit_log_section = if profile.commit_log_in_user_prompt {
         COMMIT_LOG_AND_FIXES_PLACEHOLDER
     } else {
@@ -118,7 +122,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
          <severity_guidelines>\n@include(\"severity.md\")\n</severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}{commit_log_section}\n\n\
-         {cluster_directive}{series_context}{{{{discovered_code_refs_block}}}}\n\n\
+         {cluster_directive}{series_context}{cover_letter}{{{{discovered_code_refs_block}}}}\n\n\
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
          {lineage_rules}\n\
          - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
@@ -184,7 +188,7 @@ pub fn verification_shard_stage(
     let allow_direct_dismissal = profile.allow_direct_concern_dismissal;
     Stage::builder(stage_name)
         .system_prompt((profile.system_prompt)(true))
-        .user_prompt(user_template)
+        .user_prompt(with_cover_letter(user_template, profile.wants_cover_letter))
         .output_format(
             OutputFormat::json()
                 .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
