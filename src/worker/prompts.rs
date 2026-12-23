@@ -72,6 +72,9 @@ use crate::workflows::linux_patch_review::{
 use crate::workflows::llvm_patch_review::{
     build_llvm_patch_review_workflow_with_effort, llvm_system_prompt,
 };
+use crate::workflows::openjdk_patch_review::{
+    build_openjdk_patch_review_workflow_with_effort, openjdk_system_prompt,
+};
 use crate::workflows::qemu_patch_review::{
     build_qemu_patch_review_workflow_with_effort, qemu_system_prompt,
 };
@@ -543,7 +546,8 @@ impl Worker {
             | ReviewProfile::Project(ProjectId::Zephyr)
             | ReviewProfile::Project(ProjectId::E2fsprogs)
             | ReviewProfile::Project(ProjectId::Llvm)
-            | ReviewProfile::Project(ProjectId::BinutilsGdb) => build_follow_up_series_context(
+            | ReviewProfile::Project(ProjectId::BinutilsGdb)
+            | ReviewProfile::Project(ProjectId::Openjdk) => build_follow_up_series_context(
                 self.series_range.as_deref(),
                 &patchset,
                 &target_commit_sha,
@@ -676,6 +680,7 @@ impl Worker {
                 ReviewProfile::Project(ProjectId::E2fsprogs) => e2fsprogs_system_prompt(true),
                 ReviewProfile::Project(ProjectId::Llvm) => llvm_system_prompt(true),
                 ReviewProfile::Project(ProjectId::BinutilsGdb) => binutils_gdb_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Openjdk) => openjdk_system_prompt(true),
             };
             let rendered_sys = sys_template.render_for_log(&state);
             self.global_history.push(AiMessage {
@@ -743,6 +748,13 @@ impl Worker {
             }
             ReviewProfile::Project(ProjectId::BinutilsGdb) => {
                 build_binutils_gdb_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::Openjdk) => {
+                build_openjdk_patch_review_workflow_with_effort(
                     self.max_interactions,
                     self.temperature,
                     self.effort,

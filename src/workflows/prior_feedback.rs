@@ -1355,6 +1355,7 @@ mod tests {
                 ProjectId::E2fsprogs,
                 ProjectId::Llvm,
                 ProjectId::BinutilsGdb,
+                ProjectId::Openjdk,
             ] {
                 assert!(crate::workflows::is_counted_stage(project, name));
             }

@@ -36,6 +36,7 @@ pub mod linux_scan;
 pub mod llvm_patch_review;
 pub mod notes_agenda;
 pub mod notes_corpus;
+pub mod openjdk_patch_review;
 mod patch_analysis;
 pub mod prior_attribution;
 pub mod prior_feedback;
@@ -64,6 +65,9 @@ pub fn stage_short_label(profile: impl Into<ReviewProfile>, stage: &str) -> Opti
         ReviewProfile::Project(ProjectId::Llvm) => llvm_patch_review::stage_short_label(stage),
         ReviewProfile::Project(ProjectId::BinutilsGdb) => {
             binutils_gdb_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Openjdk) => {
+            openjdk_patch_review::stage_short_label(stage)
         }
     }
 }
@@ -105,6 +109,10 @@ pub fn default_stage_count(profile: impl Into<ReviewProfile>) -> usize {
         ReviewProfile::Project(ProjectId::BinutilsGdb) => {
             binutils_gdb_patch_review::ANALYSIS_STAGES.len()
                 + binutils_gdb_patch_review::CONSOLIDATION_STAGES.len()
+        }
+        ReviewProfile::Project(ProjectId::Openjdk) => {
+            openjdk_patch_review::ANALYSIS_STAGES.len()
+                + openjdk_patch_review::CONSOLIDATION_STAGES.len()
         }
     }
 }
@@ -172,6 +180,11 @@ pub fn planned_stages_from(
         ReviewProfile::Project(ProjectId::BinutilsGdb) => (
             binutils_gdb_patch_review::analysis_stage_by_name,
             binutils_gdb_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ReviewProfile::Project(ProjectId::Openjdk) => (
+            openjdk_patch_review::analysis_stage_by_name,
+            openjdk_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
     };
