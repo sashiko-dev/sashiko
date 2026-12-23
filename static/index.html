@@ -2034,7 +2034,11 @@
                         state.selectedSubsystems.size === state.bugSubsystemsList.length &&
                         state.bugSubsystemsList.every(s => state.selectedSubsystems.has(s.name));
                     if (!allSelected) {
-                        url += `&subsystems=${encodeURIComponent(Array.from(state.selectedSubsystems).join(','))}`;
+                        // Encode as a JSON array because MAINTAINERS section
+                        // titles may contain commas (for example,
+                        // "SMBDIRECT (RDMA Stream Transport with Read/Write-Offload, MS-SMBD)"),
+                        // which the comma-separated fallback parser would split.
+                        url += `&subsystems=${encodeURIComponent(JSON.stringify(Array.from(state.selectedSubsystems)))}`;
                     }
                 } else if (state.bugSubsystem) {
                     url += `&subsystem=${encodeURIComponent(state.bugSubsystem)}`;
