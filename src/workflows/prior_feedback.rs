@@ -1528,11 +1528,13 @@ mod tests {
                         id: "G1".to_string(),
                         title: "Missing dput in foo_lookup".to_string(),
                         source_ids: vec!["PC1".to_string()],
+                        related_clusters: Vec::new(),
                     },
                     DeduplicationClusterSpec {
                         id: "G2".to_string(),
                         title: "CR2 flush in nested_svm".to_string(),
                         source_ids: vec!["C1".to_string(), "PD1".to_string()],
+                        related_clusters: Vec::new(),
                     },
                 ],
             },
