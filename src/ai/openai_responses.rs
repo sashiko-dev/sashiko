@@ -51,8 +51,7 @@ const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResponsesRequest {
     pub model: String,
-    /// Where the system prompt goes.  There is no system message in the
-    /// input array.
+    /// The system prompt.  build_request() moves it into the input for OpenAI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     pub input: Vec<ResponsesItem>,
@@ -311,6 +310,14 @@ impl OpenAiResponsesClient {
     fn build_request(&self, request: AiRequest) -> Result<ResponsesRequest> {
         let mut responses_req = translate_ai_request(request, self.max_tokens)?;
         responses_req.model = self.model.clone();
+        // gpt-6.2 and later don't cache instructions, but a proxy may want them
+        if self.base_url == Self::default_base_url()
+            && let Some(system) = responses_req.instructions.take()
+        {
+            responses_req
+                .input
+                .insert(0, input_message("developer", Some(system)));
+        }
         // Omitted unless configured, which leaves the model at whatever
         // effort it defaults to.
         responses_req.reasoning = self
@@ -1482,6 +1489,27 @@ mod tests {
         let resp = translate_ai_response(serde_json::from_value(reply)?)?;
 
         assert!(resp.content.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn system_prompt_is_the_first_message_for_openai_only() -> Result<()> {
+        let mut request = sample_request();
+        request.system = Some("You are helpful.".to_string());
+
+        let openai = test_client(&OpenAiResponsesClient::default_base_url(), "gpt-5.4", None);
+        let json = serde_json::to_value(openai.build_request(request.clone())?)?;
+        assert!(json.get("instructions").is_none());
+        assert_eq!(json["input"][0]["type"], "message");
+        assert_eq!(json["input"][0]["role"], "developer");
+        assert_eq!(json["input"][0]["content"], "You are helpful.");
+        assert_eq!(json["input"][1]["role"], "user");
+
+        let proxy = test_client("http://localhost:8080/v1", "gpt-5.4", None);
+        let json = serde_json::to_value(proxy.build_request(request)?)?;
+        assert_eq!(json["instructions"], "You are helpful.");
+        assert_eq!(json["input"][0]["role"], "user");
 
         Ok(())
     }
