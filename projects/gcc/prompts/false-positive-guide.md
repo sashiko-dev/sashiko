@@ -14,7 +14,8 @@ Before validating a finding, check these GCC-specific invariants and conventions
    - `auto_vec<T, N>` and `auto_bitmap` are RAII wrappers that free their storage in their C++ destructor when leaving scope. Do NOT flag `auto_vec` or `auto_bitmap` for missing `.release()` or `BITMAP_FREE`.
    - Plain `vec<T>` (`va_heap`, default `vNULL`) is a POD handle without a destructor and DOES require `.release()`.
 4. **DejaGnu Testsuite Files (`gcc/testsuite/*`, `libstdc++-v3/testsuite/*`)**:
-   - Never report undefined behavior, uninitialized variables, infinite loops, or syntax errors inside `testsuite/` files. Those files are compiler test inputs.
+   - Ignore intentional compiler-input defects in `testsuite/` files (deliberately invalid code, undefined behavior, uninitialized variables, infinite loops, or syntax errors written to exercise diagnostics or compiler behaviour). Those files are compiler test inputs.
+   - Do NOT apply this suppression to an accidental test-body defect introduced or touched by the patch that makes the test fail to exercise its claimed behaviour or pass without the fix: report test-quality and portability gaps as findings, as described in review-core item 4 and the testsuite maintainer notes.
 
 5. **Verify the premise of an "incomplete fix" claim**:
    - Before reporting that a fix is narrower than another analysis (IPA function summary, VRP, jump threading) and leaves the original failure reachable, name the exact condition that analysis uses and show that it keeps the reported failure reachable for the claimed shape. For example, an IPA function-summary claim can mean the predicate is proven false and the call edge is redirected so the callee is removed while the failing IR survives; different IPA consumers act differently, so name the specific condition rather than assuming one mechanism.
@@ -23,6 +24,10 @@ Before validating a finding, check these GCC-specific invariants and conventions
 6. **Inferred traversal direction of a helper is not a real divergence**:
    - Before reporting that two functions compute the same set differently (loop body, reachable blocks, value ranges) and therefore a verifier or analysis will see a mismatch, read both implementations: the traversal direction (`preds` vs `succs`, or a `reverse` flag on a DFS-enumerate helper) and the inclusion predicate (for example `dominated_by_p`). Do not infer a forward/successor walk from a function's name.
    - Also check whether the counter that would mismatch is recomputed from scratch before the verifier runs, and that no earlier consumer reads it first. A counter rewritten before verification (and not read in between) cannot produce the claimed verifier diagnostic.
+7. **Sibling-path claims need a consuming hook**:
+   - Before reporting that another `#if`/`#else` arm, target, or object format (ELF vs COFF, split vs non-split, LTO vs non-LTO) has "the same bug", prove that the arm actually consumes the flag or feature in question. Find the target hook or named-section implementation that translates it into assembly (for example whether `SECTION_EXCLUDE` is emitted as `'e'`, `#exclude`, or dropped entirely).
+   - If that path legitimately does not support the feature and ignores the flag, it is not the same bug: do not report the sibling path as a bug. If an already-raised candidate must be resolved, cite the ignoring hook as concrete evidence that disproves it, according to the current stage's own output contract; do not assume any particular set of output fields from this general guide.
+   - If the sibling arm is supposed to support the feature -- an incomplete symmetric fix, or a hook that drops or ignores the flag and thereby defeats the patch's stated goal -- the ignoring hook is itself the defect: do not omit or dismiss it; report it as a bug like any other. A symmetric-looking branch is not evidence by itself.
 
 ## 2. Invalid Dismissals (Real Bugs You Must NOT Dismiss)
 
