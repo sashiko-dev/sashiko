@@ -1317,6 +1317,9 @@ mod tests {
                 PRAGMA user_version = 11;",
             )
             .await?;
+        db.conn
+            .execute_batch(include_str!("migrations/010_forge_outbox.sql"))
+            .await?;
 
         db.migrate().await?;
 

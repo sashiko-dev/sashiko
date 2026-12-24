@@ -1183,7 +1183,7 @@ mod tests {
             .unwrap()
             .get(0)
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, crate::db::LATEST_SCHEMA_VERSION);
 
         async fn fetch_bug_files(db: &Database) -> Vec<(i64, i64, String)> {
             let mut rows = db

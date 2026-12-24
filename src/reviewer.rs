@@ -814,8 +814,9 @@ impl Reviewer {
         Ok(())
     }
 
-    async fn queue_forge_pr_comment(
-        ctx: &ReviewContext,
+    pub(crate) async fn queue_forge_pr_comment(
+        db: &Database,
+        settings: &Settings,
         patchset: &PatchsetRow,
         diffs: &[(i64, i64, String, String, String, i64, String)],
     ) -> Result<()> {
@@ -832,11 +833,9 @@ impl Reviewer {
         };
 
         let reviews = Self::latest_completed_reviews_by_part(
-            ctx.db
-                .get_completed_reviews_for_release(patchset.id)
-                .await?,
+            db.get_completed_reviews_for_release(patchset.id).await?,
         );
-        let patch_statuses = ctx.db.get_patch_statuses_for_patchset(patchset.id).await?;
+        let patch_statuses = db.get_patch_statuses_for_patchset(patchset.id).await?;
 
         let total_parts = patchset.total_parts.unwrap_or(diffs.len() as u32) as usize;
         let mut series_summary: Option<String> = None;
@@ -887,13 +886,13 @@ impl Reviewer {
 
         // A failed patchset must never be reported as clean, even when no
         // individual commit can be identified as the one that failed.
-        let patchset_failed = ctx.db.get_patchset_status(patchset.id).await?.as_deref()
+        let patchset_failed = db.get_patchset_status(patchset.id).await?.as_deref()
             == Some(ReviewStatus::Failed.as_str());
 
-        let domain = if ctx.settings.project.domain.is_empty() {
+        let domain = if settings.project.domain.is_empty() {
             "sashiko.sashiko.dev"
         } else {
-            ctx.settings.project.domain.as_str()
+            settings.project.domain.as_str()
         };
         let slug = patchset
             .slug
@@ -916,20 +915,19 @@ impl Reviewer {
         let head_sha = items.last().and_then(|p| p.commit_id.as_deref());
         let now = chrono::Utc::now().timestamp();
         let is_embargoed = patchset.embargo_until.is_some_and(|t| t > now);
-        let status = ctx.settings.forge.post_mode.outbox_status(is_embargoed);
+        let status = settings.forge.post_mode.outbox_status(is_embargoed);
 
-        ctx.db
-            .insert_forge_outbox(
-                patchset.id,
-                provider,
-                &repo,
-                pr_number,
-                head_sha,
-                &body,
-                &target_url,
-                status,
-            )
-            .await
+        db.insert_forge_outbox(
+            patchset.id,
+            provider,
+            &repo,
+            pr_number,
+            head_sha,
+            &body,
+            &target_url,
+            status,
+        )
+        .await
     }
 
     async fn review_patchset_task(mut ctx: ReviewContext, patchset: PatchsetRow) {
@@ -1634,7 +1632,9 @@ impl Reviewer {
                                 patchset_id, e
                             );
                         }
-                        if let Err(e) = Self::queue_forge_pr_comment(&ctx, &patchset, &diffs).await
+                        if let Err(e) =
+                            Self::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs)
+                                .await
                         {
                             error!(
                                 "Failed to queue forge PR comment for patchset {}: {}",
@@ -10713,10 +10713,10 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             worker_overrides: WorkerSubprocessOverrides::default(),
         };
 
-        Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
+        Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
 
         let outbox = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await?
             .expect("expected pending forge outbox comment");
         assert!(
@@ -10855,10 +10855,10 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
         db.update_patchset_status(ps_id, ReviewStatus::Failed.as_str())
             .await?;
-        Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
+        Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
 
         let claimed = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await?
             .expect("partial-failure PR review must queue forge outbox comment");
         assert!(crate::forge::is_incomplete_pr_review_comment(&claimed.body));
@@ -10891,14 +10891,14 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.update_patch_status(p2, "Reviewed").await?;
         db.update_patchset_status(ps_id, ReviewStatus::Failed.as_str())
             .await?;
-        Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
+        Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
 
         db.update_patchset_status(ps_id, ReviewStatus::Reviewed.as_str())
             .await?;
 
-        Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
+        Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
         let upgraded = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await?
             .expect("completed re-run should upgrade prior incomplete outbox entry");
         assert!(!crate::forge::is_incomplete_pr_review_comment(
@@ -10919,9 +10919,9 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         db.update_patch_status(p2, "Failed").await?;
         db.update_patchset_status(ps_id, ReviewStatus::Failed.as_str())
             .await?;
-        Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
+        Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
         let rerun_claimed = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await?
             .expect("rerun after cancel must queue forge outbox comment");
         assert!(crate::forge::is_incomplete_pr_review_comment(

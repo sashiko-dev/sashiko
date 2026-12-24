@@ -176,7 +176,12 @@ impl ForgeWorker {
                     }
                     match self
                         .db
-                        .has_forge_pr_head_ingested(&repo, pr_number, &pr.metadata.head_sha)
+                        .has_forge_pr_head_ingested(
+                            &self.provider_id,
+                            &repo,
+                            pr_number,
+                            &pr.metadata.head_sha,
+                        )
                         .await
                     {
                         Ok(true) => continue,
@@ -289,9 +294,9 @@ impl ForgeWorker {
                 error!("Failed to sweep ghost forge outbox entries: {}", e);
             }
 
-            match self.db.lock_pending_forge_outbox().await {
-                Ok(Some(entry)) => self.deliver(&client, entry).await,
-                Ok(None) => {
+            match self.deliver_next(&client).await {
+                Ok(true) => {}
+                Ok(false) => {
                     sleep(Duration::from_secs(5)).await;
                 }
                 Err(e) => {
@@ -300,6 +305,14 @@ impl ForgeWorker {
                 }
             }
         }
+    }
+
+    async fn deliver_next(&self, client: &reqwest::Client) -> anyhow::Result<bool> {
+        let Some(entry) = self.db.lock_pending_forge_outbox(&self.provider_id).await? else {
+            return Ok(false);
+        };
+        self.deliver(client, entry).await;
+        Ok(true)
     }
 
     async fn deliver(&self, client: &reqwest::Client, entry: crate::db::ForgeOutboxRow) {
@@ -420,7 +433,6 @@ mod tests {
                 .unwrap(),
             );
             db.migrate().await.unwrap();
-            let repo = "org/gitlab-tools";
             let registry = ForgeRegistry::builtins();
             let provider = registry.get("github").unwrap();
             let request_url = "https://github.com/org/gitlab-tools/pull/42";
@@ -434,8 +446,10 @@ mod tests {
             });
             let (_, metadata) = provider.parse_payload(&payload.to_string().into()).unwrap();
             let (sender, _receiver) = mpsc::channel(1);
+            let mut config = crate::settings::Settings::new().unwrap();
+            config.forge.post_mode = crate::settings::ForgePostMode::Live;
             assert!(
-                crate::server::ingest_forge_pull_request(&db, &sender, provider.name(), metadata,)
+                crate::server::ingest_forge_pull_request(&db, &sender, provider.name(), metadata)
                     .await
                     .unwrap()
             );
@@ -445,23 +459,53 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let (id, project) = registry.request_target(request_url, 42).unwrap();
-            assert_eq!(project, repo);
-            let summary = "### Sashiko review\n\nNo issues found.";
-            db.insert_forge_outbox(
-                patchset,
-                id,
-                &project,
-                42,
+            db.update_patchset_status(patchset, "Pending")
+                .await
+                .unwrap();
+            let pending = db.get_pending_patchsets(1).await.unwrap().pop().unwrap();
+            let sha = "2".repeat(40);
+            db.create_message(
+                &sha,
+                pending.thread_id.unwrap(),
+                pending.message_id.as_deref(),
+                "Contributor",
+                "subject",
+                1,
+                "commit message",
+                "",
+                "",
                 None,
-                summary,
-                "https://example.org/#/patchset/42",
-                "Pending",
+                None,
             )
             .await
             .unwrap();
-
-            let mut settings = crate::settings::Settings::new().unwrap().forge;
+            let patch = db
+                .create_patch(patchset, &sha, 1, "diff --git a/a b/a")
+                .await
+                .unwrap();
+            let review = db
+                .create_review(patchset, Some(patch), "model", "test", None, None)
+                .await
+                .unwrap();
+            db.complete_review(
+                review,
+                "Reviewed",
+                "ok",
+                Some("summary"),
+                None,
+                Some("review finding"),
+                None,
+            )
+            .await
+            .unwrap();
+            db.update_patchset_status(patchset, "Reviewed")
+                .await
+                .unwrap();
+            let diffs = db.get_patch_diffs(patchset).await.unwrap();
+            crate::reviewer::Reviewer::queue_forge_pr_comment(&db, &config, &pending, &diffs)
+                .await
+                .unwrap();
+            let mut settings = config.forge;
             settings.api_token = Some("personal-token".into());
             let mut app = Router::new();
             let expected = if use_app {
@@ -490,7 +534,7 @@ mod tests {
                 axum::routing::post(
                     move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                         assert_eq!(headers["authorization"], expected);
-                        assert_eq!(body["body"], summary);
+                        assert!(body["body"].as_str().unwrap().contains("review finding"));
                         response
                     },
                 ),
@@ -498,13 +542,30 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            if use_app {
+                db.conn.execute("UPDATE patchsets SET mr_url = replace(mr_url, '/org/', '/Org/') WHERE id = ?", [patchset]).await.unwrap();
+                db.conn
+                    .execute(
+                        "UPDATE forge_outbox SET provider = 'gitlab' WHERE patchset_id = ?",
+                        [patchset],
+                    )
+                    .await
+                    .unwrap();
+                db.conn
+                    .execute("PRAGMA user_version = 26", ())
+                    .await
+                    .unwrap();
+                db.migrate().await.unwrap();
+            }
+            let http = crate::worker::outbox_client().unwrap();
+            let mut other = settings.clone();
+            other.provider = Some("gitlab".into());
+            let other_worker = ForgeWorker::new(db.clone(), other, 3);
+            assert!(!other_worker.deliver_next(&http).await.unwrap());
             let worker = ForgeWorker::new(db.clone(), settings, max_retries)
                 .with_api_base(format!("http://{addr}"));
-            let row = db.lock_pending_forge_outbox().await.unwrap().unwrap();
-            let now = chrono::Utc::now().timestamp();
-            worker
-                .deliver(&crate::worker::outbox_client().unwrap(), row)
-                .await;
+            let before_delivery = chrono::Utc::now().timestamp();
+            assert!(worker.deliver_next(&http).await.unwrap());
             let mut rows = db
                 .conn
                 .query(
@@ -516,8 +577,8 @@ mod tests {
             let row = rows.next().await.unwrap().unwrap();
             assert_eq!(row.get::<String>(0).unwrap(), expected_status);
             if expected_status == "Pending" {
-                assert!(row.get::<i64>(1).unwrap() > now);
-                assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+                assert!(row.get::<i64>(1).unwrap() > before_delivery);
+                assert!(!worker.deliver_next(&http).await.unwrap());
             }
             server.abort();
         }
@@ -581,7 +642,11 @@ mod tests {
             db.insert_forge_outbox(id, provider, repo, 42, None, "summary", "test", "Pending")
                 .await
                 .unwrap();
-            let entry = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+            let entry = db
+                .lock_pending_forge_outbox(provider)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(entry.mr_url.as_deref(), request.filter(|_| number == 42));
             let mut settings = crate::settings::Settings::new().unwrap().forge;
             settings.provider = Some(configured.into());
