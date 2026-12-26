@@ -15,7 +15,7 @@
 use crate::ai::truncator::Truncator;
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::{format_git_grep_output, validate_path};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -53,6 +53,10 @@ pub struct GitGrepTool;
 impl LlmTool<SashikoToolContext> for GitGrepTool {
     fn name(&self) -> &'static str {
         "git_grep"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::BY_REVISION
     }
 
     fn description(&self) -> &'static str {
@@ -158,10 +162,10 @@ impl LlmTool<SashikoToolContext> for GitGrepTool {
         let output = capped_output(&mut cmd).await?;
         if !output.is_usable() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if stderr.is_empty() {
+            if output.status.code() == Some(1) && stderr.is_empty() {
                 return Ok(Value::String("No matches found.".to_string()));
             }
-            return Ok(Value::String(format!("Error: git grep failed: {}", stderr)));
+            return Err(anyhow!("git grep failed: {}", stderr));
         }
 
         let content = String::from_utf8_lossy(&output.stdout).to_string();

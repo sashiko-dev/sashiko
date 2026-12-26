@@ -195,10 +195,11 @@ impl BugWorker {
         self
     }
 
-    fn build_verification_toolbox(&self, discovered_in_commit: Option<&str>) -> ToolBox {
+    async fn build_verification_toolbox(&self, discovered_in_commit: Option<&str>) -> ToolBox {
         let mut base_tb = ToolBox::new(std::path::PathBuf::from(&self.repo_path));
         if let Some(sha) = discovered_in_commit {
-            base_tb.set_virtual_head(sha.to_string());
+            let oid = crate::git_ops::canonical_commit_id(base_tb.get_worktree_path(), sha).await;
+            base_tb.set_virtual_head(oid);
         }
         // Attach the corpus unconditionally here; `process_issue_worker_with_min_severity`
         // hides `spec_*` from normalization/tracing and scopes verification tools after
@@ -1131,22 +1132,24 @@ impl BugWorker {
             min_severity: None,
         });
 
-        let tools = Some(Arc::new(
-            self.build_verification_toolbox(bug.discovered_in_commit.as_deref()),
-        ));
-
         let effective_min_severity = self.min_severity.or(input.min_severity);
         let analysis = run_while_leased(
-            crate::workflows::linux_bug::process_issue_worker_with_min_severity(
-                self.provider.as_ref(),
-                tools,
-                &db,
-                &bug,
-                input,
-                Some("bug_worker"),
-                effective_project,
-                effective_min_severity,
-            ),
+            async {
+                let tools = self
+                    .build_verification_toolbox(bug.discovered_in_commit.as_deref())
+                    .await;
+                crate::workflows::linux_bug::process_issue_worker_with_min_severity(
+                    self.provider.as_ref(),
+                    Some(Arc::new(tools)),
+                    &db,
+                    &bug,
+                    input,
+                    Some("bug_worker"),
+                    effective_project,
+                    effective_min_severity,
+                )
+                .await
+            },
             maintain_lease(
                 &db,
                 bug.id,

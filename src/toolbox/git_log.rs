@@ -15,7 +15,7 @@
 use crate::ai::truncator::Truncator;
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::validate_path;
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -261,7 +261,9 @@ async fn execute_git_log(
     let mut cmd = crate::git_cmd::in_dir_async(&context.worktree_path);
     cmd.args(["-c", "core.commitGraph=true", "log", "-n", &limit_str]);
     if oneline {
-        cmd.arg("--oneline");
+        // A short hash may become ambiguous or name a moving ref. Give
+        // callers a stable object ID for follow-up lookups.
+        cmd.args(["--oneline", "--no-abbrev-commit"]);
     }
     if let Some(ref lr) = line_range {
         cmd.arg(&lr.flag);
@@ -282,7 +284,7 @@ async fn execute_git_log(
     let output = capped_output(&mut cmd).await?;
     if !output.is_usable() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Ok(Value::String(format!("Error: git log failed: {}", stderr)));
+        return Err(anyhow!("git log failed: {}", stderr));
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -305,6 +307,22 @@ async fn execute_git_log(
 impl LlmTool<SashikoToolContext> for GitLogTool {
     fn name(&self) -> &'static str {
         "git_log"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::SharedIf(|ctx, args| {
+            let Some(range) = args["range"].as_str() else {
+                return false;
+            };
+            let range = ctx.virtualize_ref(range);
+            range
+                .split_once("...")
+                .or_else(|| range.split_once(".."))
+                .map_or_else(
+                    || super::pinned_revision(&range),
+                    |(base, end)| super::pinned_revision(base) && super::pinned_revision(end),
+                )
+        })
     }
 
     fn description(&self) -> &'static str {

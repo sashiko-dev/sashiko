@@ -2657,6 +2657,13 @@ async fn get_mainline_sha(tools: Option<&Arc<ToolBox>>, project: ProjectId) -> S
     }
 }
 
+async fn review_baseline(tools: Option<&Arc<ToolBox>>, sha: &str) -> String {
+    match tools {
+        Some(tb) => crate::git_ops::canonical_commit_id(tb.get_worktree_path(), sha).await,
+        None => sha.to_owned(),
+    }
+}
+
 async fn format_commit(tools: Option<&Arc<ToolBox>>, sha: Option<String>) -> Option<String> {
     let sha = sha?.trim().to_string();
     if sha.is_empty() {
@@ -3441,7 +3448,7 @@ pub async fn run_standalone_bug_pipeline_with_options(
         .map(str::trim)
         .filter(|s| (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit()))
     {
-        Some(sha) => sha.to_string(),
+        Some(sha) => review_baseline(tools.as_ref(), sha).await,
         None => get_mainline_sha(tools.as_ref(), project).await,
     };
 
@@ -4103,7 +4110,7 @@ pub async fn process_issue_worker_with_min_severity(
             .map(str::trim)
             .filter(|s| (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit()))
     {
-        sha.to_string()
+        review_baseline(tools.as_ref(), sha).await
     } else {
         get_mainline_sha(tools.as_ref(), project).await
     };
@@ -8902,6 +8909,7 @@ F:	drivers/net/ethernet/intel/e1000/
                 Some(linux_tip.clone())
             );
             let tools = Arc::new(ToolBox::new(repo.to_path_buf()));
+            assert_eq!(review_baseline(Some(&tools), &old[..10]).await, old);
             assert_eq!(get_mainline_sha(Some(&tools), project).await, tip);
             assert_eq!(
                 get_mainline_sha(Some(&tools), ProjectId::Linux).await,

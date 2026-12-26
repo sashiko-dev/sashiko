@@ -14,7 +14,7 @@
 
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::for_each_line;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::validate_path;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -26,6 +26,10 @@ pub struct GitLsTool;
 impl LlmTool<SashikoToolContext> for GitLsTool {
     fn name(&self) -> &'static str {
         "git_ls"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::BY_REVISION
     }
 
     fn description(&self) -> &'static str {
@@ -91,10 +95,7 @@ impl LlmTool<SashikoToolContext> for GitLsTool {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Ok(Value::String(format!(
-                "Error: git ls-tree failed for {}: {}",
-                tree_spec, stderr
-            )));
+            return Err(anyhow!("git ls-tree failed for {}: {}", tree_spec, stderr));
         }
 
         if total_entries == 0 {

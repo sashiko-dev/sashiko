@@ -15,7 +15,7 @@
 use crate::ai::truncator::Truncator;
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::validate_path;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -27,6 +27,10 @@ pub struct GitBlameTool;
 impl LlmTool<SashikoToolContext> for GitBlameTool {
     fn name(&self) -> &'static str {
         "git_blame"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::BY_REVISION
     }
 
     fn description(&self) -> &'static str {

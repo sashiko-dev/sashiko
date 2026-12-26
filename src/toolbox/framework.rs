@@ -18,6 +18,32 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Controls reuse after a successful tool call.
+pub enum CachePolicy<C> {
+    /// Execute every call, even an immediate repeat.
+    Live,
+    /// Guard immediate repeats without sharing results across stages.
+    StageOnly,
+    /// Also share the result across stages with the same cache key.
+    Shared,
+    /// Guard repeats, but share only when the arguments and context allow it.
+    SharedIf(fn(&C, &Value) -> bool),
+}
+
+impl<C> CachePolicy<C> {
+    pub(crate) fn guards_repeats(&self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
+    pub(super) fn cacheable(&self, context: &C, args: &Value) -> bool {
+        match self {
+            Self::Live | Self::StageOnly => false,
+            Self::Shared => true,
+            Self::SharedIf(check) => check(context, args),
+        }
+    }
+}
+
 /// A trait representing a single tool that can be exposed to an LLM.
 ///
 /// The parameter `C` represents the execution context that is passed to the tool
@@ -37,6 +63,12 @@ pub trait LlmTool<C>: Send + Sync {
     /// to maximize cache hits. The default implementation returns the arguments unmodified.
     fn normalize_args(&self, args: &Value) -> Value {
         args.clone()
+    }
+
+    /// Opt in only when a successful read is repeatable. This is also
+    /// queried before scheduling a batch, so it must be cheap and pure.
+    fn cache_policy(&self) -> CachePolicy<C> {
+        CachePolicy::Live
     }
 
     /// Executes the tool with the given arguments and context.
@@ -69,6 +101,12 @@ impl<C> ToolRegistry<C> {
     /// Returns true when a tool with `name` is registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    pub(crate) fn policy(&self, name: &str) -> CachePolicy<C> {
+        self.tools
+            .get(name)
+            .map_or(CachePolicy::Live, |tool| tool.cache_policy())
     }
 
     /// Returns the list of tool declarations in a format suitable for the LLM API.
@@ -137,6 +175,10 @@ pub(crate) struct PendingTool {
 impl LlmTool<super::SashikoToolContext> for PendingTool {
     fn name(&self) -> &'static str {
         "pending_tool"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<super::SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {

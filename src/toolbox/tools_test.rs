@@ -34,6 +34,57 @@ mod tests {
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
     }
 
+    fn pinned_toolbox(path: PathBuf) -> ToolBox {
+        let output = crate::git_cmd::in_dir(&path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut tb = ToolBox::new(path);
+        tb.set_virtual_head(String::from_utf8(output.stdout).unwrap().trim().to_owned());
+        tb
+    }
+
+    #[tokio::test]
+    async fn mutable_and_incomplete_reads_do_not_share_results() {
+        let tb = ToolBox::new(get_test_paths());
+        tb.call("git_show", json!({"object":"HEAD:README.md"}))
+            .await
+            .unwrap();
+        assert_eq!(tb.cache.read().unwrap().len(), 1);
+
+        let tb = pinned_toolbox(get_test_paths());
+        let args = json!({
+            "revision": "HEAD",
+            "files": [{"path": "README.md", "end_line": 1}, {"path": "missing-file"}]
+        });
+        let text = tb
+            .call("git_read_files", args)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("README.md (lines"));
+        assert!(text.contains(": ERROR:"));
+        assert!(tb.cache.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cache_policy_follows_the_tool_through_both_registration_paths() {
+        use crate::toolbox::git_ls::GitLsTool;
+
+        let mut tb = pinned_toolbox(get_test_paths());
+        for boxed in [false, true] {
+            if boxed {
+                tb.registry.register_boxed(Box::new(GitLsTool));
+            } else {
+                tb.registry.register(GitLsTool);
+            }
+            let policy = tb.registry.policy("git_ls");
+            assert!(policy.cacheable(&tb.context, &json!({"revision": "HEAD"})));
+            assert!(!policy.cacheable(&tb.context, &json!({"revision": "main"})));
+        }
+    }
+
     #[test]
     fn test_virtualize_ref() {
         let mut toolbox = ToolBox::new(PathBuf::from("."));
@@ -64,6 +115,75 @@ mod tests {
         assert_eq!(toolbox.virtualize_ref("FOREHEAD"), "FOREHEAD");
         assert_eq!(toolbox.virtualize_ref("my-HEAD-branch"), "my-HEAD-branch");
         assert_eq!(toolbox.virtualize_ref("HEAD-fixes"), "HEAD-fixes");
+    }
+
+    #[tokio::test]
+    async fn git_command_failures_are_not_cached_but_no_matches_are() {
+        let (_dir, path) = setup_test_repo();
+        let tb = pinned_toolbox(path);
+        let missing = "f".repeat(40);
+        for (name, args, expected) in [
+            (
+                "git_grep",
+                json!({"revision": missing, "pattern":"needle"}),
+                "git grep failed",
+            ),
+            ("git_log", json!({"range": missing}), "git log failed"),
+            (
+                "git_ls",
+                json!({"revision": missing, "path":"."}),
+                "git ls-tree failed",
+            ),
+        ] {
+            assert!(tb.registry.policy(name).cacheable(&tb.context, &args));
+            let text = tb.call(name, args).await.unwrap_err().to_string();
+            assert!(text.contains(expected), "{text}");
+            assert!(tb.cache.read().unwrap().is_empty());
+        }
+
+        let args = json!({"revision":"HEAD", "pattern":"needle"});
+        let text = tb.call("git_grep", args).await.unwrap();
+        assert_eq!(text, "No matches found.");
+        assert_eq!(tb.cache.read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn git_log_cache_requires_both_endpoints_to_be_pinned() {
+        let (_dir, path) = setup_test_repo();
+        let tb = pinned_toolbox(path);
+        for range in ["HEAD", "HEAD~1..HEAD", "HEAD^...HEAD"] {
+            assert!(
+                tb.registry
+                    .policy("git_log")
+                    .cacheable(&tb.context, &json!({"range":range})),
+                "{range}"
+            );
+        }
+        for range in [
+            "main",
+            "main..HEAD",
+            "HEAD...main",
+            "..HEAD",
+            "HEAD..",
+            "HEAD....HEAD",
+        ] {
+            assert!(
+                !tb.registry
+                    .policy("git_log")
+                    .cacheable(&tb.context, &json!({"range":range})),
+                "{range}"
+            );
+        }
+        let log = tb
+            .call("git_log", json!({"range":"HEAD~1..HEAD", "oneline":true}))
+            .await
+            .unwrap();
+        let oid = log.as_str().unwrap().split_whitespace().next().unwrap();
+        assert!(
+            tb.registry
+                .policy("git_show")
+                .cacheable(&tb.context, &json!({"object":oid}))
+        );
     }
 
     #[test]
@@ -211,6 +331,50 @@ mod tests {
             .trim()
             .to_string();
         assert!(!content.contains(&current_head));
+
+        let mut other = toolbox.without_spec_tools();
+        assert!(std::sync::Arc::ptr_eq(&toolbox.cache, &other.cache));
+        other.set_virtual_head(current_head.clone());
+        let result = rt
+            .block_on(other.call("git_show", json!({"object":"HEAD"})))
+            .unwrap();
+        assert!(result.as_str().unwrap().contains(&current_head));
+        assert!(!result.as_str().unwrap().contains(&head_minus_1));
+    }
+
+    #[tokio::test]
+    async fn git_show_shares_pages_by_resolved_object_not_ref() {
+        let (_temp, path) = setup_test_repo();
+        let tb = ToolBox::new(path.clone());
+        let head = crate::git_ops::get_commit_hash(&path, "HEAD")
+            .await
+            .unwrap();
+        let tag = |rev: &str| {
+            assert!(
+                crate::git_cmd::in_dir(&path)
+                    .args(["tag", "-f", "moving", rev])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        tag("HEAD");
+        for (name, start) in [("HEAD", 1), (&head[..10], 2), ("moving", 1)] {
+            let page = tb
+                .call("git_show", json!({"object":name, "start_line":start}))
+                .await
+                .unwrap();
+            assert!(page.as_str().unwrap().contains("Second commit"));
+            assert_eq!(tb.cache.read().unwrap().len(), 1);
+        }
+        tag("HEAD~1");
+        let page = tb
+            .call("git_show", json!({"object":"moving","start_line":1}))
+            .await
+            .unwrap();
+        assert!(page.as_str().unwrap().contains("Initial commit"));
+        assert_eq!(tb.cache.read().unwrap().len(), 2);
     }
     #[test]
     fn test_git_show_file_full() {
@@ -271,7 +435,7 @@ mod tests {
     #[test]
     fn test_git_show_raw_caching() {
         let linux_path = get_test_paths();
-        let toolbox = ToolBox::new(linux_path);
+        let toolbox = pinned_toolbox(linux_path);
         let rt = Runtime::new().unwrap();
 
         // Clear/initialize cache check
@@ -288,11 +452,15 @@ mod tests {
             result1
                 .as_str()
                 .unwrap()
-                .starts_with("=== HEAD:README.md (lines 1-5 of ")
+                .contains(":README.md (lines 1-5 of ")
         );
 
         // Verify raw cache was populated
-        let raw_key = "git_show_raw:HEAD:README.md:false:None";
+        let key = format!(
+            "git_show_raw:{}:README.md:false:[]",
+            toolbox.get_virtual_head().unwrap()
+        );
+        let raw_key = key.as_str();
         {
             let cache = toolbox.cache.read().unwrap();
             assert!(cache.contains_key(raw_key), "Raw key should be cached");
@@ -317,16 +485,13 @@ mod tests {
             result2
                 .as_str()
                 .unwrap()
-                .starts_with("=== HEAD:README.md (lines 10-15 of ")
+                .contains(":README.md (lines 10-15 of ")
         );
 
         // Verify that no extra git_show raw keys were created
         {
             let cache = toolbox.cache.read().unwrap();
-            // There should be exactly 3 keys:
-            // 1. git_show:{"end_line":5,"object":"HEAD:README.md","start_line":1}
-            // 2. git_show_raw:HEAD:README.md:false:None
-            // 3. git_show:{"end_line":15,"object":"HEAD:README.md","start_line":10}
+            // Two page results and the raw file they share.
             assert_eq!(cache.len(), 3);
         }
     }
@@ -454,7 +619,7 @@ mod tests {
         run_git(&["add", "sample.c"]);
         run_git(&["commit", "-m", "Add sample.c"]);
 
-        let toolbox = ToolBox::new(repo_path);
+        let toolbox = pinned_toolbox(repo_path);
         let rt = Runtime::new().unwrap();
 
         let res = rt
@@ -711,8 +876,8 @@ mod tests {
                         "files": [{ "path": bad_path }]
                     }),
                 ))
-                .unwrap();
-            let file_text = res.as_str().unwrap();
+                .unwrap_err();
+            let file_text = res.to_string();
             assert!(
                 file_text.contains(": ERROR:"),
                 "git_read_files should report error for {bad_path}: {file_text}"
@@ -859,7 +1024,7 @@ mod tests {
         run_git(&["add", "beta.c"]);
         run_git(&["commit", "-m", "Update beta return value"]);
 
-        let toolbox = ToolBox::new(repo_path);
+        let toolbox = pinned_toolbox(repo_path);
         let rt = Runtime::new().unwrap();
 
         // 1. Path filtering isolates alpha.c commits from beta-only commits
@@ -1033,7 +1198,7 @@ mod tests {
         run_git(&["add", "dir_a/target.c", "dir_b/target.c"]);
         run_git(&["commit", "-m", "Add dir_a and dir_b files"]);
 
-        let parent = ToolBox::new(repo_path);
+        let parent = pinned_toolbox(repo_path);
         let tb_a = parent.scoped_for_target(
             vec!["dir_a/target.c".to_string()],
             std::collections::HashSet::new(),

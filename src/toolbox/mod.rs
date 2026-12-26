@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::ai::AiTool;
-use crate::toolbox::framework::ToolRegistry;
+use crate::toolbox::framework::{CachePolicy, ToolRegistry};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,27 @@ pub struct SashikoToolContext {
     pub(crate) cache: Arc<RwLock<std::collections::HashMap<String, Value>>>,
 }
 
+fn pinned_revision(rev: &str) -> bool {
+    static PINNED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            regex::Regex::new(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?:[~^][0-9]*)*$").unwrap()
+        })
+        .is_match(rev)
+}
+
+impl CachePolicy<SashikoToolContext> {
+    const BY_REVISION: Self = Self::SharedIf(|ctx, args| ctx.pinned(&args["revision"]));
+}
+
 impl SashikoToolContext {
+    // A virtual HEAD is fixed for the review; the worktree HEAD can move.
+    fn pinned(&self, revision: &Value) -> bool {
+        revision
+            .as_str()
+            .is_some_and(|r| pinned_revision(&self.virtualize_ref(r)))
+    }
+
     /// Replaces occurrences of `HEAD` in a reference string with the virtualized head commit SHA.
     pub fn virtualize_ref(&self, r: &str) -> String {
         let vhead_lock = self.virtual_head.read().unwrap();
@@ -434,140 +454,99 @@ impl ToolBox {
     /// Invokes a tool by name with out-of-band Rust stage enforcement for
     /// external documentation tools (`spec_list`, `spec_search`, `spec_read`).
     pub async fn call_for_stage(&self, stage_name: &str, name: &str, args: Value) -> Result<Value> {
-        let name_normalized = name.trim().to_lowercase();
-        if !self.registry.contains(&name_normalized) {
-            anyhow::bail!("Tool not found in registry: {}", name_normalized);
+        let name = name.trim().to_lowercase();
+        if !self.registry.contains(&name) {
+            anyhow::bail!("Tool not found in registry: {}", name);
         }
         let args = utils::normalize_json_numbers(args);
-
-        let mut normalized_args = self.registry.normalize_tool_args(&name_normalized, &args);
-        // The ACP SDK enables serde_json's preserve_order feature. Tool
-        // cache keys must ignore object insertion order, including defaults.
-        normalized_args.sort_all_objects();
-
-        if name_normalized == "local_exec" {
-            // Serialize builds, but never cache: an earlier allowlisted command
-            // may have changed the tree, so any cached result would be stale.
-            let _guard = local_exec_lock().lock().await;
-            return self
-                .registry
-                .call(&name_normalized, args, &self.context)
-                .await;
+        let stage = if stage_name.is_empty() {
+            self.default_stage.as_deref().unwrap_or("")
+        } else {
+            stage_name
+        };
+        let spec = spec_tools::is_spec_tool_name(&name);
+        if spec && stage.trim().is_empty() {
+            anyhow::bail!("Tool '{name}' requires an explicit stage scope.");
         }
 
-        if spec_tools::is_spec_tool_name(&name_normalized) {
-            let effective_stage = if stage_name.is_empty() {
-                self.default_stage.as_deref().unwrap_or("")
+        let key = self
+            .registry
+            .policy(&name)
+            .cacheable(&self.context, &args)
+            .then(|| self.cache_key(&name, &args, stage))
+            .transpose()?;
+        if let Some(key) = &key {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(value) = cache.get(key) {
+                return Ok(value.clone());
+            }
+        }
+
+        let value = if spec {
+            spec_tools::call_spec_tool_scoped_async(&name, args, &self.context, stage).await?
+        } else {
+            // Keep builds serialized even when other calls run concurrently.
+            let _guard = if name == "local_exec" {
+                Some(local_exec_lock().lock().await)
             } else {
-                stage_name
+                None
             };
-            if effective_stage.trim().is_empty() {
-                anyhow::bail!(
-                    "Tool '{}' requires an explicit stage scope.",
-                    name_normalized
-                );
-            }
-            // `spec_list` is an in-memory metadata summary whose per-group
-            // `matches_active_patch` flags depend on the caller's target files
-            // and identifiers; bypass the shared cache so concurrent targets
-            // never observe stale match booleans.
-            if name_normalized == "spec_list" {
-                return spec_tools::call_spec_tool_scoped_async(
-                    &name_normalized,
-                    args,
-                    &self.context,
-                    effective_stage,
-                )
-                .await;
-            }
-            let scope_key = match &self.context.spec_corpus {
-                Some(corpus) => {
-                    let active_files = self
-                        .context
-                        .active_patch_files
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let active_idents = self
-                        .context
-                        .active_patch_identifiers
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut names: Vec<String> = corpus
-                        .allowed_source_names(effective_stage, &active_files, &active_idents)
-                        .into_iter()
-                        .collect();
-                    names.sort();
-                    names.join(",")
-                }
-                None => String::new(),
-            };
-            let key = format!(
-                "{}[{}]:{}",
-                name_normalized,
-                scope_key,
-                serde_json::to_string(&normalized_args)?
-            );
-            {
-                let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(val) = cache.get(&key) {
-                    return Ok(val.clone());
-                }
-            }
-
-            let res = spec_tools::call_spec_tool_scoped_async(
-                &name_normalized,
-                args,
-                &self.context,
-                effective_stage,
-            )
-            .await?;
-
+            self.registry.call(&name, args, &self.context).await?
+        };
+        if let Some(key) = key {
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-            cache.insert(key, res.clone());
-            return Ok(res);
+            cache.insert(key, value.clone());
         }
+        Ok(value)
+    }
 
-        // `git_grep` ranks matches by proximity to `active_patch_files` before
-        // truncation, so include the canonical target file set in its cache key
-        // to avoid cross-target contamination on shared scan caches.
-        let key = if name_normalized == "git_grep" {
-            let mut active_files = self
-                .context
+    pub(crate) fn guards_repeats(&self, name: &str) -> bool {
+        self.registry.policy(name).guards_repeats()
+    }
+
+    fn cache_key(&self, name: &str, args: &Value, stage: &str) -> Result<String> {
+        let mut normalized = self.registry.normalize_tool_args(name, args);
+        // The ACP SDK enables serde_json's preserve_order feature. Cache
+        // keys must ignore object insertion order, including defaults.
+        normalized.sort_all_objects();
+
+        // Clones share a cache, but can have different virtual heads,
+        // grep ranking inputs, or sets of accessible document sources.
+        let mut scope = if name == "git_grep" {
+            self.context
                 .active_patch_files
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            active_files.sort();
-            active_files.dedup();
-            format!(
-                "{}[{}]:{}",
-                name_normalized,
-                serde_json::to_string(&active_files)?,
-                serde_json::to_string(&normalized_args)?
-            )
+                .clone()
+        } else if spec_tools::is_spec_tool_name(name) {
+            let corpus = self.spec_corpus().ok_or_else(|| {
+                anyhow::anyhow!("No external documentation corpus is configured for this review.")
+            })?;
+            let files = self
+                .context
+                .active_patch_files
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let idents = self
+                .context
+                .active_patch_identifiers
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            corpus
+                .allowed_source_names(stage, &files, &idents)
+                .into_iter()
+                .collect()
         } else {
-            format!(
-                "{}:{}",
-                name_normalized,
-                serde_json::to_string(&normalized_args)?
-            )
+            Vec::new()
         };
-        {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(val) = cache.get(&key) {
-                return Ok(val.clone());
-            }
-        }
-
-        let res = self
-            .registry
-            .call(&name_normalized, args, &self.context)
-            .await?;
-
-        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, res.clone());
-
-        Ok(res)
+        scope.sort_unstable();
+        scope.dedup();
+        Ok(serde_json::to_string(&(
+            name,
+            self.get_virtual_head(),
+            scope,
+            normalized,
+        ))?)
     }
 }
 

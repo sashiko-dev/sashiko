@@ -34,7 +34,7 @@ use crate::notes::maintainer_notes::{
 };
 use crate::settings::{ExternalDocSource, RESERVED_DOC_SOURCE_NAME};
 use crate::toolbox::SashikoToolContext;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -2062,6 +2062,11 @@ impl LlmTool<SashikoToolContext> for SpecListTool {
         "spec_list"
     }
 
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        // The listing includes target-specific matches.
+        CachePolicy::StageOnly
+    }
+
     fn description(&self) -> &'static str {
         "List indexed external reference documentation, hardware specifications, errata, and custom guides configured for this review stage, optionally filtered by source, subsystem, or path."
     }
@@ -2109,6 +2114,10 @@ pub struct SpecSearchTool;
 impl LlmTool<SashikoToolContext> for SpecSearchTool {
     fn name(&self) -> &'static str {
         "spec_search"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {
@@ -2177,6 +2186,10 @@ pub struct SpecReadTool;
 impl LlmTool<SashikoToolContext> for SpecReadTool {
     fn name(&self) -> &'static str {
         "spec_read"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::Shared
     }
 
     fn description(&self) -> &'static str {
@@ -2911,6 +2924,8 @@ mod tests {
             .call_for_stage("hardware", "spec_list", json!({}))
             .await
             .unwrap();
+        assert!(tb.guards_repeats("spec_list"));
+        assert!(tb.cache.read().unwrap().is_empty());
         let hw_sources: HashSet<&str> = hw_listed["specs"]
             .as_array()
             .unwrap()
@@ -2921,7 +2936,7 @@ mod tests {
         assert!(hw_sources.contains("all_specs"));
         assert!(!hw_sources.contains("threat_model"));
 
-        // Identical query in security stage must NOT hit hardware's cached spec_list result,
+        // An identical query in another stage must get its own listing,
         // and unscoped external doc sources (empty paths) must report matches_active_patch: true.
         let sec_listed = tb
             .call_for_stage("security", "spec_list", json!({}))

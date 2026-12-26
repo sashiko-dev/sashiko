@@ -68,13 +68,19 @@ for call in tool_calls {
 }
 ```
 
-Since all tool calls inside `ToolBox` are read-only and take `&self`, we can execute them concurrently without race conditions.
+### Cache Policy
+
+Tools default to live execution. A read-only tool can override `LlmTool::cache_policy` to guard immediate repeats within a stage or share complete results across stages. A failed or partial read never blocks a retry. A successful search with no matches is a complete result.
+
+Shared cache keys include the virtual HEAD and any target files or documentation sources that affect the answer. Design tools share results within one assessment. Git reads require pinned revisions for sharing. Resolve the baseline and patch commits once, and use full IDs in one-line logs and follow-up prompts.
+
+For pagination, `git_show` resolves a tag or short ID on each request and uses the same object for the raw cache key and the command.
 
 ### Concurrency Design
-We will refactor the tool loop in `run_ai_stage_raw` to:
-1.  **Synchronously Check Duplicates & Log History:** Before spawning futures, synchronously perform duplicate checks on `self.action_history` to prevent multiple duplicate calls in the same batch.
-2.  **Spawn Concurrent Futures:** Package each tool call into an async future.
-3.  **Await All Concurrently:** Use `futures::future::join_all` to run all tool calls concurrently in parallel tokio tasks.
+
+1.  **Group adjacent identical lookups and posts:** Only a successful result guards the next call. Retries share a deadline measured from the first call.
+2.  **Run independent groups concurrently:** Live reads and builds keep their own requests. Builds still use the local execution lock.
+3.  **Await all groups:** Publish the final guard only after the batch completes so cancellation cannot mark an unfinished call successful.
 4.  **Collect and Order Responses:** Reassemble the results into standard `AiMessage` structures in their original call order to preserve the conversation flow.
 
 ```

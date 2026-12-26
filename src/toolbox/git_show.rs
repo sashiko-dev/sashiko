@@ -15,7 +15,7 @@
 use crate::ai::truncator::Truncator;
 use crate::toolbox::SashikoToolContext;
 use crate::toolbox::command::capped_output;
-use crate::toolbox::framework::LlmTool;
+use crate::toolbox::framework::{CachePolicy, LlmTool};
 use crate::toolbox::utils::{format_numbered_slice, validate_path};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -23,10 +23,38 @@ use serde_json::{Value, json};
 
 pub struct GitShowTool;
 
+// Resolve the revision, not the path: git show needs the original path
+// and must not peel annotated tags. Use the same object for the cache key
+// and the command even when a ref moves between rev-parse and show.
+async fn pinned_object(context: &SashikoToolContext, object: &str) -> Result<Option<String>> {
+    let (rev, path) = object.split_at(object.find(':').unwrap_or(object.len()));
+    if super::pinned_revision(rev) {
+        return Ok(Some(object.to_owned()));
+    }
+    if rev.is_empty() {
+        return Ok(None);
+    }
+    let mut cmd = crate::git_cmd::in_dir_async(&context.worktree_path);
+    cmd.args(["rev-parse", "--verify", "--end-of-options", rev]);
+    let output = capped_output(&mut cmd).await?;
+    let oid = String::from_utf8_lossy(&output.stdout);
+    let oid = oid.trim();
+    Ok((output.is_usable() && super::pinned_revision(oid)).then(|| format!("{oid}{path}")))
+}
+
 #[async_trait]
 impl LlmTool<SashikoToolContext> for GitShowTool {
     fn name(&self) -> &'static str {
         "git_show"
+    }
+
+    fn cache_policy(&self) -> CachePolicy<SashikoToolContext> {
+        CachePolicy::SharedIf(|ctx, args| {
+            args["object"].as_str().is_some_and(|object| {
+                let rev = object.split_once(':').map_or(object, |(rev, _)| rev);
+                super::pinned_revision(&ctx.virtualize_ref(rev))
+            })
+        })
     }
 
     fn description(&self) -> &'static str {
@@ -108,18 +136,20 @@ impl LlmTool<SashikoToolContext> for GitShowTool {
             }
         }
 
-        let raw_key = format!(
-            "git_show_raw:{}:{}:{:?}",
-            object,
-            suppress_diff,
-            args.get("paths")
-        );
+        let pinned = pinned_object(context, object).await?;
+        let raw_key = pinned
+            .as_ref()
+            .map(|oid| format!("git_show_raw:{oid}:{suppress_diff}:{path_args:?}"));
 
         let content = {
-            let cached_raw = {
-                let cache = context.cache.read().unwrap();
-                cache.get(&raw_key).cloned()
-            };
+            let cached_raw = raw_key.as_ref().and_then(|key| {
+                context
+                    .cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .cloned()
+            });
 
             if let Some(Value::String(raw_str)) = cached_raw {
                 raw_str
@@ -131,7 +161,7 @@ impl LlmTool<SashikoToolContext> for GitShowTool {
                     cmd.arg("--no-patch");
                 }
 
-                cmd.arg(object);
+                cmd.arg(pinned.as_deref().unwrap_or(object));
 
                 if !path_args.is_empty() {
                     cmd.arg("--");
@@ -148,8 +178,8 @@ impl LlmTool<SashikoToolContext> for GitShowTool {
                 }
 
                 let raw_str = String::from_utf8_lossy(&output.stdout).to_string();
-                {
-                    let mut cache = context.cache.write().unwrap();
+                if let Some(raw_key) = raw_key {
+                    let mut cache = context.cache.write().unwrap_or_else(|e| e.into_inner());
                     cache.insert(raw_key, Value::String(raw_str.clone()));
                 }
                 raw_str

@@ -35,7 +35,7 @@ We must distinguish between **productive iteration** (reading file A, then file 
 
 **Mechanism: Action History Hashing**
 We maintain a sliding window of the last $N$ tool calls (Name + Args).
-- **Exact Repetition**: If `Tool(Args)` is called identical to the immediate previous turn, it's blocked (unless it's a pagination request).
+- **Exact Repetition**: Block an immediate repeat only after a guarded lookup succeeds or a board post is published. Failed calls can be retried.
 - **Cyclic Repetition**: If the sequence `A -> B -> A -> B` is detected, we intervene.
 
 **Mechanism: Progress Heuristics**
@@ -83,8 +83,10 @@ The main loop in `run()` will change from a simple `loop` to a managed state mac
     *   Call LLM.
     *   Parse Tool Calls.
 3.  **Post-Turn Validation**:
-    *   If `ToolCall` is a duplicate of previous:
-        *   **Soft Block**: Don't execute. Return Tool Output: "Error: You just performed this exact action. Please change parameters or move to the next step."
+    *   Block an immediate repeat only after a successful lookup or board post. This includes stage-local reads such as a documentation listing or a lookup by tag.
+    *   Allow retries of failed or partial reads. Run live reads and builds every time.
+    *   For a guarded repeat:
+        *   **Soft Block**: Don't execute. Return Tool Output: "Duplicate tool call blocked. Please change parameters or use a different tool."
     *   Update `budget` usage.
 
 ### 3.3. New Tools
@@ -108,11 +110,11 @@ Add to `src/worker/tools.rs`:
 
 ### Scenario B: The "Stuck" Worker
 *Worker*:
-1. `git_diff HEAD`
-2. `git_diff HEAD` (Accidental repeat)
+1. `git_show HEAD` (HEAD pinned to the reviewed commit)
+2. `git_show HEAD` (Accidental repeat)
 *Orchestrator*:
 - Intercepts step 2.
-- Returns Tool Error: "Duplicate action detected. You already checked HEAD diffs."
+- Returns a duplicate tool call error.
 *Worker*:
 3. `git_blame ...` (Corrects course)
 

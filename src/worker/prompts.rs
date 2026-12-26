@@ -974,30 +974,12 @@ pub fn calculate_series_range(
     patch_shas: &std::collections::HashMap<i64, String>,
     baseline_sha: &str,
 ) -> Option<String> {
-    if patches.is_empty() {
+    let last = patches.iter().max_by_key(|p| p.index)?;
+    if patches_to_review.len() == 1 && patches_to_review[0].index == last.index {
         return None;
     }
-
-    let max_patch_index = patches.iter().map(|p| p.index).max().unwrap_or(0);
-    let is_last_patch_review =
-        patches_to_review.len() == 1 && patches_to_review[0].index == max_patch_index;
-
-    if is_last_patch_review {
-        None
-    } else {
-        patches
-            .iter()
-            .map(|p| p.index)
-            .max()
-            .and_then(|max_idx| {
-                patches
-                    .iter()
-                    .find(|p| p.index == max_idx)
-                    .and_then(|p| p.commit_id.clone())
-                    .or_else(|| patch_shas.get(&max_idx).cloned())
-            })
-            .map(|end_sha| format!("{}..{}", baseline_sha, end_sha))
-    }
+    let end_sha = patch_shas.get(&last.index).or(last.commit_id.as_ref())?;
+    Some(format!("{baseline_sha}..{end_sha}"))
 }
 
 pub fn build_follow_up_series_context(
@@ -1393,6 +1375,11 @@ mod tests {
         let unresolved = vec![make_patch(1, None), make_patch(2, None)];
         let mut patch_shas = std::collections::HashMap::new();
         patch_shas.insert(2, "sha2_resolved".to_string());
+        // A resolved commit takes precedence over the original ref.
+        assert_eq!(
+            calculate_series_range(&two_patches, &two_patches[..1], &patch_shas, "base"),
+            Some("base..sha2_resolved".to_string())
+        );
         assert_eq!(
             calculate_series_range(&unresolved, &unresolved[..1], &patch_shas, "base"),
             Some("base..sha2_resolved".to_string())
