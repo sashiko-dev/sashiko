@@ -1220,13 +1220,16 @@ fn ordered_mainline_remotes(
     let mut remotes: Vec<_> = fetch_remotes
         .iter()
         .map(|(url, name)| (url, name))
-        .filter(|(url, _)| project.unwrap_or_default().matches_upstream_url(url))
+        .filter(|(url, name)| {
+            !name.starts_with("fetcher-") && project.unwrap_or_default().matches_upstream_url(url)
+        })
         .collect();
     // Match the bug resolver's remote-name order without collapsing shared URLs.
     remotes.sort_by_key(|(_, name)| *name);
     remotes.dedup_by_key(|(_, name)| *name);
     if !remotes.iter().any(|(_, name)| name.as_str() == "origin")
         && let Some((url, name)) = fetch_remotes.iter().find(|(_, name)| name == "origin")
+        && (project != Some(ProjectId::Openjdk) || ProjectId::Openjdk.matches_upstream_url(url))
     {
         remotes.push((url, name));
     }
@@ -1261,6 +1264,7 @@ fn is_non_linux_project_url(url: &str) -> bool {
         || lower.contains("e2fsprogs")
         || lower.contains("llvm-project")
         || lower.contains("binutils-gdb")
+        || lower.contains("openjdk")
         || lower.contains("sashiko")
 }
 
@@ -1961,6 +1965,57 @@ mod tests {
         assert_eq!(
             extract_version_tag("[patch V1.1 02/38] x86: fix regression in v6.12"),
             Some("6.12".to_string())
+        );
+    }
+
+    #[test]
+    fn test_ordered_mainline_remotes_ignores_unrecognized_openjdk_origin() {
+        let remotes = vec![
+            (
+                "https://github.com/openjdk/jdk21u.git".to_string(),
+                "origin".to_string(),
+            ),
+            (
+                "https://github.com/openjdk/jdk.git".to_string(),
+                "upstream".to_string(),
+            ),
+        ];
+        let ordered = ordered_mainline_remotes(&remotes, Some(ProjectId::Openjdk));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["upstream"]
+        );
+
+        // With only an unrecognized origin, no OpenJDK mainline remote exists.
+        let only_update_origin = vec![(
+            "https://github.com/openjdk/jdk21u.git".to_string(),
+            "origin".to_string(),
+        )];
+        assert!(ordered_mainline_remotes(&only_update_origin, Some(ProjectId::Openjdk)).is_empty());
+    }
+
+    #[test]
+    fn test_ordered_mainline_remotes_skips_fetcher_remotes() {
+        let remotes = vec![
+            (
+                "https://github.com/openjdk/jdk.git".to_string(),
+                "fetcher-abc".to_string(),
+            ),
+            (
+                "https://github.com/openjdk/jdk.git".to_string(),
+                "origin".to_string(),
+            ),
+        ];
+        let ordered = ordered_mainline_remotes(&remotes, Some(ProjectId::Openjdk));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["origin"]
         );
     }
 

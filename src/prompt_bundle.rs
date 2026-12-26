@@ -160,6 +160,15 @@ pub fn binutils_gdb_severity_guide() -> &'static str {
         .expect("binutils-gdb/severity.md must exist in prompt bundle")
 }
 
+/// Returns the compiled-in content of `openjdk/severity.md`.
+pub fn openjdk_severity_guide() -> &'static str {
+    PROMPT_BUNDLE_FILES
+        .iter()
+        .find(|(path, _)| *path == "openjdk/severity.md")
+        .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .expect("openjdk/severity.md must exist in prompt bundle")
+}
+
 /// Returns the compiled-in severity guide for `project`.
 pub fn severity_guide(project: ProjectId) -> &'static str {
     match project {
@@ -171,6 +180,7 @@ pub fn severity_guide(project: ProjectId) -> &'static str {
         ProjectId::E2fsprogs => e2fsprogs_severity_guide(),
         ProjectId::Llvm => llvm_severity_guide(),
         ProjectId::BinutilsGdb => binutils_gdb_severity_guide(),
+        ProjectId::Openjdk => openjdk_severity_guide(),
     }
 }
 
@@ -581,6 +591,31 @@ mod tests {
             assert!(
                 PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
                 "missing binutils-gdb framing file in bundle: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_openjdk_prompt_bundle_integrity() {
+        let guide = openjdk_severity_guide();
+        assert!(guide.contains("# Severity Levels"));
+        assert!(guide.contains("OpenJDK"));
+        assert_eq!(severity_guide(ProjectId::Openjdk), openjdk_severity_guide());
+
+        let required_framing = [
+            "openjdk/review-core.md",
+            "openjdk/severity.md",
+            "openjdk/false-positive-guide.md",
+            "openjdk/inline-template.md",
+            "openjdk/maintainers/general.md",
+            "openjdk/maintainers/hotspot.md",
+            "openjdk/maintainers/core-libs.md",
+            "openjdk/maintainers/javac.md",
+        ];
+        for path in required_framing {
+            assert!(
+                PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
+                "missing openjdk framing file in bundle: {path}"
             );
         }
     }

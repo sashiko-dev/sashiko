@@ -46,6 +46,87 @@ pub enum ProjectId {
     Llvm,
     #[serde(rename = "binutils-gdb")]
     BinutilsGdb,
+    Openjdk,
+}
+
+const NETWORK_URL_SCHEMES: [&str; 4] = ["https", "http", "git", "ssh"];
+
+fn clean_repo_path(raw: &str) -> Option<String> {
+    let path = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .trim_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (!path.is_empty()).then(|| path.trim_end_matches('/').to_ascii_lowercase())
+}
+
+fn network_repo_parts(url: &str) -> Option<(String, String)> {
+    let url = url.to_ascii_lowercase();
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !NETWORK_URL_SCHEMES.contains(&scheme) {
+            return None;
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let remainder = &rest[end..];
+        if authority.is_empty()
+            || authority.contains('\\')
+            || remainder.starts_with('?')
+            || remainder.starts_with('#')
+        {
+            return None;
+        }
+        let host_port = match authority.split_once('@') {
+            Some((userinfo, host_port)) => {
+                if userinfo.is_empty()
+                    || host_port.contains('@')
+                    || !userinfo
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    return None;
+                }
+                host_port
+            }
+            None => authority,
+        };
+        let host = match host_port.split_once(':') {
+            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                host
+            }
+            Some(_) => return None,
+            None => host_port,
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
+            return None;
+        }
+        let path = remainder.strip_prefix('/')?;
+        let path = clean_repo_path(path)?;
+        return Some((host.to_string(), path));
+    }
+    // SCP-style remote such as git@github.com:openjdk/jdk.git
+    let (before, after) = url.split_once(':')?;
+    if before.contains('/') || after.starts_with('/') || after.contains(['?', '#']) {
+        return None;
+    }
+    let host = before.rsplit('@').next().unwrap_or(before);
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+    let path = clean_repo_path(after)?;
+    Some((host.to_string(), path))
 }
 
 impl ProjectId {
@@ -61,6 +142,7 @@ impl ProjectId {
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "llvm",
             ProjectId::BinutilsGdb => "binutils-gdb",
+            ProjectId::Openjdk => "openjdk",
         }
     }
 
@@ -75,6 +157,7 @@ impl ProjectId {
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "LLVM",
             ProjectId::BinutilsGdb => "binutils-gdb",
+            ProjectId::Openjdk => "OpenJDK",
         }
     }
 
@@ -85,7 +168,8 @@ impl ProjectId {
             | ProjectId::Gcc
             | ProjectId::Qemu
             | ProjectId::E2fsprogs
-            | ProjectId::BinutilsGdb => "master",
+            | ProjectId::BinutilsGdb
+            | ProjectId::Openjdk => "master",
             ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm => "main",
         }
     }
@@ -118,6 +202,16 @@ impl ProjectId {
                     || url.contains("llvm.org/git/llvm")
             }
             ProjectId::BinutilsGdb => url.contains("binutils-gdb"),
+            ProjectId::Openjdk => {
+                let Some((host, path)) = network_repo_parts(&url) else {
+                    return false;
+                };
+                match host.as_str() {
+                    "github.com" => path == "openjdk/jdk",
+                    "git.openjdk.org" | "git.openjdk.java.net" => path == "jdk",
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -140,6 +234,7 @@ impl ProjectId {
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "llvm",
             ProjectId::BinutilsGdb => "binutils-gdb",
+            ProjectId::Openjdk => "openjdk",
         }
     }
 
@@ -156,7 +251,8 @@ impl ProjectId {
             | ProjectId::Zephyr
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
-            | ProjectId::BinutilsGdb => false,
+            | ProjectId::BinutilsGdb
+            | ProjectId::Openjdk => false,
         }
     }
 
@@ -177,7 +273,8 @@ impl ProjectId {
             | ProjectId::Zephyr
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
-            | ProjectId::BinutilsGdb => crate::authority::TrustedBots(&[]),
+            | ProjectId::BinutilsGdb
+            | ProjectId::Openjdk => crate::authority::TrustedBots(&[]),
         }
     }
 
@@ -193,6 +290,7 @@ impl ProjectId {
             ProjectId::E2fsprogs => "projects/e2fsprogs/mailing_lists.toml",
             ProjectId::Llvm => "projects/llvm/mailing_lists.toml",
             ProjectId::BinutilsGdb => "projects/binutils-gdb/mailing_lists.toml",
+            ProjectId::Openjdk => "projects/openjdk/mailing_lists.toml",
         }
     }
 
@@ -208,6 +306,7 @@ impl ProjectId {
             ProjectId::E2fsprogs => "projects/e2fsprogs/bugs_access.toml",
             ProjectId::Llvm => "projects/llvm/bugs_access.toml",
             ProjectId::BinutilsGdb => "projects/binutils-gdb/bugs_access.toml",
+            ProjectId::Openjdk => "projects/openjdk/bugs_access.toml",
         }
     }
 
@@ -251,6 +350,10 @@ impl ProjectId {
                 url: "https://sourceware.org/git/binutils-gdb.git",
                 seed: Seed::Mirror("https://github.com/gnutools/binutils-gdb.git"),
             },
+            ProjectId::Openjdk => Upstream {
+                url: "https://github.com/openjdk/jdk.git",
+                seed: Seed::None,
+            },
         }
     }
 }
@@ -293,7 +396,10 @@ impl fmt::Display for ReviewProfile {
 
 impl ReviewProfile {
     pub(crate) fn normalizes_commit_trailers(self) -> bool {
-        !matches!(self, Self::Project(ProjectId::Gcc) | Self::Gnome)
+        !matches!(
+            self,
+            Self::Project(ProjectId::Gcc) | Self::Gnome | Self::Project(ProjectId::Openjdk)
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -355,6 +461,7 @@ impl FromStr for ProjectId {
             "e2fsprogs" => Ok(ProjectId::E2fsprogs),
             "llvm" => Ok(ProjectId::Llvm),
             "binutils-gdb" => Ok(ProjectId::BinutilsGdb),
+            "openjdk" => Ok(ProjectId::Openjdk),
             _ => Err(UnknownProject(s.to_string())),
         }
     }
@@ -397,6 +504,7 @@ impl ProjectId {
         ProjectId::E2fsprogs,
         ProjectId::Llvm,
         ProjectId::BinutilsGdb,
+        ProjectId::Openjdk,
     ];
 }
 
@@ -449,10 +557,11 @@ mod tests {
                 | ProjectId::Zephyr
                 | ProjectId::E2fsprogs
                 | ProjectId::Llvm
-                | ProjectId::BinutilsGdb => {}
+                | ProjectId::BinutilsGdb
+                | ProjectId::Openjdk => {}
             }
         }
-        assert_eq!(ProjectId::ALL.len(), 8);
+        assert_eq!(ProjectId::ALL.len(), 9);
     }
 
     #[test]
@@ -473,6 +582,53 @@ mod tests {
         assert_eq!(ProjectId::E2fsprogs.display_name(), "e2fsprogs");
         assert_eq!(ProjectId::Llvm.display_name(), "LLVM");
         assert_eq!(ProjectId::BinutilsGdb.display_name(), "binutils-gdb");
+        assert_eq!(ProjectId::Openjdk.display_name(), "OpenJDK");
+    }
+
+    #[test]
+    fn test_openjdk_matches_only_trunk_upstream_urls() {
+        assert!(ProjectId::Openjdk.matches_upstream_url("https://github.com/openjdk/jdk.git"));
+        assert!(ProjectId::Openjdk.matches_upstream_url("git@github.com:openjdk/jdk.git"));
+        assert!(ProjectId::Openjdk.matches_upstream_url("https://github.com/openjdk/jdk"));
+        assert!(ProjectId::Openjdk.matches_upstream_url("https://git.openjdk.org/jdk"));
+        assert!(ProjectId::Openjdk.matches_upstream_url("https://git.openjdk.java.net/jdk"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://github.com/openjdk/jdk21u.git"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://github.com/openjdk/jdk17u"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://git.openjdk.org/jdk21u"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://git.openjdk.java.net/jdk17u"));
+        assert!(
+            !ProjectId::Openjdk.matches_upstream_url("https://attacker.example/openjdk/jdk.git")
+        );
+        assert!(
+            !ProjectId::Openjdk.matches_upstream_url("https://example.com/git.openjdk.org/jdk")
+        );
+        assert!(ProjectId::Openjdk.matches_upstream_url("git@git.openjdk.org:jdk.git"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://github.com/openjdk/jdk/extra"));
+        assert!(
+            !ProjectId::Openjdk
+                .matches_upstream_url("https://attacker.example?@github.com/openjdk/jdk.git")
+        );
+        assert!(!ProjectId::Openjdk.matches_upstream_url("file://github.com/openjdk/jdk.git"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("ftp://github.com/openjdk/jdk.git"));
+        assert!(!ProjectId::Openjdk.matches_upstream_url("https://github.com?x/openjdk/jdk.git"));
+        assert!(
+            !ProjectId::Openjdk
+                .matches_upstream_url("https://attacker.example/@github.com/openjdk/jdk.git")
+        );
+        assert!(ProjectId::Openjdk.matches_upstream_url("https://github.com:443/openjdk/jdk.git"));
+        assert!(ProjectId::Openjdk.matches_upstream_url("ssh://git@github.com/openjdk/jdk.git"));
+        assert!(
+            !ProjectId::Openjdk
+                .matches_upstream_url("https://user@attacker.example/openjdk/jdk.git")
+        );
+        assert!(
+            !ProjectId::Openjdk
+                .matches_upstream_url(r"https://attacker.com\@github.com/openjdk/jdk.git")
+        );
+        assert!(
+            !ProjectId::Openjdk
+                .matches_upstream_url(r"https://bad\user@github.com/openjdk/jdk.git")
+        );
     }
 
     #[test]
@@ -544,6 +700,8 @@ mod tests {
         assert_eq!(holder.kind, ProjectId::Sashiko);
         let holder: Holder = toml::from_str("kind = \"binutils-gdb\"").unwrap();
         assert_eq!(holder.kind, ProjectId::BinutilsGdb);
+        let holder: Holder = toml::from_str("kind = \"openjdk\"").unwrap();
+        assert_eq!(holder.kind, ProjectId::Openjdk);
         assert!(toml::from_str::<Holder>("kind = \"freebsd\"").is_err());
     }
 }
