@@ -47,6 +47,9 @@ use tokio_util::{
 };
 use tracing::{debug, error, info, warn};
 
+mod preparation;
+use preparation::{Preparation, Stage as PreparationStage};
+
 #[derive(Clone, Debug, Default)]
 pub struct WorkerSubprocessOverrides {
     pub prompts: Option<PathBuf>,
@@ -461,7 +464,12 @@ impl Reviewer {
 
     /// Fails the patchset and its unfinished review rows with `reason`,
     /// unless the run was cancelled or superseded meanwhile.
-    async fn mark_patchset_failed_unless_cancelled(db: &Database, patchset_id: i64, reason: &str) {
+    async fn mark_patchset_failed_unless_cancelled(
+        db: &Database,
+        patchset_id: i64,
+        reason: &str,
+        preparation_logs: Option<&str>,
+    ) {
         let reason = truncate_failed_reason(reason);
         if let Err(e) =
             Self::fail_orphaned_in_review_rows_with_retry(db, patchset_id, &reason).await
@@ -476,6 +484,7 @@ impl Reviewer {
             patchset_id,
             ReviewStatus::Failed.as_str(),
             Some(&reason),
+            preparation_logs,
         )
         .await
         {
@@ -523,6 +532,7 @@ impl Reviewer {
                     &db,
                     patchset_id,
                     &format!("Review task panicked: {reason}"),
+                    None,
                 )
                 .await;
             }
@@ -986,6 +996,7 @@ impl Reviewer {
                         &ctx.db,
                         patchset_id,
                         &format!("Failed to verify the review claim before starting: {e:#}"),
+                        None,
                     )
                     .await;
                     return;
@@ -1030,180 +1041,14 @@ impl Reviewer {
             }
         }
 
-        let diffs = match ctx.db.get_patch_diffs(patchset_id).await {
-            Ok(d) => d,
-            Err(e) => {
-                error!("Failed to fetch diffs for {}: {}", patchset_id, e);
-                Self::mark_patchset_failed_unless_cancelled(
-                    &ctx.db,
-                    patchset_id,
-                    &format!("Failed to fetch patch diffs: {e:#}"),
-                )
-                .await;
-                return;
-            }
+        let Some(prepared) = preparation::prepare_patchset(&ctx, &patchset).await else {
+            return;
         };
-
-        // patches_json for input payload (contains all patches)
-        let patches_json: Vec<_> = diffs
-            .iter()
-            .map(|(_id, idx, diff, subj, auth, date, msg_id)| {
-                let is_sha = msg_id.len() == 40 && msg_id.chars().all(|c| c.is_ascii_hexdigit());
-                json!({
-                    "index": idx,
-                    "diff": diff,
-                    "subject": subj,
-                    "author": auth,
-                    "date": date,
-                    "message_id": msg_id,
-                    "commit_id": if is_sha { Some(msg_id) } else { None }
-                })
-            })
-            .collect();
-
-        // Determine Baseline Candidates and check patchset size limits
-        let mut all_files = Vec::new();
-
-        for p in patches_json.iter() {
-            if let Some(diff_str) = p["diff"].as_str() {
-                let files = extract_files_from_diff(diff_str);
-                all_files.extend(files);
-            }
-        }
-
-        all_files.sort();
-        all_files.dedup();
-
-        let body_msg_id = patchset
-            .message_id
-            .as_deref()
-            .or_else(|| patches_json.first().and_then(|p| p["message_id"].as_str()));
-        let body = match body_msg_id {
-            Some(mid) => match ctx.db.get_message_body(mid).await {
-                Ok(b) => b,
-                Err(e) => {
-                    error!(
-                        "Failed to fetch message body {} for patchset {}: {}",
-                        mid, patchset_id, e
-                    );
-                    Self::mark_patchset_failed_unless_cancelled(
-                        &ctx.db,
-                        patchset_id,
-                        &format!("Failed to fetch message body {mid}: {e:#}"),
-                    )
-                    .await;
-                    return;
-                }
-            },
-            None => None,
-        };
-        let subject = patchset.subject.clone().unwrap_or("Unknown".to_string());
-        // A baseline recorded before ingestion required an object ID may be
-        // anything, and anything else resolves nothing, so the series is
-        // reviewed on the candidates it would have had without it.
-        let forced_baseline = match patchset.baseline_id {
-            Some(bid) => match ctx.db.get_baseline_commit(bid).await {
-                Ok(Some(commit)) => CommitId::parse(&commit).or_else(|| {
-                    warn!(
-                        "Ignoring forced baseline of patchset {}: not a commit ID",
-                        patchset_id
-                    );
-                    None
-                }),
-                Ok(None) => None,
-                Err(e) => {
-                    error!(
-                        "Failed to fetch baseline {} for patchset {}: {}",
-                        bid, patchset_id, e
-                    );
-                    Self::mark_patchset_failed_unless_cancelled(
-                        &ctx.db,
-                        patchset_id,
-                        &format!("Failed to fetch baseline {bid}: {e:#}"),
-                    )
-                    .await;
-                    return;
-                }
-            },
-            None => None,
-        };
-        let candidates = if let Some(commit) = forced_baseline {
-            debug!(
-                "Using forced baseline commit {} from ingestion for patchset {}",
-                commit, patchset_id
-            );
-            vec![BaselineResolution::Commit(commit)]
-        } else {
-            let policy = match EmailPolicyConfig::load_async(&ctx.settings.review.email_policy_path)
-                .await
-            {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    warn!(
-                        "Failed to load mailing list policy for baseline resolution of patchset {}: {}",
-                        patchset_id, e
-                    );
-                    None
-                }
-            };
-            let mut recipients: Vec<String> = match ctx.db.get_patchset_gate_info(patchset_id).await
-            {
-                Ok(Some(info)) => [&info.to_recipients, &info.cc_recipients]
-                    .into_iter()
-                    .flat_map(|list| {
-                        crate::patch::split_address_list(list.as_deref().unwrap_or_default())
-                    })
-                    .collect(),
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    warn!(
-                        "Failed to load patchset {} recipients for baseline resolution: {}",
-                        patchset_id, e
-                    );
-                    Vec::new()
-                }
-            };
-            if recipients.is_empty()
-                && let Some(mid) = body_msg_id
-                && let Ok(Some(msg)) = ctx.db.get_message_details_by_msgid(mid).await
-            {
-                recipients.extend(crate::patch::split_address_list(
-                    msg.to.as_deref().unwrap_or_default(),
-                ));
-                recipients.extend(crate::patch::split_address_list(
-                    msg.cc.as_deref().unwrap_or_default(),
-                ));
-            }
-            ctx.baseline_registry
-                .resolve_candidates_with_policy(
-                    &all_files,
-                    &subject,
-                    body.as_deref(),
-                    policy.as_ref(),
-                    &recipients,
-                )
-                .await
-        };
-
-        // 1. Find a working baseline (apply series)
-        let baseline_started = std::time::Instant::now();
-        let baseline_outcome = Self::prepare_baseline_worktree_with_failures(
-            &ctx,
-            patchset_id,
-            &candidates,
-            &diffs,
-            patchset.message_id.as_deref(),
-            body.as_deref(),
-        )
-        .await;
-        crate::metrics::observe_git_op(
-            crate::metrics::GitOpKind::Baseline,
-            baseline_started.elapsed(),
-        );
-        let found_baseline = baseline_outcome.found;
-        let patch_commits = baseline_outcome.patch_commits;
-        let logs = baseline_outcome.logs_json;
-        let apply_failure_summaries = baseline_outcome.failure_summaries;
+        let diffs = prepared.diffs;
+        let found_baseline = prepared.found_baseline;
+        let patch_commits = prepared.patch_commits;
+        let logs = prepared.logs;
+        let apply_failure_summaries = prepared.failure_summaries;
 
         let prompts_hash = Some(env!("GIT_HASH"));
 
@@ -1242,6 +1087,7 @@ impl Reviewer {
                         &format!(
                             "Failed to verify the review claim after baseline preparation: {e:#}"
                         ),
+                        None,
                     )
                     .await;
                     return;
@@ -1264,6 +1110,7 @@ impl Reviewer {
                     "Failed to update baseline info for patchset {}: {}",
                     patchset_id, e
                 );
+                preparation::persist_progress(&ctx.db, patchset_id, &logs).await;
             }
 
             ctx.worker_overrides.related_preexisting =
@@ -1640,6 +1487,7 @@ impl Reviewer {
                     patchset_id,
                     final_status,
                     failed_reason.as_deref(),
+                    None,
                 )
                 .await
                 {
@@ -1734,30 +1582,18 @@ impl Reviewer {
         } else {
             // No baseline found
             warn!("No working baseline found for patchset {}", patchset_id);
-            if let Err(e) = ctx
-                .db
-                .update_patchset_baseline_info(
-                    patchset_id,
-                    None,
-                    Some(ctx.settings.ai.model.as_str()),
-                    prompts_hash,
-                    Some(logs.as_str()),
-                    Some(ctx.settings.ai.provider.as_str()),
-                )
-                .await
-            {
-                warn!(
-                    "Failed to record missing baseline info for patchset {}: {}",
-                    patchset_id, e
-                );
-            }
-
             match Self::complete_failed_to_apply_or_requeue_with_retry(
                 &ctx.db,
                 patchset_id,
                 patchset.message_id.as_deref(),
-                &subject,
-                body.is_some(),
+                patchset.subject.as_deref().unwrap_or("Unknown"),
+                prepared.had_body,
+                &crate::db::FailedBaseline {
+                    model_name: &ctx.settings.ai.model,
+                    provider: &ctx.settings.ai.provider,
+                    prompts_hash: env!("GIT_HASH"),
+                    logs: &logs,
+                },
             )
             .await
             {
@@ -1900,15 +1736,18 @@ impl Reviewer {
     ) -> Result<String> {
         // A base-commit that is already merged upstream comes straight from
         // the mainline remote.
-        Self::try_fetch(repo_path, &["fetch", mainline_remote, sha.as_str()]).await;
+        Self::try_fetch_commit(repo_path, mainline_remote, sha, FETCH_TIMEOUT).await;
         if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
             return Ok(resolved);
         }
 
-        // b4 can emit annotated tag object SHAs as base-commit (e.g. the tag
-        // object for v7.2-rc2). Those aren't fetchable by SHA, so pull tags
-        // from the mainline remote and retry.
-        Self::try_fetch(repo_path, &["fetch", mainline_remote, "--tags"]).await;
+        // b4 can name an annotated tag object that the remote won't serve
+        // by SHA. Check for it even if another tag failed to update.
+        let _ = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            crate::git_ops::fetch_tags(repo_path, mainline_remote),
+        )
+        .await;
         if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
             return Ok(resolved);
         }
@@ -1956,21 +1795,7 @@ impl Reviewer {
             // protocol v2, and the fetch writes no FETCH_HEAD so that
             // concurrent reviews of the same repository do not serialise on
             // its lock.
-            Self::try_fetch_within(
-                repo_path,
-                &[
-                    "-c",
-                    "protocol.version=2",
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--end-of-options",
-                    url,
-                    sha.as_str(),
-                ],
-                budget,
-            )
-            .await;
+            Self::try_fetch_commit(repo_path, url, sha, budget).await;
             if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
                 debug!("Fetched base-commit {} from {}", sha, name);
                 return Ok(resolved);
@@ -1988,61 +1813,44 @@ impl Reviewer {
         })
     }
 
-    /// Run a fetch bounded by the default budget.
-    async fn try_fetch(repo_path: &Path, args: &[&str]) {
-        Self::try_fetch_within(repo_path, args, FETCH_TIMEOUT).await
+    /// Fetch just the object, without writing shared refs. Callers check
+    /// for the object rather than relying on Git's exit status.
+    async fn try_fetch_commit(repo_path: &Path, remote: &str, sha: &CommitId, timeout: Duration) {
+        let mut command = crate::git_cmd::in_dir_async(repo_path);
+        command
+            .args(crate::git_ops::GIT_PROTOCOL_RESTRICTIONS)
+            .args([
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--atomic",
+                "--no-tags",
+                "--no-prune",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--end-of-options",
+                remote,
+                sha.as_str(),
+            ]);
+        let _ =
+            tokio::time::timeout(timeout, crate::git_ops::run_owned_git(command, (), None)).await;
     }
 
-    /// Run a bounded fetch, ignoring its outcome: callers judge the result by
-    /// resolving the revision they are after.
-    async fn try_fetch_within(repo_path: &Path, args: &[&str], timeout: Duration) {
-        let _ = tokio::time::timeout(
-            timeout,
-            crate::git_cmd::in_dir_async(repo_path)
-                .args(crate::git_ops::GIT_PROTOCOL_RESTRICTIONS)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-    }
-
-    #[cfg(test)]
-    async fn prepare_baseline_worktree(
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_baseline_attempts(
         ctx: &ReviewContext,
         patchset_id: i64,
         candidates: &[BaselineResolution],
         diffs: &[(i64, i64, String, String, String, i64, String)],
         target_message_id: Option<&str>,
         prerequisite_metadata: Option<&str>,
-    ) -> (
-        Option<(i64, GitWorktree, String)>,
-        HashMap<i64, String>,
-        String,
-    ) {
-        let out = Self::prepare_baseline_worktree_with_failures(
-            ctx,
-            patchset_id,
-            candidates,
-            diffs,
-            target_message_id,
-            prerequisite_metadata,
-        )
-        .await;
-        (out.found, out.patch_commits, out.logs_json)
-    }
-
-    async fn prepare_baseline_worktree_with_failures(
-        ctx: &ReviewContext,
-        patchset_id: i64,
-        candidates: &[BaselineResolution],
-        diffs: &[(i64, i64, String, String, String, i64, String)],
-        target_message_id: Option<&str>,
-        prerequisite_metadata: Option<&str>,
-    ) -> BaselineWorktreeOutcome {
-        let mut attempts: Vec<BaselineAttempt> = Vec::new();
-        let mut failure_summaries: Vec<crate::email_text::ApplyFailureSummary> = Vec::new();
+        preparation: &mut Preparation,
+    ) -> Result<BaselineWorktreeOutcome> {
+        let mut failure_summaries = Vec::new();
         let total_parts = diffs.len();
+        preparation
+            .stage(PreparationStage::ResolvingPrerequisites)
+            .await;
         let prerequisites = match resolve_prerequisites_from_lore(
             &ctx.db,
             patchset_id,
@@ -2058,7 +1866,7 @@ impl Reviewer {
                     redact_secret(&format!("{e:#}")),
                 );
                 warn!("{}", message.trim());
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: "prerequisites".to_string(),
                     status: "Failed".to_string(),
                     log: message,
@@ -2081,8 +1889,11 @@ impl Reviewer {
             let mut current_status = "Failed".to_string();
 
             // Check remote: ensure configured locally without blocking on routine network sync.
-            // If local refs exist, ensure_remote_if_missing skips network I/O completely,
+            // For initialized remotes, ensure_remote_if_missing reuses local refs,
             // relying on background sync workers to keep them fresh.
+            if matches!(candidate, BaselineResolution::RemoteTarget { .. }) {
+                preparation.stage(PreparationStage::FetchingBaseline).await;
+            }
             if let BaselineResolution::RemoteTarget { url, name, .. } = candidate
                 && let Err(e) =
                     crate::git_ops::ensure_remote_if_missing(&repo_path, name, url, None).await
@@ -2090,7 +1901,7 @@ impl Reviewer {
                 let msg = format!("Failed to set up remote {}: {}\n", name, e);
                 current_log.push_str(&msg);
                 error!("{}", msg.trim());
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: baseline_ref.clone(),
                     status: current_status,
                     log: current_log,
@@ -2103,10 +1914,12 @@ impl Reviewer {
             }
 
             // Resolve SHA
+            preparation.stage(PreparationStage::ResolvingCommit).await;
             let resolved = match get_commit_hash(&repo_path, &baseline_ref).await {
                 Ok(sha) => Ok(sha),
                 Err(e) => match candidate {
                     BaselineResolution::Commit(sha_str) => {
+                        preparation.stage(PreparationStage::FetchingBaseline).await;
                         Self::fetch_missing_commit(&repo_path, mainline_remote, sha_str, candidates)
                             .await
                     }
@@ -2118,7 +1931,7 @@ impl Reviewer {
                 Err(e) => {
                     let msg = format!("Failed to resolve baseline ref {}: {}\n", baseline_ref, e);
                     current_log.push_str(&msg);
-                    attempts.push(BaselineAttempt {
+                    preparation.attempts.push(BaselineAttempt {
                         baseline: baseline_ref.clone(),
                         status: current_status,
                         log: current_log,
@@ -2131,6 +1944,7 @@ impl Reviewer {
                 }
             };
 
+            preparation.stage(PreparationStage::CheckingBaseline).await;
             if !deferred
                 && ctx
                     .baseline_registry
@@ -2143,7 +1957,7 @@ impl Reviewer {
                     baseline_sha,
                     ctx.baseline_registry.mainline_ref()
                 ));
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: format!("{} ({})", baseline_ref, baseline_sha),
                     status: "Skipped".to_string(),
                     log: current_log,
@@ -2160,49 +1974,44 @@ impl Reviewer {
             let baseline_display = format!("{} ({})", baseline_ref, baseline_sha);
             current_log = format!("Trying baseline: {}\n", baseline_display);
 
-            // Worktree (no initial file checkout: SHA fast paths and ToolBox
-            // tools only read the git object store, and apply_patch/reset_hard
-            // populate the tree lazily when git am is actually required).
-            let worktree = match GitWorktree::new_no_checkout(
-                &repo_path,
-                &baseline_sha,
-                ctx.settings.review.worktree_dir.as_deref().map(Path::new),
-            )
-            .await
+            // Worktree
+            preparation.stage(PreparationStage::CreatingWorktree).await;
+            preparation.worktree = Some(
+                GitWorktree::allocate(
+                    &repo_path,
+                    ctx.settings.review.worktree_dir.as_deref().map(Path::new),
+                )
+                .await?,
+            );
+            if let Some(worktree) = preparation.worktree.as_mut()
+                && let Err(e) = worktree.populate_no_checkout(&baseline_sha).await
             {
-                Ok(wt) => wt,
-                Err(e) => {
-                    let msg = format!("Failed to create worktree: {}\n", e);
-                    current_log.push_str(&msg);
-                    attempts.push(BaselineAttempt {
-                        baseline: baseline_ref.clone(),
-                        status: current_status,
-                        log: current_log,
-                    });
-                    continue;
-                }
-            };
+                let msg = format!("Failed to create worktree: {}\n", e);
+                current_log.push_str(&msg);
+                preparation.attempts.push(BaselineAttempt {
+                    baseline: baseline_ref.clone(),
+                    status: current_status,
+                    log: current_log,
+                });
+                preparation.cleanup().await?;
+                continue;
+            }
 
             // Populate the working tree up front when prerequisites exist so
             // local checkout errors (e.g. ENOSPC) are treated as worktree setup
             // failures rather than blaming the author's prerequisites.
             if !prerequisites.is_empty()
+                && let Some(worktree) = preparation.worktree.as_ref()
                 && let Err(e) = worktree.ensure_checked_out().await
             {
                 let msg = format!("Failed to check out worktree: {}\n", e);
                 current_log.push_str(&msg);
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: baseline_ref.clone(),
                     status: current_status,
                     log: current_log,
                 });
-                let wt_path = worktree.path.clone();
-                if let Err(rm_err) = worktree.remove().await {
-                    warn!(
-                        "Failed to remove worktree {:?} after checkout failure: {}",
-                        wt_path, rm_err
-                    );
-                }
+                preparation.cleanup().await?;
                 continue;
             }
 
@@ -2214,29 +2023,38 @@ impl Reviewer {
             let mut review_baseline_sha = baseline_sha.clone();
             let mut attempt_outcome: Option<crate::email_text::ApplyAttemptOutcome> = None;
 
-            match Self::apply_prerequisites(
-                &worktree,
-                &prerequisites,
-                &baseline_sha,
-                &mut apply_logs,
-            )
-            .await
-            {
-                Ok(sha) => review_baseline_sha = sha,
-                Err(e) => {
-                    apply_logs.push_str(&format!("{e}\n"));
-                    attempt_outcome =
-                        Some(crate::email_text::ApplyAttemptOutcome::PrerequisitesFailed);
-                    application_failed = true;
+            if !prerequisites.is_empty() {
+                preparation
+                    .stage(PreparationStage::ApplyingPrerequisites)
+                    .await;
+                match Self::apply_prerequisites(
+                    preparation.worktree()?,
+                    &prerequisites,
+                    &baseline_sha,
+                    &mut apply_logs,
+                )
+                .await
+                {
+                    Ok(sha) => review_baseline_sha = sha,
+                    Err(e) => {
+                        apply_logs.push_str(&format!("{e}\n"));
+                        attempt_outcome =
+                            Some(crate::email_text::ApplyAttemptOutcome::PrerequisitesFailed);
+                        application_failed = true;
+                    }
                 }
             }
 
+            if !application_failed && !diffs.is_empty() {
+                preparation.stage(PreparationStage::ApplyingPatches).await;
+            }
             for (i, (patch_id, index, diff, subject, author, date_ts, msg_id)) in
                 diffs.iter().enumerate()
             {
                 if application_failed {
                     break;
                 }
+                let worktree = preparation.worktree()?;
                 let mut applied = false;
                 let mut fast_path_taken = false;
 
@@ -2340,66 +2158,42 @@ impl Reviewer {
                 current_log.push_str("Application successful.\n");
                 current_status = "Applied".to_string();
 
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: baseline_display.clone(),
                     status: current_status,
                     log: current_log,
                 });
 
                 // Create baseline in DB
-                let baseline_id = {
-                    let (repo_url, branch) = match candidate {
-                        BaselineResolution::RemoteTarget { url, .. } => {
-                            (Some(url.as_str()), Some(baseline_ref.as_str()))
-                        }
-                        _ => (None, Some(baseline_ref.as_str())),
-                    };
-                    ctx.db
-                        .create_baseline(repo_url, branch, Some(&baseline_sha))
-                        .await
-                        .ok() // If fail, we just proceed. Better to have it.
+                preparation.stage(PreparationStage::RecordingBaseline).await;
+                let (repo_url, branch) = match candidate {
+                    BaselineResolution::RemoteTarget { url, .. } => {
+                        (Some(url.as_str()), Some(baseline_ref.as_str()))
+                    }
+                    _ => (None, Some(baseline_ref.as_str())),
                 };
-
-                // Serialize attempts to JSON
-                let logs_json = serde_json::to_string(&attempts).unwrap_or_default();
-
-                if let Some(bid) = baseline_id {
-                    debug!(
-                        "Baseline found for patchset {}: {} ({} attempts)",
-                        patchset_id,
-                        candidate.as_str(),
-                        attempts.len()
-                    );
-                    return BaselineWorktreeOutcome {
-                        found: Some((bid, worktree, review_baseline_sha)),
-                        patch_commits,
-                        logs_json,
-                        failure_summaries,
-                    };
-                }
-                // Fallback if DB insert fails, though unlikely
-                // We still return success but maybe log error.
-                // We do not continue loop as application succeeded.
-                // Just return success without ID.
-                // This path is tricky. Let's assume ID creation works or we fail this attempt.
-                // If we fail, we clean up.
-                // For now, let's treat it as success but maybe missing ID is fatal for `Some` return.
-                // But `create_baseline` returns Result<i64>.
-                // If it fails, we can't associate baseline.
-                // Let's count it as failure.
-                // Re-push attempt with failure.
-                // Actually we already pushed "Applied".
-                // Let's modify the last attempt status if we can't save to DB.
-                if let Some(last) = attempts.last_mut() {
-                    last.status = "DB Error".to_string();
-                    last.log.push_str("Failed to record baseline in DB.\n");
-                }
+                // A persistence failure is not a patch application failure.
+                let baseline_id = ctx
+                    .db
+                    .create_baseline(repo_url, branch, Some(&baseline_sha))
+                    .await?;
+                debug!(
+                    "Baseline found for patchset {}: {} ({} attempts)",
+                    patchset_id,
+                    candidate.as_str(),
+                    preparation.attempts.len()
+                );
+                return Ok(BaselineWorktreeOutcome {
+                    found: Some((baseline_id, review_baseline_sha)),
+                    patch_commits,
+                    failure_summaries,
+                });
             } else {
                 current_log.push_str(&apply_logs);
                 if !checkout_failed {
                     current_log.push_str("Application failed.\n");
                 }
-                attempts.push(BaselineAttempt {
+                preparation.attempts.push(BaselineAttempt {
                     baseline: baseline_display.clone(),
                     status: current_status,
                     log: current_log,
@@ -2414,16 +2208,45 @@ impl Reviewer {
             }
 
             // Clean up failed worktree
-            let _ = worktree.remove().await;
+            preparation.cleanup().await?;
         }
 
-        let logs_json = serde_json::to_string(&attempts).unwrap_or_default();
-        BaselineWorktreeOutcome {
+        Ok(BaselineWorktreeOutcome {
             found: None,
             patch_commits: HashMap::new(),
-            logs_json,
             failure_summaries,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    async fn prepare_baseline_worktree(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+        candidates: &[BaselineResolution],
+        diffs: &[preparation::PatchDiff],
+        target_message_id: Option<&str>,
+        prerequisite_metadata: Option<&str>,
+    ) -> (
+        Option<(i64, GitWorktree, String)>,
+        HashMap<i64, String>,
+        String,
+    ) {
+        let mut state = Preparation::unreported(ctx, patchset_id);
+        let outcome = Self::prepare_baseline_attempts(
+            ctx,
+            patchset_id,
+            candidates,
+            diffs,
+            target_message_id,
+            prerequisite_metadata,
+            &mut state,
+        )
+        .await
+        .expect("test baseline preparation");
+        let baseline = outcome
+            .found
+            .map(|(id, sha)| (id, state.worktree.take().unwrap(), sha));
+        (baseline, outcome.patch_commits, state.logs())
     }
 
     /// How many times a review completion or notification write is attempted
@@ -2506,15 +2329,17 @@ impl Reviewer {
         started_cover_id: Option<&str>,
         started_subject: &str,
         started_had_body: bool,
+        baseline: &crate::db::FailedBaseline<'_>,
     ) -> Result<crate::db::FailedToApplyOutcome> {
         let mut last_err = None;
         for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
             match db
-                .complete_failed_to_apply_or_requeue(
+                .complete_failed_to_apply_or_requeue_with_baseline(
                     patchset_id,
                     started_cover_id,
                     started_subject,
                     started_had_body,
+                    Some(baseline),
                 )
                 .await
             {
@@ -2544,11 +2369,17 @@ impl Reviewer {
         patchset_id: i64,
         status: &str,
         failed_reason: Option<&str>,
+        preparation_logs: Option<&str>,
     ) -> Result<bool> {
         let mut last_err = None;
         for attempt in 1..=Self::DB_WRITE_ATTEMPTS {
             match db
-                .complete_patchset_review(patchset_id, status, failed_reason)
+                .complete_patchset_review_with_logs(
+                    patchset_id,
+                    status,
+                    failed_reason,
+                    preparation_logs,
+                )
                 .await
             {
                 Ok(updated) => return Ok(updated),
@@ -6210,9 +6041,8 @@ impl Reviewer {
 }
 
 struct BaselineWorktreeOutcome {
-    found: Option<(i64, GitWorktree, String)>,
+    found: Option<(i64, String)>,
     patch_commits: HashMap<i64, String>,
-    logs_json: String,
     failure_summaries: Vec<crate::email_text::ApplyFailureSummary>,
 }
 
@@ -6752,6 +6582,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tag_fallback_keeps_local_tags_and_fetches_unrelated_tags() -> Result<()> {
+        let upstream = tempdir()?;
+        let local = tempdir()?;
+        let (upstream, local) = (upstream.path(), local.path());
+        for (repo, subject) in [(upstream, "upstream"), (local, "local")] {
+            run_git(repo, &["init", "-q"])?;
+            run_git(repo, &["config", "user.name", "Test Author"])?;
+            run_git(repo, &["config", "user.email", "author@example.com"])?;
+            run_git(repo, &["commit", "-q", "--allow-empty", "-m", subject])?;
+            run_git(repo, &["tag", "v1"])?;
+        }
+        run_git(upstream, &["tag", "-a", "v2", "-m", "release"])?;
+        run_git(local, &["tag", "local-only"])?;
+        run_git(local, &["config", "fetch.prune", "true"])?;
+        run_git(
+            local,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        )?;
+        run_git(
+            local,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/remotes/origin/tags/*",
+            ],
+        )?;
+
+        // A successful object fetch must not follow the tag pointing to it.
+        let head = CommitId::parse(&run_git(upstream, &["rev-parse", "HEAD"])?).unwrap();
+        Reviewer::fetch_missing_commit(local, "origin", &head, &[]).await?;
+        assert!(run_git(local, &["tag", "--list", "v2"])?.is_empty());
+
+        // A missing object forces the tag fallback even on transports that
+        // serve annotated tags by object ID.
+        let missing = CommitId::parse("1111111111111111111111111111111111111111").unwrap();
+        assert!(
+            Reviewer::fetch_missing_commit(local, "origin", &missing, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/v1"])?,
+            run_git(local, &["rev-parse", "HEAD"])?
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/v2"])?,
+            run_git(upstream, &["rev-parse", "refs/tags/v2"])?
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/local-only"])?,
+            run_git(local, &["rev-parse", "HEAD"])?
+        );
+        assert!(run_git(local, &["for-each-ref", "refs/remotes/"])?.is_empty());
+        assert!(!local.join(".git/FETCH_HEAD").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_prepare_baseline_fetches_base_commit_from_maintainer_tree() -> Result<()> {
         let temp_dir = tempdir()?;
 
@@ -7247,7 +7136,7 @@ fi
     }
 
     /// Runs git in a test directory and fails the test if it fails.
-    fn git_in(dir: &Path, args: &[&str]) {
+    pub(super) fn git_in(dir: &Path, args: &[&str]) {
         let out = crate::git_cmd::in_dir(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {:?} failed: {:?}", args, out);
     }
@@ -7299,7 +7188,7 @@ fi
         repo
     }
 
-    async fn stale_head_context(root: &Path, repo: &Path) -> Result<ReviewContext> {
+    pub(super) async fn stale_head_context(root: &Path, repo: &Path) -> Result<ReviewContext> {
         let mut settings = Settings::new()?;
         settings.database.url = ":memory:".to_string();
         settings.git.repository_path = repo.to_str().unwrap().to_string();
@@ -10624,7 +10513,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             .execute("ALTER TABLE meta_broken RENAME TO meta", ())
             .await?;
         let reason = "Review task terminated abnormally: task 7 panicked with message \"boom\"";
-        Reviewer::mark_patchset_failed_unless_cancelled(&claimed_db, ps_id, reason).await;
+        Reviewer::mark_patchset_failed_unless_cancelled(&claimed_db, ps_id, reason, None).await;
 
         assert_eq!(
             db.get_patchset_status(ps_id).await?.as_deref(),

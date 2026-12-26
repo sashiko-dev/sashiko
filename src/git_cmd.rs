@@ -131,6 +131,12 @@ pub fn in_dir(directory: impl AsRef<Path>) -> std::process::Command {
     git_command!(std::process::Command, Some(directory.as_ref()))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // A stalled Git fixture must not change PATH for parallel tests.
+    pub(crate) static TEST_GIT_PATH: std::path::PathBuf;
+}
+
 /// Builds an asynchronous git command that runs in `directory`.
 ///
 /// `kill_on_drop(true)` is enabled by default so that cancelling or timing out
@@ -140,6 +146,10 @@ pub fn in_dir(directory: impl AsRef<Path>) -> std::process::Command {
 /// outlive the handle may override this with `command.kill_on_drop(false)`.
 pub fn in_dir_async(directory: impl AsRef<Path>) -> tokio::process::Command {
     let mut command = git_command!(tokio::process::Command, Some(directory.as_ref()));
+    #[cfg(test)]
+    let _ = TEST_GIT_PATH.try_with(|path| {
+        command.env("PATH", path);
+    });
     command.kill_on_drop(true);
     command
 }
@@ -160,12 +170,553 @@ pub fn detached_async() -> tokio::process::Command {
     command
 }
 
+tokio::task_local! {
+    static ISOLATE_PROCESSES: Isolation;
+}
+
+#[derive(Clone, Copy)]
+enum Isolation {
+    Cancellable,
+    SharedWriter,
+}
+
+/// Daemon preparation owns its Git hooks and transports. Other callers retain
+/// the foreground process group for terminal prompts and terminal signals.
+#[allow(dead_code)]
+pub(crate) async fn with_isolated_processes<F: std::future::Future>(future: F) -> F::Output {
+    ISOLATE_PROCESSES
+        .scope(Isolation::Cancellable, future)
+        .await
+}
+
+pub(crate) async fn with_shared_writer_processes<F: std::future::Future>(future: F) -> F::Output {
+    ISOLATE_PROCESSES
+        .scope(Isolation::SharedWriter, future)
+        .await
+}
+
+pub(crate) fn processes_are_isolated() -> bool {
+    ISOLATE_PROCESSES.try_with(|_| ()).is_ok()
+}
+
+/// Observe exit without releasing the leader's PID, then stop any descendants
+/// still holding pipes before reaping it. Waiting for EOF first can deadlock
+/// with a hook waiting for the Git process to disappear.
+async fn wait_for_exit(
+    child: &mut tokio::process::Child,
+    group: &mut crate::process_group::GroupGuard,
+    isolated: bool,
+) -> std::io::Result<std::process::ExitStatus> {
+    if isolated {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        let pid = child
+            .id()
+            .and_then(|id| Pid::from_raw(id as i32))
+            .ok_or_else(|| std::io::Error::other("Git child has no PID"))?;
+        let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        loop {
+            match waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    signal.recv().await.ok_or_else(|| {
+                        std::io::Error::other("SIGCHLD stream closed while waiting for Git")
+                    })?;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // The unreaped leader still reserves the group ID. No group signal
+        // may follow child.wait(), which releases that reservation.
+        group.kill();
+    }
+    child.wait().await
+}
+
+/// Feed stdin, drain both output pipes, and observe exit concurrently. Only
+/// daemon preparation isolates the process group; cancellation elsewhere keeps
+/// the existing kill-on-drop policy without changing terminal job control.
+pub(crate) async fn output(
+    command: &mut tokio::process::Command,
+    input: Option<&[u8]>,
+) -> std::io::Result<std::process::Output> {
+    output_with_limit(command, input, None, None).await
+}
+
+/// Limit both output streams of a read-only query. Exceeding either limit
+/// cancels the command rather than returning a silently truncated response.
+pub(crate) async fn output_limited(
+    command: &mut tokio::process::Command,
+    max_bytes: usize,
+) -> std::io::Result<std::process::Output> {
+    output_with_limit(command, None, Some(max_bytes), None).await
+}
+
+async fn read_output(
+    pipe: impl tokio::io::AsyncRead + Unpin,
+    max_bytes: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let limit = match max_bytes {
+        Some(limit) => limit.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid Git output limit")
+        })? as u64,
+        None => u64::MAX,
+    };
+    let mut bytes = Vec::new();
+    pipe.take(limit).read_to_end(&mut bytes).await?;
+    if max_bytes.is_some_and(|limit| bytes.len() > limit) {
+        return Err(std::io::Error::other("Git output limit exceeded"));
+    }
+    Ok(bytes)
+}
+
+/// Cancellation requests Git's lockfile-aware shutdown. The owning task
+/// continues to drain output and reap the process under the original lock.
+pub(crate) async fn output_until_cancelled(
+    command: &mut tokio::process::Command,
+    input: Option<&[u8]>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<std::process::Output> {
+    output_with_limit(command, input, None, Some(cancel)).await
+}
+
+async fn output_with_limit(
+    command: &mut tokio::process::Command,
+    input: Option<&[u8]>,
+    max_bytes: Option<usize>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let isolated = processes_are_isolated();
+    let mut child = if isolated {
+        crate::process_group::spawn(command)?
+    } else {
+        command.spawn()?
+    };
+    let pgid = child.id().filter(|_| isolated).map(|id| id as i32);
+    let mut group = if ISOLATE_PROCESSES
+        .try_with(|mode| matches!(mode, Isolation::SharedWriter))
+        .unwrap_or(false)
+    {
+        crate::process_group::GroupGuard::shared_writer(pgid)
+    } else {
+        crate::process_group::GroupGuard::new(pgid)
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let write = async move {
+        match (stdin, input) {
+            (Some(mut stdin), Some(input)) => stdin.write_all(input).await,
+            _ => Ok(()),
+        }
+    };
+    let read = async {
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+            return Err(std::io::Error::other("Git output pipes are missing"));
+        };
+        tokio::try_join!(
+            read_output(stdout, max_bytes),
+            read_output(stderr, max_bytes)
+        )
+    };
+    // Cancellation also needs to wake the pipe readers if the leader
+    // has already exited and a transport still holds a write end.
+    use futures_util::FutureExt;
+    use std::time::Duration;
+    const GRACE: Duration = Duration::from_secs(2);
+    let cancel = cancel.map(|rx| {
+        async move {
+            let _ = rx.await;
+        }
+        .shared()
+    });
+    let drain_cancel = cancel.clone();
+    let drain = async {
+        let Some(cancel) = drain_cancel else {
+            return read.await.map(Some);
+        };
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => result.map(Some),
+            () = cancel => tokio::time::timeout(GRACE, read).await.ok().transpose(),
+        }
+    };
+    let wait = async {
+        let Some(cancel) = cancel else {
+            return wait_for_exit(&mut child, &mut group, isolated).await;
+        };
+        {
+            let pid = child.id();
+            let exit = wait_for_exit(&mut child, &mut group, isolated);
+            tokio::pin!(exit);
+            tokio::select! {
+                biased;
+                status = &mut exit => return status,
+                () = cancel => {}
+            }
+            if let Some(pid) = pid {
+                if isolated {
+                    crate::process_group::terminate_group(pid as i32);
+                } else if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                }
+            }
+            if let Ok(status) = tokio::time::timeout(GRACE, exit).await {
+                return status;
+            }
+        }
+        group.kill();
+        child.start_kill()?;
+        child.wait().await
+    };
+    // A descendant may keep stdin open without ever reading it. Once
+    // Git has exited and both outputs are drained, no further input can
+    // reach Git. Preserve its diagnostics for rejected patches.
+    let done = async {
+        // A cancelled drain must not short-circuit the wait and release
+        // the writer lock before the process has been reaped.
+        let (output, status) = tokio::try_join!(drain, wait)?;
+        let output = output.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled Git output drain",
+            )
+        })?;
+        Ok::<_, std::io::Error>((output, status))
+    };
+    tokio::pin!(done);
+    let (write_result, ((stdout, stderr), status)) = tokio::select! {
+        biased;
+        result = write => (result, done.await?),
+        output = &mut done => (Err(std::io::ErrorKind::BrokenPipe.into()), output?),
+    };
+    if let Err(error) = write_result
+        && (error.kind() != std::io::ErrorKind::BrokenPipe || status.success())
+    {
+        return Err(error);
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) trait GitCommandExt {
+    fn output_cancellable(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send;
+}
+
+impl GitCommandExt for tokio::process::Command {
+    fn output_cancellable(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send {
+        output(self, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn cancellable_output_drains_while_writing_input() -> anyhow::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let mut command = in_dir_async(repo.path());
+        command.args([
+            "-c",
+            "alias.pipe-test=!head -c 262144 /dev/zero; cat >/dev/null",
+            "pipe-test",
+        ]);
+        let input = vec![b'x'; 262144];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            with_isolated_processes(output(&mut command, Some(&input))),
+        )
+        .await??;
+        assert!(result.status.success());
+        assert_eq!(result.stdout.len(), 262144);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_stdin_close_preserves_failure_but_rejects_incomplete_success()
+    -> anyhow::Result<()> {
+        let input = vec![b'x'; 4 * 1024 * 1024];
+        for isolated in [false, true] {
+            for exit in [0, 42] {
+                let mut command = tokio::process::Command::new("sh");
+                command.kill_on_drop(true).args([
+                    "-c",
+                    &format!(
+                        "exec 0<&-; printf stdout-marker; printf stderr-marker >&2; exit {exit}"
+                    ),
+                ]);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    if isolated {
+                        with_isolated_processes(output(&mut command, Some(&input))).await
+                    } else {
+                        output(&mut command, Some(&input)).await
+                    }
+                })
+                .await?;
+                if exit == 0 {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+                } else {
+                    let result = result?;
+                    assert_eq!(result.status.code(), Some(exit));
+                    assert_eq!(result.stdout, b"stdout-marker");
+                    assert_eq!(result.stderr, b"stderr-marker");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_output_rejects_excess_on_either_stream() -> anyhow::Result<()> {
+        for isolated in [false, true] {
+            for redirect in ["", ">&2"] {
+                let mut command = tokio::process::Command::new("sh");
+                command.kill_on_drop(true).args([
+                    "-c",
+                    &format!("head -c 1048576 /dev/zero {redirect}; exec sleep 300"),
+                ]);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    if isolated {
+                        with_isolated_processes(output_limited(&mut command, 4096)).await
+                    } else {
+                        output_limited(&mut command, 4096).await
+                    }
+                })
+                .await?;
+                assert_eq!(result.unwrap_err().to_string(), "Git output limit exceeded");
+            }
+        }
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .kill_on_drop(true)
+            .args(["-c", "printf done; printf warn >&2"]);
+        let output = output_limited(&mut command, 4).await?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done");
+        assert_eq!(output.stderr, b"warn");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn process_isolation_is_scoped_to_preparation() -> anyhow::Result<()> {
+        for isolated in [false, true] {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "ps -o pgid= -p $$"]);
+            let result = if isolated {
+                with_isolated_processes(output(&mut command, None)).await?
+            } else {
+                output(&mut command, None).await?
+            };
+            assert!(result.status.success());
+            let group: i32 = String::from_utf8(result.stdout)?.trim().parse()?;
+            assert_eq!(group != rustix::process::getpgrp().as_raw_pid(), isolated);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exit_is_observed_while_descendants_hold_output_pipes() -> anyhow::Result<()> {
+        for isolated in [false, true] {
+            let mut command = tokio::process::Command::new("sh");
+            command.kill_on_drop(true).args([
+                "-c",
+                "parent=$$; (while kill -0 \"$parent\" 2>/dev/null; do sleep .01; done) & printf done",
+            ]);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                if isolated {
+                    with_isolated_processes(output(&mut command, None)).await
+                } else {
+                    output(&mut command, None).await
+                }
+            })
+            .await??;
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"done");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inherited_stdin_does_not_block_after_exit() -> anyhow::Result<()> {
+        let input = vec![b'x'; 4 * 1024 * 1024];
+        for exit in [0, 42] {
+            let mut command = tokio::process::Command::new("sh");
+            command.args([
+                "-c",
+                &format!("exec 3<&0; sleep 5 <&3 >/dev/null 2>&1 & echo rejected >&2; exit {exit}"),
+            ]);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                output(&mut command, Some(&input)),
+            )
+            .await?;
+            if exit == 0 {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+            } else {
+                let result = result?;
+                assert_eq!(result.status.code(), Some(exit));
+                assert_eq!(result.stderr, b"rejected\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn normal_exit_kills_pipe_holder_and_unregisters_group() -> anyhow::Result<()> {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "sleep 60 & echo $$ $!; exit 0"]);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            with_isolated_processes(output(&mut command, None)),
+        )
+        .await??;
+        assert!(result.status.success());
+        let pids = std::str::from_utf8(&result.stdout)?
+            .split_whitespace()
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(pids.len(), 2);
+        assert_group_stopped(pids).await
+    }
+
+    #[tokio::test]
+    async fn cancelled_writer_escalates_and_stops_draining_inherited_pipes() -> anyhow::Result<()> {
+        use std::time::Duration;
+        for isolated in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let mut command = tokio::process::Command::new("sh");
+            command.kill_on_drop(true).current_dir(dir.path()).arg("-c");
+            if isolated {
+                command.arg("trap '' TERM; sleep 60 & echo $$ $! > ready; wait");
+            } else {
+                // This helper inherits the foreground group. Give it an
+                // explicit way to exit even if the assertion fails.
+                command.arg(
+                    r#"(while test -d "$PWD" && ! test -e release; do sleep .05; done) &
+                       echo $$ $! > ready; exit 0"#,
+                );
+            }
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            let run = async {
+                let output = output_until_cancelled(&mut command, None, cancelled);
+                if isolated {
+                    with_shared_writer_processes(output).await
+                } else {
+                    output.await
+                }
+            };
+            let stop = async {
+                loop {
+                    let pids: Vec<i32> = std::fs::read_to_string(dir.path().join("ready"))
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .filter_map(|pid| pid.parse().ok())
+                        .collect();
+                    if pids.len() == 2 {
+                        drop(cancel);
+                        break pids;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (result, pids) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(10), run),
+                tokio::time::timeout(Duration::from_secs(10), stop)
+            );
+            let pids = pids?;
+            if !isolated {
+                std::fs::write(dir.path().join("release"), [])?;
+            }
+            match result? {
+                Ok(out) => assert!(!out.status.success()),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::Interrupted),
+            }
+            assert_group_stopped(pids).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_descendants_and_unregisters_the_group() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pids_path = directory.path().join("pids");
+        let mut command = tokio::process::Command::new("sh");
+        command.env("PID_FILE", &pids_path).args([
+            "-c",
+            "sleep 300 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > \"$PID_FILE\"; wait",
+        ]);
+        let pids = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::select! {
+                result = with_isolated_processes(output(&mut command, None)) => {
+                    panic!("stalled command returned: {result:?}");
+                }
+                pids = async {
+                    loop {
+                        let pids: Vec<i32> = std::fs::read_to_string(&pids_path)
+                            .unwrap_or_default().split_whitespace()
+                            .filter_map(|pid| pid.parse().ok()).collect();
+                        if pids.len() == 2 { break pids; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => pids,
+            }
+        })
+        .await?;
+        assert_group_stopped(pids).await
+    }
+
+    async fn assert_group_stopped(pids: Vec<i32>) -> anyhow::Result<()> {
+        for registry in [
+            &crate::process_group::LIVE_GROUPS,
+            &crate::process_group::SHARED_WRITER_GROUPS,
+        ] {
+            assert!(!registry.lock().unwrap().contains(&pids[0]));
+        }
+        for pid in pids {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+                    if stat.is_err()
+                        || stat.is_ok_and(|s| {
+                            s.rsplit_once(") ")
+                                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
 
     /// The marker that must only ever appear in this module.
     const RAW_CONSTRUCTOR: &str = "Command::new(\"git\")";
