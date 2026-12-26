@@ -15,6 +15,8 @@ Bugs that cause **silent miscompilation (`wrong-code`)**, **ABI breakage**, or *
   - Target backend / RTL miscompilations: missing condition-code (`CC_REG`) or scratch register clobbers in `define_insn`/`define_split`, missing earlyclobber (`=&`), wrong `SUBREG` big-endian byte/lane offsets, or ABI/calling-convention mismatches.
 - **Target Runtime Library Bugs (`libstdc++`, `libgcc`, `libgomp`, `libatomic`, `libgfortran`)**: Memory corruption, use-after-free, data races, buffer overflows, or wrong results in runtime code linked into user binaries.
 
+- **`PROP_*` advertised but work can be skipped, with a miscompiling consumer**: A pass that advertises a `PROP_*` (`PROP_gimple_lbitint`, `PROP_gimple_lomp`, `PROP_ssa`, ...) in `properties_provided` but whose added bail-out/early exit can skip the work that establishes it, with a nameable consumer (a later loop in the same pass, a later pass gate/execute, RTL expansion) that silently miscompiles.
+
 ## High
 
 Bugs that **crash the compiler on valid code (`ice-on-valid-code`)**, **reject valid programs (`rejects-valid`)**, **corrupt compiler host memory**, or **break `-fcompare-debug` / bootstrap**:
@@ -26,6 +28,8 @@ Bugs that **crash the compiler on valid code (`ice-on-valid-code`)**, **reject v
   - Holding a pointer or reference into a `vec<>`, `auto_vec<>`, `hash_table<>`, or `hash_map<>` across an operation (`safe_push`, `put`, recursive call) that can reallocate the container.
   - Host undefined behavior in compiler code (signed integer overflow, shift by `>= width` or `1 << bit` instead of `HOST_WIDE_INT_1U << bit`, uninitialized variable read) that breaks bootstrap or `--enable-checking`.
 
+- **`PROP_*` advertised but work can be skipped**: A pass that advertises a `PROP_*` (`PROP_gimple_lbitint`, `PROP_gimple_lomp`, `PROP_ssa`, ...) in `properties_provided` but whose added bail-out/early exit can skip the work that establishes it, with a nameable consumer (a later loop in the same pass, a later pass gate/execute, RTL expansion) that aborts (an ICE).
+
 ## Medium
 
 Bugs that **crash on invalid code (`ice-on-invalid-code`)**, **accept invalid code (`accepts-invalid`)**, **hang/explode compile time (`compile-time-hog`)**, **leak host memory**, or **break non-default target builds**:
@@ -35,9 +39,13 @@ Bugs that **crash on invalid code (`ice-on-invalid-code`)**, **accept invalid co
 - **Host Memory / Resource Leaks**: Missing `BITMAP_FREE`, `vec::release()`, `free()`, or `fclose()` on early return or error paths.
 - **Cross-Target / Configuration Build Breakage**: Unused variables/functions or missing declarations under `#ifdef TARGET_*` that fail `-Werror` bootstrap on other targets.
 
+- **Unbounded per-element full-CFG work**: A bail-out/early exit that makes a per-element full-CFG walk (`O(K * (V + E))` for `K` switches over a `V`-node/`E`-edge CFG) reachable from plausible generated code, with no `--param`, flag, or short-circuit to bound it.
+
 ## Low
 
 Minor defects with no crash, miscompilation, or build failure:
 - Inaccurate `location_t` diagnostic source locations.
 - GCC internal diagnostic format string violations (e.g., using raw `'...'` or backticks instead of `%qs`, `%<...%>`, `%qE`, `%qD`, `%qT`).
 - Redundant dead code or minor logic inconsistencies that do not alter external behavior.
+
+- **Bounded compile-time work**: The same per-element full-CFG work as the Medium case, but bounded by a short-circuit, flag, or `--param`.
