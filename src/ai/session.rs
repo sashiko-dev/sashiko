@@ -49,13 +49,18 @@ impl std::fmt::Display for SessionFailure {
 impl std::error::Error for SessionFailure {}
 
 /// Result of validating a session's final response.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
     /// The response was invalid but can be retried.
     /// Contains a feedback message to append to the LLM prompt.
+    #[error("{0}")]
     FormatViolation(String),
     /// A fatal error that cannot be resolved by retrying.
+    #[error("{0}")]
     Fatal(String),
+    /// The selected response explicitly reports an incomplete review.
+    #[error(transparent)]
+    NonCompletion(anyhow::Error),
 }
 
 /// Action to take upon encountering a provider error.
@@ -105,6 +110,11 @@ pub trait LlmSession: Send {
 
     /// Optional context tag for logging.
     fn context_tag(&self) -> Option<String> {
+        None
+    }
+
+    /// Stable workflow name for correlating usage with a conversation.
+    fn stage_name(&self) -> Option<&'static str> {
         None
     }
 
@@ -246,7 +256,16 @@ impl<'a> SessionRunner<'a> {
         S: LlmSession,
     {
         // Retain one native conversation through turns and validation retries.
-        let mut conversation_id = uuid::Uuid::new_v4();
+        let stage = session.stage_name();
+        let new_conversation = || {
+            let id = uuid::Uuid::new_v4();
+            if let Some(stage) = stage {
+                tracing::debug!(target: "sashiko::ai::usage", "stage_context {}",
+                    serde_json::json!({"conversation":id, "stage":stage}));
+            }
+            id
+        };
+        let mut conversation_id = new_conversation();
         let agent_tools = self.provider.uses_agent_tools();
         let mut _conversation =
             agent_tools.then(|| super::conversation::Guard::new(self.provider, conversation_id));
@@ -411,11 +430,16 @@ impl<'a> SessionRunner<'a> {
                     }
                     AiErrorClass::Fatal | AiErrorClass::RetrySession => {
                         let has_active_tools = sent.tools.as_ref().is_some_and(|t| !t.is_empty());
-                        match session.handle_provider_error(
-                            &e,
-                            provider_error_retries,
-                            has_active_tools,
-                        ) {
+                        let action = if super::codex_cli::is_incomplete_error(&e) {
+                            ErrorAction::Fail
+                        } else {
+                            session.handle_provider_error(
+                                &e,
+                                provider_error_retries,
+                                has_active_tools,
+                            )
+                        };
+                        match action {
                             ErrorAction::RetryWithFeedback(feedback) => {
                                 provider_error_retries = provider_error_retries.saturating_add(1);
                                 if provider_error_retries > self.max_provider_error_retries {
@@ -436,7 +460,7 @@ impl<'a> SessionRunner<'a> {
                                 // a new ID, so a daemon close cannot cancel
                                 // the replacement's requests.
                                 if agent_tools {
-                                    conversation_id = uuid::Uuid::new_v4();
+                                    conversation_id = new_conversation();
                                     _conversation = Some(super::conversation::Guard::new(
                                         self.provider,
                                         conversation_id,
@@ -600,6 +624,20 @@ impl<'a> SessionRunner<'a> {
                         &total_usage,
                     ));
                 }
+                Result::Err(ValidationError::NonCompletion(err)) => {
+                    // The provider may have cached this turn before the stage
+                    // selected the JSON object. Keep the terminal cause across
+                    // worker IPC just as for a whole-response failure.
+                    for request in rejected.iter().chain(std::iter::once(&sent)) {
+                        self.provider.forget(request).await;
+                    }
+                    let message = err.to_string();
+                    return Err(err.context(SessionFailure {
+                        message,
+                        history: log_history,
+                        usage: total_usage,
+                    }));
+                }
             }
         }
     }
@@ -614,12 +652,14 @@ mod tests {
 
     struct MockProvider {
         responses: Mutex<VecDeque<AiResponse>>,
+        forgotten: Mutex<Vec<AiRequest>>,
     }
 
     impl MockProvider {
         fn new(responses: Vec<AiResponse>) -> Self {
             Self {
                 responses: Mutex::new(responses.into()),
+                forgotten: Mutex::new(Vec::new()),
             }
         }
     }
@@ -630,6 +670,10 @@ mod tests {
             let mut q = self.responses.lock().unwrap();
             q.pop_front()
                 .ok_or_else(|| anyhow::anyhow!("No more mock responses"))
+        }
+
+        async fn forget(&self, request: &AiRequest) {
+            self.forgotten.lock().unwrap().push(request.clone());
         }
 
         fn get_capabilities(&self) -> ProviderCapabilities {
@@ -735,6 +779,10 @@ mod tests {
     impl LlmSession for StrictSession {
         type Output = String;
 
+        fn stage_name(&self) -> Option<&'static str> {
+            Some("strict")
+        }
+
         fn system_prompt(&self) -> String {
             "system".to_string()
         }
@@ -753,6 +801,98 @@ mod tests {
                 _ => Err(ValidationError::FormatViolation("not valid".to_string())),
             }
         }
+    }
+
+    struct TerminalErrorProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl AiProvider for TerminalErrorProvider {
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            *self.calls.lock().unwrap() += 1;
+            Err(crate::ai::RemoteAiError {
+                message: "Review blocked: MALFORMED_FUNCTION_CALL".into(),
+                class: AiErrorClass::Fatal,
+                terminal_non_completion: true,
+            }
+            .into())
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "terminal-error".into(),
+                context_window_size: 4096,
+            }
+        }
+    }
+
+    struct RetryAllErrorsSession;
+
+    #[async_trait]
+    impl LlmSession for RetryAllErrorsSession {
+        type Output = Value;
+
+        fn system_prompt(&self) -> String {
+            "system".into()
+        }
+
+        fn initial_user_prompt(&self) -> String {
+            "initial prompt".into()
+        }
+
+        async fn call_tool(&mut self, _name: &str, _args: Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+
+        fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
+            crate::workflow::output::parse_session_json(response.content.as_deref().unwrap_or(""))
+        }
+
+        fn handle_provider_error(
+            &mut self,
+            _error: &anyhow::Error,
+            _attempt: usize,
+            _has_active_tools: bool,
+        ) -> ErrorAction {
+            ErrorAction::RetryWithFeedback("retry".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_non_completion_evicts_rejected_turns_without_retrying() {
+        let provider = MockProvider::new(vec![
+            text_response("invalid JSON"),
+            text_response(
+                r#"Result: {"findings":[],"sashiko_completed":false,"reason":"Missing context."}"#,
+            ),
+            text_response("{}"),
+        ]);
+        let error = SessionRunner::new(&provider)
+            .run(&mut RetryAllErrorsSession)
+            .await
+            .err()
+            .expect("the selected failure must end the review");
+        assert!(error.to_string().contains("Missing context."));
+        assert!(error.is::<SessionFailure>());
+        assert!(crate::ai::is_non_retryable_review_error(&error));
+        assert!(crate::ai::codex_cli::is_incomplete_error(&error));
+        assert_eq!(provider.responses.lock().unwrap().len(), 1);
+        assert_eq!(provider.forgotten.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn terminal_non_completion_skips_session_error_hook() {
+        let provider = TerminalErrorProvider {
+            calls: Mutex::new(0),
+        };
+        let error = SessionRunner::new(&provider)
+            .run(&mut RetryAllErrorsSession)
+            .await
+            .err()
+            .expect("terminal errors stop the session");
+        assert!(error.to_string().contains("Review blocked"));
+        assert_eq!(*provider.calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -828,6 +968,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn feedback_retry_traces_both_conversations_for_the_same_stage() -> Result<()> {
+        use tracing::instrument::WithSubscriber;
+
+        struct RetryOnce(RecordingProvider);
+        #[async_trait]
+        impl AiProvider for RetryOnce {
+            fn uses_agent_tools(&self) -> bool {
+                true
+            }
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                self.0.get_capabilities()
+            }
+            async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                let response = self.0.generate_content(request).await?;
+                if self.0.conversation_ids().len() == 1 {
+                    anyhow::bail!("MALFORMED_FUNCTION_CALL");
+                }
+                Ok(response)
+            }
+        }
+
+        // Parallel sessions share the stage_context callsite. Keep interest
+        // per dispatch even if a thread without a subscriber gets there first.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("sashiko::ai::usage=debug")
+            .with_ansi(false)
+            .with_writer(log.reopen()?)
+            .finish();
+        let provider = RetryOnce(RecordingProvider::new(vec![text_response("valid"); 2]));
+        SessionRunner::new(&provider)
+            .run(&mut StrictSession)
+            .with_subscriber(subscriber)
+            .await?;
+
+        let ids = provider.0.conversation_ids();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let contexts = std::fs::read_to_string(log.path())?
+            .lines()
+            .filter_map(|line| line.split_once("stage_context "))
+            .map(|(_, json)| serde_json::from_str::<Value>(json))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(
+            contexts,
+            ids.iter()
+                .map(|id| serde_json::json!({"conversation":id, "stage":"strict"}))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn daemon_backoff_does_not_sleep_again_or_use_session_retries() {
         struct BackedOff(std::sync::atomic::AtomicUsize);
@@ -844,6 +1038,7 @@ mod tests {
                     return Err(crate::ai::RemoteAiError {
                         message: "already waited".into(),
                         class: AiErrorClass::RetrySession,
+                        terminal_non_completion: false,
                     }
                     .into());
                 }

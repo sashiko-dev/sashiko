@@ -70,6 +70,35 @@ pub fn redact_secret(s: &str) -> String {
     redacted_user_url.to_string()
 }
 
+/// Parse a whole model response without extracting examples from prose.
+/// Keep provider checks and stage validation on the same JSON syntax.
+pub(crate) fn parse_json_response<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> serde_json::Result<T> {
+    let unfenced = strip_leading_json_fence(text);
+    let cleaned = clean_json_string(unfenced);
+    match serde_json::from_str(&cleaned) {
+        Err(err) if cleaned != unfenced => serde_json::from_str(unfenced).map_err(|_| err),
+        result => result,
+    }
+}
+
+/// Unwrap a single leading Markdown fence around a JSON response. Leave
+/// unfenced text and incomplete blocks for the caller's normal validation.
+fn strip_leading_json_fence(text: &str) -> &str {
+    let Some(body) = text
+        .trim_start()
+        .strip_prefix("```")
+        .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+    else {
+        return text;
+    };
+    match body.trim_end().strip_suffix("```") {
+        Some(inner) => inner.trim_end(),
+        None => text,
+    }
+}
+
 /// Cleans a JSON string by escaping unescaped control characters inside string literals.
 ///
 /// This is particularly useful for parsing LLM-generated JSON, which sometimes

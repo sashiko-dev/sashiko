@@ -412,6 +412,10 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
         self.context_tag.clone()
     }
 
+    fn stage_name(&self) -> Option<&'static str> {
+        Some(self.stage.name)
+    }
+
     fn response_format(&self) -> Option<AiResponseFormat> {
         if self.recitation_fallback_active {
             return None;
@@ -535,14 +539,9 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
 
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
         let text = response.content.as_deref().unwrap_or("");
-        match self.stage.output_format.validate_with_recitation_fallback(
-            text,
-            self.state,
-            self.recitation_fallback_active,
-        ) {
-            Ok(parsed) => Ok(parsed),
-            Err(violation) => Err(ValidationError::FormatViolation(violation)),
-        }
+        self.stage
+            .output_format
+            .validate_session(text, self.state, self.recitation_fallback_active)
     }
 
     fn handle_provider_error(

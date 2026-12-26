@@ -359,8 +359,33 @@ pub struct AiRequest {
     pub conversation_id: Option<uuid::Uuid>,
 }
 
+pub(crate) type FailedUsageReporter = Arc<dyn Fn(String, AiUsage) + Send + Sync>;
+
 tokio::task_local! {
     pub static LOG_CONTEXT: String;
+    /// Report failures from inside the retry loop, including calls that are
+    /// followed by a successful retry. Successes use the response path.
+    pub(crate) static FAILED_USAGE: FailedUsageReporter;
+}
+
+/// Observe usage that will not appear in an AiResponse without hiding an
+/// enclosing review budget or scan counter. Capture the outer scope now:
+/// a transport may finish accounting on another task after cancellation.
+pub(crate) fn observe_failed_usage(
+    record: impl Fn(&AiUsage) + Send + Sync + 'static,
+) -> FailedUsageReporter {
+    let outer = FAILED_USAGE.try_with(Arc::clone).ok();
+    Arc::new(move |model, usage| {
+        record(&usage);
+        if let Some(report) = &outer {
+            report(model, usage);
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn report_failed_usage(model: String, usage: AiUsage) {
+    let _ = FAILED_USAGE.try_with(|report| report(model, usage));
 }
 
 pub fn get_log_prefix() -> String {
@@ -444,18 +469,29 @@ pub(crate) struct RemoteAiErrorPayload {
     pub message: String,
     #[serde(flatten)]
     pub class: AiErrorClass,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_non_completion: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl RemoteAiErrorPayload {
     #[cfg(any(feature = "server", test))]
-    pub fn new(message: String, class: AiErrorClass) -> Self {
-        Self { message, class }
+    pub fn new(message: String, class: AiErrorClass, terminal_non_completion: bool) -> Self {
+        Self {
+            message,
+            class,
+            terminal_non_completion,
+        }
     }
 
     pub fn into_error(self) -> RemoteAiError {
         RemoteAiError {
             message: self.message,
             class: self.class,
+            terminal_non_completion: self.terminal_non_completion,
         }
     }
 }
@@ -466,6 +502,7 @@ impl RemoteAiErrorPayload {
 pub struct RemoteAiError {
     pub message: String,
     pub class: AiErrorClass,
+    pub terminal_non_completion: bool,
 }
 
 pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -734,6 +771,10 @@ impl AiUsage {
     }
 }
 
+/// Accounting bucket for a measured delta spanning multiple models. It is
+/// not a provider model name or the identity of the answering model.
+pub(crate) const UNATTRIBUTED_USAGE: &str = "(unattributed)";
+
 /// Models and reported usage involved in one completed provider response.
 /// A refused attempt can consume tokens even when another model answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,11 +819,17 @@ pub trait AiProvider: Send + Sync {
     /// Release a completed or cancelled stage's native resources.
     fn close_conversation(&self, _id: uuid::Uuid) {}
 
-    /// Resolve run-scoped capabilities before cache lookup or request pacing.
+    /// Resolve run-scoped capabilities before request pacing and admission.
     /// Wrappers may call this repeatedly or concurrently, so share any setup
     /// across calls. Providers without a preflight step can use the default no-op.
     async fn prepare(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Resolve just the capabilities needed to key a cached response.
+    /// A cache hit need not start a provider with a static identity.
+    async fn prepare_cache(&self) -> Result<()> {
+        self.prepare().await
     }
 
     /// If this provider is a `CachingAiProvider`, wraps its inner provider with
@@ -833,6 +880,17 @@ pub trait AiProvider: Send + Sync {
         false
     }
 
+    /// Place provider-specific cold-prefix admission outside the dispatch
+    /// limiter, while retaining the outer response cache and retry wrapper.
+    /// The default provider has no such admission step.
+    fn wrap_before_dispatch(
+        &self,
+        inner: Arc<dyn AiProvider>,
+        _budget: Option<Arc<dyn backoff_provider::RetryBudget>>,
+    ) -> Arc<dyn AiProvider> {
+        inner
+    }
+
     /// Returns the capabilities and constraints of this provider.
     fn get_capabilities(&self) -> ProviderCapabilities;
 
@@ -848,6 +906,13 @@ pub trait AiProvider: Send + Sync {
     /// instead of replaying them.
     fn cache_identity(&self) -> String {
         self.get_capabilities().model_name
+    }
+
+    /// A versioned namespace for transports with incompatible prompts or
+    /// tool formats. Unlike model and configuration strings, this is fixed
+    /// by the provider and must match even when resuming across models.
+    fn cache_transport(&self) -> Option<&'static str> {
+        None
     }
 
     /// Returns the model that answered a completed request. Providers that
@@ -1448,6 +1513,7 @@ pub mod gemini;
 pub mod goose_cli;
 pub mod kiro_cli;
 pub mod logging_provider;
+pub(crate) mod non_completion;
 pub mod ollama;
 pub mod openai;
 pub mod openai_common;
@@ -1466,6 +1532,7 @@ pub mod vector_search;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 pub mod vllm;
+mod wait_trace;
 pub use session::{ErrorAction, LlmSession, SessionFailure, SessionRunner, ValidationError};
 
 /// Recursively removes `thought_signature` and `thoughtSignature` fields from a JSON value.
@@ -1543,6 +1610,7 @@ impl IpcRegistry {
             return Err(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             });
         }
         if map.insert(tx_id, tx).is_some() {
@@ -1727,6 +1795,7 @@ pub(crate) fn start_stdin_reader(registry: Arc<IpcRegistry>) -> tokio::task::Joi
             .abort_all(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             })
             .await;
     })
@@ -2000,7 +2069,7 @@ mod tests {
                 json!({"message": "x", "class": "retry_session"}),
             ),
         ] {
-            let payload = RemoteAiErrorPayload::new("x".to_string(), class);
+            let payload = RemoteAiErrorPayload::new("x".to_string(), class, false);
             let serialized = serde_json::to_value(&payload)?;
             assert_eq!(serialized, expected);
             let round_trip: RemoteAiErrorPayload = serde_json::from_value(serialized)?;
@@ -2009,9 +2078,23 @@ mod tests {
             let err = RemoteAiError {
                 message: "remote error".to_string(),
                 class,
+                terminal_non_completion: false,
             };
             assert_eq!(err.ai_error_class(), class);
         }
+
+        let terminal =
+            RemoteAiErrorPayload::new("review incomplete".to_string(), AiErrorClass::Fatal, true);
+        let wire = serde_json::to_value(&terminal)?;
+        assert_eq!(wire["terminal_non_completion"], true);
+        let decoded: RemoteAiErrorPayload = serde_json::from_value(wire)?;
+        assert!(decoded.into_error().terminal_non_completion);
+
+        let legacy: RemoteAiErrorPayload = serde_json::from_value(json!({
+            "message": "old worker error",
+            "class": "fatal"
+        }))?;
+        assert!(!legacy.into_error().terminal_non_completion);
 
         let err = serde_json::from_value::<RemoteAiErrorPayload>(json!({
             "message": "x",
@@ -2071,6 +2154,7 @@ mod tests {
                 RemoteAiError {
                     message: msg.to_string(),
                     class,
+                    terminal_non_completion: false,
                 },
                 class,
             );
@@ -2385,6 +2469,7 @@ mod tests {
             .abort_all(RemoteAiError {
                 message: "IPC channel disconnected (stdin closed)".to_string(),
                 class: AiErrorClass::Fatal,
+                terminal_non_completion: false,
             })
             .await;
 
@@ -2599,6 +2684,7 @@ mod tests {
             class: AiErrorClass::Transient {
                 retry_after: DEFAULT_RETRY_AFTER,
             },
+            terminal_non_completion: false,
         }
         .into();
         assert!(!is_non_retryable_review_error(&transient_err));

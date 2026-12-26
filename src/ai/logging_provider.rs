@@ -54,6 +54,10 @@ impl AiProvider for LoggingProvider {
         self.inner.prepare().await
     }
 
+    async fn prepare_cache(&self) -> Result<()> {
+        self.inner.prepare_cache().await
+    }
+
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
         let turn = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
         // The worker tags requests with their patch context (e.g. "[ps:0 p:1] ").
@@ -128,6 +132,10 @@ impl AiProvider for LoggingProvider {
 
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
+    }
+
+    fn cache_transport(&self) -> Option<&'static str> {
+        self.inner.cache_transport()
     }
 
     fn response_model(&self, request: &AiRequest) -> String {

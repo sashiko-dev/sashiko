@@ -86,11 +86,56 @@ enum PatchResult {
     Cancelled,
 }
 
+#[derive(Default)]
+struct ReviewUsage {
+    by_model: HashMap<String, AiUsage>,
+    uncached: usize,
+    output: usize,
+}
+
+impl ReviewUsage {
+    fn charge(
+        &mut self,
+        models: impl IntoIterator<Item = (String, AiUsage)>,
+        usage: Option<&AiUsage>,
+        limits: &crate::settings::ReviewSettings,
+    ) -> Result<(), ReviewError> {
+        for (model, count) in models {
+            self.by_model.entry(model).or_default().accumulate(&count);
+        }
+        if let Some(usage) = usage {
+            self.uncached = self.uncached.saturating_add(usage.uncached_tokens());
+            self.output = self.output.saturating_add(usage.completion_tokens);
+        }
+        if limits.max_total_tokens > 0 && self.uncached > limits.max_total_tokens {
+            return Err(ReviewError::BudgetExceeded(format!(
+                "Token budget exceeded: {} uncached input + output tokens used > {} limit",
+                self.uncached, limits.max_total_tokens
+            )));
+        }
+        if limits.max_total_output_tokens > 0 && self.output > limits.max_total_output_tokens {
+            return Err(ReviewError::BudgetExceeded(format!(
+                "Output token budget exceeded: {} output tokens used > {} limit",
+                self.output, limits.max_total_output_tokens
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn can_retry_worker_result(output: &Value, retries: u32, max_retries: u32) -> bool {
+    retries < max_retries && output["terminal_non_completion"] != true
+}
+
 fn review_model_label(output: &Value, configured_model: &str) -> String {
     let Some(models) = output["model_usage"].as_object() else {
         return configured_model.to_string();
     };
-    let mut names = models.keys().cloned().collect::<Vec<_>>();
+    let mut names = models
+        .keys()
+        .filter(|name| *name != crate::ai::UNATTRIBUTED_USAGE)
+        .cloned()
+        .collect::<Vec<_>>();
     names.sort();
     match names.len() {
         0 => configured_model.to_string(),
@@ -3568,6 +3613,7 @@ impl Reviewer {
 
             match result {
                 Ok(mut json_output) => {
+                    let can_retry = can_retry_worker_result(&json_output, retries, max_retries);
                     let patches_status = json_output["patches"].as_array();
                     let target_applied = patches_status
                         .and_then(|arr| arr.iter().find(|p| p["index"] == index))
@@ -3709,7 +3755,7 @@ impl Reviewer {
                                 "Review tool returned error for ps={} idx={}: {}",
                                 patchset_id, index, error_msg
                             );
-                            if retries < max_retries {
+                            if can_retry {
                                 retries += 1;
                                 // Keep the review row In Review and hand it to the next
                                 // attempt so an intermediate retry never writes a Failed row
@@ -4156,7 +4202,7 @@ impl Reviewer {
                                 );
                                 return Ok(PatchResult::Success);
                             } else {
-                                if retries < max_retries {
+                                if can_retry {
                                     retries += 1;
                                     // Keep the review row In Review and hand it to the next
                                     // attempt so an intermediate retry never writes a Failed row
@@ -4204,7 +4250,7 @@ impl Reviewer {
                             let error_msg = json_output["error"]
                                 .as_str()
                                 .unwrap_or("Missing review content");
-                            if retries < max_retries {
+                            if can_retry {
                                 retries += 1;
                                 // Keep the review row In Review and hand it to the next
                                 // attempt so an intermediate retry never writes a Failed row
@@ -4253,7 +4299,7 @@ impl Reviewer {
                         let error_msg = json_output["error"]
                             .as_str()
                             .unwrap_or("Tool failed to return patch status");
-                        if retries < max_retries {
+                        if can_retry {
                             retries += 1;
                             // Keep the review row In Review and hand it to the next
                             // attempt so an intermediate retry never writes a Failed row
@@ -4335,7 +4381,10 @@ impl Reviewer {
                         .downcast_ref::<ReviewError>()
                         .is_some_and(|re| matches!(re, ReviewError::BudgetExceeded(_)));
                     error!("Review execution failed for {}: {}", patchset_id, e);
-                    if !budget_exceeded && retries < max_retries {
+                    if !budget_exceeded
+                        && !crate::ai::codex_cli::is_incomplete_error(&e)
+                        && retries < max_retries
+                    {
                         retries += 1;
                         // Keep the review row In Review and hand it to the next
                         // attempt so an intermediate retry never writes a Failed row
@@ -4774,6 +4823,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                     (WorkerStderrLevel::Error, msg) => error!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Warn, msg) => warn!("[review-bin] {}", msg),
                     (WorkerStderrLevel::Info, msg) => info!("[review-bin] {}", msg),
+                    (WorkerStderrLevel::StageContext, msg) => {
+                        debug!(target: "sashiko::ai::usage", "{}", msg)
+                    }
                     (WorkerStderrLevel::Debug, msg) => debug!("[review-bin] {}", msg),
                     (WorkerStderrLevel::AcpTrace, msg) => {
                         tracing::trace!(target: "sashiko::ai::acp_events", "[review-bin] {}", msg)
@@ -4794,7 +4846,6 @@ async fn run_review_tool_with_cmd_and_overrides(
 
     let stdin_writer = Arc::new(tokio::sync::Mutex::new(stdin));
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::time::Instant as TokioInstant;
     use tokio::time::{timeout, timeout_at};
@@ -4819,24 +4870,20 @@ async fn run_review_tool_with_cmd_and_overrides(
     let provider: Arc<dyn AiProvider> = crate::ai::decorate_uncached(provider, move |p| {
         let limited: Arc<dyn AiProvider> = Arc::new(
             crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider::new(
-                p,
+                p.clone(),
                 llm_semaphore.clone(),
             )
             .with_budget(Some(deadline_budget.clone()))
             .with_quota(Some(quota_manager.clone())),
         );
+        let admitted = p.wrap_before_dispatch(limited, Some(deadline_budget.clone()));
         let backoff: Arc<dyn AiProvider> =
             Arc::new(crate::ai::backoff_provider::BackoffProvider::new(
-                limited,
+                admitted,
                 quota_manager.clone(),
                 Some(deadline_budget.clone()),
             ));
-        // Gate Turn-1 KV-cache warming here (inside any parent CachingAiProvider
-        // and outside BackoffProvider) so stdio-* worker subprocesses never place
-        // WarmTurnGateProvider outside the parent SQLite response cache.
-        Arc::new(crate::workflow::warm_gate::WarmTurnGateProvider::new(
-            backoff,
-        ))
+        crate::workflow::WarmTurnGateProvider::wrap_if_needed(backoff)
     });
 
     let mut spawned_tasks = Vec::new();
@@ -4856,11 +4903,22 @@ async fn run_review_tool_with_cmd_and_overrides(
             let mut lines = reader.lines();
             let mut final_result: Option<Value> = None;
 
-            let total_tokens_used = Arc::new(AtomicUsize::new(0));
-            let total_output_tokens_used = Arc::new(AtomicUsize::new(0));
-            let model_usage = Arc::new(Mutex::new(HashMap::<String, AiUsage>::new()));
+            let review_usage = Arc::new(Mutex::new(ReviewUsage::default()));
 
             let (abort_tx, mut abort_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
+            let report_failure = {
+                let totals = review_usage.clone();
+                let limits = settings.review.clone();
+                let abort = abort_tx.clone();
+                Arc::new(move |model, count: AiUsage| {
+                    let result = totals.lock().unwrap_or_else(|p| p.into_inner())
+                        .charge([(model, count.clone())], Some(&count), &limits);
+                    if let Err(err) = result {
+                        // A full channel already has an abort queued.
+                        let _ = abort.try_send(err.into());
+                    }
+                })
+            };
             let mut cancel_interval = tokio::time::interval(Duration::from_secs(2));
             cancel_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -4962,9 +5020,8 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let provider_clone = provider.clone();
                                         let settings_clone = settings.clone();
                                         let stdin_clone = stdin_writer.clone();
-                                        let total_tokens_used_clone = total_tokens_used.clone();
-                                        let total_output_tokens_used_clone = total_output_tokens_used.clone();
-                                        let model_usage_clone = model_usage.clone();
+                                        let usage = review_usage.clone();
+                                        let report_failure = report_failure.clone();
                                         let abort_tx_clone = abort_tx.clone();
 
                                         let handle = tokio::spawn(async move {
@@ -4989,9 +5046,9 @@ async fn run_review_tool_with_cmd_and_overrides(
                                             }
 
                                             let ctx_tag = req.context_tag.clone().unwrap_or_default();
-                                            let generation = generate_for_worker(
+                                            let generation = crate::ai::FAILED_USAGE.scope(report_failure, generate_for_worker(
                                                 provider_clone.as_ref(), &req, endpoint, ctx_tag,
-                                            );
+                                            ));
                                             let resp_payload = match conversation_stop {
                                                 Some(stop) => tokio::select! {
                                                     biased;
@@ -5011,30 +5068,11 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                     let usage_by_model = provenance
                                                         .map(|p| p.usage_by_model)
                                                         .unwrap_or_else(|| vec![(answer_model.clone(), p.usage.clone().unwrap_or_default())]);
-                                                    {
-                                                        let mut totals = model_usage_clone.lock().unwrap_or_else(|poison| poison.into_inner());
-                                                        for (model, usage) in usage_by_model {
-                                                            totals.entry(model).or_default().accumulate(&usage);
-                                                        }
-                                                    }
-                                                    if let Some(usage) = &p.usage {
-                                                        let cached = usage.cached_tokens.unwrap_or(0);
-                                                        let uncached_input = usage.prompt_tokens.saturating_sub(cached);
-                                                        let current_total = total_tokens_used_clone.fetch_add(uncached_input + usage.completion_tokens, Ordering::SeqCst) + uncached_input + usage.completion_tokens;
-                                                        let current_output = total_output_tokens_used_clone.fetch_add(usage.completion_tokens, Ordering::SeqCst) + usage.completion_tokens;
-                                                        let token_budget = settings_clone.review.max_total_tokens;
-                                                        if token_budget > 0 && current_total > token_budget {
-                                                            let err_msg = format!("Token budget exceeded: {} uncached input + output tokens used > {} limit", current_total, token_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
-
-                                                        let output_budget = settings_clone.review.max_total_output_tokens;
-                                                        if output_budget > 0 && current_output > output_budget {
-                                                            let err_msg = format!("Output token budget exceeded: {} output tokens used > {} limit", current_output, output_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
+                                                    let charge = usage.lock().unwrap_or_else(|p| p.into_inner())
+                                                        .charge(usage_by_model, p.usage.as_ref(), &settings_clone.review);
+                                                    if let Err(err) = charge {
+                                                        let _ = abort_tx_clone.send(err.into()).await;
+                                                        return;
                                                     }
 
                                                     if let Some(tool_calls) = &p.tool_calls
@@ -5073,7 +5111,11 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 Err(e) => {
                                                     let class = classify_ai_error(&e);
                                                     let message = format!("{e:#}");
-                                                    let payload = RemoteAiErrorPayload::new(message, class);
+                                                    let payload = RemoteAiErrorPayload::new(
+                                                        message,
+                                                        class,
+                                                        crate::ai::codex_cli::is_incomplete_error(&e),
+                                                    );
                                                     let reply = json!({
                                                         "type": "error",
                                                         "tx_id": tx_id,
@@ -5161,8 +5203,8 @@ async fn run_review_tool_with_cmd_and_overrides(
 
             // Return result
             if let Some(mut res) = final_result {
-                let usage = model_usage.lock().unwrap_or_else(|poison| poison.into_inner());
-                res["model_usage"] = serde_json::to_value(&*usage)?;
+                let usage = review_usage.lock().unwrap_or_else(|poison| poison.into_inner());
+                res["model_usage"] = serde_json::to_value(&usage.by_model)?;
                 Ok(res)
             } else {
                 Err(anyhow::anyhow!("Review tool finished without valid result"))
@@ -6246,6 +6288,7 @@ enum WorkerStderrLevel {
     Error,
     Warn,
     Info,
+    StageContext,
     Debug,
 }
 
@@ -6258,6 +6301,11 @@ fn classify_worker_stderr_line(line: &str, log_turns: bool) -> (WorkerStderrLeve
         return (WorkerStderrLevel::Warn, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("DEBUG ") {
+        // Level-only worker logs lose the tracing target. Keep the stage
+        // and conversation mapping visible under the parent's usage filter.
+        if rest.starts_with("stage_context {") {
+            return (WorkerStderrLevel::StageContext, rest);
+        }
         return (WorkerStderrLevel::Debug, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("TRACE ") {
@@ -6339,6 +6387,18 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn terminal_worker_result_overrides_remaining_retries() {
+        let mut output =
+            json!({"error":"review failed","patches":[{"index":1,"status":"applied"}]});
+        assert!(can_retry_worker_result(&output, 0, 3));
+        assert!(!can_retry_worker_result(&output, 3, 3));
+        output["terminal_non_completion"] = json!(true);
+        assert!(!can_retry_worker_result(&output, 0, 3));
+        output["terminal_non_completion"] = json!(false);
+        assert!(can_retry_worker_result(&output, 0, 3));
+    }
+
+    #[test]
     fn review_label_reflects_the_models_that_answered_or_were_refused() {
         assert_eq!(review_model_label(&json!({}), "primary"), "primary");
         assert_eq!(
@@ -6347,7 +6407,7 @@ mod tests {
         );
         assert_eq!(
             review_model_label(
-                &json!({"model_usage": {"primary": {}, "fallback": {}}}),
+                &json!({"model_usage": {"primary": {}, "fallback": {}, "(unattributed)": {}}}),
                 "primary"
             ),
             "mixed:fallback+primary"
@@ -8929,6 +8989,8 @@ exit 0
         impl AiProvider for RoutedProvider {
             async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
                 if request.context_tag.as_deref() == Some("error") {
+                    crate::ai::report_failed_usage("primary".into(), usage(4));
+                    crate::ai::report_failed_usage("fallback".into(), usage(2));
                     return Err(anyhow::anyhow!("inner").context("middle").context("outer"));
                 }
                 Ok(AiResponse {
@@ -8989,7 +9051,7 @@ printf '{"patchset_id":1,"last_reply":%s}\n' "$last"
         );
         assert_eq!(
             output["model_usage"],
-            json!({"primary": usage(11), "fallback": usage(5)})
+            json!({"primary": usage(15), "fallback": usage(7)})
         );
         let mut rows = db
             .conn
@@ -9051,6 +9113,58 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
 
         let ids = provider.ids.lock().unwrap().clone();
         assert_eq!(ids, vec![Some(id), None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_calls_can_exhaust_either_budget_before_backoff() -> Result<()> {
+        struct FailedProvider;
+        #[async_trait]
+        impl AiProvider for FailedProvider {
+            async fn generate_content(&self, _: AiRequest) -> Result<AiResponse> {
+                crate::ai::report_failed_usage(
+                    "primary".into(),
+                    AiUsage {
+                        prompt_tokens: 20,
+                        cached_tokens: Some(15),
+                        completion_tokens: 4,
+                        total_tokens: 24,
+                        reasoning_tokens: None,
+                    },
+                );
+                // The parent must not wait for another response to enforce the limit.
+                std::future::pending().await
+            }
+
+            fn get_capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    model_name: "primary".into(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        for (total, output, expected) in [
+            (8, 0, "9 uncached input + output tokens used"),
+            (9, 3, "4 output tokens used"),
+        ] {
+            let mut settings = Settings::new()?;
+            settings.database.url = ":memory:".into();
+            settings.review.max_total_tokens = total;
+            settings.review.max_total_output_tokens = output;
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_two_request_mock(settings, Arc::new(FailedProvider)),
+            )
+            .await?
+            .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<ReviewError>(),
+                    Some(ReviewError::BudgetExceeded(message)) if message.contains(expected)
+                ),
+                "{err:#}"
+            );
+        }
         Ok(())
     }
 
@@ -11205,6 +11319,17 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
     #[test]
     fn test_classify_worker_stderr_line_routes_levels_and_panics() {
+        let context = r#"stage_context {"conversation":"id","stage":"Planning"}"#;
+        for log_turns in [false, true] {
+            assert_eq!(
+                classify_worker_stderr_line(&format!("DEBUG {context}"), log_turns),
+                (WorkerStderrLevel::StageContext, context)
+            );
+            assert_eq!(
+                classify_worker_stderr_line("DEBUG other stage_context {}", log_turns).0,
+                WorkerStderrLevel::Debug
+            );
+        }
         assert_eq!(
             classify_worker_stderr_line("ERROR Failed to parse patch", false),
             (WorkerStderrLevel::Error, "Failed to parse patch")

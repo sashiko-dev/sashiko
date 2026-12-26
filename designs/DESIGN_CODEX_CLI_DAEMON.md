@@ -1,0 +1,394 @@
+# Share the local Codex daemon between review stages
+
+In shared-server mode, the interactive Codex CLI uses a local app-server
+daemon as its backend. Sashiko connects to that same daemon and uses the
+operator's existing Codex login. Each review stage has its own conversation.
+
+Previously, Sashiko launched `codex exec` and sent the entire transcript
+after every tool call. Keeping a stage's thread open lets Sashiko send
+just the new messages without starting another process.
+
+## Daemon discovery
+
+Keep `provider = "codex-cli"` and require the local Codex app-server
+daemon. The new base instructions and tool format are not part of
+the request that Sashiko hashes. Version the cache key so an upgrade
+cannot replay answers from `codex exec`, even with `--resume`.
+Probe `codex app-server daemon version` when the review needs model
+metadata or a thread. Resolve automatic tiers before cache lookup.
+With multiple routes, also resolve defaults for routes without an
+explicit effort. Only those defaults affect the response-cache key.
+Otherwise defer discovery until the first uncached request. Finish shared model
+discovery before acquiring request permits, pacing or active deadlines.
+Coalesce concurrent probes and catalog lookups. Share failures for a
+short cooldown, respecting longer rate-limit delays. Keep the error
+classification for callers that require a stable cache identity.
+If only recording for later use, skip recording on discovery failure
+and let the live request proceed with the available settings.
+If the cached socket is missing or refuses the connection, rediscover
+and reconnect once before submitting a turn. Do not invalidate a newer
+discovery result.
+
+Use the running daemon's Unix socket. Only on an explicit `notRunning`
+response, run `codex app-server daemon start` with no overrides. Accept
+a concurrent start by another client. With `auto_start = false` in
+`[ai.codex_cli]`, require an already running daemon. Local commands
+using settings from the invoking, target or reused checkout require one
+unless the operator enables startup through the environment. The
+Sashiko daemon applies the same rule to settings in its target checkout
+before creating providers. Apply the rule if a required checkout cannot
+be resolved. Check both the supplied and Git-resolved paths for review
+benchmarks. A possible bare repository inside a checkout cannot hide
+that checkout's settings.
+Report an error if daemon support is unavailable. Codex owns startup
+settings, login and service lifetime. Do not restart or stop the service.
+
+## Model discovery
+
+Ask that same daemon for `model/list` on a short-lived connection.
+Include hidden models, follow opaque cursors and bound the whole lookup.
+The review owns discovery, initialization and the catalog request.
+Cancelling the first waiting stage leaves the lookup running for the
+remaining stages. Drop the connection if the review ends.
+Codex manages the freshness of its own catalog.
+
+Use each model's `availableAccessPrograms.cyber` for automatic tier
+selection. If the catalog is incomplete or a model has no recognized
+programs, leave automatic selection to Codex. Explicit settings still
+apply. Codex knows the effective context limit; send the full input
+and surface its errors instead of estimating the limit from another
+process's catalog.
+
+## Stage ownership
+
+Use [app-server v2](https://developers.openai.com/codex/app-server/)
+JSON-RPC over the local daemon's WebSocket transport. Check the Unix
+peer's user ID before sending data. Give each active conversation its
+own connection and ephemeral thread. This keeps concurrent stages
+independent without a shared reader, request router or global turn lock.
+Run discovery and startup commands in empty temporary
+directories. Keep an empty temporary working directory alive for the
+lifetime of each thread, including follow-ups and interruption. Create,
+resolve and remove directories on blocking workers. Retire idle
+connections outside the queue lock. Neither the checkout nor the server
+runtime directory belongs in Codex's context.
+Set the read-only sandbox, noninteractive approvals, model and optional
+effort on the thread.
+
+Give each thread a short review role in place of the coding agent's
+base instructions. Keep project prompts, patches and tool output in
+the conversation. Ask Codex to omit unrelated context such as skills
+and environment details and disable native shell, search, image, app,
+plugin and delegation tools on this thread. Sashiko runs its own tools.
+Before starting or forking a thread, read the effective configuration
+in that empty directory. Require an explicit MCP server table. Disable
+each enabled server by name in the thread overrides; treat a missing
+enabled flag as true. If the lookup fails, the table is malformed or
+an enabled name cannot be addressed as one path component, stop before
+creating a thread. Do not log, cache or forward the configuration.
+Repeat the check for each new thread, not on follow-ups or cache hits.
+
+## Native stage tools
+
+Register only the stage's declared functions through the experimental
+`thread/start.dynamicTools` API. Omit the textual tool catalog and the
+JSON tool-call wrapper. Assistant text is always an answer, never a
+request to run a tool. Keep the stage's final output instructions.
+
+Accept `item/tool/call` only as a server request for the acknowledged
+thread and turn, with a declared name, object arguments and a fresh call
+ID. Server request IDs are independent of client request IDs. Reduce
+notifications as they arrive, including before acknowledgement and
+while a tool runs. Keep the latest answer and cumulative usage, streaming
+counters and pending calls in order, not a backlog of daemon events.
+Match early state to the acknowledged turn before dispatching a call.
+Continue to reject interactive requests, including approval prompts.
+
+Yield one normal tool call to the session runner per request. Its tool
+scope, repeat warnings, history, response cache and turn budget remain
+authoritative. While Codex waits, release the inference permit. On the
+next admitted request, check the stage UUID, settings, entire preceding
+transcript and matching tool result. Reply to the original RPC and
+continue the same turn. Account for cumulative usage only once across
+these boundaries. Never share an outstanding call between stages.
+
+Expire outstanding continuations after an idle timeout. On cancellation,
+eviction, expiry or a changed transcript, interrupt the waiting turn.
+Only a primary request may replay the full history on a fresh thread,
+including the tool-free final turn. A fallback requires its original
+live thread, including while returning a tool result. Restore the
+primary route for the next logical turn.
+Malformed JSON can still receive validation feedback on an idle thread
+when its history and usage baseline match.
+
+The daemon broadcasts lifecycle events for other threads to idle
+connections. Opt out of unused notifications. Like the Codex client,
+keep reading the socket between requests so broadcasts do not build
+up and WebSocket control frames are serviced. While a thread is parked,
+one reader owns its socket. Discard known idle notifications as they
+arrive without queuing them. Eviction drops the channel to the reader.
+On reclaim, the same reader checks the socket before returning ownership.
+The review future can be busy polling unrelated stages; it need not run
+between reclaim, sending the ping and reading the pong. Use one deadline
+starting at the reclaim request. Cancelling the request stops the reader.
+
+Before sending a delta, send a local WebSocket ping and drain any
+remaining lifecycle events up to the matching pong. Kernel readiness
+alone cannot show that the decoder has a partial frame buffered. Bound
+the handoff and probe by time, not by the number of idle messages. A close,
+a settings change or non-idle status for this thread, an ambiguous event
+or a failed probe prevents reuse. Check that the connection negotiated
+the capabilities required for the next turn. A catalog refresh cannot
+change the settings of a turn already waiting for a tool result.
+Idle traffic cannot extend retention or reset the active turn's
+progress timeout.
+
+Preserve the configured routes, per-review catalog and response provenance.
+Request the selected access program on each `turn/start`, not through
+daemon startup flags. Codex retains control of access.
+Start each new logical turn on the primary route. After a recorded cyber
+refusal or a completed turn with an explicit false completion marker,
+change the stage thread's model and effort with
+`thread/settings/update`, then continue the request with only new input.
+Require the recorded turn and the original live stage thread.
+A rejected `turn/start` did not record a turn, so stop there. Never
+reconstruct a refused request or copy its output into another thread.
+Never switch while a dynamic tool call is outstanding
+or after an uncertain turn outcome. A failed settings update leaves the
+old route active and reports an error. Retire the thread immediately
+when no further route is configured.
+An unset fallback effort requires the target model's advertised default.
+When returning to the primary model, restore the effort reported at
+thread creation before consulting the catalog. Compare effective
+efforts even when the model name stays the same. If the original
+effort is unknown and no default is available, start the next user
+turn on a fresh primary thread so the daemon applies its own default.
+
+## Incomplete reviews in completed turns
+
+A successful Codex turn can still report an incomplete review. Ask for a
+reserved JSON object with a false completion boolean and a brief reason.
+The daemon checks only whole JSON objects, including fenced answers.
+Text reports can quote the marker in a patch, so the daemon must not
+search prose for objects or inspect individual array entries.
+
+Check whole replies in both text and JSON stages so cached replies and
+other providers get the same validation before formatting checks or
+typed deserialization. When extracting a typed result from prose, check
+only the selected object. Evict a rejected reply from the cache.
+
+Missing or malformed reasons must not turn an explicit failure into a
+clean review. For legacy status and error notes, preserve populated
+results for normal validation.
+
+The exact false completion marker on an accepted, completed Codex turn
+authorizes trying the next configured route on that thread. Its reason
+is diagnostic; never infer a cyber tier or an unconfigured route from it.
+Legacy status text, replies from other providers, and explicit failures
+with no usable fallback remain terminal. Redact and bound their
+diagnostics, and carry that decision through the session, worker IPC
+and final worker result. The parent must record the failure without
+restarting the review on a fresh thread. Apply the same rule to daemon
+refusals outside a recorded turn. A best-effort batch retains all stage
+results, but a terminal error takes
+precedence over successful siblings and ordinary failures, even for
+optional stages. If the benchmark judge finds no structured verdict,
+check embedded objects for non-completion before looking for a verdict
+in plain text. A failure reason can itself contain the word "missed".
+
+Only readers with global bug visibility can see raw diagnostics from
+failed reviews. A model can quote private context without identifying
+its source, and patchset summaries omit transcripts and bug links.
+Keep the failure status and redacted structured findings public. Show
+the status when a result is withheld. A bug on another patch must not
+hide a public skip reason.
+
+## Cache reuse without shared history
+
+Keep common tool declarations in thread settings and the system text
+before each stage's question. Only the stage that produced
+a tool call can continue that conversation. Independent stages run in
+parallel once a common cold prefix has been warmed.
+
+Codex uses the source thread ID for cache routing on ephemeral forks,
+even when the child reports its own session ID. Reuse the source ID
+across invocations by forking an empty, named root thread
+into a new ephemeral thread for each conversation. Naming the root makes
+it durable without sending a model turn. Include the tool declarations
+in the template identity and check the saved declarations before using
+an inherited tool set. Never submit review input to the root, resume it, or
+delete Codex sessions.
+
+Keep a private local reference per daemon, Codex home, model and thread
+configuration. Exclude the temporary working directory and request data.
+Open and verify both cache subdirectories without following symlinks.
+Open the index relative to the verified directory handle on every retry.
+Serialize creation and replacement across processes, not model calls.
+Record the pending ID before naming the root. If publication fails,
+recheck that ID on the next request and wait at least five minutes
+before creating another session for the same configuration.
+Check the root's identity and empty history before use and check for
+changes during the fork. Compare the originator in the daemon response
+with the saved metadata. It identifies the daemon's first client, which
+need not be Sashiko. Replace missing or modified references. If
+sharing fails, warn and start an isolated ephemeral thread before sending
+any input. Check the same sandbox and model settings on both paths.
+
+## Cold-prefix admission
+
+The local review workflow's first-turn warm-up gate only covers stages
+inside one patch. A parallel series can start the same large static
+prefix on many patches before any one request has populated Codex's
+implicit prompt cache. Replace the per-patch gate with a single gate
+shared by the run-scoped Codex provider in both local and daemon reviews.
+Place it inside the response cache but before the dispatch
+limiter, so waiting siblings do not consume model permits or pacing
+slots that unrelated requests could use.
+
+For the primary model, reasoning effort and cyber access program,
+group initial turns by their exact tool definitions and both the
+leading 8 KiB of system text and the full system prompt. Require at
+least 4 KiB of system text; a shorter prefix is too weak a basis for
+delaying work. Use these hashes for scheduling, never for response
+reuse. Do not retain prompt text or persist the gate across review
+runs. Hash the tools and system text in the order Codex receives them.
+Keep routes separate. A policy-triggered fallback
+continues within the same admitted logical call and remains subject to
+the normal dispatch limit. Release the leader as soon as the primary
+finishes. A fallback does not participate in primary admission.
+Only a successful primary turn or a primary refusal with consumed prompt
+tokens marks the primary prefix warm. A fallback success cannot warm a
+primary route it did not use. Time spent waiting for a leader is charged
+as an idle quota wait, not active model execution, for patch deadlines.
+
+The first leader warms both the shared instructions and its full
+system prompt. Once the instructions are warm, one leader per new
+patch or scan chunk can run in parallel. Other first turns with the
+same system prompt wait for that leader. Both waits share a single
+deadline. Follow-up turns, unrelated groups and locally cached answers
+are not delayed. A successful turn warms the group. A completed cyber
+refusal also warms it if Codex reports positive prompt-token usage;
+otherwise a waiter becomes the next leader. Cancellation and failures
+release waiters without marking a group warm. Bound waiting so a stuck
+leader cannot stop the review indefinitely. Reconsider warmth after a
+short TTL, because Codex controls its cache lifetime.
+
+Record the actual wait duration alongside each Codex attempt and
+compare it with the daemon's cached-input counter. A shared prefix or
+a warm gate is not proof of a cache hit, and this mechanism does not
+promise an optimal concurrency setting or any particular token saving.
+
+A common routing key is not a cache write boundary. The current Codex
+app-server cannot mark an explicit provider cache breakpoint. Use its
+normal caching and measure cached input on each attempt. If Codex gains
+a supported breakpoint, the end of the common user input is the place
+to request it, without sharing stage history or changing message roles.
+Report why a follow-up sent a full transcript instead of a delta.
+Group matching tool and system prefixes in debug traces using a
+process-local identifier. Compare these groups with the actual cache
+counters without logging the text or inferring a hit from a match.
+Release each idle thread promptly when its owning connection closes.
+
+## Completion and failure
+
+Match responses by request ID and events by thread and turn. Take only
+the final assistant answer and report the change in cumulative usage,
+including cached input. If the final total is missing or regresses,
+return the answer without usage and retire the thread. Treat a missing
+answer, failed turn or unexpected
+server request as a failure, never as review text. Redact diagnostics
+and preserve the primary route's retry classification even when the
+failed attempt reported usage. Account for each reported token once,
+including failed calls before a retry. Charge the review's token and
+output limits and the rate limiter even when no response is returned.
+Never put failed-call charges into a later cached success. When a
+missing or regressed total leaves a gap between models, charge the next
+valid delta as unattributed and restart per-model accounting from that
+total. Keep the answering model separate from the accounting bucket.
+A failed fallback must not trigger
+backoff and restart the request on a new thread. Keep per-stage response
+provenance for up to 12 hours, without storing retry transcripts. Do not
+retry a submitted turn if its acknowledgement was lost: the daemon
+may already be processing it. Bound setup and idle waits; unrelated
+traffic does not count as progress. Do not impose transport-level
+counts or byte limits on valid notifications, tool calls or answers;
+the review's token and output budgets still apply. Do not evict parked
+threads, response provenance or warm-prefix groups solely because a
+review reaches a fixed number of stages. On cancellation, keep the
+request slot through bounded cleanup. Interrupt only our own
+turn and disconnect, leaving the shared server and other threads
+running. Suppress retries unless a terminal event or interrupt reply
+confirms termination.
+On a signal, cancel the foreground command and stop background review
+and bug-analysis jobs before draining active turns. Leave unfinished
+claims for restart rather than recording provider shutdown as a failure.
+Track directories continuously from creation through removal, including
+idle threads and work on blocking workers. Do not start more work or publish a
+partial worker response. A second signal stops local process groups,
+then allows a short interval for session cleanup and terminal restoration
+in parallel before exiting without waiting for Codex.
+
+## Diagnosing stalled reviews
+
+Trace admission, daemon RPCs and active turns separately from the final
+usage record. Correlate each wait with its review conversation and a
+process-local wait ID. Record the start, periodic elapsed time and the
+outcome, including a wait dropped by its caller. For a running turn,
+report the last matching event type and its age. Ignore unrelated
+traffic and use fixed labels instead of recording daemon-provided text.
+
+Observe the original future in place. Reporting must not change queue
+order, reset timeouts, restart reads or send keepalives. Do not schedule
+diagnostic timers when tracing is disabled.
+
+For a parked socket handoff, emit one payload-free summary on both
+success and failure. Record the elapsed time at reader reclaim, ping
+send and matching pong, the last phase, and the number of unrelated
+frames. Measure wake-to-next-poll and poll execution latency around the
+existing one-second deadline. A timeout with no pong and prompt polling
+points toward the peer or decoder; a late poll points toward local task
+scheduling. Correlate by conversation ID and keep the original deadline
+and socket traffic unchanged. Also time response-cache key creation,
+candidate enumeration and cache lookup so competing local work can be
+separated from socket delay without logging prompts or responses.
+
+Compute response cache keys and serialize transcripts on bounded blocking
+workers. A review may have many more outstanding stages than CPU cores.
+Keep database access and provider calls outside these jobs. Preserve the
+cache format and probe order, reusing the original canonical request on
+a resume miss. Cancellation must not release a worker slot early.
+
+Count visible response deltas and UTF-8 bytes across the whole turn,
+including retries. Report counts on the existing wait and usage records.
+For a stalled or repetitive response, allow the operator to opt in to
+an additional TRACE target. Emit one escaped record per accepted agent
+message delta as it is processed, without waiting for a timer, a complete
+message or the end of the turn. Use the turn wait ID to separate concurrent
+streams. Require a process environment switch as well as the log filter:
+ordinary verbose logging must not disclose review text. Never dump raw
+daemon traffic or reasoning events.
+
+Offer a separate, explicitly enabled message trace for debugging the
+visible conversation. Correlate prompts, deltas, complete assistant
+messages, tool requests and results, usage, retries and terminal status
+in order, including activity while the runner owns a tool. Restrict
+payloads to the review's own thread and turn. Keep configuration and
+private reasoning out of the trace. Treat the log as private review data.
+Defer early trace records until the acknowledgement identifies the
+turn. Spill large traces to an anonymous file, reserving space for
+replay across concurrent turns. On storage pressure, disable that
+turn's trace without rejecting the response. Serialize and emit records
+on blocking workers in wire order. Cancellation must interrupt the
+turn without waiting for replay to finish.
+
+## Validation
+
+Exercise discovery and the protocol with fake local peers, including
+concurrent creation, cross-run forks, stale parents, standalone fallback,
+changed history, cancellation, policy changes,
+malformed replies, and cumulative token counters. Check native calls
+before acknowledgement, call/result matching, parallel requests,
+rejected requests, cache replay and interruption during tool execution.
+Use synthetic data for a live tool smoke test. Process reuse alone does
+not establish token savings; compare actual usage on equivalent reviews
+before making a performance claim.
