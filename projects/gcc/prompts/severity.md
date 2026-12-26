@@ -32,7 +32,7 @@ Bugs that **crash the compiler on valid code (`ice-on-valid-code`)**, **reject v
 
 ## Medium
 
-Bugs that **crash on invalid code (`ice-on-invalid-code`)**, **accept invalid code (`accepts-invalid`)**, **hang/explode compile time (`compile-time-hog`)**, **leak host memory**, or **break non-default target builds**:
+Bugs that **crash on invalid code (`ice-on-invalid-code`)**, **accept invalid code (`accepts-invalid`)**, **hang/explode compile time (`compile-time-hog`)**, **leak host memory**, **break non-default target builds**, or **unintentionally lose a reachable optimization (dedup / constant fold / addressing-mode simplification) for a semantically sound shape without miscompiling**:
 - **`ice-on-invalid-code`**: Missing `error_mark_node` or `error_operand_p(t)` checks in language frontends or middle-end lowering that cause a `TREE_CHECK` failure, null dereference, or assertion crash after a prior user syntax/type error.
 - **`accepts-invalid` / Bogus Warnings**: Failing to diagnose ill-formed code or emitting false-positive warnings on valid constructs.
 - **`compile-time-hog`**: Non-terminating `match.pd` / RTL `combine` oscillation or unbounded quadratic/exponential walks without a visited `bitmap`/`hash_set` or `--param` limit.
@@ -40,6 +40,7 @@ Bugs that **crash on invalid code (`ice-on-invalid-code`)**, **accept invalid co
 - **Cross-Target / Configuration Build Breakage**: Unused variables/functions or missing declarations under `#ifdef TARGET_*` that fail `-Werror` bootstrap on other targets.
 
 - **Unbounded per-element full-CFG work**: A bail-out/early exit that makes a per-element full-CFG walk (`O(K * (V + E))` for `K` switches over a `V`-node/`E`-edge CFG) reachable from plausible generated code, with no `--param` limit or fixed structural bound capping it. A common-case flag or predicate short-circuit (e.g. `cfun->has_nonlocal_label`) does not bound the walk: once the flag is set the full `O(K * (V + E))` case is reachable.
+- **Lost dedup / constant fold from a narrowed canonicalization**: A patch that narrows, restricts, or splits a canonicalization and unintentionally drops a semantically sound IR shape it used to cover, costing duplicate IV candidates, a missed addressing-mode simplification, or a code-size regression — with no wrong-code. A shape intentionally gated out for soundness (`TYPE_OVERFLOW_UNDEFINED`, `!HONOR_NANS`, `-fstrict-enums` restrictions, undefined-behaviour-dependent folds) is a correctness fix and NOT a finding. Escalate to **Critical** only if the dropped canonicalization re-exposes a wrong-code root cause it was added to prevent (e.g. signed re-association overflow); give the concrete trigger, not a "potential" claim.
 
 ## Low
 
