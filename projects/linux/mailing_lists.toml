@@ -64,7 +64,6 @@ report_preexisting_bugs = true
 ["fuse-devel@lists.linux.dev"]
 ["linux-acpi@vger.kernel.org"]
 ["linux-arm-kernel@lists.infradead.org"]
-["linux-block@vger.kernel.org"]
 ["linux-bluetooth@vger.kernel.org"]
 ["linux-erofs@lists.ozlabs.org"]
 ["linux-f2fs-devel@lists.sourceforge.net"]
@@ -152,6 +151,9 @@ reply_to = ["author", "list"]
 
 ["linux-arm-msm@vger.kernel.org"]
 reply_to = ["author", "list"]
+
+["linux-block@vger.kernel.org"]
+embargo_hours = 24
 
 ["linux-ext4@vger.kernel.org"]
 reply_to = ["author", "list"]
