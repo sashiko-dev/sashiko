@@ -303,7 +303,7 @@ pub(super) struct Turn {
 
 #[derive(Clone, Copy)]
 enum PendingKind {
-    FailedTurn,
+    FailedTurn { undelivered_tool: bool },
     Answer(usize),
 }
 
@@ -400,18 +400,27 @@ fn prepare(
 
     if mode == ThreadUse::FailedTurn {
         let old = prior.context("Codex fallback requires the original failed thread")?;
+        let PendingKind::FailedTurn { undelivered_tool } = old.kind else {
+            bail!("Codex fallback has no matching live failed turn");
+        };
         ensure!(
-            matches!(old.kind, PendingKind::FailedTurn)
-                && old.expires > checked_at
+            old.expires > checked_at
                 && matches!(&old.thread, Continuation::Idle(_))
                 && old.key == retry_hash(request)?,
             "Codex fallback has no matching live failed turn"
         );
+        let text = if undelivered_tool
+            && let Some(last) = request.messages.last().filter(|m| m.role == AiRole::Tool)
+        {
+            format!(
+                "{}{RETRY_ON_THREAD}",
+                render_turns(std::slice::from_ref(last))
+            )
+        } else {
+            RETRY_ON_THREAD.to_owned()
+        };
         return Ok(Prepared {
-            prompt: Prompt {
-                text: RETRY_ON_THREAD.to_owned(),
-                prefix: None,
-            },
+            prompt: Prompt { text, prefix: None },
             thread: Some(old.thread),
             hash: Some(hash),
             replay_reason: None,
@@ -689,7 +698,7 @@ impl Daemon {
                     }
                 }
                 Err(error) => {
-                    if error.is::<super::RouteRejection>()
+                    if let Some(rejection) = error.downcast_ref::<super::RouteRejection>()
                         && matches!(&thread, Continuation::Idle(_))
                         && let Ok(Ok(key)) =
                             tokio::task::spawn_blocking(move || retry_hash(&request)).await
@@ -698,7 +707,9 @@ impl Daemon {
                             stage,
                             known - 1,
                             key,
-                            PendingKind::FailedTurn,
+                            PendingKind::FailedTurn {
+                                undelivered_tool: rejection.undelivered_tool,
+                            },
                             thread,
                             protocol::shutdown_signal(),
                         );

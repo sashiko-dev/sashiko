@@ -99,6 +99,7 @@ struct RouteRejection {
     kind: RouteRejectionKind,
     message: String,
     usage: Option<AiUsage>,
+    undelivered_tool: bool,
 }
 
 impl std::fmt::Display for RouteRejection {

@@ -113,6 +113,7 @@ pub(super) struct Failure {
     pub error: anyhow::Error,
     pub usage: super::turn::Usage,
     pub observed_effort: Option<String>,
+    pub idle: Option<super::Continuation>,
     pub shutting_down: bool,
 }
 
@@ -205,7 +206,7 @@ impl Waiting {
                     if !failure.shutting_down {
                         dispatch.attempt.outcome = "error";
                     }
-                    return Err(failure.error);
+                    return Ok((failure.idle, Err(failure.error)));
                 }
                 Err(_) => {
                     dispatch.attempt.outcome = "error";
@@ -252,9 +253,9 @@ impl Client {
 }
 
 impl Thread {
-    // A result may win before the read, but must not discard a frame
-    // already being decoded or traced. Only cancellation or the error
-    // deadline can interrupt that work.
+    // Drain any ready daemon frame before delivering a tool result so a
+    // buffered turn completion is not overtaken by a late tool reply; only
+    // cancellation or the error deadline can interrupt decoding or tracing.
     async fn tool_wait_step(
         &mut self,
         turn: &mut Turn,
@@ -262,10 +263,18 @@ impl Thread {
     ) -> Result<Option<ToolResult>> {
         let payload = tokio::select! {
             biased;
+            // wait_for_tool() already yielded on cooperative budget; poll
+            // unconstrained so a socket refill cannot yield past a
+            // kernel-buffered frame into resume when budget was 1.
+            frame = tokio::task::unconstrained(self.client.read_frame()) => {
+                let Some(payload) = frame? else {
+                    return Ok(None);
+                };
+                payload
+            }
             next = resume, if turn.deadline().is_none() => {
                 return next.map(Some).context("Codex tool request abandoned");
             }
-            payload = self.client.read_payload() => payload?,
         };
         let (msg, _) = self
             .client
@@ -294,6 +303,10 @@ impl Thread {
         resume: &mut oneshot::Receiver<ToolResult>,
     ) -> Result<ToolResult> {
         loop {
+            // Tungstenite can serve a burst without polling the socket. Yield
+            // here rather than inside read_frame() so exhausting cooperative
+            // budget cannot let resume overtake buffered daemon frames.
+            tokio::task::consume_budget().await;
             // After a non-retrying error, keep reading until completion,
             // retry or cleanup. Don't send results or dispatch parallel
             // calls while the daemon is ending the turn.
@@ -316,10 +329,25 @@ impl Thread {
                 Some(super::turn::Terminal::Completed) => {
                     bail!("Codex turn ended while awaiting a tool result");
                 }
-                Some(
-                    super::turn::Terminal::Failed { error, .. }
-                    | super::turn::Terminal::Interrupted(error),
-                ) => {
+                Some(super::turn::Terminal::Failed { error, explicit }) => {
+                    let tokens = turn.failed_usage(self).tokens();
+                    // The daemon never accepted this tool result.
+                    return Err(tokio::task::spawn_blocking(move || {
+                        if explicit {
+                            let mut err = super::turn_error(&error, tokens);
+                            if let Some(rejection) =
+                                err.downcast_mut::<super::super::RouteRejection>()
+                            {
+                                rejection.undelivered_tool = true;
+                            }
+                            err
+                        } else {
+                            super::remote_error(&error).into()
+                        }
+                    })
+                    .await?);
+                }
+                Some(super::turn::Terminal::Interrupted(error)) => {
                     // The daemon never accepted this tool result.
                     return Err(
                         tokio::task::spawn_blocking(move || super::remote_error(&error))

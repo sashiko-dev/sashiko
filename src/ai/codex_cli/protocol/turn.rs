@@ -89,6 +89,10 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    pub(super) fn tokens(&self) -> Option<Tokens> {
+        self.tokens
+    }
+
     pub(super) fn apply(self, attempt: &mut Attempt) {
         attempt.tokens = self.tokens;
         attempt.last_call = self.last_call;
@@ -375,6 +379,10 @@ impl Turn {
             return latest;
         }
         meter
+    }
+
+    pub(super) fn latest_total(&self) -> Option<Tokens> {
+        self.latest_meter().total
     }
 
     pub(super) fn failed_usage(&self, thread: &super::Thread) -> Usage {

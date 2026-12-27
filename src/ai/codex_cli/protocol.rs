@@ -499,21 +499,27 @@ impl Client {
 
     // Select on reading a whole frame, never on decoding it. A tool result
     // can arrive while a large notification is being decoded off-thread.
+    async fn read_frame(&mut self) -> Result<Option<tokio_tungstenite::tungstenite::Utf8Bytes>> {
+        let frame = self
+            .socket
+            .next()
+            .await
+            .ok_or_else(|| transient("Codex daemon disconnected"))?
+            .map_err(|e| socket_error("receive", e))?;
+        match frame {
+            Message::Text(payload) => Ok(Some(payload)),
+            Message::Ping(_) | Message::Pong(_) => Ok(None),
+            Message::Close(_) => Err(transient("Codex daemon closed the connection")),
+            _ => bail!("Codex daemon sent a non-text frame"),
+        }
+    }
+
     async fn read_payload(&mut self) -> Result<tokio_tungstenite::tungstenite::Utf8Bytes> {
         loop {
             // Tungstenite can serve a burst without polling the socket.
             tokio::task::consume_budget().await;
-            let frame = self
-                .socket
-                .next()
-                .await
-                .ok_or_else(|| transient("Codex daemon disconnected"))?
-                .map_err(|e| socket_error("receive", e))?;
-            match frame {
-                Message::Text(payload) => return Ok(payload),
-                Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Close(_) => return Err(transient("Codex daemon closed the connection")),
-                _ => bail!("Codex daemon sent a non-text frame"),
+            if let Some(payload) = self.read_frame().await? {
+                return Ok(payload);
             }
         }
     }
@@ -679,6 +685,7 @@ fn turn_error(error: &Value, tokens: Option<Tokens>) -> anyhow::Error {
         kind: super::RouteRejectionKind::CyberPolicy,
         message,
         usage: tokens.map(Tokens::usage),
+        undelivered_tool: false,
     }
     .into()
 }
@@ -1573,12 +1580,15 @@ impl Thread {
                 let _ = reply.send((Ok((idle, result)), None));
             } else if let (Some((failure, usage)), Err(error)) = (slot.failure, result) {
                 let observed_effort = self.effort.clone();
+                let retain = self.reusable && stage.is_some();
+                let idle = retain.then(|| Continuation::Idle(self.park()));
                 // Only publish the final error after any interrupt. An
                 // unconfirmed stop must not retain a retryable class.
                 let _ = failure.send(tools::Failure {
                     error,
                     usage,
                     observed_effort,
+                    idle,
                     shutting_down: *stop.borrow(),
                 });
             }
@@ -1598,6 +1608,7 @@ impl Thread {
             .as_mut()
             .context("missing Codex dispatch")?
             .attempt;
+        let has_next_route = attempt.has_next_route;
         attempt.observed_effort.clone_from(&self.effort);
         // The primary's account default alone is only informational.
         if self.effort_required {
@@ -1670,10 +1681,7 @@ impl Thread {
             bail!("Codex turn termination unknown; cannot safely retry");
         }
         if turn.completed()
-            && slot
-                .dispatch
-                .as_ref()
-                .is_some_and(|d| d.attempt.has_next_route)
+            && has_next_route
             && response
                 .as_ref()
                 .err()
@@ -1745,6 +1753,13 @@ impl Thread {
                             // reply until turn/interrupt has finished.
                             pending.resume.close();
                             let usage = turn.failed_usage(self);
+                            if turn.completed() && error.is::<super::RouteRejection>() {
+                                let tokens = usage.tokens();
+                                self.usage_gap = tokens.is_none();
+                                if tokens.is_some() {
+                                    self.usage = turn.latest_total();
+                                }
+                            }
                             if let Ok((mut next, _)) = pending.resume.try_recv() {
                                 next.attempt.observed_effort.clone_from(&self.effort);
                                 usage.apply(&mut next.attempt);
@@ -1868,6 +1883,7 @@ impl Thread {
                         kind: super::RouteRejectionKind::ModelReported,
                         message: incomplete.message(),
                         usage: tokens.map(Tokens::usage),
+                        undelivered_tool: false,
                     }
                     .into());
                 }
