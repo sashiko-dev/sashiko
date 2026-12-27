@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "sashiko"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
