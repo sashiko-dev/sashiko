@@ -2823,6 +2823,9 @@ pub const MAX_BUG_PREFETCH_FILES: usize = 3;
 pub const MAX_BUG_PREFETCH_SNIPPETS_PER_FILE: usize = 2;
 pub const MAX_BUG_PREFETCH_SNIPPETS_TOTAL: usize = 5;
 pub const MAX_BUG_SNIPPET_LINES: usize = 100;
+/// Upper bound on a single prefetched source blob; larger files are skipped
+/// before they are read and decoded.
+pub const MAX_BUG_PREFETCH_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 
 fn is_bug_prefetch_source_file(file: &str) -> bool {
     const ALLOWED_EXTS: &[&str] = &[
@@ -2898,24 +2901,94 @@ pub async fn prefetch_bug_locations(
         let mut output = String::new();
         let mut total_snippets = 0;
 
+        let git_object_type = |spec: &str| -> Option<String> {
+            let type_out = crate::git_cmd::in_dir(&worktree)
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "cat-file",
+                    "-t",
+                    "--end-of-options",
+                    spec,
+                ])
+                .output()
+                .ok()?;
+            if !type_out.status.success() {
+                return None;
+            }
+            Some(
+                String::from_utf8_lossy(&type_out.stdout)
+                    .trim()
+                    .to_string(),
+            )
+        };
+        let git_blob_size = |spec: &str| -> Option<u64> {
+            let size_out = crate::git_cmd::in_dir(&worktree)
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "cat-file",
+                    "-s",
+                    "--end-of-options",
+                    spec,
+                ])
+                .output()
+                .ok()?;
+            if !size_out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&size_out.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        enum BlobLookup {
+            Found(std::process::Output),
+            Oversized,
+            NotBlob,
+            Missing,
+        }
+        let git_load_blob = |spec: &str| -> BlobLookup {
+            // Only regular blobs are source files: a tree would list a
+            // directory and a gitlink commit would be expanded by git show
+            // past the size cap (or run a diff textconv helper).
+            match git_object_type(spec) {
+                Some(kind) if kind == "blob" => {}
+                Some(_) => return BlobLookup::NotBlob,
+                None => return BlobLookup::Missing,
+            }
+            let Some(size) = git_blob_size(spec) else {
+                return BlobLookup::Missing;
+            };
+            if size > MAX_BUG_PREFETCH_BLOB_BYTES {
+                return BlobLookup::Oversized;
+            }
+            match crate::git_cmd::in_dir(&worktree)
+                .args([
+                    "-c",
+                    "safe.bareRepository=all",
+                    "cat-file",
+                    "blob",
+                    "--end-of-options",
+                    spec,
+                ])
+                .output()
+            {
+                Ok(out) if out.status.success() => BlobLookup::Found(out),
+                _ => BlobLookup::Missing,
+            }
+        };
+
         for file in files {
             if total_snippets >= MAX_BUG_PREFETCH_SNIPPETS_TOTAL {
                 break;
             }
 
-            let git_output = crate::git_cmd::in_dir(&worktree)
-                .args([
-                    "-c",
-                    "safe.bareRepository=all",
-                    "show",
-                    "--end-of-options",
-                    &format!("{}:{}", master_sha_owned, file),
-                ])
-                .output();
-
-            let (out, actual_file) = match git_output {
-                Ok(o) if o.status.success() => (o, file.clone()),
-                _ => {
+            let spec = format!("{}:{}", master_sha_owned, file);
+            let (out, actual_file) = match git_load_blob(&spec) {
+                BlobLookup::Found(o) => (o, file.clone()),
+                BlobLookup::Oversized | BlobLookup::NotBlob => continue,
+                BlobLookup::Missing => {
                     // Try tracing rename forwards first
                     let last_commit = crate::git_cmd::in_dir(&worktree)
                         .args([
@@ -2930,6 +3003,7 @@ pub async fn prefetch_bug_locations(
                         ])
                         .output();
                     let mut resolved = None;
+                    let mut skip_file = false;
                     if let Ok(lc) = last_commit {
                         let sha = String::from_utf8_lossy(&lc.stdout).trim().to_string();
                         if !sha.is_empty() && !sha.starts_with('-') {
@@ -2957,20 +3031,19 @@ pub async fn prefetch_bug_locations(
                                                 parts[2],
                                             )
                                     {
-                                        let try_out = crate::git_cmd::in_dir(&worktree)
-                                            .args([
-                                                "-c",
-                                                "safe.bareRepository=all",
-                                                "show",
-                                                "--end-of-options",
-                                                &format!("{}:{}", master_sha_owned, next_path),
-                                            ])
-                                            .output();
-                                        if let Some(to) =
-                                            try_out.ok().filter(|t| t.status.success())
-                                        {
-                                            resolved = Some((to, next_path.to_string()));
-                                            break;
+                                        match git_load_blob(&format!(
+                                            "{}:{}",
+                                            master_sha_owned, next_path
+                                        )) {
+                                            BlobLookup::Found(to) => {
+                                                resolved = Some((to, next_path.to_string()));
+                                                break;
+                                            }
+                                            BlobLookup::Oversized | BlobLookup::NotBlob => {
+                                                skip_file = true;
+                                                break;
+                                            }
+                                            BlobLookup::Missing => {}
                                         }
                                     }
                                 }
@@ -2978,6 +3051,9 @@ pub async fn prefetch_bug_locations(
                         }
                     }
 
+                    if skip_file {
+                        continue;
+                    }
                     if resolved.is_none() {
                         // Fallback: check git log --follow backwards
                         let rename_cmd = crate::git_cmd::in_dir(&worktree)
@@ -2994,32 +3070,42 @@ pub async fn prefetch_bug_locations(
                             .output();
                         if let Some(ro) = rename_cmd.ok().filter(|r| r.status.success()) {
                             let stdout = String::from_utf8_lossy(&ro.stdout);
+                            let mut seen_paths = std::collections::HashSet::new();
+                            seen_paths.insert(file.as_str());
                             for line in stdout.lines() {
                                 let Some(trimmed) =
                                     crate::workflows::linux_scan::sanitize_repo_relative_path(line)
                                 else {
                                     continue;
                                 };
-                                if trimmed == file {
+                                if !seen_paths.insert(trimmed) {
                                     continue;
                                 }
-                                let try_out = crate::git_cmd::in_dir(&worktree)
-                                    .args([
-                                        "-c",
-                                        "safe.bareRepository=all",
-                                        "show",
-                                        "--end-of-options",
-                                        &format!("{}:{}", master_sha_owned, trimmed),
-                                    ])
-                                    .output();
-                                if let Some(to) = try_out.ok().filter(|t| t.status.success()) {
-                                    resolved = Some((to, trimmed.to_string()));
-                                    break;
+                                match git_load_blob(&format!(
+                                    "{}:{}",
+                                    master_sha_owned, trimmed
+                                )) {
+                                    BlobLookup::Found(to) => {
+                                        resolved = Some((to, trimmed.to_string()));
+                                        break;
+                                    }
+                                    // The historical path resolves to an
+                                    // oversized blob at master_sha: skip the
+                                    // file instead of probing older recreated
+                                    // paths that may be smaller.
+                                    BlobLookup::Oversized | BlobLookup::NotBlob => {
+                                        skip_file = true;
+                                        break;
+                                    }
+                                    BlobLookup::Missing => {}
                                 }
                             }
                         }
                     }
 
+                    if skip_file {
+                        continue;
+                    }
                     if let Some(r) = resolved {
                         r
                     } else {
@@ -8053,6 +8139,192 @@ Call Trace:
             res.contains("return 42;"),
             "Prefetch must trace renamed file and extract snippet: {}",
             res
+        );
+    }
+
+    fn init_prefetch_test_repo(path: &std::path::Path) {
+        crate::git_cmd::in_dir(path)
+            .args(["init"])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap();
+    }
+
+    fn exact_size_source(target: usize) -> String {
+        let mut content = String::with_capacity(target);
+        content.push_str("int ok_fn() {\n");
+        while content.len() < target {
+            let remaining = target - content.len();
+            if remaining == 1 {
+                content.push('\n');
+            } else {
+                let body = remaining.min(32) - 1;
+                content.push_str(&"x".repeat(body));
+                content.push('\n');
+            }
+        }
+        assert_eq!(content.len(), target);
+        content
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_bug_locations_skips_non_blob_objects() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        init_prefetch_test_repo(path);
+        let git = |args: &[&str]| {
+            let out = crate::git_cmd::in_dir(path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::create_dir(path.join("dir.c")).unwrap();
+        std::fs::write(path.join("dir.c/inner.c"), "int inner;\n").unwrap();
+        git(&["add", "dir.c/inner.c"]);
+        git(&["commit", "-m", "add a directory named dir.c"]);
+        let target = git(&["rev-parse", "HEAD"]);
+        // A gitlink whose commit object exists in this repository: cat-file
+        // -s reports only the commit header, while git show used to expand
+        // the full commit diff.
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{target},sub.c"),
+        ]);
+        git(&["commit", "-m", "add a gitlink named sub.c"]);
+
+        let tb = Arc::new(ToolBox::new(path.to_path_buf()));
+        let res = prefetch_bug_locations(
+            Some(&tb),
+            "HEAD",
+            &Some(json!([
+                {"file": "dir.c", "line": 1},
+                {"file": "sub.c", "line": 1}
+            ])),
+        )
+        .await;
+        assert_eq!(
+            res, "",
+            "a tree or gitlink path must not be rendered into prefetched source"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_bug_locations_blob_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        init_prefetch_test_repo(path);
+        let limit = MAX_BUG_PREFETCH_BLOB_BYTES as usize;
+        std::fs::write(path.join("exact.c"), exact_size_source(limit)).unwrap();
+        std::fs::write(path.join("over.c"), exact_size_source(limit + 1)).unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["commit", "-m", "test sources"])
+            .output()
+            .unwrap();
+
+        let tb = Arc::new(ToolBox::new(path.to_path_buf()));
+        let exact = prefetch_bug_locations(
+            Some(&tb),
+            "HEAD",
+            &Some(json!([{"file": "exact.c", "line": 1, "function_or_symbol": "ok_fn"}])),
+        )
+        .await;
+        assert!(
+            !exact.is_empty(),
+            "a blob exactly at the 2 MiB cap must be prefetched"
+        );
+        assert!(exact.contains("exact.c"));
+
+        let over = prefetch_bug_locations(
+            Some(&tb),
+            "HEAD",
+            &Some(json!([{"file": "over.c", "line": 1}])),
+        )
+        .await;
+        assert_eq!(over, "", "a blob one byte over the cap must be skipped");
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_bug_locations_blob_cap_on_rename_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        init_prefetch_test_repo(path);
+        let limit = MAX_BUG_PREFETCH_BLOB_BYTES as usize;
+        std::fs::write(path.join("old_big.c"), exact_size_source(limit + 1)).unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["add", "old_big.c"])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["commit", "-m", "add oversized old_big.c"])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["mv", "old_big.c", "new_big.c"])
+            .output()
+            .unwrap();
+        crate::git_cmd::in_dir(path)
+            .args(["commit", "-m", "rename oversized file"])
+            .output()
+            .unwrap();
+
+        let tb = Arc::new(ToolBox::new(path.to_path_buf()));
+        let res = prefetch_bug_locations(
+            Some(&tb),
+            "HEAD",
+            &Some(json!([{"file": "old_big.c", "line": 1}])),
+        )
+        .await;
+        assert_eq!(res, "", "an oversized renamed blob must also be skipped");
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_bug_locations_blob_cap_on_follow_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        init_prefetch_test_repo(path);
+        let limit = MAX_BUG_PREFETCH_BLOB_BYTES as usize;
+        let git = |args: &[&str]| {
+            let out = crate::git_cmd::in_dir(path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        std::fs::write(path.join("small_orig.c"), "int a;\n").unwrap();
+        git(&["add", "small_orig.c"]);
+        git(&["commit", "-m", "add small_orig.c"]);
+        git(&["mv", "small_orig.c", "big_old.c"]);
+        git(&["commit", "-m", "rename small_orig.c to big_old.c"]);
+        git(&["mv", "big_old.c", "target.c"]);
+        git(&["commit", "-m", "rename big_old.c to target.c"]);
+        git(&["rm", "-q", "target.c"]);
+        git(&["commit", "-m", "delete target.c"]);
+        // Reuse the historical paths at master: big_old.c is now oversized
+        // and small_orig.c is a small source file again.
+        std::fs::write(path.join("big_old.c"), exact_size_source(limit + 1)).unwrap();
+        std::fs::write(path.join("small_orig.c"), "int b;\n").unwrap();
+        git(&["add", "big_old.c", "small_orig.c"]);
+        git(&["commit", "-m", "recreate historical paths"]);
+
+        let tb = Arc::new(ToolBox::new(path.to_path_buf()));
+        let res = prefetch_bug_locations(
+            Some(&tb),
+            "HEAD",
+            &Some(json!([{"file": "target.c", "line": 1}])),
+        )
+        .await;
+        assert_eq!(
+            res, "",
+            "an oversized historical path must skip the file instead of prefetching an older smaller path"
         );
     }
 
