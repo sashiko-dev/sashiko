@@ -562,3 +562,9 @@ positive_review = "all"
 [["liveupdate@lists.linux.dev".baselines]]
 url = "https://git.kernel.org/pub/scm/linux/kernel/git/liveupdate/linux.git"
 branches = ["next", "fixes"]
+
+# x86@kernel.org is a forwarding alias with no lore archive or NNTP group.
+# Keep NNTP tracking off and match patches ingested via tracked lists (e.g. LKML).
+["x86@kernel.org"]
+track = false
+reply_to = ["author", "list"]
