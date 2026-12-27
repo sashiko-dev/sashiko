@@ -1894,23 +1894,27 @@ impl Reviewer {
     /// Returns the resolved SHA, or the error of the last resolution attempt.
     async fn fetch_missing_commit(
         repo_path: &Path,
-        mainline_remote: &str,
+        mainline_remote: Option<&str>,
         sha: &CommitId,
         candidates: &[BaselineResolution],
     ) -> Result<String> {
         // A base-commit that is already merged upstream comes straight from
-        // the mainline remote.
-        Self::try_fetch(repo_path, &["fetch", mainline_remote, sha.as_str()]).await;
-        if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
-            return Ok(resolved);
-        }
+        // the mainline remote. Without an identified mainline (for example an
+        // OpenJDK checkout whose origin is a non-trunk fork) there is no
+        // trusted remote to ask.
+        if let Some(mainline_remote) = mainline_remote {
+            Self::try_fetch(repo_path, &["fetch", mainline_remote, sha.as_str()]).await;
+            if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
+                return Ok(resolved);
+            }
 
-        // b4 can emit annotated tag object SHAs as base-commit (e.g. the tag
-        // object for v7.2-rc2). Those aren't fetchable by SHA, so pull tags
-        // from the mainline remote and retry.
-        Self::try_fetch(repo_path, &["fetch", mainline_remote, "--tags"]).await;
-        if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
-            return Ok(resolved);
+            // b4 can emit annotated tag object SHAs as base-commit (e.g. the tag
+            // object for v7.2-rc2). Those aren't fetchable by SHA, so pull tags
+            // from the mainline remote and retry.
+            Self::try_fetch(repo_path, &["fetch", mainline_remote, "--tags"]).await;
+            if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
+                return Ok(resolved);
+            }
         }
 
         // What is left is a base-commit that only exists in the tree the
@@ -1926,14 +1930,17 @@ impl Reviewer {
         let deadline = Instant::now() + FETCH_TIMEOUT;
         // The mainline remote answered above, and a candidate tree can carry
         // its local name, so recognise it by URL.
-        let mainline_url = crate::git_cmd::in_dir_async(repo_path)
-            .args(["remote", "get-url", "--end-of-options", mainline_remote])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        let mainline_url = match mainline_remote {
+            Some(mainline_remote) => crate::git_cmd::in_dir_async(repo_path)
+                .args(["remote", "get-url", "--end-of-options", mainline_remote])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            None => None,
+        };
 
         let mut asked: Vec<(&str, &str)> = Vec::new();
         for candidate in candidates {
@@ -1982,9 +1989,13 @@ impl Reviewer {
         // commit.  The baseline log is what a maintainer reads to find out
         // why their base-commit was ignored.
         get_commit_hash(repo_path, sha.as_str()).await.map_err(|e| {
-            let mut sources = vec![mainline_remote];
+            let mut sources: Vec<&str> = mainline_remote.into_iter().collect();
             sources.extend(asked.iter().map(|(name, _)| *name));
-            anyhow!("{} (not obtained from {})", e, sources.join(", "))
+            if sources.is_empty() {
+                e
+            } else {
+                anyhow!("{} (not obtained from {})", e, sources.join(", "))
+            }
         })
     }
 
@@ -2136,12 +2147,12 @@ impl Reviewer {
                     .baseline_registry
                     .is_merged_default_head(candidate, &baseline_sha)
                     .await
+                && let Some(mainline_ref) = ctx.baseline_registry.mainline_ref()
             {
                 current_log.push_str(&format!(
                     "{} is already merged into {}; deferring it until \
                      the other candidates have been tried.\n",
-                    baseline_sha,
-                    ctx.baseline_registry.mainline_ref()
+                    baseline_sha, mainline_ref
                 ));
                 attempts.push(BaselineAttempt {
                     baseline: format!("{} ({})", baseline_ref, baseline_sha),
@@ -4050,6 +4061,9 @@ impl Reviewer {
                                             }
                                             crate::project::ProjectId::BinutilsGdb => {
                                                 "sashiko:binutils_gdb_patch_review"
+                                            }
+                                            crate::project::ProjectId::Openjdk => {
+                                                "sashiko:openjdk_patch_review"
                                             }
                                         };
                                         let discovery_db = ctx.db.with_bug_actor(
@@ -6385,7 +6399,10 @@ mod tests {
         let db = Arc::new(Database::new(&settings.database).await?);
         let reviewer = Reviewer::new(db, settings).await;
 
-        assert_eq!(reviewer.baseline_registry.mainline_ref(), "origin/main");
+        assert_eq!(
+            reviewer.baseline_registry.mainline_ref().as_deref(),
+            Some("origin/main")
+        );
         Ok(())
     }
 

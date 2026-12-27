@@ -1,0 +1,13 @@
+# Per-mailing-list configuration for OpenJDK (--project openjdk).
+# This profile covers local review only: no list is tracked and nothing is
+# mailed. OpenJDK reviews go through GitHub pull requests on openjdk/jdk;
+# mailing-list tracking can be enabled later.
+
+[defaults]
+track = false
+embargo_hours = 0
+reply_to = []
+positive_review = "none"
+mute_all = true
+cc = []
+ignored_emails = []

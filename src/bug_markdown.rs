@@ -291,6 +291,8 @@ pub fn target_project_for_bug(settings: &Settings, bugid: &str) -> ProjectId {
         ProjectId::Llvm
     } else if lower.starts_with("binutils-gdb-") {
         ProjectId::BinutilsGdb
+    } else if lower.starts_with("openjdk-") {
+        ProjectId::Openjdk
     } else {
         settings.project.kind.unwrap_or_default()
     }
@@ -1637,6 +1639,7 @@ mod tests {
             ProjectId::E2fsprogs,
             ProjectId::Llvm,
             ProjectId::BinutilsGdb,
+            ProjectId::Openjdk,
         ] {
             let mut bug = sample_bug(&format!("{}-00112233", project.as_str()));
             bug.enrichments.push(enrichment(

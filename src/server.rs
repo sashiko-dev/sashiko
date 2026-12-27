@@ -978,6 +978,18 @@ fn release_tag_display_label(project: crate::project::ProjectId, tag: &str) -> O
             let rest = rest.strip_suffix("-release")?;
             is_two_part_version(rest).then(|| tag.to_string())
         }
+        // OpenJDK tags feature releases as `jdk-<major>-ga` and update
+        // releases in the jdkXXu repos as `jdk-<major>.<minor>.<patch>-ga`;
+        // feature build tags (`jdk-28+29`) are not releases.
+        ProjectId::Openjdk => {
+            let rest = tag.strip_prefix("jdk-")?;
+            let rest = rest.strip_suffix("-ga")?;
+            let ok = !rest.is_empty()
+                && rest
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+            ok.then(|| tag.to_string())
+        }
     }
 }
 
@@ -12600,6 +12612,22 @@ F:	net/
         );
         assert_eq!(
             release_tag_display_label(ProjectId::BinutilsGdb, "gdb-16-branchpoint"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Openjdk, "jdk-21-ga").as_deref(),
+            Some("jdk-21-ga")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Openjdk, "jdk-21.0.1-ga").as_deref(),
+            Some("jdk-21.0.1-ga")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Openjdk, "jdk-28+29"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Openjdk, "jdk-21"),
             None
         );
 
