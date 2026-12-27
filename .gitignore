@@ -15,6 +15,7 @@ third_party/qemu/
 third_party/e2fsprogs/
 third_party/llvm/
 third_party/binutils-gdb/
+third_party/openjdk/
 benchmarks/runs/
 review_trees/
 sashiko.log

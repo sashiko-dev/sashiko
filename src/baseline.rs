@@ -205,20 +205,19 @@ impl BaselineRegistry {
         })
     }
 
-    /// The remote-tracking ref of the mainline branch, such as `origin/master`.
-    pub fn mainline_ref(&self) -> String {
+    /// The remote-tracking ref of the mainline branch, such as `origin/master`,
+    /// or `None` when no mainline remote was identified.
+    pub fn mainline_ref(&self) -> Option<String> {
         let branch = mainline_branch(self.project);
-        format!("{}/{}", self.mainline_remote_name(), branch)
+        self.mainline_remote_name()
+            .map(|name| format!("{}/{}", name, branch))
     }
 
     /// Name of the identified mainline remote (Linus tree or origin), for
-    /// use as a git fetch target. Falls back to "origin" when none was
+    /// use as a git fetch target. Returns `None` when no mainline remote was
     /// identified.
-    pub fn mainline_remote_name(&self) -> &str {
-        self.mainline_remote
-            .as_ref()
-            .map(|(_, name)| name.as_str())
-            .unwrap_or("origin")
+    pub fn mainline_remote_name(&self) -> Option<&str> {
+        self.mainline_remote.as_ref().map(|(_, name)| name.as_str())
     }
 
     /// Whether a candidate is a remote's default HEAD that resolved to a
@@ -247,7 +246,10 @@ impl BaselineRegistry {
             _ => return false,
         }
 
-        let mainline_ref = format!("{}^{{commit}}", self.mainline_ref());
+        let Some(mainline_ref) = self.mainline_ref() else {
+            return false;
+        };
+        let mainline_ref = format!("{}^{{commit}}", mainline_ref);
         let tip = match run_offline_git(
             &self.repo_path,
             &[
@@ -1229,6 +1231,7 @@ fn ordered_mainline_remotes(
     remotes.dedup_by_key(|(_, name)| *name);
     if !remotes.iter().any(|(_, name)| name.as_str() == "origin")
         && let Some((url, name)) = fetch_remotes.iter().find(|(_, name)| name == "origin")
+        && (project != Some(ProjectId::Openjdk) || ProjectId::Openjdk.matches_upstream_url(url))
     {
         remotes.push((url, name));
     }
@@ -1263,6 +1266,7 @@ fn is_non_linux_project_url(url: &str) -> bool {
         || lower.contains("e2fsprogs")
         || lower.contains("llvm-project")
         || lower.contains("binutils-gdb")
+        || lower.contains("openjdk")
         || lower.contains("sashiko")
 }
 
@@ -1963,6 +1967,62 @@ mod tests {
         assert_eq!(
             extract_version_tag("[patch V1.1 02/38] x86: fix regression in v6.12"),
             Some("6.12".to_string())
+        );
+    }
+
+    #[test]
+    fn test_ordered_mainline_remotes_ignores_unrecognized_openjdk_origin() {
+        let remotes = vec![
+            (
+                "https://github.com/openjdk/jdk21u.git".to_string(),
+                "origin".to_string(),
+            ),
+            (
+                "https://github.com/openjdk/jdk.git".to_string(),
+                "upstream".to_string(),
+            ),
+        ];
+        let ordered = ordered_mainline_remotes(&remotes, Some(ProjectId::Openjdk));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["upstream"]
+        );
+
+        // With only an unrecognized origin, no OpenJDK mainline remote exists.
+        let only_update_origin = vec![(
+            "https://github.com/openjdk/jdk21u.git".to_string(),
+            "origin".to_string(),
+        )];
+        assert!(ordered_mainline_remotes(&only_update_origin, Some(ProjectId::Openjdk)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_openjdk_non_trunk_origin_has_no_mainline_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).await;
+        git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/openjdk/jdk21u.git",
+            ],
+        )
+        .await;
+
+        let registry = BaselineRegistry::new(repo, None, Some(ProjectId::Openjdk)).unwrap();
+        assert_eq!(registry.mainline_remote_name(), None);
+        assert_eq!(registry.mainline_ref(), None);
+        assert_eq!(
+            registry
+                .resolve_candidates(&[], "[PATCH] fix cleanup", None)
+                .await,
+            vec![BaselineResolution::LocalRef("HEAD".to_string())]
         );
     }
 
@@ -2824,7 +2884,7 @@ F: patterns/
             .await;
 
             let registry = BaselineRegistry::new(repo, None, Some(project)).unwrap();
-            assert_eq!(registry.mainline_ref(), "origin/main");
+            assert_eq!(registry.mainline_ref().as_deref(), Some("origin/main"));
             assert!(registry.entries.is_empty());
             assert_eq!(
                 registry
@@ -2839,7 +2899,7 @@ F: patterns/
 
             git(repo, &["remote", "add", "upstream", upstream]).await;
             let registry = BaselineRegistry::new(repo, None, Some(project)).unwrap();
-            assert_eq!(registry.mainline_ref(), "upstream/main");
+            assert_eq!(registry.mainline_ref().as_deref(), Some("upstream/main"));
             assert_eq!(
                 registry
                     .resolve_candidates(&[], "[PATCH] fix cleanup", None)
@@ -2860,7 +2920,7 @@ F: patterns/
 
             for project in [None, Some(ProjectId::Linux)] {
                 let registry = BaselineRegistry::new(repo, None, project).unwrap();
-                assert_eq!(registry.mainline_ref(), "linux/master");
+                assert_eq!(registry.mainline_ref().as_deref(), Some("linux/master"));
                 assert!(
                     registry
                         .resolve_candidates(&[], "[PATCH] fix cleanup", None)
