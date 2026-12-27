@@ -1203,11 +1203,12 @@ async fn slow_message_writer_preserves_tool_failure_at_cleanup_deadline() {
             None | Some(Err(_) | Ok(Message::Close(_)))
         ));
         trace.release.send(()).unwrap();
-        let error = waiting
+        let (idle, result) = waiting
             .resume("ok".into(), Attempt::new(&route, &request()))
             .await
-            .err()
-            .expect("expected tool failure");
+            .unwrap();
+        assert!(idle.is_none());
+        let error = result.expect_err("expected tool failure");
         assert!(error.to_string().contains("busy"), "{error:#}");
         assert!(matches!(
             classify_ai_error(&error),
@@ -3619,7 +3620,9 @@ async fn expired_or_mismatched_failed_turn_is_terminal() {
             stage: req.conversation_id.unwrap(),
             known: req.messages.len(),
             key: retry_hash(&req).unwrap(),
-            kind: PendingKind::FailedTurn,
+            kind: PendingKind::FailedTurn {
+                undelivered_tool: false,
+            },
             expires: if late_prepare {
                 checked_at + Duration::from_secs(1)
             } else if expired {
@@ -4875,6 +4878,319 @@ async fn tool_failure_reaches_the_next_dispatch_with_unbilled_usage() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn cyber_refusal_during_tool_wait_falls_back_with_undelivered_tool_result() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup_with(json!({
+        "effort":"medium",
+        "fallbacks":[{"model":"alternate","effort":"high","cyber_access_program":"daybreak_blue"}]
+    }));
+    timeout(Duration::from_secs(5), async {
+        let (mut req, mut peer) = tokio::join!(follow_up(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        tool_usage(&mut peer).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{
+                "id":"one","status":"failed",
+                "error":{"codexErrorInfo":"cyberPolicy","message":"refused during tool"}
+            }}),
+        )
+        .await;
+        // Let the actor park the live thread before the stage hands back the tool result.
+        peer.0
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+
+        let serve = async {
+            peer.switch_route("a", "alternate", "high").await;
+            let next = peer.read("turn/start").await;
+            assert_eq!(next["params"]["cyberAccessProgram"], "daybreakBlue");
+            let prompt = next["params"]["input"][0]["text"].as_str().unwrap();
+            assert!(prompt.contains("<tool_result id=\"c1\">"), "{prompt}");
+            assert!(prompt.contains("tool-response"), "{prompt}");
+            assert!(
+                prompt.contains("previous turn did not complete"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("initial-question"), "{prompt}");
+            peer.ack(&next, "two").await;
+            peer.event(
+                "a",
+                "two",
+                "thread/tokenUsage/updated",
+                json!({"tokenUsage":{"total":{"inputTokens":170,"outputTokens":20}}}),
+            )
+            .await;
+            peer.answer("a", "two", "recovered").await;
+            peer.done("a", "two").await;
+
+            // Next logical turn restores the primary route on the same thread.
+            peer.switch_route("a", "test", "medium").await;
+            let third = peer.read("turn/start").await;
+            assert_eq!(third["params"]["threadId"], "a");
+            let prompt = third["params"]["input"][0]["text"].as_str().unwrap();
+            assert!(prompt.contains("follow up") && !prompt.contains("recovered"));
+            peer.ack(&third, "three").await;
+            peer.answer("a", "three", "primary again").await;
+            peer.done("a", "three").await;
+        };
+        let client = async {
+            let reply = provider.generate_content(req.clone()).await.unwrap();
+            assert_eq!(reply.content.as_deref(), Some("recovered"));
+            assert_eq!(provider.response_model(&req), "alternate");
+            let total = reply.usage.as_ref().unwrap();
+            assert_eq!(total.prompt_tokens, 70);
+            assert_eq!(total.completion_tokens, 10);
+
+            req.messages.push(reply.to_assistant_message());
+            req.messages.push(
+                serde_json::from_value(json!({"role":"user","content":"follow up"})).unwrap(),
+            );
+            let next = provider.generate_content(req).await.unwrap();
+            assert_eq!(next.content.as_deref(), Some("primary again"));
+        };
+        tokio::join!(client, serve);
+
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[1]["model"], "test");
+        assert_eq!(records[1]["outcome"], "error");
+        assert_eq!(records[1]["input"], 40);
+        assert_eq!(records[1]["output"], 5);
+        assert_eq!(records[2]["model"], "alternate");
+        assert_eq!(records[2]["outcome"], "ok");
+        assert_eq!(records[2]["input"], 30);
+        assert_eq!(records[2]["output"], 5);
+        assert_eq!(records[3]["model"], "test");
+        assert_eq!(records[3]["outcome"], "ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cyber_refusal_during_tool_wait_without_fallback_closes_thread() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup();
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(follow_up(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        tool_usage(&mut peer).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{
+                "id":"one","status":"failed",
+                "error":{"codexErrorInfo":"cyberPolicy","message":"refused during tool"}
+            }}),
+        )
+        .await;
+        assert!(matches!(
+            peer.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        let error = provider.generate_content(req).await.unwrap_err();
+        assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+        assert!(format!("{error:#}").contains("no further configured Codex fallback"));
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["outcome"], "error");
+        assert_eq!(records[1]["input"], 40);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn implicit_cyber_refusal_during_tool_wait_does_not_fall_back() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(follow_up(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        peer.event(
+            "a",
+            "one",
+            "error",
+            json!({"willRetry":false,"error":{"codexErrorInfo":"cyberPolicy","message":"notice"}}),
+        )
+        .await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"failed"}}),
+        )
+        .await;
+        assert!(matches!(
+            peer.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        let error = provider.generate_content(req).await.unwrap_err();
+        assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+        assert!(format!("{error:#}").contains("notice"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn buffered_cyber_refusal_during_tool_wait_beats_tool_result() {
+    use futures_util::FutureExt;
+
+    let ((_log, _guard, _other), stream) = capture_slow_trace();
+    timeout(Duration::from_secs(5), async {
+        let (thread, mut peer, mut attempt, route) = stream_thread().await;
+        attempt.has_next_route = true;
+        let (reply, ()) = tokio::join!(
+            thread.run("original-system".into(), attempt),
+            tool_call(&mut peer)
+        );
+        let (Some(Continuation::Tool(waiting)), _) = reply.unwrap() else {
+            panic!("expected a tool request");
+        };
+        // Hold the turn actor inside the trace writer while turn/completed is
+        // already buffered on the socket, so both read_payload() and resume
+        // are immediately ready when tool_wait_step() resumes.
+        peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"é"}))
+            .await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{
+                "id":"one","status":"failed",
+                "error":{"codexErrorInfo":"cyberPolicy","message":"buffered refusal"}
+            }}),
+        )
+        .await;
+        stream.writing.await.unwrap();
+        let mut next_attempt = Attempt::new(&route, &request());
+        next_attempt.has_next_route = true;
+        let mut resumed = Box::pin(waiting.resume("tool-response".into(), next_attempt));
+        assert!(resumed.as_mut().now_or_never().is_none());
+        stream.release.send(()).unwrap();
+
+        let (idle, result) = resumed.await.unwrap();
+        assert!(matches!(idle, Some(Continuation::Idle(_))));
+        let err = result.unwrap_err();
+        let rejection = err
+            .downcast_ref::<super::super::RouteRejection>()
+            .expect("expected RouteRejection");
+        assert!(rejection.undelivered_tool);
+        // The daemon must not receive a late tool result after turn/completed.
+        peer.0
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(peer.0.next().await.unwrap().unwrap().is_pong());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn buffered_burst_before_cyber_refusal_during_tool_wait_beats_tool_result() {
+    use futures_util::FutureExt;
+
+    let ((_log, _guard, _other), stream) = capture_slow_trace();
+    timeout(Duration::from_secs(5), async {
+        let (thread, mut peer, mut attempt, route) = stream_thread().await;
+        attempt.has_next_route = true;
+        let (reply, ()) = tokio::join!(
+            thread.run("original-system".into(), attempt),
+            tool_call(&mut peer)
+        );
+        let (Some(Continuation::Tool(waiting)), _) = reply.unwrap() else {
+            panic!("expected a tool request");
+        };
+        // Flush a first traced delta (to pause the actor after reading the
+        // burst into tungstenite's buffer) followed by >128 untraced frames
+        // (other-thread broadcasts and pings) and the cyberPolicy refusal.
+        let gate = json!({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "a", "turnId": "one", "delta": "é"}
+        })
+        .to_string();
+        // Pad broadcasts so draining >128 frames forces multiple kernel socket
+        // refills across cooperative budget boundaries while resume is ready.
+        let pad = "x".repeat(120);
+        let broadcast = json!({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "other", "turnId": "other", "delta": pad}
+        })
+        .to_string();
+        let refusal = json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "a",
+                "turn": {
+                    "id": "one",
+                    "status": "failed",
+                    "error": {"codexErrorInfo": "cyberPolicy", "message": "burst refusal"}
+                }
+            }
+        })
+        .to_string();
+        peer.0.feed(Message::text(gate)).await.unwrap();
+        for _ in 0..130 {
+            peer.0.feed(Message::text(broadcast.clone())).await.unwrap();
+            peer.0
+                .feed(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+        }
+        peer.0.feed(Message::text(refusal)).await.unwrap();
+        peer.0.flush().await.unwrap();
+
+        stream.writing.await.unwrap();
+        let mut next_attempt = Attempt::new(&route, &request());
+        next_attempt.has_next_route = true;
+        let mut resumed = Box::pin(waiting.resume("tool-response".into(), next_attempt));
+        assert!(resumed.as_mut().now_or_never().is_none());
+        stream.release.send(()).unwrap();
+
+        let (idle, result) = resumed.await.unwrap();
+        assert!(matches!(idle, Some(Continuation::Idle(_))));
+        let err = result.unwrap_err();
+        let rejection = err
+            .downcast_ref::<super::super::RouteRejection>()
+            .expect("expected RouteRejection");
+        assert!(rejection.undelivered_tool);
+        // Drain pong responses from the burst pings and confirm no late tool
+        // result was sent after turn/completed.
+        peer.0
+            .send(Message::Ping(b"sentinel".to_vec().into()))
+            .await
+            .unwrap();
+        loop {
+            match peer.0.next().await.unwrap().unwrap() {
+                Message::Pong(data) if data.as_ref() == b"sentinel" => break,
+                Message::Pong(_) => continue,
+                other => panic!("unexpected frame after buffered refusal: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
