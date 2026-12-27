@@ -1220,7 +1220,9 @@ fn ordered_mainline_remotes(
     let mut remotes: Vec<_> = fetch_remotes
         .iter()
         .map(|(url, name)| (url, name))
-        .filter(|(url, _)| project.unwrap_or_default().matches_upstream_url(url))
+        .filter(|(url, name)| {
+            !name.starts_with("fetcher-") && project.unwrap_or_default().matches_upstream_url(url)
+        })
         .collect();
     // Match the bug resolver's remote-name order without collapsing shared URLs.
     remotes.sort_by_key(|(_, name)| *name);
@@ -1961,6 +1963,28 @@ mod tests {
         assert_eq!(
             extract_version_tag("[patch V1.1 02/38] x86: fix regression in v6.12"),
             Some("6.12".to_string())
+        );
+    }
+
+    #[test]
+    fn test_ordered_mainline_remotes_skips_fetcher_remotes() {
+        let remotes = vec![
+            (
+                "https://gcc.gnu.org/git/gcc.git".to_string(),
+                "fetcher-abc".to_string(),
+            ),
+            (
+                "https://gcc.gnu.org/git/gcc.git".to_string(),
+                "origin".to_string(),
+            ),
+        ];
+        let ordered = ordered_mainline_remotes(&remotes, Some(ProjectId::Gcc));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["origin"]
         );
     }
 
