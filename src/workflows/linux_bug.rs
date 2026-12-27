@@ -4663,6 +4663,7 @@ pub async fn resolve_mainline_sha(
                 let mut parts = line.split_whitespace();
                 if let (Some(name), Some(url), Some("(fetch)")) =
                     (parts.next(), parts.next(), parts.next())
+                    && !name.starts_with("fetcher-")
                     && project.matches_upstream_url(url)
                 {
                     let candidate = format!("{name}/{branch}");
@@ -9035,6 +9036,46 @@ F:	drivers/net/ethernet/intel/e1000/
         assert_eq!(
             resolve_mainline_sha(repo, ProjectId::BinutilsGdb).await,
             Some(tip)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_mainline_sha_skips_fetcher_remotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let run = |args: &[&str]| {
+            let out = crate::git_cmd::in_dir(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-b", "master"]);
+        run(&["config", "user.name", "Test User"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["commit", "--allow-empty", "-m", "origin tip"]);
+        let origin_tip = run(&["rev-parse", "HEAD"]);
+        run(&["update-ref", "refs/remotes/origin/master", &origin_tip]);
+        run(&["commit", "--allow-empty", "-m", "fetcher tip"]);
+        let fetcher_tip = run(&["rev-parse", "HEAD"]);
+        run(&["remote", "add", "origin", "https://gcc.gnu.org/git/gcc.git"]);
+        run(&[
+            "remote",
+            "add",
+            "fetcher-abc",
+            "https://gcc.gnu.org/git/gcc.git",
+        ]);
+        run(&[
+            "update-ref",
+            "refs/remotes/fetcher-abc/master",
+            &fetcher_tip,
+        ]);
+        assert_eq!(
+            resolve_mainline_sha(repo, ProjectId::Gcc).await,
+            Some(origin_tip)
         );
     }
 
