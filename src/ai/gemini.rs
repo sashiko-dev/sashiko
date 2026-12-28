@@ -1266,8 +1266,14 @@ pub(crate) fn translate_ai_request_with_options(
                     thought_signature: None,
                     thought: false,
                 };
+                // Text after tool results starts its own turn: Vertex counts
+                // parts after FunctionResponse parts as the model's turn.
                 if let Some(last) = contents.last_mut()
                     && last.role == "user"
+                    && !last
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, Part::FunctionResponse { .. }))
                 {
                     last.parts.push(part);
                     continue;
@@ -1343,8 +1349,8 @@ pub(crate) fn translate_ai_request_with_options(
             }
             AiRole::Tool => {
                 // Gemini expects a 'user' role for FunctionResponse parts.
-                // Consecutive tool responses and user messages must be merged into a single
-                // turn to preserve strict user/model turn alternation.
+                // Consecutive tool responses share one turn, which answers
+                // all of the parallel calls in the preceding model turn.
                 let raw_id = msg
                     .tool_call_id
                     .context("Tool message missing tool_call_id")?;
@@ -2875,7 +2881,15 @@ mod tests {
     }
 
     #[test]
-    fn test_translate_ai_request_merges_user_text_and_tool_response() -> Result<()> {
+    fn test_translate_ai_request_puts_user_text_after_tool_response_in_new_turn() -> Result<()> {
+        let user = |text: &str| AiMessage {
+            role: AiRole::User,
+            content: Some(text.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
         let request = AiRequest {
             system: None,
             messages: vec![
@@ -2887,14 +2901,8 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: Some("call_1".to_string()),
                 },
-                AiMessage {
-                    role: AiRole::User,
-                    content: Some("Now continue.".to_string()),
-                    thought: None,
-                    thought_signature: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
+                user("Now continue."),
+                user("Reply in JSON."),
             ],
             tools: None,
             temperature: None,
@@ -2905,14 +2913,19 @@ mod tests {
         };
 
         let gemini_req = translate_ai_request(request)?;
-        assert_eq!(gemini_req.contents.len(), 1);
+        assert_eq!(gemini_req.contents.len(), 2);
         assert_eq!(gemini_req.contents[0].role, "user");
-        assert_eq!(gemini_req.contents[0].parts.len(), 2);
         assert!(matches!(
-            gemini_req.contents[0].parts[0],
-            Part::FunctionResponse { .. }
+            gemini_req.contents[0].parts.as_slice(),
+            [Part::FunctionResponse { .. }]
         ));
-        assert!(matches!(gemini_req.contents[0].parts[1], Part::Text { .. }));
+        // Later user text still joins the text turn.
+        assert_eq!(gemini_req.contents[1].role, "user");
+        assert!(matches!(
+            gemini_req.contents[1].parts.as_slice(),
+            [Part::Text { text: a, .. }, Part::Text { text: b, .. }]
+                if a == "Now continue." && b == "Reply in JSON."
+        ));
         Ok(())
     }
 
