@@ -209,6 +209,23 @@ ignore_files = ["MAINTAINERS", ".mailmap", ".gitignore", "LICENSES/"]
 # stages = ["security"]
 # prompt_hint = "Custom security threat model and trust boundaries."
 
+# Optional bounded TLA+ (TLC) protocol-model expert stage for Linux reviews.
+# Off by default. Provide an absolute path to a stock tla2tools.jar only (do
+# not add CommunityModules to the classpath). Ignored when loaded from a
+# settings file inside the reviewed checkout; configure it in an out-of-tree
+# --settings / SASHIKO_CONFIG file or via SASHIKO__REVIEW__TLA__* env vars.
+# [review.tla]
+# enabled = false
+# jar_path = "/opt/sashiko/tla2tools.jar"
+# java_binary = "java"
+# max_concurrency = 2
+# max_heap_mb = 512
+# workers = 2
+# max_depth = 50
+# timeout_secs = 30
+# max_calls_per_stage = 6
+# max_exec_lines = 800
+
 [linux_bug]
 # Pre-existing bug tracking and the background bug worker. When disabled,
 # pre-existing issues found during patch review are ignored.

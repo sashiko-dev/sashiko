@@ -66,6 +66,11 @@ impl<C> ToolRegistry<C> {
         self.tools.insert(tool.name(), Arc::from(tool));
     }
 
+    /// Registers a shared tool handle in the registry.
+    pub fn register_arc(&mut self, tool: Arc<dyn LlmTool<C>>) {
+        self.tools.insert(tool.name(), tool);
+    }
+
     /// Returns true when a tool with `name` is registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
@@ -117,6 +122,14 @@ impl<C> ToolRegistry<C> {
             .ok_or_else(|| anyhow::anyhow!("Tool not found in registry: {}", name))?;
 
         tool.call(args, context).await
+    }
+}
+
+impl<C> Clone for ToolRegistry<C> {
+    fn clone(&self) -> Self {
+        Self {
+            tools: self.tools.clone(),
+        }
     }
 }
 
