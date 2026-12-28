@@ -881,7 +881,14 @@ impl Reviewer {
             // the loop above, and its Patchwork check was held back too.
             for (patch_msg_id, index) in ctx.db.get_inherited_clean_patches(patchset.id).await? {
                 let ps_msg_id = patchset.message_id.as_deref().unwrap_or(&patch_msg_id);
-                Self::queue_inherited_patchwork_check(ctx, &patch_msg_id, ps_msg_id, index).await?;
+                Self::queue_inherited_patchwork_check(
+                    ctx,
+                    patchset.id,
+                    &patch_msg_id,
+                    ps_msg_id,
+                    index,
+                )
+                .await?;
             }
 
             if is_multi_patch {
@@ -2755,6 +2762,7 @@ impl Reviewer {
     /// out without related bugs rather than with stale ones.
     async fn reserve_related_preexisting(
         ctx: &ReviewContext,
+        patchset_id: i64,
         patch_msg_id: &str,
         review: &Value,
     ) -> Vec<crate::db::PreexistingDisclosure> {
@@ -2784,7 +2792,7 @@ impl Reviewer {
                 })
         } else {
             ctx.db
-                .release_preexisting_reservations(patch_msg_id)
+                .release_preexisting_reservations_for_patchset(patchset_id, patch_msg_id)
                 .await
                 .map(|_| Vec::new())
         };
@@ -2795,7 +2803,11 @@ impl Reviewer {
                     "Failed to reserve related pre-existing bugs for {}: {}",
                     patch_msg_id, e
                 );
-                if let Err(e) = ctx.db.release_preexisting_reservations(patch_msg_id).await {
+                if let Err(e) = ctx
+                    .db
+                    .release_preexisting_reservations_for_patchset(patchset_id, patch_msg_id)
+                    .await
+                {
                     warn!(
                         "Failed to drop related pre-existing reservations for {}: {}",
                         patch_msg_id, e
@@ -3261,6 +3273,7 @@ impl Reviewer {
             if completed.is_none() {
                 Self::queue_inherited_check_unless_embargoed(
                     ctx,
+                    patchset_id,
                     input_payload,
                     index,
                     embargo_until,
@@ -3425,8 +3438,14 @@ impl Reviewer {
             // Queued before the patch reaches a terminal status, as a model
             // review's notifications are, so a failure leaves the patch
             // where a retry finds the finished row and queues the check.
-            Self::queue_inherited_check_unless_embargoed(ctx, input_payload, index, embargo_until)
-                .await?;
+            Self::queue_inherited_check_unless_embargoed(
+                ctx,
+                patchset_id,
+                input_payload,
+                index,
+                embargo_until,
+            )
+            .await?;
             ctx.db.update_patch_status(patch_id, "Skipped").await?;
             crate::metrics::inc_reviews_skipped_unchanged();
             let _ = ctx
@@ -3669,6 +3688,7 @@ impl Reviewer {
                                 {
                                     let won = Self::reserve_related_preexisting(
                                         ctx,
+                                        patchset_id,
                                         patch_msg_id,
                                         review_content,
                                     )
@@ -5390,6 +5410,7 @@ impl Reviewer {
     /// whichever of the API and email modes `pw_policy` configures.
     async fn queue_patchwork_check(
         ctx: &ReviewContext,
+        patchset_id: i64,
         pw_policy: &crate::email_policy::PatchworkPolicy,
         check_result: &crate::patchwork::PatchworkCheckResult,
         msg_id: &str,
@@ -5400,6 +5421,7 @@ impl Reviewer {
         if let Some(api_url) = &pw_policy.api_url {
             ctx.db
                 .insert_patchwork_outbox(
+                    patchset_id,
                     msg_id,
                     api_url,
                     &check_result.state,
@@ -5426,6 +5448,7 @@ impl Reviewer {
             };
             ctx.db
                 .insert_patchwork_notification(
+                    patchset_id,
                     pw_email_status,
                     email_addr,
                     &pw_subject,
@@ -5450,6 +5473,7 @@ impl Reviewer {
     /// not news, and the author already has the earlier review.
     async fn queue_inherited_patchwork_check(
         ctx: &ReviewContext,
+        patchset_id: i64,
         patch_message_id: &str,
         patchset_message_id: &str,
         index: i64,
@@ -5488,6 +5512,7 @@ impl Reviewer {
         for pw_policy in &EmailRouter::resolve_patchwork(&policy, &to_list, &cc_list) {
             Self::queue_patchwork_check(
                 ctx,
+                patchset_id,
                 pw_policy,
                 &check_result,
                 patch_message_id,
@@ -5504,6 +5529,7 @@ impl Reviewer {
     /// everything else; queue_patchset_notifications sends it on release.
     async fn queue_inherited_check_unless_embargoed(
         ctx: &ReviewContext,
+        patchset_id: i64,
         input_payload: &Value,
         index: i64,
         embargo_until: Option<i64>,
@@ -5523,7 +5549,14 @@ impl Reviewer {
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or(patch_msg_id);
-        Self::queue_inherited_patchwork_check(ctx, patch_msg_id, patchset_msg_id, index).await
+        Self::queue_inherited_patchwork_check(
+            ctx,
+            patchset_id,
+            patch_msg_id,
+            patchset_msg_id,
+            index,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -5632,8 +5665,9 @@ impl Reviewer {
                 "Bot loop guard muted notifications for patch {}/{} (ID: {}) from {:?}",
                 patchset_id, index, patch_id, patch_author
             );
-            ctx.db
-                .insert_email_outbox(
+            let outcome = ctx
+                .db
+                .insert_review_email_outbox_outcome(
                     patch_id,
                     "Muted",
                     "[]",
@@ -5642,9 +5676,15 @@ impl Reviewer {
                     msg_id_clean,
                     &references_hdr,
                     "Muted by bot loop guard",
+                    None,
+                    0,
                 )
                 .await?;
-            ctx.db.release_preexisting_reservations(msg_id).await?;
+            if outcome != crate::db::ReviewOutboxInsert::Embargoed {
+                ctx.db
+                    .release_preexisting_reservations_for_patchset(patchset_id, msg_id)
+                    .await?;
+            }
             return Ok(());
         }
 
@@ -5668,6 +5708,7 @@ impl Reviewer {
                 crate::patchwork::PatchworkCheckResult::from_policy(pw_policy, findings_slice);
             Self::queue_patchwork_check(
                 ctx,
+                patchset_id,
                 pw_policy,
                 &check_result,
                 msg_id,
@@ -5826,8 +5867,9 @@ impl Reviewer {
                     "Email policy muted email for patch {}/{} (ID: {})",
                     patchset_id, index, patch_id
                 );
-                ctx.db
-                    .insert_review_email_outbox(
+                let outcome = ctx
+                    .db
+                    .insert_review_email_outbox_outcome(
                         patch_id,
                         "Muted",
                         "[]",
@@ -5840,7 +5882,11 @@ impl Reviewer {
                         related.len(),
                     )
                     .await?;
-                ctx.db.release_preexisting_reservations(msg_id).await?;
+                if outcome != crate::db::ReviewOutboxInsert::Embargoed {
+                    ctx.db
+                        .release_preexisting_reservations_for_patchset(patchset_id, msg_id)
+                        .await?;
+                }
             }
             EmailAction::Send { to, cc, .. } => {
                 let to_json = serde_json::to_string(&to)?;
@@ -5923,9 +5969,9 @@ impl Reviewer {
 
                 // A Pending email stamps the related bugs as mailed in the same
                 // transaction that queues it.
-                let queued = ctx
+                let outcome = ctx
                     .db
-                    .insert_review_email_outbox(
+                    .insert_review_email_outbox_outcome(
                         patch_id,
                         status,
                         &to_json,
@@ -5939,15 +5985,24 @@ impl Reviewer {
                     )
                     .await?;
 
-                // Anything but a queued Pending email lets a later review report
-                // the bugs: a disabled or dry-run email is never sent, and an
-                // email that was not queued (the patch already has an
-                // unreplaceable one) does not carry them. Releasing only drops
-                // unstamped rows, and a Pending email stamps its rows in the
-                // transaction that queues it, so no mailed bug is released; a
-                // superseded worker is fenced out of the release.
-                if !related.is_empty() && (!queued || status != "Pending") {
-                    ctx.db.release_preexisting_reservations(msg_id).await?;
+                // Anything but a queued Pending email (or a write deferred by
+                // an active embargo) lets a later review report the bugs: a
+                // disabled or dry-run email is never sent, and an email that
+                // was not queued (the patch already has an unreplaceable one)
+                // does not carry them. Leaving unstamped rows when Embargoed
+                // prevents CLEAN_PATCHSET_PREDICATE from releasing a
+                // disclosure-only patchset early and preserves them for
+                // embargo release. Releasing only drops unstamped rows, and a
+                // Pending email stamps its rows in the transaction that queues
+                // it, so no mailed bug is released; a superseded worker is
+                // fenced out of the release.
+                if !related.is_empty()
+                    && outcome != crate::db::ReviewOutboxInsert::Embargoed
+                    && (outcome != crate::db::ReviewOutboxInsert::Queued || status != "Pending")
+                {
+                    ctx.db
+                        .release_preexisting_reservations_for_patchset(patchset_id, msg_id)
+                        .await?;
                 }
 
                 debug!(

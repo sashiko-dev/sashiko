@@ -20,6 +20,32 @@ use axum::http::request::Parts;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Whether `raw_from` identifies a non-blocklisted admin or a maintainer or
+/// reviewer with read-write standing (`M:`/`R:` in `MAINTAINERS`, catch-all
+/// maintainer, or `bugs_access.toml` `read_write` grant).
+///
+/// Uses [`crate::patch::extract_canonical_mailbox`] so spoofed display names
+/// such as `"<maint@kernel.org>" <attacker@evil.com>` resolve to the trailing
+/// mailbox and are rejected, while keeping `+tag` intact for blocklist matching.
+pub fn is_maintainer_or_admin(
+    raw_from: &str,
+    acl: &AclSettings,
+    maintainers: Option<&MaintainersIndex>,
+) -> bool {
+    let Some(mailbox) = crate::patch::extract_canonical_mailbox(raw_from) else {
+        return false;
+    };
+    let Some((local, domain)) = mailbox.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    !acl.is_blocklisted(mailbox)
+        && (acl.is_admin(mailbox)
+            || maintainers.is_some_and(|m| m.has_read_write_access_for_address(mailbox)))
+}
+
 /// A MAINTAINERS section title, carried both as written and normalized for
 /// comparison.
 ///
@@ -1202,5 +1228,64 @@ F:	*/
             blocked.access_to_bug(&btrfs(), Some("clm@fb.com"), false),
             BugAccess::None
         );
+    }
+
+    #[test]
+    fn test_is_maintainer_or_admin() {
+        let idx = index();
+        let acl_cfg = AclSettings {
+            admins: vec!["admin@example.org".to_string()],
+            bug_reporters: vec!["reporter@example.org".to_string()],
+            ingest: vec!["ingest@example.org".to_string()],
+            blocklist: vec![
+                "clm@fb.com".to_string(),
+                "admin+bot@example.org".to_string(),
+            ],
+            ..Default::default()
+        };
+
+        assert!(is_maintainer_or_admin(
+            "Admin <ADMIN@example.org>",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        assert!(is_maintainer_or_admin(
+            "David Miller <davem@davemloft.net>",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        // Blocklisted maintainer and blocklisted +tag mailbox fail closed.
+        assert!(!is_maintainer_or_admin(
+            "Chris Mason <clm@fb.com>",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        assert!(!is_maintainer_or_admin(
+            "admin+bot@example.org",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        // Non-admin capability lists (bug_reporters, ingest) are not exempt.
+        assert!(!is_maintainer_or_admin(
+            "reporter@example.org",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        assert!(!is_maintainer_or_admin(
+            "ingest@example.org",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        // Spoofed display name containing a maintainer mailbox is rejected.
+        assert!(!is_maintainer_or_admin(
+            "\"<davem@davemloft.net>\" <attacker@evil.com>",
+            &acl_cfg,
+            Some(&idx)
+        ));
+        assert!(!is_maintainer_or_admin(
+            "not-an-email",
+            &acl_cfg,
+            Some(&idx)
+        ));
     }
 }
