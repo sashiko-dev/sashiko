@@ -136,6 +136,16 @@ spec:
               value: "100"
             - name: SASHIKO__REVIEW__CONCURRENCY
               value: "36"
+            # Enable the opt-in TLA+ (TLC) stage for Linux reviews on
+            # sashiko.dev. Capping per-worker concurrency at 1 keeps worst-case
+            # concurrent JVMs at 36 (one per active worker) instead of 72 under
+            # the 30 CPU / 115Gi pod limits at the default 512 MiB heap.
+            - name: SASHIKO__REVIEW__TLA__ENABLED
+              value: "true"
+            - name: SASHIKO__REVIEW__TLA__JAR_PATH
+              value: "/opt/sashiko/tla2tools.jar"
+            - name: SASHIKO__REVIEW__TLA__MAX_CONCURRENCY
+              value: "1"
             - name: SASHIKO__REVIEW__EFFORT
               value: "high"
             - name: SASHIKO__LINUX_BUG__ENABLED
