@@ -246,7 +246,7 @@ Classify every consolidated item using these strict signal rules. **Repetition i
 1. **Category 1a — Well-Justified Concern (`findings` array):**
    - **Mandatory prerequisite & strong signals:** Concrete, self-contained code proof directly visible in the target diff, prefetched context, and cited `locations`, with **no** competing `dismissed_concern`, **no** reliance on unverified assumptions about unseen code, and **no** potential resolution by a follow-up patch in `=== Follow-Up Patches in Series ===`. Multiple deduplicated `concerns` with no attempts to dismiss is a strong signal for 1a **only when grounded in concrete code proof** (if multiple stages repeat an unproven assumption or vague claim without specific code proof, classify into `inconclusive_concerns` instead).
    - **Action:** Validate it directly and emit it in `findings`. Assign a calibrated `severity` (`Low`, `Medium`, `High`, or `Critical`) following `severity.md`, state all consequences (e.g. wrong-code miscompilation, assertion failure, IR verifier failure, rejects-valid), triggering inputs/flags, and reachability at the start of `severity_explanation`, formulate a concise bug title (`problem`) under 80 characters starting with an LLVM component prefix (e.g. `clang:`, `Sema:`, `CodeGen:`, `CIR:`, `InstCombine:`, `X86:`, `AArch64:`, `IR:`, `Verifier:`, `lld:`, `libc++:`), set `"preexisting"`, and include `locations`.
-   - **Numeric recompute for Critical value findings**: For any Critical finding about a wrong value or bit pattern (rounding, double rounding, or a conversion result), recompute the expected result by hand from first principles — the format's mantissa width, exponent range, and rounding mode — and verify the example input actually fits in the result format (a value that overflows to ±inf proves nothing about finite rounding). If the hand result contradicts the claimed expected value, route the item to `inconclusive_concerns` for tool-based post-verification instead of downgrading or dropping it: a wrong conversion value has no severity bucket below Critical, and dropping a raised concern violates shard accounting. Post-verification must re-derive a correct example or dismiss the concern with concrete code proof.
+   - **Numeric recompute for Critical value findings**: For any Critical finding about a wrong value or bit pattern (rounding, double rounding, or a conversion result), recompute the expected result by hand from first principles — the format's mantissa width, exponent range, and rounding mode — and verify the example input actually produces the claimed result bit pattern. Apply the finite-fit test ("a value that overflows to ±inf proves nothing about finite rounding") only when the finding claims the correctly-rounded result is finite; when the correct result under the stated rounding mode is ±infinity (for example `65520` under round-to-nearest-even rounds to f16 infinity `0x7c00`), do not require the example to fit finitely — a lowering that returns a finite value such as 65504 there is exactly the wrong result. If the hand result contradicts the claimed expected value, route the item to `inconclusive_concerns` for tool-based post-verification instead of downgrading or dropping it: a wrong conversion value has no severity bucket below Critical, and dropping a raised concern violates shard accounting. Post-verification must re-derive a correct example or dismiss the concern with concrete code proof.
 
 2. **Category 1b — Well-Justified Dismissal (`dismissed_concerns` array):**
    - **Mandatory prerequisite & strong signals:** Concrete disproving `code_snippet` in `locations` (showing the exact local guard, type/width check, analysis invalidation, or invariant in the same function/pattern that prevents the bug), with **no** competing `concern` and **no** reliance on unverified assumptions about external callers, callees, target modes, or compiler flags. Multiple overlapping `dismissed_concerns` for the same code is NOT a signal that the dismissal is safe—it indicates multiple analysts independently found the code suspicious; when multiple stages flag and dismiss the same non-trivial mechanism using assumptions about caller invariants, earlier passes, downstream recovery, or target constraints rather than a direct local guard in the same function, classify into `inconclusive_concerns` with `"signal_reason": "speculative_dismissal"`.
@@ -1657,6 +1657,76 @@ Summary paragraph.
             state.deduplicated_dismissed_concerns[2]["description"],
             "Disproved inconclusive concern"
         );
+    }
+
+    #[test]
+    fn test_llvm_contradicted_numeric_results_reach_post_verification_resolution() {
+        let ver_stage = verification_stage(10, 0.0);
+        let mut state = LlvmPatchReviewState::default();
+
+        // Two contested numeric findings the verification stage must route to
+        // inconclusive_concerns rather than findings: (1) an f16 overflow where
+        // the correct result is infinity but a finite value is claimed, and (2)
+        // a bf16 conversion that is finite directly but overflows to infinity
+        // via f32. Both must survive into the post-verification resolution path
+        // and remain distinguishable.
+        let ver_output = VerificationOutput {
+            findings: vec![],
+            inconclusive_concerns: vec![
+                json!({
+                    "source_ids": ["C1"],
+                    "type": "Wrong-Code / f16 overflow returned as finite",
+                    "description": "f16 conversion lowers 65520 to 65504 instead of infinity",
+                    "estimated_severity": "Critical",
+                    "signal_reason": "speculative_concern",
+                    "concern_arguments": "65520 under round-to-nearest-even rounds to f16 infinity 0x7c00, not the finite 65504",
+                    "dismissal_arguments": "",
+                    "verification_question": "What f16 bit pattern does the lowering emit for 65520 under round-to-nearest-even?",
+                    "preexisting": false,
+                    "locations": []
+                }),
+                json!({
+                    "source_ids": ["C2"],
+                    "type": "Wrong-Code / bf16 finite direct vs infinity via f32",
+                    "description": "bf16 conversion of 2^128 - 2^119 - 1 is 0x7f7f directly but 0x7f80 via f32",
+                    "estimated_severity": "Critical",
+                    "signal_reason": "speculative_concern",
+                    "concern_arguments": "direct bf16 rounds to finite 0x7f7f while the via-f32 path overflows to 0x7f80",
+                    "dismissal_arguments": "",
+                    "verification_question": "Does the direct bf16 conversion disagree with the via-f32 conversion for 2^128 - 2^119 - 1?",
+                    "preexisting": false,
+                    "locations": []
+                }),
+            ],
+            dismissed_ids: vec![],
+            dismissed_concerns: vec![],
+        };
+
+        (ver_stage.reducer)(&mut state, ver_output);
+
+        assert_eq!(state.inconclusive_concerns.len(), 2);
+
+        // The contradicted numeric results must reach the post-verification
+        // resolution path, one stage per independent concern.
+        let stages = resolve_post_verification_stages_with_options(&state, 10, 0.0);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].name(), "post-verification-1");
+        assert_eq!(stages[1].name(), "post-verification-2");
+
+        // The two cases must stay distinguishable: f16 overflow (65520 -> 0x7c00)
+        // vs a bf16 value finite directly but infinity via f32 (0x7f7f -> 0x7f80).
+        let batches = batch_inconclusive_concerns_by_severity(&state.inconclusive_concerns);
+        assert_eq!(batches.len(), 2);
+        let f16_overflow = serde_json::to_string(&batches[0]).unwrap();
+        let bf16_via_f32 = serde_json::to_string(&batches[1]).unwrap();
+        assert!(f16_overflow.contains("0x7c00"));
+        assert!(f16_overflow.contains("65504"));
+        assert!(!f16_overflow.contains("bf16"));
+        assert!(!f16_overflow.contains("0x7f7f"));
+        assert!(bf16_via_f32.contains("bf16"));
+        assert!(bf16_via_f32.contains("0x7f7f"));
+        assert!(bf16_via_f32.contains("0x7f80"));
+        assert!(!bf16_via_f32.contains("0x7c00"));
     }
 
     #[test]

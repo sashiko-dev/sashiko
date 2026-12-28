@@ -50,13 +50,26 @@ not rationalized away and non-bugs are not reported.
 10. **Integer-source double rounding that cannot manifest in f16**: a
     narrowing chain `int -> f32 -> f16/bf16` double-rounds only if the
     `int -> f32` step is inexact for values that still produce a *finite*
-    result. If the result format's max finite value is below f32's
-    exact-representation range (2^24), then `int -> f32` is exact for every
-    finite result (e.g. f16 max 65504 < 2^24), and the chain is a single
-    rounding — not a bug. Report the chain only when the *result* format is
-    wide enough that an inexact intermediate can affect a finite result. This
-    exemption covers integer sources only; an `fp -> fp` narrowing chain can
-    double-round at any width, so review those per review-core.md item 8.
+    result. Judge finiteness per path — the direct result-format conversion
+    and the via-f32 conversion separately — and per step's rounding mode.
+    For f16 (max finite 65504 < 2^24) the exemption holds for *every*
+    integer width whenever every step uses the same IEEE-754 rounding mode:
+    `int -> f32` is exact for `|x| <= 2^24`, and above 2^24 the two paths
+    still agree — a clamping mode clamps both to ±65504 and a non-clamping
+    mode overflows both to ±inf. A finite *direct* f16 result therefore
+    does not prove the f32 step was exact, and the exemption is not limited
+    to sources that fit f32 exactly. The chain diverges only when the
+    intermediate `int -> f32` step overflows to infinity while the f16
+    conversion clamps to 65504: `2^128` is such a mixed-mode chain — the
+    direct `int -> f16` lowering uses round-toward-zero and clamps to 65504,
+    but the intermediate `int -> f32` step uses round-to-nearest-even and
+    overflows to infinity. bf16's max finite value exceeds 2^24, so it
+    lacks this immunity: `2^128 - 2^119 - 1` converts to bf16 directly as
+    `0x7f7f` (finite) but via f32 as infinity (`0x7f80`). Report the chain
+    only when an inexact intermediate can affect a finite result on that
+    path. This exemption covers integer sources only; an `fp -> fp`
+    narrowing chain can double-round at any width, so review those per
+    review-core.md item 8.
 
 ## 2. Real bugs you must NOT dismiss
 

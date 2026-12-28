@@ -69,9 +69,12 @@ checker.
    fp->fp narrowing chain, the example input must actually fit in the
    *result* format: a value that overflows to ±inf proves nothing about
    finite rounding. For f16 under round-to-nearest-even the largest finite
-   value is 65504 (overflow midpoint 65520), so a finite example must be
-   below 65520; an overflow-boundary wrong bit pattern is still a real bug,
-   so state the expected and actual result — including infinity — for the
-   exact rounding mode. Verify the expected/actual are concrete bit patterns
+   value is 65504 (overflow midpoint ±65520), so a finite example must have
+   an absolute value strictly below 65520 (`-65520` rounds to negative
+   infinity even though -65520 < 65520, so a negative input is not finite
+   merely because it is below 65520); an
+   overflow-boundary wrong bit pattern is still a real bug, so state the
+   expected and actual result — including infinity — for the exact rounding
+   mode. Verify the expected/actual are concrete bit patterns
    of the result format, and re-derive the correctly-rounded result
    independently instead of asserting it.
