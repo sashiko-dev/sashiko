@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 static STOP: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 // Shutdown is permanent. Scope both subscription and shutdown to the test
 // driving the command so other tests can continue to start jobs.

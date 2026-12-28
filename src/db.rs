@@ -213,7 +213,7 @@ const READ_POOL_SIZE: usize = 8;
 /// Latest SQLite schema migration version (`PRAGMA user_version`) applied by
 /// [`Database::migrate`].
 #[cfg(feature = "server")]
-pub const LATEST_SCHEMA_VERSION: u32 = 28;
+pub const LATEST_SCHEMA_VERSION: u32 = 29;
 
 #[cfg(feature = "server")]
 const BLOCKING_READ_POOL_SIZE: usize = 4;
@@ -681,6 +681,9 @@ pub struct ReviewCoverage {
     /// The analysis stages the review was limited to, sorted and
     /// comma-separated. `None` when it ran them all.
     pub stages: Option<String>,
+    /// The optional TLA+ (TLC) stage was enabled (and not suppressed by cheap
+    /// mode) when this review ran.
+    pub tla: bool,
 }
 
 impl ReviewCoverage {
@@ -694,15 +697,38 @@ impl ReviewCoverage {
             names.dedup();
             names.join(",")
         });
-        Self { cheap, stages }
+        Self {
+            cheap,
+            stages,
+            tla: false,
+        }
+    }
+
+    /// Records whether the optional TLA+ (TLC) stage was enabled for this run.
+    pub fn with_tla(mut self, tla: bool) -> Self {
+        self.tla = tla;
+        self
     }
 
     /// Whether a clean verdict from a review with this coverage can stand
     /// in for a review that would run with `wanted`. A full pass covers a
     /// cheap one and every stage subset; a cheap pass or a subset covers
-    /// only a review narrowed the same way.
+    /// only a review narrowed the same way. When `wanted` enables TLA or
+    /// explicitly requests the `tla` stage, `self` must also have `tla = true`.
     pub fn covers(&self, wanted: &Self) -> bool {
-        (!self.cheap || wanted.cheap) && (self.stages.is_none() || self.stages == wanted.stages)
+        if self.cheap && !wanted.cheap {
+            return false;
+        }
+        let wanted_requests_tla = wanted.stages.as_deref().is_some_and(|s| {
+            s.split(',').any(|name| {
+                crate::workflows::guard::normalize_stage_name(name)
+                    == crate::workflows::linux_patch_review::TLA_STAGE_NAME
+            })
+        });
+        if ((wanted.tla && !wanted.cheap) || wanted_requests_tla) && !self.tla {
+            return false;
+        }
+        self.stages.is_none() || self.stages == wanted.stages
     }
 }
 
@@ -4281,6 +4307,37 @@ impl Database {
             }
         }
 
+        if current_version < 29 {
+            info!("Applying database migration version 29 (review TLA coverage column)...");
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version < 29 {
+                let has_tla_column = {
+                    let mut columns = tx.query("PRAGMA table_info(reviews)", ()).await?;
+                    let mut found = false;
+                    while let Some(row) = columns.next().await? {
+                        let name: String = row.get(1)?;
+                        found |= name.eq_ignore_ascii_case("tla");
+                    }
+                    found
+                };
+                if !has_tla_column {
+                    tx.execute_batch(include_str!("migrations/029_review_coverage_tla.sql"))
+                        .await?;
+                }
+                tx.execute("PRAGMA user_version = 29", ()).await?;
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+
         let has_email_outbox = {
             let mut rows = self
                 .read_conn()
@@ -4762,7 +4819,7 @@ impl Database {
                 "UPDATE reviews
                     SET status = 'In Review', interaction_id = NULL,
                         inherited_from_review_id = NULL, baseline_commit = NULL,
-                        cheap = 0, stages = NULL
+                        cheap = 0, stages = NULL, tla = 0
                   WHERE id = (
                       SELECT id FROM reviews
                        WHERE patchset_id = ?
@@ -14578,7 +14635,7 @@ impl Database {
                 "SELECT r.id, p.id, p.patchset_id, ps.subject, ps.version, p.part_index,
                         p.diff, r.model, r.prompts_hash, r.baseline_commit,
                         EXISTS (SELECT 1 FROM findings f WHERE f.review_id = r.id),
-                        r.cheap, r.stages, p.message_id
+                        r.cheap, r.stages, p.message_id, r.tla
                  FROM patches p
                  JOIN reviews r ON r.patch_id = p.id
                  JOIN patchsets ps ON ps.id = p.patchset_id
@@ -14611,6 +14668,7 @@ impl Database {
                 coverage: ReviewCoverage {
                     cheap: row.get::<i64>(11)? != 0,
                     stages: get_optional_text(&row, 12)?,
+                    tla: row.get::<i64>(14)? != 0,
                 },
                 patch_message_id: row.get(13)?,
             });
@@ -14637,8 +14695,13 @@ impl Database {
         coverage: &ReviewCoverage,
     ) -> Result<()> {
         self.execute(
-            "UPDATE reviews SET cheap = ?, stages = ? WHERE id = ?",
-            libsql::params![coverage.cheap as i64, coverage.stages.clone(), review_id],
+            "UPDATE reviews SET cheap = ?, stages = ?, tla = ? WHERE id = ?",
+            libsql::params![
+                coverage.cheap as i64,
+                coverage.stages.clone(),
+                coverage.tla as i64,
+                review_id
+            ],
         )
         .await?;
         Ok(())
@@ -18169,7 +18232,7 @@ impl Database {
                 "UPDATE reviews
                     SET status = 'In Review', interaction_id = NULL,
                         inherited_from_review_id = NULL, baseline_commit = NULL,
-                        cheap = 0, stages = NULL
+                        cheap = 0, stages = NULL, tla = 0
                   WHERE id = ?
                     AND COALESCE(status, '') != 'Cancelled'
                     AND NOT EXISTS (
@@ -21165,6 +21228,23 @@ mod tests {
         assert!(!subset.covers(&full));
         assert!(!subset.covers(&other));
         assert!(!other.covers(&subset));
+
+        let full_tla = ReviewCoverage::default().with_tla(true);
+        let tla_only = ReviewCoverage::new(false, Some(&stages(&["tla"]))).with_tla(true);
+        let tla_only_flag_off = ReviewCoverage::new(false, Some(&stages(&["TLA"])));
+        let cheap_tla = ReviewCoverage::new(true, None).with_tla(true);
+        // Pre-TLA full review cannot cover TLA-enabled runs or explicit --stages tla.
+        assert!(!full.covers(&full_tla));
+        assert!(!full.covers(&tla_only));
+        assert!(!full.covers(&tla_only_flag_off));
+        // Cheap mode suppresses TLA, so a pre-TLA full review still covers cheap_tla.
+        assert!(full.covers(&cheap_tla));
+        // A TLA-enabled full review covers pre-TLA, TLA-enabled, and --stages tla.
+        assert!(full_tla.covers(&full));
+        assert!(full_tla.covers(&full_tla));
+        assert!(full_tla.covers(&tla_only));
+        assert!(!tla_only.covers(&full_tla));
+        assert!(tla_only.covers(&tla_only));
     }
 
     /// The clean-review lookup returns finished reviews of other patches
@@ -21376,6 +21456,24 @@ mod tests {
             reread[0].coverage.stages.as_deref(),
             Some("locking,security")
         );
+        let with_tla = ReviewCoverage::default().with_tla(true);
+        db.set_review_coverage(v5_review, &with_tla).await?;
+        let reread_tla = db
+            .find_clean_review_candidates(pid, v6_patch, 0, 10)
+            .await?;
+        assert!(reread_tla[0].coverage.tla);
+        // Rewinding to v28 and re-migrating must be idempotent and preserve `tla`.
+        db.execute("PRAGMA user_version = 28", ()).await?;
+        db.migrate().await?;
+        let migrated_version: u32 = {
+            let mut ver_rows = db.conn.query("PRAGMA user_version", ()).await?;
+            ver_rows.next().await?.expect("user_version row").get(0)?
+        };
+        assert_eq!(migrated_version, LATEST_SCHEMA_VERSION);
+        let reread_after = db
+            .find_clean_review_candidates(pid, v6_patch, 0, 10)
+            .await?;
+        assert!(reread_after[0].coverage.tla);
         db.set_review_coverage(v5_review, &ReviewCoverage::default())
             .await?;
 
@@ -24408,7 +24506,7 @@ mod tests {
             .unwrap();
         db.set_review_coverage(
             review_id,
-            &ReviewCoverage::new(true, Some(&["security".to_string()])),
+            &ReviewCoverage::new(true, Some(&["security".to_string()])).with_tla(true),
         )
         .await
         .unwrap();
@@ -24420,7 +24518,7 @@ mod tests {
         let mut row = db
             .conn
             .query(
-                "SELECT inherited_from_review_id, baseline_commit, stages, cheap
+                "SELECT inherited_from_review_id, baseline_commit, stages, cheap, tla
                  FROM reviews WHERE id = ?",
                 libsql::params![review_id],
             )
@@ -24434,8 +24532,9 @@ mod tests {
             ));
         }
         // The coverage of the run that was given up goes with it, so the
-        // row reads as a full review until the next run says otherwise.
+        // row reads as a full non-TLA review until the next run says otherwise.
         assert_eq!(row.get::<i64>(3).unwrap(), 0);
+        assert_eq!(row.get::<i64>(4).unwrap(), 0);
     }
 
     /// A rerun that clears an interrupted attempt keeps the pending

@@ -425,6 +425,7 @@ mod tests {
             "kernel/callstack.md",
             "kernel/locking.md",
             "kernel/performance.md",
+            "kernel/tla.md",
         ] {
             assert!(
                 PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),

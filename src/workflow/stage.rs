@@ -24,7 +24,9 @@ use crate::ai::{
     AiMessage, AiProvider, AiResponse, AiResponseFormat, AiTool, ErrorAction, LlmSession,
     ReasoningEffort, SessionRunner, ToolCall, ValidationError,
 };
+use crate::toolbox::SashikoToolContext;
 use crate::toolbox::ToolBox;
+use crate::toolbox::framework::LlmTool;
 use crate::toolbox::swarm_board::SwarmBoard;
 
 use super::events::WorkflowEvent;
@@ -130,6 +132,9 @@ pub struct Stage<S, T> {
     /// Optional state-based resolver for attaching a per-review swarm board
     /// when a stage is constructed before the review state exists.
     pub swarm_board_fn: Option<SwarmBoardResolver<S>>,
+    /// Optional stage-scoped tools cloned onto `env.tools` exclusively for this
+    /// stage so sibling stages keep byte-identical tool declarations.
+    pub extra_tools: Vec<Arc<dyn LlmTool<SashikoToolContext>>>,
 }
 
 impl<S: 'static, T: 'static> Stage<S, T> {
@@ -151,6 +156,7 @@ pub struct StageBuilder<S, T> {
     required: bool,
     swarm_board: Option<Arc<SwarmBoard>>,
     swarm_board_fn: Option<SwarmBoardResolver<S>>,
+    extra_tools: Vec<Arc<dyn LlmTool<SashikoToolContext>>>,
 }
 
 impl<S: 'static, T: 'static> StageBuilder<S, T> {
@@ -166,6 +172,7 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             required: false,
             swarm_board: None,
             swarm_board_fn: None,
+            extra_tools: Vec::new(),
         }
     }
 
@@ -263,6 +270,12 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
         self
     }
 
+    /// Attaches a stage-scoped tool visible only to this stage.
+    pub fn extra_tool(mut self, tool: Arc<dyn LlmTool<SashikoToolContext>>) -> Self {
+        self.extra_tools.push(tool);
+        self
+    }
+
     /// Builds the stage.
     pub fn build(self) -> Stage<S, T> {
         let user_prompt = self
@@ -284,6 +297,7 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             required: self.required,
             swarm_board: self.swarm_board,
             swarm_board_fn: self.swarm_board_fn,
+            extra_tools: self.extra_tools,
         }
     }
 }
@@ -376,7 +390,9 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
     }
 
     fn format_validation_feedback(&self, violation: &str) -> String {
-        self.stage.output_format.format_feedback(violation)
+        self.stage
+            .output_format
+            .format_feedback_with_state(violation, self.state)
     }
 
     fn tools(&self) -> Option<Vec<AiTool>> {
@@ -652,11 +668,20 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
             .swarm_board
             .clone()
             .or_else(|| self.swarm_board_fn.as_ref().and_then(|f| f(state)));
+        let stage_tools = if self.extra_tools.is_empty() {
+            env.tools.clone()
+        } else {
+            let mut tb = env.tools.with_extra_tool(Arc::clone(&self.extra_tools[0]));
+            for tool in &self.extra_tools[1..] {
+                tb = tb.with_extra_tool(Arc::clone(tool));
+            }
+            Arc::new(tb)
+        };
         let result = {
             let mut session = StageSession {
                 stage: self,
                 state,
-                tools: env.tools.clone(),
+                tools: stage_tools,
                 swarm_board: active_board.clone(),
                 system_prompt,
                 user_prompt,

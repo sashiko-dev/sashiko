@@ -1340,7 +1340,7 @@ mod tests {
             planned_stages: vec!["goal".to_string(), "locking".to_string()],
             ..Default::default()
         };
-        let v1_stages = resolve_analysis_stages_with_options(&v1_state, 10, 0.0);
+        let v1_stages = resolve_analysis_stages_with_options(&v1_state, 10, 0.0).unwrap();
         let v1_names: Vec<&str> = v1_stages.iter().map(|s| s.name()).collect();
         assert_eq!(v1_names, vec!["goal", "locking"]);
 
@@ -1392,7 +1392,7 @@ mod tests {
             prior_version_context: Some(prior_ctx.clone()),
             ..Default::default()
         };
-        let v2_stages = resolve_analysis_stages_with_options(&v2_state, 10, 0.0);
+        let v2_stages = resolve_analysis_stages_with_options(&v2_state, 10, 0.0).unwrap();
         let v2_names: Vec<&str> = v2_stages.iter().map(|s| s.name()).collect();
         assert_eq!(v2_names, vec!["goal", "locking", "prior-feedback"]);
 

@@ -413,7 +413,7 @@ impl GroupGuard {
         Some(pgid)
     }
 
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         if let Some(pgid) = self.0.take() {
             // An emergency exit must either signal this group itself or
             // wait for our signal. Do not expose a gap between the two.

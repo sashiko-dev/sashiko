@@ -24,12 +24,12 @@ use crate::workflow::prompt::PromptTemplate;
 use crate::workflow::stage::{ExecutableStage, Stage};
 use crate::workflows::linux_patch_review::{
     AnalysisStage, COMMIT_LOG_AND_FIXES_PLACEHOLDER, KERNEL_THREAT_MODEL_PLACEHOLDER,
-    LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, VERIFICATION_STAGE_NAMES,
-    VerificationOutput, apply_verification_shard_output, batch_clusters_for_verification,
-    effective_clusters, extra_prompt_paths_for_clusters, format_verification_shard_feedback,
-    format_verification_shard_feedback_for_mode, kernel_threat_model_severity_section,
-    render_clusters_with_untrusted_prior_context,
-    validate_verification_shard_output_with_direct_dismissal,
+    LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, TLA_GROUNDING_PLACEHOLDER,
+    VERIFICATION_STAGE_NAMES, VerificationOutput, apply_verification_shard_output,
+    batch_clusters_for_verification, effective_clusters, extra_prompt_paths_for_clusters,
+    format_verification_shard_feedback, format_verification_shard_feedback_for_mode,
+    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
+    tla_grounding_section, validate_verification_shard_output_with_direct_dismissal,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -116,7 +116,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
         LINEAGE_RULES
     };
     format!(
-        "{instruction}\n\n\
+        "{instruction}{TLA_GROUNDING_PLACEHOLDER}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
          <severity_guidelines>\n@include(\"severity.md\")\n</severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}{commit_log_section}\n\n\
          {cluster_directive}{series_context}{{{{discovered_code_refs_block}}}}\n\n\
@@ -165,7 +165,8 @@ pub fn verification_shard_stage(
             .with_var(
                 "discovered_code_refs_block",
                 LinuxPatchReviewState::discovered_code_refs_block,
-            );
+            )
+            .with_var("tla_grounding_section", tla_grounding_section);
     if profile.commit_log_in_user_prompt {
         user_template = user_template.with_var(
             "commit_log_and_fixes_block",

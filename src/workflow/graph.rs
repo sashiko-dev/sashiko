@@ -22,6 +22,10 @@ use super::stage::{ExecutableStage, Stage};
 /// A resolver function that inspects workflow state and constructs dynamic stages.
 pub type StageResolver<S> = Box<dyn Fn(&S) -> Vec<Box<dyn ExecutableStage<S>>> + Send + Sync>;
 
+/// A fallible resolver function that may reject invalid dynamic stage selections.
+pub type FallibleStageResolver<S> =
+    Box<dyn Fn(&S) -> anyhow::Result<Vec<Box<dyn ExecutableStage<S>>>> + Send + Sync>;
+
 /// A step in a workflow execution graph.
 pub enum WorkflowStep<S: Send + Sync> {
     /// Execute a single stage to completion.
@@ -36,7 +40,7 @@ pub enum WorkflowStep<S: Send + Sync> {
     /// Run a dynamic planning stage, then resolve and execute stages concurrently.
     DynamicParallel {
         planner: Box<dyn ExecutableStage<S>>,
-        resolver: StageResolver<S>,
+        resolver: FallibleStageResolver<S>,
         policy: ParallelPolicy,
     },
 
@@ -114,7 +118,7 @@ impl<S: Send + Sync + 'static> WorkflowBuilder<S> {
 
     /// Appends a dynamic planning step that resolves stages to run concurrently.
     pub fn dynamic_parallel<P, R>(
-        mut self,
+        self,
         planner: Stage<S, P>,
         resolver: R,
         policy: ParallelPolicy,
@@ -123,6 +127,22 @@ impl<S: Send + Sync + 'static> WorkflowBuilder<S> {
         S: Send + Sync,
         P: DeserializeOwned + Send + 'static,
         R: Fn(&S) -> Vec<Box<dyn ExecutableStage<S>>> + Send + Sync + 'static,
+    {
+        self.try_dynamic_parallel(planner, move |state| Ok(resolver(state)), policy)
+    }
+
+    /// Appends a dynamic planning step whose resolver may return an error
+    /// (for example when explicit `--stages` names an unavailable stage).
+    pub fn try_dynamic_parallel<P, R>(
+        mut self,
+        planner: Stage<S, P>,
+        resolver: R,
+        policy: ParallelPolicy,
+    ) -> Self
+    where
+        S: Send + Sync,
+        P: DeserializeOwned + Send + 'static,
+        R: Fn(&S) -> anyhow::Result<Vec<Box<dyn ExecutableStage<S>>>> + Send + Sync + 'static,
     {
         self.steps.push(WorkflowStep::DynamicParallel {
             planner: Box::new(planner),

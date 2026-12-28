@@ -78,7 +78,10 @@ pub fn default_stage_count(profile: impl Into<ReviewProfile>) -> usize {
     let project = profile.into();
     match project {
         ReviewProfile::Project(ProjectId::Linux) => {
-            linux_patch_review::ANALYSIS_STAGES.len()
+            linux_patch_review::ANALYSIS_STAGES
+                .iter()
+                .filter(|d| d.name != linux_patch_review::TLA_STAGE_NAME)
+                .count()
                 + linux_patch_review::CONSOLIDATION_STAGES.len()
         }
         ReviewProfile::Project(ProjectId::Sashiko) => {
