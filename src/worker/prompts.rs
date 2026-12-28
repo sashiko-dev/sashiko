@@ -829,7 +829,11 @@ impl Worker {
                                     initial.push("summary".to_string());
                                 }
                                 if skip_report {
-                                    initial.retain(|s| s != "report" && s != "summary");
+                                    initial.retain(|s| {
+                                        s != "report"
+                                            && s != "summary"
+                                            && s != "finding-inline-reviews"
+                                    });
                                 }
                                 *guard = Some(initial.clone());
                                 (!initial.is_empty()).then_some(initial)
@@ -1309,7 +1313,8 @@ mod tests {
                 "deduplication",
                 "verification",
                 "post-verification",
-                "report"
+                "report",
+                "finding-inline-reviews"
             ]
         );
         assert_eq!(
@@ -1351,7 +1356,8 @@ mod tests {
                 "implementation",
                 "deduplication",
                 "verification",
-                "report"
+                "report",
+                "finding-inline-reviews"
             ]
         );
         let sharded_ver = crate::workflows::refine_planned_stages_with_post_verification(
@@ -1367,7 +1373,8 @@ mod tests {
                 "verification-1",
                 "verification-2",
                 "post-verification",
-                "report"
+                "report",
+                "finding-inline-reviews"
             ]
         );
         assert_eq!(
@@ -1383,7 +1390,8 @@ mod tests {
                 "verification-2",
                 "post-verification-1",
                 "post-verification-2",
-                "report"
+                "report",
+                "finding-inline-reviews"
             ]
         );
     }
@@ -2101,6 +2109,9 @@ mod tests {
                     .and_then(|m| m.content.as_deref())
                     .unwrap_or_default();
 
+                if last_user.contains("# Per-finding inline review comment generation") {
+                    panic!("finding-inline-reviews stage should have been skipped");
+                }
                 if last_user.contains("Return raw text output, not JSON.")
                     || last_user.contains("# Generate plain-text inline review report")
                     || last_user.contains("# Summarize the proposed change")
@@ -2280,6 +2291,8 @@ mod tests {
                     r#"{"findings": [{"source_ids": ["C1"], "problem": "mm: memory leak in foo()", "severity": "High", "severity_explanation": "foo() returns -ENOMEM without freeing buf", "preexisting": true, "locations": [{"file": "foo.c", "function_or_symbol": "foo", "line": 10, "code_snippet": "return -ENOMEM;", "side": "REVISION", "why_this_location_matters": "leaks buf"}]}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
                 } else if last_user.contains("# LKML-friendly report generation") {
                     "commit sha1\nAuthor: Test <test@example.com>\n\nSubject\n\nSummary.\n\n> +int x;\n\n[Severity: High]\nThis problem wasn't introduced by this patch, but foo() leaks buf on error.\n"
+                } else if last_user.contains("# Per-finding inline review comment generation") {
+                    r#"{"comments": [{"index": 0, "inline_review": "This problem wasn't introduced by this patch, but does foo() leak buf on error?"}]}"#
                 } else {
                     r#"{"concerns": [], "dismissed_concerns": []}"#
                 };
@@ -2421,6 +2434,8 @@ mod tests {
                 r#"{"findings": [{"source_ids": ["C1"], "problem": "foo() leaks buf", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
             } else if last_user.contains("# LKML-friendly report generation") {
                 "commit sha1\nAuthor: Test <test@example.com>\n\nSubject\n\n> +int x;\n\n[Severity: High]\nfoo() leaks buf.\n"
+            } else if last_user.contains("# Per-finding inline review comment generation") {
+                r#"{"comments": [{"index": 0, "inline_review": "Does foo() leak buf?"}]}"#
             } else {
                 r#"{"concerns": [], "dismissed_concerns": []}"#
             };

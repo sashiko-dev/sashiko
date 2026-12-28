@@ -364,7 +364,7 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
-        "report" => match project {
+        "report" | "finding-inline-reviews" => match project {
             ReviewProfile::Project(ProjectId::Linux)
             | ReviewProfile::Project(ProjectId::Gcc)
             | ReviewProfile::Project(ProjectId::E2fsprogs)
@@ -858,6 +858,7 @@ fn is_fresh_stage_name(name: &str) -> bool {
         && !s.starts_with("prior-attribution")
         && s != "deduplication"
         && s != "report"
+        && s != "finding-inline-reviews"
 }
 
 fn thread_matches_prior_id(thread: &Value, pid: &str) -> bool {
