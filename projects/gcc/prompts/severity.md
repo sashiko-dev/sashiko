@@ -4,7 +4,7 @@ Calibrate every validated GCC finding to one of four severity levels (`Critical`
 
 > Note on GCC's Security Model (`SECURITY.txt`): GCC runs on trusted source code by design. Compiler crashes (ICEs) or resource exhaustion on malformed source code are stability/quality bugs (`High` or `Medium`), whereas silently miscompiling valid code (`wrong-code`) or corrupting target runtime libraries (`libstdc++`, `libgcc`, `libgomp`, etc.) can introduce severe vulnerabilities into compiled user binaries (`Critical`).
 
-> Note on Scope and Evidence (patch review): Calibrate a severity for every validated finding, including pre-existing (`preexisting: true`) ones. Only non-pre-existing findings (`preexisting: false`) may block; a pre-existing finding is never a patch regression at any severity, and a candidate with no concrete trigger is not a finding at all.
+> Note on Scope and Evidence (patch review only): Calibrate a severity for every validated finding, including pre-existing (`preexisting: true`) ones. Only non-pre-existing findings (`preexisting: false`) may block; a pre-existing finding is never a patch regression at any severity. A candidate with neither a concrete input/testcase nor a traced path from the changed code is a class D unsubstantiated candidate, not a finding: route it to `inconclusive_concerns` during verification, and only if post-verification still cannot ground or disprove it, dismiss it with `"unsubstantiated": true`.
 
 ## Critical
 
