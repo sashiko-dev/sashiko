@@ -85,3 +85,7 @@ they exercise) with them; do not assume the result of a build you cannot run.
    patch, a finding must explain which directive is nevertheless wrong and why.
    A test whose contract still matches the patch is not an incomplete fix.
 
+## 4. Scope and Evidence: Non-Findings and Non-Blocking Classes
+
+1. **Unsubstantiated candidates are not findings (class D)**: Apply the class D label of the scope-and-evidence classification only after the tool checks in Core Principle 2 have been attempted, and only while a candidate is being discovered and verified. A candidate with no concrete input or testcase and no traced path from the changed code to the misbehavior is class D: it is removed from the report and the blocking set, but its ID still follows the stage's own accounting. Never apply class D to skip investigation you have not done, never use it to omit an already-validated finding, and never dismiss a concretely triggered bug as "too speculative".
+2. **Pre-existing defects never block (class C)**: A defect in completely unrelated, untouched code, present before the patch, whose reachability, inputs, and behavior the patch does not affect is class C. Set `preexisting: true` and calibrate a severity for it; report it with an explicit note that the patch did not introduce it, and never mark it a patch regression or a blocking finding. An incomplete symmetric fix that misses a sibling function is class A, not class C.
