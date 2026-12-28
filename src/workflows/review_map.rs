@@ -1324,6 +1324,7 @@ mod tests {
                 history_start: 0,
                 history_end: 2,
                 error: None,
+                non_fatal: false,
             },
             StageRunRecord {
                 name: "verification".to_string(),
@@ -1335,6 +1336,7 @@ mod tests {
                 history_start: 2,
                 history_end: 6,
                 error: Some("LLM output was truncated by provider".to_string()),
+                non_fatal: false,
             },
         ];
 

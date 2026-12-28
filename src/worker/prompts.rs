@@ -928,6 +928,9 @@ impl Worker {
             .stage_runs
             .iter()
             .filter_map(|r| {
+                if r.non_fatal {
+                    return None;
+                }
                 let error = r.error.as_ref()?;
                 Some(json!({"stage": r.name, "error": error}))
             })
