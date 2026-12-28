@@ -224,7 +224,7 @@ impl WorkflowEngine {
                     };
                     record_stage_outcome(outcome, planner.name(), planner_outcome);
 
-                    let dynamic_stages = resolver(state);
+                    let dynamic_stages = resolver(state)?;
                     if let Some(cb) = event_cb {
                         cb(WorkflowEvent::ParallelResolved {
                             stage_names: dynamic_stages.iter().map(|s| s.name()).collect(),

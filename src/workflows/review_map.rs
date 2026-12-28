@@ -295,6 +295,11 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
             ReviewProfile::Project(ProjectId::Openjdk) => openjdk_patch_review::ANALYSIS_STAGES,
         };
         for def in all_defs {
+            if project == ReviewProfile::Project(ProjectId::Linux)
+                && def.name == linux_patch_review::TLA_STAGE_NAME
+            {
+                continue;
+            }
             for g in def.guides {
                 let trimmed = g.trim();
                 if sanitize_prompt_relpath(trimmed) {
@@ -1793,5 +1798,21 @@ mod tests {
             map["prompts"]["code_notes"],
             json!(["NETWORKING DRIVERS — drivers/net (part 3)"])
         );
+    }
+
+    #[test]
+    fn test_static_stage_guides_excludes_tla_from_combined_linux_analysis() {
+        let combined = static_stage_guides(
+            ReviewProfile::Project(ProjectId::Linux),
+            linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME,
+        );
+        assert!(combined.contains(&"locking.md".to_string()));
+        assert!(!combined.contains(&"tla.md".to_string()));
+
+        let tla_only = static_stage_guides(
+            ReviewProfile::Project(ProjectId::Linux),
+            linux_patch_review::TLA_STAGE_NAME,
+        );
+        assert_eq!(tla_only, vec!["tla.md".to_string()]);
     }
 }

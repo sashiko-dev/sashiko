@@ -69,6 +69,54 @@ pub struct WorkerSubprocessOverrides {
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
 }
 
+#[derive(Debug)]
+struct WorkerShuttingDown;
+
+impl std::fmt::Display for WorkerShuttingDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reviewer is shutting down")
+    }
+}
+
+impl std::error::Error for WorkerShuttingDown {}
+
+#[derive(Clone)]
+struct ActiveWorkerTracker(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Default for ActiveWorkerTracker {
+    fn default() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(0);
+        Self(Arc::new(tx))
+    }
+}
+
+impl ActiveWorkerTracker {
+    fn enter(&self) -> ActiveWorkerGuard {
+        self.0.send_modify(|n| *n += 1);
+        ActiveWorkerGuard(Arc::clone(&self.0))
+    }
+
+    async fn wait_idle(&self, limit: std::time::Duration) {
+        let mut rx = self.0.subscribe();
+        let _ = tokio::time::timeout(limit, rx.wait_for(|&n| n == 0)).await;
+    }
+}
+
+struct ActiveWorkerGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+#[derive(Clone, Default)]
+struct WorkerShutdown {
+    stopping: CancellationToken,
+    worker_stopping: CancellationToken,
+    active_workers: ActiveWorkerTracker,
+}
+
 #[derive(Clone)]
 struct ReviewContext {
     review_tasks: TaskTracker,
@@ -81,6 +129,7 @@ struct ReviewContext {
     target_review_count: usize,
     provider: Arc<dyn AiProvider>,
     worker_overrides: WorkerSubprocessOverrides,
+    shutdown: WorkerShutdown,
 }
 
 enum PatchResult {
@@ -244,6 +293,8 @@ pub struct Reviewer {
     initialized: std::sync::atomic::AtomicBool,
     review_tasks: TaskTracker,
     stopping: CancellationToken,
+    worker_stopping: CancellationToken,
+    active_workers: ActiveWorkerTracker,
 }
 
 impl Reviewer {
@@ -303,6 +354,8 @@ impl Reviewer {
             initialized: std::sync::atomic::AtomicBool::new(false),
             review_tasks: TaskTracker::new(),
             stopping: CancellationToken::new(),
+            worker_stopping: CancellationToken::new(),
+            active_workers: ActiveWorkerTracker::default(),
         }
     }
 
@@ -472,6 +525,11 @@ impl Reviewer {
                 target_review_count,
                 provider,
                 worker_overrides: self.worker_overrides.clone(),
+                shutdown: WorkerShutdown {
+                    stopping: self.stopping.clone(),
+                    worker_stopping: self.worker_stopping.clone(),
+                    active_workers: self.active_workers.clone(),
+                },
             };
 
             let patchset_id = patchset.id;
@@ -523,6 +581,14 @@ impl Reviewer {
     /// Stop the dispatcher before calling this, then drain its active reviews
     /// before shutting down providers. Interrupted rows remain resumable.
     pub async fn shutdown(&self) {
+        // Signal in-flight worker subprocesses first and wait for them to run
+        // SIGTERM -> SIGKILL cleanup before cancelling outer review tasks so
+        // cmd.kill_on_drop(true) does not bypass worker signal handlers.
+        // Kept strictly below review_jobs::SHUTDOWN_GRACE (3s) so callers such
+        // as Reviewer::run_until() finish draining before shutdown_cli() exits.
+        // Returns immediately when no worker subprocess is active.
+        self.worker_stopping.cancel();
+        self.active_workers.wait_idle(WORKER_SHUTDOWN_DRAIN).await;
         self.stopping.cancel();
         self.review_tasks.close();
         self.review_tasks.wait().await;
@@ -630,6 +696,11 @@ impl Reviewer {
                 target_review_count: 1,
                 provider: self.provider.clone(),
                 worker_overrides: self.worker_overrides.clone(),
+                shutdown: WorkerShutdown {
+                    stopping: self.stopping.clone(),
+                    worker_stopping: self.worker_stopping.clone(),
+                    active_workers: self.active_workers.clone(),
+                },
             };
 
             if let Err(e) = Self::release_patchset_results(&context, &patchset).await {
@@ -767,11 +838,39 @@ impl Reviewer {
         by_part.into_values().collect()
     }
 
-    /// The coverage a worker started with these settings gives a review;
-    /// run_review_tool_with_cmd_and_overrides passes the same two settings
-    /// to it as --cheap and --stages.
-    fn review_coverage(review: &crate::settings::ReviewSettings) -> crate::db::ReviewCoverage {
-        crate::db::ReviewCoverage::new(review.cheap, review.stages.as_deref())
+    /// The coverage a worker started with these settings gives a review of
+    /// `diff`; run_review_tool_with_cmd_and_overrides passes the same settings
+    /// as --cheap, --stages, --project, and SASHIKO_CONFIG / SASHIKO__REVIEW__TLA__*.
+    async fn review_coverage(settings: &Settings, diff: &str) -> crate::db::ReviewCoverage {
+        let review = &settings.review;
+        let is_linux =
+            settings.project.kind.unwrap_or_default() == crate::project::ProjectId::Linux;
+        let (manual_has_tla, manual_has_combined) = match review.stages.as_deref() {
+            Some(stages) => {
+                let has_tla = stages.iter().any(|s| {
+                    crate::workflows::guard::normalize_stage_name(s)
+                        == crate::workflows::linux_patch_review::TLA_STAGE_NAME
+                });
+                let has_combined = stages.iter().any(|s| {
+                    crate::workflows::guard::normalize_stage_name(s)
+                        == crate::workflows::linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME
+                });
+                (has_tla, has_combined)
+            }
+            None => (false, false),
+        };
+        let stage_includes_tla = review.stages.is_none() || manual_has_tla;
+        let tla = is_linux
+            && !review.cheap
+            && !manual_has_combined
+            && stage_includes_tla
+            && (manual_has_tla
+                || crate::workflows::linux_patch_review::diff_is_tla_eligible(
+                    diff,
+                    review.tla.max_exec_lines,
+                ))
+            && crate::local_review::tla_jar_is_available(&review.tla).await;
+        crate::db::ReviewCoverage::new(review.cheap, review.stages.as_deref()).with_tla(tla)
     }
 
     /// How many clean reviews sharing a Git patch ID are compared byte for
@@ -825,7 +924,7 @@ impl Reviewer {
                 Self::CLEAN_REVIEW_CANDIDATES,
             )
             .await?;
-        let wanted = Self::review_coverage(review);
+        let wanted = Self::review_coverage(&ctx.settings, diff).await;
         for c in candidates {
             if !crate::prior_context::patch_diffs_equivalent(&c.diff, diff) {
                 continue;
@@ -3752,12 +3851,13 @@ impl Reviewer {
                 }
             };
 
-            // Claiming the row left its coverage columns at a full review,
-            // so only a cheap or stage-limited run has anything to write.
-            // That write is not best effort: a narrowed run that failed to
-            // record itself would later lend its clean verdict to a full
-            // one, so the run does not start until the row says what it is.
-            let coverage = Self::review_coverage(&ctx.settings.review);
+            // Claiming the row left its coverage columns at a full non-TLA
+            // review, so only a cheap, stage-limited, or TLA-covered run has
+            // anything to write. That write is not best effort: a narrowed run
+            // that failed to record itself would later lend its clean verdict
+            // to a full one, so the run does not start until the row says what
+            // it is.
+            let coverage = Self::review_coverage(&ctx.settings, diff).await;
             if coverage != crate::db::ReviewCoverage::default() {
                 ctx.db.set_review_coverage(review_id, &coverage).await?;
             }
@@ -3776,6 +3876,15 @@ impl Reviewer {
                 );
             }
 
+            // Enter active_workers before checking worker_stopping so
+            // Reviewer::shutdown() (which cancels worker_stopping before
+            // calling wait_idle) cannot race past a newly starting worker.
+            let worker_guard = ctx.shutdown.active_workers.enter();
+            if ctx.shutdown.worker_stopping.is_cancelled() {
+                drop(worker_guard);
+                ctx.shutdown.stopping.cancelled().await;
+                return Ok(PatchResult::Cancelled);
+            }
             let result = run_review_tool(
                 patchset_id,
                 input_payload,
@@ -3790,8 +3899,19 @@ impl Reviewer {
                 ctx.provider.clone(),
                 ctx.llm_semaphore.clone(),
                 &ctx.worker_overrides,
+                ctx.shutdown.worker_stopping.clone(),
             )
             .await;
+            drop(worker_guard);
+            if ctx.shutdown.worker_stopping.is_cancelled()
+                || matches!(&result, Err(e) if e.downcast_ref::<WorkerShuttingDown>().is_some())
+            {
+                // Leave the review row In Review so it remains resumable; wait
+                // for Reviewer::shutdown() to cancel stopping rather than
+                // recording a failure or cancellation.
+                ctx.shutdown.stopping.cancelled().await;
+                return Ok(PatchResult::Cancelled);
+            }
 
             match Self::check_patchset_claim_active_with_retry(&ctx.db, patchset_id).await {
                 Ok(true) => {}
@@ -4708,6 +4828,7 @@ async fn run_review_tool(
     provider: Arc<dyn AiProvider>,
     llm_semaphore: Arc<Semaphore>,
     worker_overrides: &WorkerSubprocessOverrides,
+    stopping: CancellationToken,
 ) -> Result<serde_json::Value> {
     let cmd = default_worker_command()?;
     run_review_tool_with_cmd_and_overrides(
@@ -4725,6 +4846,7 @@ async fn run_review_tool(
         provider,
         llm_semaphore,
         worker_overrides,
+        stopping,
     )
     .await
 }
@@ -4786,6 +4908,7 @@ async fn run_review_tool_with_cmd(
         provider,
         llm_semaphore,
         &WorkerSubprocessOverrides::default(),
+        CancellationToken::new(),
     )
     .await
 }
@@ -5007,6 +5130,47 @@ fn configure_worker_command(
     }
 }
 
+const WORKER_SIGTERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const WORKER_SIGKILL_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const WORKER_SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_millis(2500);
+
+const _: () = {
+    assert!(
+        WORKER_SIGTERM_GRACE.as_millis() + WORKER_SIGKILL_WAIT.as_millis()
+            <= WORKER_SHUTDOWN_DRAIN.as_millis()
+    );
+    assert!(
+        WORKER_SHUTDOWN_DRAIN.as_millis() < crate::worker::review_jobs::SHUTDOWN_GRACE.as_millis()
+    );
+};
+
+/// Sends SIGTERM first so the worker's signal handler can run
+/// `shutdown_live_groups()` and remove active TLC scratch directories, then
+/// escalates to a process-group SIGKILL via `worker_group` after a brief grace
+/// window if it does not exit.
+async fn terminate_worker_child(
+    child: &mut tokio::process::Child,
+    worker_group: &mut crate::ai::cli_common::GroupGuard,
+) {
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        if matches!(
+            tokio::time::timeout(WORKER_SIGTERM_GRACE, child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            worker_group.disarm();
+            return;
+        }
+    }
+    worker_group.kill();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(WORKER_SIGKILL_WAIT, child.wait()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_review_tool_with_cmd_and_overrides(
     mut cmd: Command,
@@ -5023,6 +5187,7 @@ async fn run_review_tool_with_cmd_and_overrides(
     provider: Arc<dyn AiProvider>,
     llm_semaphore: Arc<Semaphore>,
     worker_overrides: &WorkerSubprocessOverrides,
+    stopping: CancellationToken,
 ) -> Result<serde_json::Value> {
     configure_worker_command(
         &mut cmd,
@@ -5041,9 +5206,16 @@ async fn run_review_tool_with_cmd_and_overrides(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let mut worker_group =
+        crate::ai::cli_common::GroupGuard::new(child.id().and_then(|id| i32::try_from(id).ok()));
+    #[cfg(not(unix))]
+    let mut worker_group = crate::ai::cli_common::GroupGuard::new(None);
 
     let log_turns = settings.ai.log_turns;
     if let Some(stderr) = child.stderr.take() {
@@ -5080,7 +5252,7 @@ async fn run_review_tool_with_cmd_and_overrides(
 
     use std::time::Duration;
     use tokio::time::Instant as TokioInstant;
-    use tokio::time::{timeout, timeout_at};
+    use tokio::time::timeout_at;
 
     // Perform interaction with timeout
     let deadline = Arc::new(std::sync::Mutex::new(
@@ -5127,8 +5299,14 @@ async fn run_review_tool_with_cmd_and_overrides(
             input_str.push('\n');
             {
                 let mut writer = stdin_writer.lock().await;
-                writer.write_all(input_str.as_bytes()).await?;
-                writer.flush().await?;
+                tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => return Err(WorkerShuttingDown.into()),
+                    res = async {
+                        writer.write_all(input_str.as_bytes()).await?;
+                        writer.flush().await
+                    } => res?,
+                }
             }
 
             let reader = BufReader::new(stdout);
@@ -5159,6 +5337,13 @@ async fn run_review_tool_with_cmd_and_overrides(
 
                 tokio::select! {
                     biased;
+                    _ = stopping.cancelled() => {
+                        info!(
+                            "Reviewer shutting down during active review of patchset {}; aborting worker",
+                            patchset_id
+                        );
+                        return Err(WorkerShuttingDown.into());
+                    }
                     Some(err) = abort_rx.recv() => {
                         return Err(err);
                     }
@@ -5469,6 +5654,11 @@ async fn run_review_tool_with_cmd_and_overrides(
             .contains("Review tool timed out (active time exceeded)"),
         Ok(_) => false,
     };
+    let shutting_down = stopping.is_cancelled()
+        || matches!(
+            &interaction_result,
+            Err(e) if e.downcast_ref::<WorkerShuttingDown>().is_some()
+        );
     let cancelled = match &interaction_result {
         Err(e) => e
             .downcast_ref::<ReviewError>()
@@ -5484,27 +5674,31 @@ async fn run_review_tool_with_cmd_and_overrides(
 
     if timed_out {
         error!(
-            "Review tool timed out after {} active seconds. Killing process.",
+            "Review tool timed out after {} active seconds. Terminating process.",
             settings.review.timeout_seconds
         );
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+        terminate_worker_child(&mut child, &mut worker_group).await;
+    } else if shutting_down {
+        info!(
+            "Review tool aborted because reviewer is shutting down for patchset {}. Terminating process.",
+            patchset_id
+        );
+        terminate_worker_child(&mut child, &mut worker_group).await;
     } else if cancelled {
         info!(
-            "Review tool aborted because patchset {} was cancelled. Killing process.",
+            "Review tool aborted because patchset {} was cancelled. Terminating process.",
             patchset_id
         );
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+        terminate_worker_child(&mut child, &mut worker_group).await;
     } else if budget_exceeded {
         error!(
-            "Review tool aborted because patchset {} exceeded token budget. Killing process.",
+            "Review tool aborted because patchset {} exceeded token budget. Terminating process.",
             patchset_id
         );
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+        terminate_worker_child(&mut child, &mut worker_group).await;
     } else {
         let _ = child.wait().await; // Reap zombie
+        worker_group.disarm();
     }
 
     match interaction_result {
@@ -6895,6 +7089,7 @@ mod tests {
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
         let candidate = BaselineResolution::Commit(CommitId::parse(&base_sha).unwrap());
         let diffs = vec![(
@@ -7003,6 +7198,7 @@ mod tests {
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let candidate = BaselineResolution::Commit(CommitId::parse(&base_sha).unwrap());
@@ -7147,6 +7343,7 @@ mod tests {
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // A decoy tree that is unreachable, and one that shares the local
@@ -7557,6 +7754,251 @@ sleep 30
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_terminate_worker_child_sigterm_grace_and_sigkill_escalation() -> Result<()> {
+        let dir = tempdir()?;
+
+        // 1. Child that traps SIGTERM runs cleanup and exits within the grace window.
+        let ready = dir.path().join("ready");
+        let trapped = dir.path().join("trapped");
+        let grace_bin = dir.path().join("trap_term");
+        crate::test_support::write_executable_script(
+            &grace_bin,
+            &format!(
+                "#!/bin/sh\npid=\ntrap 'kill $pid 2>/dev/null || true; : > {}; exit 0' TERM\n/bin/sleep 30 & pid=$!\n: > {}\nwait\n",
+                trapped.display(),
+                ready.display()
+            ),
+        );
+        let mut grace_cmd = Command::new(&grace_bin);
+        grace_cmd.process_group(0).kill_on_drop(true);
+        let mut child = grace_cmd.spawn()?;
+        let mut child_group = crate::ai::cli_common::GroupGuard::new(
+            child.id().and_then(|id| i32::try_from(id).ok()),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists(), "child did not reach ready state");
+        terminate_worker_child(&mut child, &mut child_group).await;
+        assert!(trapped.exists(), "SIGTERM trap cleanup did not run");
+        let status = child
+            .try_wait()?
+            .expect("SIGTERM-trapping child should be reaped");
+        assert!(
+            status.success(),
+            "SIGTERM-trapping child should exit with status 0, got {status}"
+        );
+
+        // 2. Child that ignores SIGTERM is escalated to SIGKILL after the 2s grace window.
+        let ready_ign = dir.path().join("ready_ign");
+        let ign_bin = dir.path().join("ignore_term");
+        crate::test_support::write_executable_script(
+            &ign_bin,
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\n: > {}\nwhile :; do /bin/sleep 1; done\n",
+                ready_ign.display()
+            ),
+        );
+        let mut ign_cmd = Command::new(&ign_bin);
+        ign_cmd.process_group(0).kill_on_drop(true);
+        let mut ign_child = ign_cmd.spawn()?;
+        let mut ign_group = crate::ai::cli_common::GroupGuard::new(
+            ign_child.id().and_then(|id| i32::try_from(id).ok()),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready_ign.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            ready_ign.exists(),
+            "ignoring child did not reach ready state"
+        );
+        let started = tokio::time::Instant::now();
+        terminate_worker_child(&mut ign_child, &mut ign_group).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1800),
+            "SIGKILL escalation fired before grace window elapsed"
+        );
+        assert!(
+            ign_child.try_wait()?.is_some(),
+            "ignoring child was not reaped after SIGKILL escalation"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_review_tool_shutdown_token_uses_sigterm() -> Result<()> {
+        let dir = tempdir()?;
+        let ready = dir.path().join("ready");
+        let trapped = dir.path().join("trapped");
+        let bin_path = dir.path().join("mock_worker");
+        crate::test_support::write_executable_script(
+            &bin_path,
+            &format!(
+                "#!/bin/sh\npid=\ntrap 'kill $pid 2>/dev/null || true; : > {}; exit 0' TERM\nread -r _input\n/bin/sleep 30 & pid=$!\n: > {}\nwait\n",
+                trapped.display(),
+                ready.display()
+            ),
+        );
+
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".to_string();
+        settings.review.timeout_seconds = 30;
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        let thread_id = db.create_thread("msg_sd", "Subject", 1000).await?;
+        db.create_message(
+            "msg_sd_p1",
+            thread_id,
+            None,
+            "Author",
+            "Subject",
+            1000,
+            "Body",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id, None, "msg_sd", "Subject", "Author", 1000, 1, 1, "", "", None, 1, None,
+                false, None, None,
+            )
+            .await?
+            .expect("patchset");
+        let p_id = db
+            .create_patch(ps_id, "msg_sd_p1", 1, "diff --git a/a b/a\n")
+            .await?;
+        let review_id = db
+            .create_review(ps_id, Some(p_id), "mock", "mock", None, None)
+            .await?;
+
+        let stopping = CancellationToken::new();
+        let stopping_trigger = stopping.clone();
+        let ready_wait = ready.clone();
+        let ready_handle = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !ready_wait.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                ready_wait.exists(),
+                "worker script did not reach ready state before timeout"
+            );
+            stopping_trigger.cancel();
+        });
+
+        let payload = json!({});
+        let overrides = WorkerSubprocessOverrides::default();
+        let (run_res, ready_res) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                run_review_tool_with_cmd_and_overrides(
+                    Command::new(&bin_path),
+                    ps_id,
+                    &payload,
+                    &settings,
+                    db,
+                    "HEAD",
+                    Some(1),
+                    None,
+                    Arc::new(QuotaManager::new()),
+                    review_id,
+                    None,
+                    Arc::new(MockProvider),
+                    Arc::new(Semaphore::new(4)),
+                    &overrides,
+                    stopping,
+                ),
+            ),
+            ready_handle
+        );
+        ready_res.expect("worker readiness task failed");
+        let err = run_res?.unwrap_err();
+        assert!(
+            err.downcast_ref::<WorkerShuttingDown>().is_some(),
+            "expected WorkerShuttingDown, got: {err:#}"
+        );
+        assert!(
+            trapped.exists(),
+            "shutdown token should terminate worker via SIGTERM trap"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reviewer_shutdown_waits_for_active_worker_guard() -> Result<()> {
+        let repo_dir = tempdir()?;
+        run_git(repo_dir.path(), &["init", "--quiet"])?;
+        let mut settings = Settings::from_file(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Settings.toml"),
+        )?;
+        settings.database.url = ":memory:".to_string();
+        settings.git.repository_path = repo_dir.path().to_string_lossy().into_owned();
+        settings.ai.provider = "codex-cli".into();
+        settings.ai.response_cache = false;
+        settings.ai.resume = false;
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        let reviewer = Reviewer::new(db, settings).await;
+
+        let worker_stopping = reviewer.worker_stopping.clone();
+        let stopping = reviewer.stopping.clone();
+        let guard = reviewer.active_workers.enter();
+
+        let shutdown_task = tokio::spawn(async move {
+            reviewer.shutdown().await;
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            worker_stopping.cancelled(),
+        )
+        .await
+        .expect("worker_stopping should cancel immediately");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !stopping.is_cancelled(),
+            "stopping must wait while an ActiveWorkerGuard is held"
+        );
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown must not complete while an ActiveWorkerGuard is held"
+        );
+
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), stopping.cancelled())
+            .await
+            .expect("stopping should cancel once ActiveWorkerGuard drops");
+        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_task).await??;
+
+        // Also verify wait_idle returns when the timeout expires with a held guard.
+        let tracker = ActiveWorkerTracker::default();
+        let held = tracker.enter();
+        let started = tokio::time::Instant::now();
+        tracker
+            .wait_idle(std::time::Duration::from_millis(50))
+            .await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(40),
+            "wait_idle returned before timeout elapsed"
+        );
+        drop(held);
+        let fast = tokio::time::Instant::now();
+        tracker.wait_idle(std::time::Duration::from_secs(2)).await;
+        assert!(
+            fast.elapsed() < std::time::Duration::from_millis(500),
+            "wait_idle should return immediately once idle"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_run_review_tool_retries_rate_limits_without_child_error() -> Result<()> {
         let mock_script = r#"#!/bin/bash
@@ -7652,6 +8094,7 @@ fi
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         })
     }
 
@@ -7852,6 +8295,7 @@ fi
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         }
     }
 
@@ -8209,8 +8653,11 @@ fi
                 .await?,
                 Some(prior)
             );
-            db.set_review_coverage(prior, &Reviewer::review_coverage(&narrowed.review))
-                .await?;
+            db.set_review_coverage(
+                prior,
+                &Reviewer::review_coverage(narrowed, CLEAN_DIFF).await,
+            )
+            .await?;
             for wants_more in [&settings, &full_any_model] {
                 assert_eq!(
                     pick(
@@ -8254,6 +8701,164 @@ fi
             )
             .await?,
             None
+        );
+        db.set_review_coverage(prior, &crate::db::ReviewCoverage::default())
+            .await?;
+
+        // A pre-TLA clean review must not cover a TLA-enabled or --stages tla run
+        // on an eligible Linux patch when jar_path exists on disk.
+        let tla_jar_dir = tempdir()?;
+        let tla_jar = tla_jar_dir.path().join("tla2tools.jar");
+        std::fs::write(&tla_jar, b"jar")?;
+        let mut with_tla = settings.clone();
+        with_tla.review.tla.enabled = true;
+        with_tla.review.tla.jar_path = Some(tla_jar.clone());
+        let mut tla_subset = with_tla.clone();
+        tla_subset.review.stages = Some(vec!["tla".to_string()]);
+        assert!(Reviewer::review_coverage(&with_tla, CLEAN_DIFF).await.tla);
+        assert!(Reviewer::review_coverage(&tla_subset, CLEAN_DIFF).await.tla);
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&with_tla, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            None
+        );
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&tla_subset, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            None
+        );
+
+        // Missing jar, non-Linux project, non-TLA stage subset, oversized diff,
+        // cheap mode, and combined analysis stage must not record tla = true
+        // and must continue reusing pre-TLA clean reviews.
+        let mut missing_jar = with_tla.clone();
+        missing_jar.review.tla.jar_path = Some(tla_jar_dir.path().join("missing.jar"));
+        assert!(
+            !Reviewer::review_coverage(&missing_jar, CLEAN_DIFF)
+                .await
+                .tla
+        );
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&missing_jar, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
+        );
+
+        let mut non_linux = with_tla.clone();
+        non_linux.project.kind = Some(crate::project::ProjectId::Gcc);
+        assert!(!Reviewer::review_coverage(&non_linux, CLEAN_DIFF).await.tla);
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&non_linux, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
+        );
+
+        let mut non_tla_subset = with_tla.clone();
+        non_tla_subset.review.stages = Some(vec!["security".to_string()]);
+        assert!(
+            !Reviewer::review_coverage(&non_tla_subset, CLEAN_DIFF)
+                .await
+                .tla
+        );
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&non_tla_subset, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
+        );
+
+        let mut oversized = with_tla.clone();
+        oversized.review.tla.max_exec_lines = 1; // CLEAN_DIFF has 2 exec lines
+        assert!(!Reviewer::review_coverage(&oversized, CLEAN_DIFF).await.tla);
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&oversized, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
+        );
+        // Explicit --stages tla overrides max_exec_lines, so it still requires tla = true.
+        let mut oversized_manual = oversized.clone();
+        oversized_manual.review.stages = Some(vec!["tla".to_string()]);
+        assert!(
+            Reviewer::review_coverage(&oversized_manual, CLEAN_DIFF)
+                .await
+                .tla
+        );
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&oversized_manual, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            None
+        );
+
+        let mut cheap_tla = with_tla.clone();
+        cheap_tla.review.cheap = true;
+        assert!(!Reviewer::review_coverage(&cheap_tla, CLEAN_DIFF).await.tla);
+
+        let mut combined_tla = with_tla.clone();
+        combined_tla.review.stages = Some(vec!["analysis".to_string()]);
+        assert!(
+            !Reviewer::review_coverage(&combined_tla, CLEAN_DIFF)
+                .await
+                .tla
+        );
+
+        db.set_review_coverage(
+            prior,
+            &Reviewer::review_coverage(&with_tla, CLEAN_DIFF).await,
+        )
+        .await?;
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&with_tla, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
+        );
+        assert_eq!(
+            pick(
+                &reuse_test_ctx(&tla_subset, &db),
+                CLEAN_DIFF,
+                "base-2",
+                "prompts-a"
+            )
+            .await?,
+            Some(prior)
         );
         db.set_review_coverage(prior, &crate::db::ReviewCoverage::default())
             .await?;
@@ -8497,6 +9102,7 @@ fi
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let candidate = |problem: &str| {
@@ -8608,6 +9214,7 @@ fi
             target_review_count: 1,
             provider,
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // Create dummy patchset and patch in DB
@@ -9597,6 +10204,7 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         db.reserve_preexisting_disclosures(
@@ -9968,6 +10576,7 @@ inline review content (previously raised in v1 [4]).
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // Scenario 1: Mixed findings
@@ -10301,6 +10910,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         Reviewer::queue_notifications(
@@ -10468,6 +11078,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let empty_findings = Vec::new();
@@ -10740,6 +11351,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         Reviewer::review_patchset_task(ctx, patchset).await;
@@ -10863,6 +11475,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(FailingProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let payload = json!({
@@ -10995,6 +11608,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(FailingProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let payload = json!({
@@ -11216,6 +11830,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 2,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         Reviewer::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs).await?;
@@ -11356,6 +11971,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         db.update_patchset_status(ps_id, ReviewStatus::Failed.as_str())
@@ -11721,6 +12337,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // Scenario 1: 6-patch series with cover letter: patches 1-4 and 6 clean, patch 5 has 2 findings.
@@ -12076,6 +12693,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         let make_ps = |id: i64, mid: &str, subj: &str, mr_url: Option<&str>| PatchsetRow {
@@ -12395,6 +13013,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // Placeholder root message created by ensure_thread_for_message.
@@ -12653,6 +13272,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
 
         // Scenario A: Partial-series retry in Dry-Run mode.
@@ -13350,6 +13970,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             target_review_count: 1,
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
+            shutdown: WorkerShutdown::default(),
         };
         let now = chrono::Utc::now().timestamp();
 

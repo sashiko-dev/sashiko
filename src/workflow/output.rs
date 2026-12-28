@@ -28,6 +28,10 @@ pub type TextValidator<S> = Box<dyn Fn(&str, &S) -> Result<(), String> + Send + 
 /// Formatter function for generating retry prompt feedback from raw invalid output.
 pub type FeedbackFormatter = Box<dyn Fn(&str) -> String + Send + Sync>;
 
+/// State-aware formatter for generating retry prompt feedback when allowed
+/// values depend on the active workflow state.
+pub type StateFeedbackFormatter<S> = Box<dyn Fn(&str, &S) -> String + Send + Sync>;
+
 /// Defines the expected output format of a stage, its parsing logic, and validation rules.
 pub enum OutputFormat<S, T> {
     /// Strongly-typed JSON output.
@@ -35,6 +39,7 @@ pub enum OutputFormat<S, T> {
         schema: Option<Value>,
         validator: Option<JsonValidator<S, T>>,
         feedback_formatter: Option<FeedbackFormatter>,
+        state_feedback_formatter: Option<StateFeedbackFormatter<S>>,
     },
     /// Plaintext output validated by a custom function.
     Text {
@@ -53,6 +58,7 @@ where
             schema: None,
             validator: None,
             feedback_formatter: None,
+            state_feedback_formatter: None,
         }
     }
 
@@ -62,6 +68,7 @@ where
             schema: Some(schema),
             validator: None,
             feedback_formatter: None,
+            state_feedback_formatter: None,
         }
     }
 
@@ -90,6 +97,21 @@ where
         } = self
         {
             *feedback_formatter = Some(Box::new(formatter));
+        }
+        self
+    }
+
+    /// Attaches a state-aware custom feedback formatter when validation fails.
+    pub fn with_state_feedback_formatter<F>(mut self, formatter: F) -> Self
+    where
+        F: Fn(&str, &S) -> String + Send + Sync + 'static,
+    {
+        if let Self::Json {
+            ref mut state_feedback_formatter,
+            ..
+        } = self
+        {
+            *state_feedback_formatter = Some(Box::new(formatter));
         }
         self
     }
@@ -149,6 +171,18 @@ where
                 violation
             ),
         }
+    }
+
+    /// Formats feedback using workflow `state` when a state-aware formatter is configured.
+    pub fn format_feedback_with_state(&self, violation: &str, state: &S) -> String {
+        if let Self::Json {
+            state_feedback_formatter: Some(f),
+            ..
+        } = self
+        {
+            return f(violation, state);
+        }
+        self.format_feedback(violation)
     }
 
     /// Validates raw model output text and parses it into `T`.

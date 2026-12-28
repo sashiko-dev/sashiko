@@ -991,6 +991,7 @@ async fn shutdown_providers() {
     // patches can still be starting while a turn waits for its interrupt.
     sashiko::ai::codex_cli::shutdown().await;
     sashiko::ai::cli_common::shutdown_live_groups();
+    finish_blocking(sashiko::toolbox::tla::cleanup_live_tempdirs).await;
     // A stuck child or workspace removal must not prevent later cleanup.
     if !finish_cleanup(sashiko::ai::acp::shutdown()).await {
         warn!("Timed out waiting for ACP shutdown");
@@ -1387,9 +1388,24 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 related_preexisting_min_severity,
                 ..
             } => {
+                exit_on_interrupt(None);
                 std::panic::set_hook(Box::new(|info| {
                     let _ = writeln!(std::io::stderr(), "CRITICAL ERROR: Panic detected: {info}");
                 }));
+                // Clean up live child groups and TLC scratch directories only
+                // if the top-level worker future unwinds, never inside the
+                // global panic hook (which also fires for caught panics in
+                // spawned sibling tasks).
+                struct WorkerUnwindCleanup;
+                impl Drop for WorkerUnwindCleanup {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            sashiko::ai::cli_common::shutdown_live_groups();
+                            sashiko::toolbox::tla::cleanup_live_tempdirs();
+                        }
+                    }
+                }
+                let _unwind_cleanup = WorkerUnwindCleanup;
 
                 let settings = match settings_result {
                     Ok(settings) => settings,
@@ -1398,9 +1414,6 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
-                    exit_on_interrupt(None);
-                }
                 let result = run_worker_from_stdin(
                     WorkerOptions {
                         project: project.into(),
@@ -3224,11 +3237,17 @@ fn listen_for_interrupt(
             }) {
                 sashiko::ai::cli_common::shutdown_live_groups();
                 let first = pending.borrow().clone();
-                emergency_cleanup(sashiko::ai::claude_cli::remove_session_files, move || {
-                    if let Some(first) = first {
-                        first.finish_display();
-                    }
-                })
+                emergency_cleanup(
+                    || {
+                        sashiko::ai::claude_cli::remove_session_files();
+                        sashiko::toolbox::tla::cleanup_live_tempdirs();
+                    },
+                    move || {
+                        if let Some(first) = first {
+                            first.finish_display();
+                        }
+                    },
+                )
                 .await;
                 std::process::exit(code);
             }

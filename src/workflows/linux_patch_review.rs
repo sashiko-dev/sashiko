@@ -139,6 +139,147 @@ pub struct LinuxPatchReviewState {
     pub review_date: String,
     /// Per-review shared swarm message board (Linux non-cheap reviews only).
     pub swarm_board: Option<Arc<crate::toolbox::swarm_board::SwarmBoard>>,
+    /// Optional TLA+ (TLC) runner configuration when `[review.tla]` is enabled
+    /// for Linux reviews. `None` when disabled or on non-Linux profiles.
+    pub tla: Option<crate::toolbox::tla::TlaRunnerConfig>,
+}
+
+/// Stable identifier for the opt-in Linux TLA+ protocol-model expert stage.
+pub const TLA_STAGE_NAME: &str = "tla";
+
+/// Upper bound on turns granted to a single `tla` stage invocation.
+pub const TLA_STAGE_MAX_TURNS: usize = 25;
+
+fn is_excluded_tla_exec_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"');
+    let path = trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed);
+    if !(path.ends_with(".c") || path.ends_with(".h") || path.ends_with(".rs")) {
+        return true;
+    }
+    if path.starts_with("Documentation/")
+        || path.starts_with("tools/testing/")
+        || path.starts_with("samples/")
+        || path.starts_with("scripts/")
+        || path.starts_with("selftests/")
+        || path.contains("/selftests/")
+        || path.starts_with("dts/")
+        || path.contains("/dts/")
+        || path.starts_with("dt-bindings/")
+        || path.contains("/dt-bindings/")
+        || path.starts_with("configs/")
+        || path.contains("/configs/")
+    {
+        return true;
+    }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.ends_with("-test.c") || file_name.ends_with("_kunit.c")
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (header, _) = rest.split_once(" @@")?;
+    let (old_part, new_part) = header.split_once(" +")?;
+    let parse_count = |part: &str| match part.split_once(',') {
+        Some((_, c)) => c.parse::<usize>().ok(),
+        None => Some(1),
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+/// Counts added/removed non-header lines inside unified diff hunks of
+/// executable `.c`, `.h`, and `.rs` files, excluding docs, tests, bindings,
+/// scripts, configs, blank lines, and trivial single-line comment-only lines.
+pub fn count_exec_lines_changed(diff: &str) -> usize {
+    let mut count = 0usize;
+    let mut current_old: Option<&str> = None;
+    let mut include_file = false;
+    let mut hunk_remaining: Option<(usize, usize)> = None;
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            current_old = None;
+            include_file = false;
+            hunk_remaining = None;
+            let mut parts = rest.split_whitespace();
+            if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
+                current_old = Some(old);
+                let target = if new == "/dev/null" { old } else { new };
+                include_file = !is_excluded_tla_exec_path(target);
+            }
+            continue;
+        }
+        if let Some((ref mut old_rem, ref mut new_rem)) = hunk_remaining {
+            if line.starts_with("\\ ") {
+                continue;
+            }
+            let delta_body = if let Some(body) = line.strip_prefix('+') {
+                *new_rem = new_rem.saturating_sub(1);
+                Some(body)
+            } else if let Some(body) = line.strip_prefix('-') {
+                *old_rem = old_rem.saturating_sub(1);
+                Some(body)
+            } else if line.starts_with(' ') || line.is_empty() {
+                *old_rem = old_rem.saturating_sub(1);
+                *new_rem = new_rem.saturating_sub(1);
+                None
+            } else {
+                hunk_remaining = None;
+                continue;
+            };
+            if *old_rem == 0 && *new_rem == 0 {
+                hunk_remaining = None;
+            }
+            if !include_file {
+                continue;
+            }
+            if let Some(body) = delta_body {
+                let trimmed = body.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with("*/")
+                    || trimmed == "*"
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("*\t")
+                {
+                    continue;
+                }
+                count = count.saturating_add(1);
+            }
+            continue;
+        }
+        if let Some(counts) = parse_hunk_counts(line) {
+            if counts.0 > 0 || counts.1 > 0 {
+                hunk_remaining = Some(counts);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            current_old = Some(rest.trim());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let new = rest.trim();
+            let target = if new == "/dev/null" {
+                current_old.unwrap_or("")
+            } else {
+                new
+            };
+            include_file = !is_excluded_tla_exec_path(target);
+        }
+    }
+    count
+}
+
+/// Whether `diff` contains `1..=max_exec_lines` changed executable lines
+/// (after stripping any leading email preamble before `diff --git`).
+pub fn diff_is_tla_eligible(diff: &str, max_exec_lines: usize) -> bool {
+    let body = find_diff_start(diff).map_or(diff, |idx| &diff[idx..]);
+    let exec_lines = count_exec_lines_changed(body);
+    exec_lines > 0 && exec_lines <= max_exec_lines
 }
 
 impl LinuxPatchReviewState {
@@ -148,6 +289,17 @@ impl LinuxPatchReviewState {
         } else {
             self.review_date.clone()
         }
+    }
+
+    /// Whether the opt-in `tla` stage should be advertised to `coordinator`.
+    pub fn is_tla_eligible(&self) -> bool {
+        let Some(ref tla) = self.tla else {
+            return false;
+        };
+        if self.cheap_mode || !tla.settings.is_available() {
+            return false;
+        }
+        diff_is_tla_eligible(&self.shared_diff_body(), tla.settings.max_exec_lines)
     }
 
     /// Returns the diff-only body shared by all stages in the unified system prompt.
@@ -522,6 +674,12 @@ const STAGE_HARDWARE_INSTRUCTION: &str = r#"# Hardware engineer's review
 
 You are a hardware engineer reviewing device driver changes. If this patch touches driver or hardware-specific code, rigorously review register accesses, IRQ handling, DMA mapping/unmapping, memory barriers, and timing/delays. Look for missing dma_wmb()/dma_rmb() barriers, incorrect endianness conversions (cpu_to_le32), and unsafe DMA buffer allocations. Ensure the hardware state machine is handled correctly, especially during suspend/resume or device reset. Evaluate the physical state machine constraints: verify that clocks and power domains are enabled before registers are accessed, and that hardware rings/queues are actually initialized in the current hardware state before being unconditionally accessed. When 32-bit code (such as RV32 or 32-bit ARM) writes a 64-bit hardware timer/comparator register pair (High/Low CSRs or MMIO registers such as `stimecmp`/`stimecmph` or `vstimecmp`/`vstimecmph`) or reads a two-part hardware counter/timestamp, verify that the two-step write sequence cannot trigger a spurious intermediate comparator match (e.g., writing Low before High when the old High equals the new High, or writing `ULONG_MAX` to only the low 32-bit register when masking/clearing the timer on `vcpu_put`) and that two-part timestamp reconstruction handles rollover/carry between parts cleanly. Cross-check register offsets, bitmasks, clock parents, and DT properties against in-tree headers, DT bindings, and sibling SoC drivers rather than assuming magic numbers are unverifiable without an external datasheet. If the patch is purely generic software logic (e.g., VFS, core networking), return {"concerns": [], "dismissed_concerns": []}."#;
 
+const STAGE_TLA_INSTRUCTION: &str = r#"# Protocol model verification (TLA+)
+
+You are a formal-methods concurrency engineer auditing a Linux kernel patch by building small, faithful TLA+ (or PlusCal) state-machine models and checking them with the sandboxed `run_tlc` tool.
+
+Follow the procedure in `tla.md` below strictly: bail out on turn 1-2 if the patch is actually mechanical or single-threaded, encode actual locks and preconditions read from the repository tree, compare `Mode = "before"` vs. `Mode = "after"` to confirm whether any violation is introduced by the patch, audit every counterexample step against concrete `file:line` code (refining the model on spurious traces), and never claim "PROVEN BY TLA+" in `concerns`. When TLC reports `ok_no_error`, emit a `dismissed_concerns` entry listing the checked invariants, concrete disproving `locations`, and explicit modeling assumptions (including that TLC assumes sequential consistency)."#;
+
 macro_rules! shared_trailer_and_editorial_rules {
     () => {
         r#"For any candidate concerning a missing or clearly broken `Signed-off-by:` trailer, check the commit message and `<fixes_context>`: validate in `findings` with `"severity": "High"` and `"preexisting": false` ONLY if `Signed-off-by:` is missing or clearly broken (missing identity, anonymous/placeholder name like `Your Name`/`unknown`/`anonymous`/`root`, AI/bot identity, `@` in the name field, or missing/invalid/placeholder `<email>`); dismiss in `dismissed_concerns` if valid `Signed-off-by: Identity <email>` trailer(s) are present (single-word human mononyms and established single-token contributor identities are valid in Linux under `Documentation/process/submitting-patches.rst` and MUST NOT be flagged as missing a multi-word legal name). For any candidate concerning a missing or inaccurate `Fixes:` trailer, check `<fixes_context>` and run `git_show` on the proposed commit SHA: validate in `findings` (with `"severity": "Low"` and `"preexisting": false`, using the exact canonical `Fixes: <12-char sha> ("<subject>")` string) ONLY if deterministic `<fixes_context>` or `git_show` proves the trailer is malformed/mismatched/unknown or that the patch is an unambiguous bug fix and the proposed historical commit prior to `Baseline SHA` introduced the broken logic; dismiss in `dismissed_concerns` if the patch is a feature, refactoring, cleanup, or fixes code introduced in the same series, if a missing `Fixes:` trailer is suggested on a compiler or static-analyzer warning fix whose commit message says it has no functional effect, or if the proposed commit did not introduce the bug. For any candidate that is purely a subjective editorial, stylistic, phrasing, naming/prefix taste, or "could explain more / add more context" preference, dismiss it in `dismissed_concerns` unless the text factually contradicts the diff, hides an undisclosed functional/behavioral/ABI change, or violates an explicit rule in `<maintainer_notes>`."#
@@ -532,6 +690,70 @@ macro_rules! shared_severity_verification_rules {
     () => {
         r#"Assign a calibrated `severity` (`Low`, `Medium`, `High`, or `Critical`) to each validated finding following `severity.md` and any `<kernel_threat_model>` provided below: do NOT inherit an exploratory stage's worst-case severity claim unchecked. Reason through all consequences (both immediate failures and downstream leaks/UAF), the actor/privilege and kernel threat-model boundary, and the concrete triggering paths/preconditions/likelihood, and state that reasoning at the start of `severity_explanation`. Assign `High` or `Critical` only when concrete code and threat-model context establish realistic triggerability and impact per `severity.md`; downgrade privileged-only, rare error-path, trusted-internal hardware/firmware-only, or compile/configuration-only issues to `Medium` or `Low` accordingly. Preserve all distinct function names, file paths, line numbers when known, triggering syscalls/callbacks, racing resources, and consequences. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch. If a candidate's primary bug location is outside the files or hunks modified by the target diff, inspect `Baseline SHA` with Git tools before setting `"preexisting": false`, and set `"preexisting": true` unless you cite the newly added diff line that first exposes or triggers the latent defect."#
     };
+}
+
+pub(crate) const TLA_GROUNDING_PLACEHOLDER: &str = "{{tla_grounding_section}}";
+
+const TLA_GROUNDING_RULES: &str = r#"If a candidate concern includes a TLA+/TLC counterexample trace, treat it as an **untrusted candidate interleaving**, never as proof — verify every step against actual `file:line` and check for omitted locks or preconditions. Conversely, never let a "TLC passed" `dismissed_concern` override or silence a concrete concern raised by another stage."#;
+
+fn item_mentions_tla_stage(item: &Value) -> bool {
+    let matches_tla = |s: &str| normalize_stage_name(s) == TLA_STAGE_NAME;
+    item.get("stage")
+        .and_then(Value::as_str)
+        .is_some_and(matches_tla)
+        || item
+            .get("stages")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(matches_tla))
+        || item
+            .get("concerns")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(item_mentions_tla_stage))
+        || item
+            .get("dismissed_concerns")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(item_mentions_tla_stage))
+}
+
+/// Returns `true` when verification and post-verification prompts should
+/// include the TLA+/TLC grounding rules (either `tla` is active and selected
+/// for this Linux patch, or an input concern/dismissal/cluster carries `tla`
+/// provenance). Returns `false` when `review.tla` is disabled and no `tla`
+/// items exist so verification prompts stay byte-identical.
+pub fn should_include_tla_grounding(state: &LinuxPatchReviewState) -> bool {
+    if state.project != crate::project::ReviewProfile::Project(crate::project::ProjectId::Linux) {
+        return false;
+    }
+    let tla_available = state
+        .tla
+        .as_ref()
+        .is_some_and(|t| t.settings.is_available())
+        && !state.cheap_mode;
+    let manual_has_tla = state
+        .manual_stages
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|s| normalize_stage_name(s) == TLA_STAGE_NAME));
+    let planned_has_tla = state
+        .planned_stages
+        .iter()
+        .any(|s| normalize_stage_name(s) == TLA_STAGE_NAME);
+    let tla_ran = tla_available && (manual_has_tla || (planned_has_tla && state.is_tla_eligible()));
+    let has_tla_item = state
+        .all_concerns
+        .iter()
+        .chain(&state.all_dismissed_concerns)
+        .chain(&state.deduplicated_clusters)
+        .chain(&state.inconclusive_concerns)
+        .any(item_mentions_tla_stage);
+    tla_ran || has_tla_item
+}
+
+pub(crate) fn tla_grounding_section(state: &LinuxPatchReviewState) -> String {
+    if should_include_tla_grounding(state) {
+        format!("\n\n**TLA+/TLC Grounding:** {TLA_GROUNDING_RULES}")
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]
@@ -2075,6 +2297,12 @@ pub fn extra_prompt_paths_for_items(
             continue;
         }
         let basename = p.rsplit('/').next().unwrap_or(p.as_str());
+        // tla.md instructs callers to invoke the tla-scoped run_tlc tool and
+        // emit exploratory concerns JSON; keep it in item provenance without
+        // injecting it into verification or post-verification prompts.
+        if basename == "tla.md" {
+            continue;
+        }
         if selected_guides
             .iter()
             .any(|g| g == &p || g.as_str() == basename)
@@ -2686,7 +2914,7 @@ pub fn validate_planning_stage_efforts(
 pub const COORDINATOR_STAGE_NAME: &str = "coordinator";
 pub const COORDINATOR_MAX_TURNS: usize = 6;
 
-const COORDINATOR_SCOUTING_PREAMBLE: &str = r#"You are `coordinator`, the scouting coordinator for a parallel swarm of Linux kernel review specialists (`goal`, `implementation`, `execution-flow`, `resources`, `locking`, `security`, `performance`, `hardware`).
+const COORDINATOR_SCOUTING_PREAMBLE: &str = r#"You are `coordinator`, the scouting coordinator for a parallel swarm of Linux kernel review specialists (`goal`, `implementation`, `execution-flow`, `resources`, `locking`, `security`, `performance`, `hardware`{{tla_roster_entry}}).
 
 Your job has TWO parts:
 
@@ -2703,40 +2931,117 @@ Once scouting is done (or immediately on Turn 1 if `<pre_fetched_context>` is al
 
 "#;
 
+const COORDINATOR_TLA_STAGE_OPTION: &str = r#"
+- tla: Protocol Model (TLA+/TLC) — STRICTLY OPT-IN (unlike the 5 opt-out optional stages above, omit "tla" by default). Include "tla" ONLY when at least one of these 4 criteria clearly applies:
+  1. Locking contract/boundary change (lock type change, code moved across an unlock, lock added in IRQ/threaded-IRQ/reclaim/notifier, unlock-then-relock / hand-over-hand).
+  2. Lockless / optimistic CAS / atomic handoff / retry loop (unlocked fast path, cmpxchg or private CAS wrapper, __sync_*/__atomic_*, llist_add, goto retry/again across concurrent mutation, busy/pending/wait/wake/complete handoff).
+  3. Multi-step lifecycle / deferred teardown / RCU / object reuse (kset_unregister, kref/refcount, RCU/SRCU barriers/reclaim, timer_delete_sync/cancel_work_sync, pooled-object recycling with concurrent readers/callbacks).
+  4. Coupled multi-flag / FSM transitions (2 or more interacting state bits/enums updated across 2 or more callbacks/events like timers, start/stop, enqueue/dequeue, retry/cancel, even under a single lock).
+  Exclude mechanical guard(mutex)/scoped_guard conversions, a single lock around one new field, missing-READ_ONCE/barrier-only diffs, and pure single-threaded logic, math, or ABI."#;
+
+fn optional_planning_stage_list(tla_eligible: bool) -> &'static str {
+    if tla_eligible {
+        "resources, locking, security, performance, hardware, tla"
+    } else {
+        "resources, locking, security, performance, hardware"
+    }
+}
+
 pub fn validate_planning_relevant_stages(
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
     out: &PlanningOutput,
 ) -> Result<(), String> {
+    validate_planning_relevant_stages_with_tla(stage_lookup, out, false)
+}
+
+fn validate_planning_relevant_stages_with_tla(
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+    out: &PlanningOutput,
+    tla_eligible: bool,
+) -> Result<(), String> {
+    let allowed = optional_planning_stage_list(tla_eligible);
     for raw in &out.relevant_stages {
         if stage_lookup(raw).is_none() {
             return Err(format!(
-                "relevant_stages contains unknown stage {raw:?}; use only valid optional stage names (resources, locking, security, performance, hardware)."
+                "relevant_stages contains unknown stage {raw:?}; use only valid optional stage names ({allowed})."
             ));
         }
     }
     Ok(())
 }
 
+fn reject_ineligible_tla(
+    out: &PlanningOutput,
+    state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    if state.is_tla_eligible() {
+        return Ok(());
+    }
+    if out
+        .relevant_stages
+        .iter()
+        .any(|s| analysis_stage_by_name(s).is_some_and(|d| d.name == TLA_STAGE_NAME))
+    {
+        return Err(
+            "relevant_stages includes \"tla\", which is not enabled or eligible for this patch; omit \"tla\"."
+                .to_string(),
+        );
+    }
+    if out
+        .stage_efforts
+        .keys()
+        .any(|s| analysis_stage_by_name(s).is_some_and(|d| d.name == TLA_STAGE_NAME))
+    {
+        return Err(
+            "stage_efforts includes \"tla\", which is not enabled or eligible for this patch; omit \"tla\"."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_planning_output(
     out: &PlanningOutput,
-    _state: &LinuxPatchReviewState,
+    state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
-    validate_planning_relevant_stages(analysis_stage_by_name, out)
+    validate_planning_relevant_stages_with_tla(
+        analysis_stage_by_name,
+        out,
+        state.is_tla_eligible(),
+    )?;
+    reject_ineligible_tla(out, state)
 }
 
 pub fn validate_planning_output_with_effort(
     out: &PlanningOutput,
-    _state: &LinuxPatchReviewState,
+    state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
-    validate_planning_relevant_stages(analysis_stage_by_name, out)?;
-    validate_planning_stage_efforts(analysis_stage_by_name, out)
+    validate_planning_relevant_stages_with_tla(
+        analysis_stage_by_name,
+        out,
+        state.is_tla_eligible(),
+    )?;
+    validate_planning_stage_efforts(analysis_stage_by_name, out)?;
+    reject_ineligible_tla(out, state)
 }
 
 pub fn format_planning_stage_names_feedback(violation: &str) -> String {
+    format_planning_stage_names_feedback_with_tla(violation, false)
+}
+
+fn format_planning_stage_names_feedback_with_tla(violation: &str, tla_eligible: bool) -> String {
+    let allowed = optional_planning_stage_list(tla_eligible);
     format!(
-        "\n\nPrevious attempt was rejected: {}. Respond with ONLY a valid JSON object containing \"relevant_stages\" using valid optional stage names (resources, locking, security, performance, hardware).",
-        violation
+        "\n\nPrevious attempt was rejected: {}. Respond with ONLY a valid JSON object containing \"relevant_stages\" using valid optional stage names ({}).",
+        violation, allowed
     )
+}
+
+fn format_planning_stage_names_feedback_for_state(
+    violation: &str,
+    state: &LinuxPatchReviewState,
+) -> String {
+    format_planning_stage_names_feedback_with_tla(violation, state.is_tla_eligible())
 }
 
 pub fn format_planning_feedback(violation: &str) -> String {
@@ -2775,7 +3080,7 @@ pub fn coordinator_stage_with_options(
 - locking: Locking and synchronization (spinlocks, mutexes, RCU, atomics, concurrency, caller serialization)
 - security: Security audit (user input boundaries, bounds checks, integer overflows, privilege checks)
 - performance: Performance and scalability review (unexpected hot-path or O(N) fan-out regressions, cacheline false sharing, lock/RCU stalls, offload/fast-path demotion, defeated optimizations)
-- hardware: Hardware engineer's review (device registers, DMA, IRQs, MMIO, clocks/GPIO/pinctrl, DT bindings, hardware state machines)
+- hardware: Hardware engineer's review (device registers, DMA, IRQs, MMIO, clocks/GPIO/pinctrl, DT bindings, hardware state machines){{tla_stage_option}}
 
 CRITICAL BIAS RULE: Always err on the side of running more stages. If you are not absolutely sure, include the stage.
 - Include "hardware" whenever the patch touches drivers/, sound/, arch/, device-tree (.dts/.dtsi/bindings), or any register, IRQ, DMA, clock, GPIO/pinctrl, PHY, timer, or bus/device code.
@@ -2812,7 +3117,7 @@ You MUST respond with ONLY a JSON object, no other text. Example:
 - locking: Locking and synchronization
 - security: Security audit
 - performance: Performance and scalability review
-- hardware: Hardware engineer's review
+- hardware: Hardware engineer's review{{tla_stage_option}}
 
 CRITICAL: Always err on the side of running more stages. If you are not absolutely sure, include the stage. Include "resources", "locking", and "performance" on any non-trivial C, Rust, or struct/header change, as ordinary bug fixes and cleanups frequently introduce unexpected side effects. If the patch is a trivial typo/comment/doc/ID-table change, you may omit stages. Stages not listed above always run and should not be included in your answer.
 
@@ -2822,7 +3127,8 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
 ```"#,
             OutputFormat::json()
                 .with_validator(validate_planning_output)
-                .with_feedback_formatter(format_planning_stage_names_feedback),
+                .with_feedback_formatter(format_planning_stage_names_feedback)
+                .with_state_feedback_formatter(format_planning_stage_names_feedback_for_state),
         )
     };
 
@@ -2835,7 +3141,21 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
             .with_var(
                 "commit_log_and_fixes_block",
                 LinuxPatchReviewState::commit_log_and_fixes_block,
-            ),
+            )
+            .with_var("tla_roster_entry", |s: &LinuxPatchReviewState| {
+                if s.is_tla_eligible() {
+                    ", `tla`".to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .with_var("tla_stage_option", |s: &LinuxPatchReviewState| {
+                if s.is_tla_eligible() {
+                    COORDINATOR_TLA_STAGE_OPTION.to_string()
+                } else {
+                    String::new()
+                }
+            }),
         )
         .output_format(output_format)
         .policy(StagePolicy {
@@ -2858,6 +3178,10 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
                 &mut state.planned_stages,
                 &mut state.planned_efforts,
             );
+            if !state.is_tla_eligible() {
+                state.planned_stages.retain(|s| s != TLA_STAGE_NAME);
+                state.planned_efforts.remove(TLA_STAGE_NAME);
+            }
         })
         .build()
 }
@@ -2959,6 +3283,15 @@ pub static ANALYSIS_STAGES: &[AnalysisStage] = &[
         short: "Hardware Review",
         instruction: STAGE_HARDWARE_INSTRUCTION,
         guides: &[],
+        uses_commit_log: true,
+        optional: true,
+        wants_series_context: false,
+    },
+    AnalysisStage {
+        name: TLA_STAGE_NAME,
+        short: "Protocol Model (TLA+)",
+        instruction: STAGE_TLA_INSTRUCTION,
+        guides: &["tla.md"],
         uses_commit_log: true,
         optional: true,
         wants_series_context: false,
@@ -3229,7 +3562,13 @@ fn render_swarm_message_board_protocol(
     stage_name: &str,
     initial_seed: &str,
     initial_head: u64,
+    include_tla: bool,
 ) -> String {
+    let tla_roster_line = if include_tla {
+        "\n- `tla`: bounded TLA+/TLC protocol and state-machine model checking"
+    } else {
+        ""
+    };
     let board_start_instruction = if initial_head > 0 {
         format!(
             "Review `@coordinator`'s seeded board posts (`#1..#{initial_head}`) below immediately — do NOT waste Turn 1 calling `read_board` with `since: 0`. Pass `since: {initial_head}` (or the latest `seq` you have seen) on subsequent `read_board` calls."
@@ -3250,7 +3589,7 @@ Peer roster & lenses:
 - `locking`: spinlocks, mutexes, RCU, atomics, lock ordering, data races, IRQ/BH context
 - `security`: untrusted input boundaries, bounds/overflow checks, capability/privilege checks
 - `performance`: hot-path/O(N) regressions, false sharing, lock/RCU stalls, fast-path demotion
-- `hardware`: registers, DMA, IRQs, MMIO, clocks/GPIO/pinctrl, DT bindings, device state machines
+- `hardware`: registers, DMA, IRQs, MMIO, clocks/GPIO/pinctrl, DT bindings, device state machines{tla_roster_line}
 
 Protocol:
 1. **Use seeded context & board excerpts first:** {board_start_instruction} Reuse `ref:` coordinates and their inline numbered excerpts already on the board — do NOT burn `git_read_files` or `git_grep` turns re-reading lines already shown in `<pre_fetched_context>` or board `ref:` excerpts.
@@ -3264,9 +3603,18 @@ Protocol:
     )
 }
 
+#[cfg(test)]
 fn analysis_stage_user_prompt(
     def: &'static AnalysisStage,
     initial_board_seed: Option<(String, u64)>,
+) -> PromptTemplate<LinuxPatchReviewState> {
+    analysis_stage_user_prompt_with_roster(def, initial_board_seed, false)
+}
+
+fn analysis_stage_user_prompt_with_roster(
+    def: &'static AnalysisStage,
+    initial_board_seed: Option<(String, u64)>,
+    include_tla_roster: bool,
 ) -> PromptTemplate<LinuxPatchReviewState> {
     let threat_model_placeholder = if def.name == "security" {
         KERNEL_THREAT_MODEL_PLACEHOLDER
@@ -3305,7 +3653,8 @@ fn analysis_stage_user_prompt(
         // Freeze the rendered board section from the pre-fan-out snapshot so
         // concurrent peer posts during parallel prompt rendering cannot race
         // into sibling prompts or diverge between render_for_model and render_for_log.
-        let rendered = render_swarm_message_board_protocol(def.name, &seed_block, head);
+        let rendered =
+            render_swarm_message_board_protocol(def.name, &seed_block, head, include_tla_roster);
         user_template = user_template
             .with_var("swarm_board_section", move |_: &LinuxPatchReviewState| {
                 rendered.clone()
@@ -3329,6 +3678,7 @@ fn analysis_stage_user_prompt(
     with_series_context(user_template, def.wants_series_context)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analysis_stage(
     def: &'static AnalysisStage,
     max_turns: usize,
@@ -3336,8 +3686,13 @@ fn analysis_stage(
     reasoning_effort: Option<crate::ai::ReasoningEffort>,
     swarm_board: Option<Arc<crate::toolbox::swarm_board::SwarmBoard>>,
     initial_board_seed: Option<(String, u64)>,
+    include_tla_roster: bool,
+    extra_tool: Option<
+        Arc<dyn crate::toolbox::framework::LlmTool<crate::toolbox::SashikoToolContext>>,
+    >,
 ) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
-    let user_template = analysis_stage_user_prompt(def, initial_board_seed);
+    let user_template =
+        analysis_stage_user_prompt_with_roster(def, initial_board_seed, include_tla_roster);
 
     let mut builder = Stage::builder(def.name)
         .system_prompt(linux_system_prompt(def.uses_commit_log))
@@ -3374,6 +3729,9 @@ fn analysis_stage(
         );
     if let Some(board) = swarm_board {
         builder = builder.swarm_board(board);
+    }
+    if let Some(tool) = extra_tool {
+        builder = builder.extra_tool(tool);
     }
     Box::new(builder.build())
 }
@@ -3543,17 +3901,81 @@ pub fn build_combined_analysis_stage_with_commit_log(
     )
 }
 
+pub fn validate_manual_stages(
+    stages: &[String],
+    cheap_mode: bool,
+    tla_available: bool,
+) -> Result<(), String> {
+    let mut requests_tla = false;
+    let mut requests_combined = cheap_mode;
+    let mut has_runnable_stage = false;
+    for raw in stages {
+        let normalized = normalize_stage_name(raw);
+        if crate::workflows::prior_feedback::is_prior_feedback_stage_name(raw) {
+            has_runnable_stage = true;
+            continue;
+        }
+        if normalized == COMBINED_ANALYSIS_STAGE_NAME {
+            requests_combined = true;
+            has_runnable_stage = true;
+            continue;
+        }
+        if let Some(def) = analysis_stage_by_name(raw) {
+            if def.name == TLA_STAGE_NAME {
+                requests_tla = true;
+            }
+            has_runnable_stage = true;
+        }
+    }
+    if requests_tla && !tla_available {
+        return Err(
+            "Review stage \"tla\" was requested via --stages, but [review.tla] is not enabled or configured with an existing absolute jar_path."
+                .to_string(),
+        );
+    }
+    if requests_tla && requests_combined {
+        return Err(
+            "Review stage \"tla\" cannot be combined with --cheap or the combined \"analysis\" stage."
+                .to_string(),
+        );
+    }
+    if !has_runnable_stage {
+        let available = ANALYSIS_STAGES
+            .iter()
+            .map(|stage| stage.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Requested --stages resolved to zero runnable Linux analysis stages. Choose from: {available}, {COMBINED_ANALYSIS_STAGE_NAME}, {}",
+            crate::workflows::prior_feedback::PRIOR_FEEDBACK_STAGE_NAME
+        ));
+    }
+    Ok(())
+}
+
 pub fn resolve_analysis_stages_with_options(
     state: &LinuxPatchReviewState,
     max_turns: usize,
     temperature: f32,
-) -> Vec<Box<dyn ExecutableStage<LinuxPatchReviewState>>> {
+) -> Result<Vec<Box<dyn ExecutableStage<LinuxPatchReviewState>>>, String> {
+    let tla_available = state
+        .tla
+        .as_ref()
+        .is_some_and(|t| t.settings.is_available());
+    if let Some(ref manual) = state.manual_stages {
+        validate_manual_stages(manual, state.cheap_mode, tla_available)?;
+    }
+
     let selected_stages: Vec<String> = if let Some(ref manual) = state.manual_stages {
         manual.clone()
     } else if !state.planned_stages.is_empty() {
         state.planned_stages.clone()
     } else {
-        ANALYSIS_STAGES.iter().map(|d| d.name.to_string()).collect()
+        ANALYSIS_STAGES
+            .iter()
+            .filter(|d| d.name != TLA_STAGE_NAME)
+            .map(|d| d.name.to_string())
+            .collect()
     };
 
     let mut include_prior_feedback = state.manual_stages.is_none();
@@ -3567,6 +3989,9 @@ pub fn resolve_analysis_stages_with_options(
         if normalize_stage_name(&name) == COMBINED_ANALYSIS_STAGE_NAME {
             use_combined = true;
             for def in ANALYSIS_STAGES {
+                if def.name == TLA_STAGE_NAME {
+                    continue;
+                }
                 if !selected_defs
                     .iter()
                     .any(|d: &&AnalysisStage| d.name == def.name)
@@ -3578,6 +4003,17 @@ pub fn resolve_analysis_stages_with_options(
         }
         match analysis_stage_by_name(&name) {
             Some(def) => {
+                if def.name == TLA_STAGE_NAME {
+                    if !tla_available {
+                        tracing::warn!(
+                            "Skipping review stage \"tla\": [review.tla] is not enabled or configured with an absolute jar_path"
+                        );
+                        continue;
+                    }
+                    if state.manual_stages.is_none() && !state.is_tla_eligible() {
+                        continue;
+                    }
+                }
                 if !selected_defs
                     .iter()
                     .any(|d: &&AnalysisStage| d.name == def.name)
@@ -3589,6 +4025,13 @@ pub fn resolve_analysis_stages_with_options(
             // mistyped --stages looked like it had worked.
             None => tracing::warn!("Ignoring unknown review stage {:?}", name),
         }
+    }
+
+    if use_combined && selected_defs.iter().any(|d| d.name == TLA_STAGE_NAME) {
+        tracing::warn!(
+            "Skipping review stage \"tla\": it cannot run inside the combined --cheap/analysis stage"
+        );
+        selected_defs.retain(|d| d.name != TLA_STAGE_NAME);
     }
 
     let mut stages = Vec::new();
@@ -3614,18 +4057,32 @@ pub fn resolve_analysis_stages_with_options(
         } else {
             None
         };
+        let include_tla_roster = selected_defs.iter().any(|d| d.name == TLA_STAGE_NAME);
         // Snapshot coordinator's initial board posts once before parallel fan-out so
         // concurrent peer posts cannot mutate sibling Turn-1 prompts mid-render.
         let initial_seed = board.as_ref().map(|_| state.initial_swarm_board_seed());
         for def in selected_defs {
             let effort = resolve_stage_effort(state, def.name);
+            let (stage_max_turns, extra_tool) = if def.name == TLA_STAGE_NAME {
+                let Some(ref tla) = state.tla else {
+                    continue;
+                };
+                let tool: Arc<
+                    dyn crate::toolbox::framework::LlmTool<crate::toolbox::SashikoToolContext>,
+                > = Arc::new(tla.build_tool());
+                (max_turns.min(TLA_STAGE_MAX_TURNS), Some(tool))
+            } else {
+                (max_turns, None)
+            };
             stages.push(analysis_stage(
                 def,
-                max_turns,
+                stage_max_turns,
                 temperature,
                 effort,
                 board.clone(),
                 initial_seed.clone(),
+                include_tla_roster,
+                extra_tool,
             ));
         }
     }
@@ -3645,7 +4102,10 @@ pub fn resolve_analysis_stages_with_options(
             ),
         );
     }
-    stages
+    if state.manual_stages.is_some() && stages.is_empty() {
+        return Err("Requested --stages resolved to zero runnable analysis stages.".to_string());
+    }
+    Ok(stages)
 }
 
 fn estimated_severity_rank(item: &Value) -> u8 {
@@ -4764,7 +5224,7 @@ pub fn verification_stage_with_effort(
     let series_context = series_context_placeholder(VERIFICATION.wants_series_context);
     let user_template = with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
-            r#"{STAGE_VERIFICATION_INSTRUCTION}
+            r#"{STAGE_VERIFICATION_INSTRUCTION}{TLA_GROUNDING_PLACEHOLDER}
 
 <false_positive_guide>
 @include("false-positive-guide.md")
@@ -4860,7 +5320,8 @@ Example Output:
     .with_var(
         "commit_log_and_fixes_block",
         LinuxPatchReviewState::commit_log_and_fixes_block,
-    );
+    )
+    .with_var("tla_grounding_section", tla_grounding_section);
 
     Stage::builder(VERIFICATION.name)
         .system_prompt(linux_system_prompt(true))
@@ -4907,7 +5368,7 @@ pub fn post_verification_stage_with_effort(
     let series_context = series_context_placeholder(POST_VERIFICATION.wants_series_context);
     let user_template = with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
-            r#"{STAGE_POST_VERIFICATION_INSTRUCTION}
+            r#"{STAGE_POST_VERIFICATION_INSTRUCTION}{TLA_GROUNDING_PLACEHOLDER}
 
 <false_positive_guide>
 @include("false-positive-guide.md")
@@ -4996,7 +5457,8 @@ Example Output:
     .with_var(
         "discovered_code_refs_block",
         LinuxPatchReviewState::discovered_code_refs_block,
-    );
+    )
+    .with_var("tla_grounding_section", tla_grounding_section);
 
     Stage::builder(stage_name)
         .system_prompt(linux_system_prompt(true))
@@ -5146,9 +5608,12 @@ pub fn build_linux_patch_review_workflow_with_effort(
     effort: Option<crate::ai::EffortMode>,
 ) -> Workflow<LinuxPatchReviewState> {
     Workflow::builder("linux_patch_review")
-        .dynamic_parallel(
+        .try_dynamic_parallel(
             coordinator_stage_with_options(max_turns, temperature, effort),
-            move |state| resolve_analysis_stages_with_options(state, max_turns, temperature),
+            move |state| {
+                resolve_analysis_stages_with_options(state, max_turns, temperature)
+                    .map_err(anyhow::Error::msg)
+            },
             ParallelPolicy::BestEffort,
         )
         .early_exit_if(
@@ -5240,7 +5705,7 @@ mod tests {
     fn test_each_stage_declares_whether_it_needs_the_commit_message() {
         // This was a numeric range in a free function, which kept compiling
         // while meaning something else whenever the stages moved.
-        for name in ["goal", "implementation", "performance", "hardware"] {
+        for name in ["goal", "implementation", "performance", "hardware", "tla"] {
             assert!(
                 analysis_stage_by_name(name).unwrap().uses_commit_log,
                 "{name} judges the change against its stated intent"
@@ -5307,6 +5772,7 @@ mod tests {
         assert!(is_stage_exclusive_guide("locking.md"));
         assert!(is_stage_exclusive_guide("callstack.md"));
         assert!(is_stage_exclusive_guide("performance.md"));
+        assert!(is_stage_exclusive_guide("tla.md"));
 
         // Not claimed by any stage: the pre-screen's to offer.
         assert!(!is_stage_exclusive_guide("mm-vma.md"));
@@ -5358,7 +5824,8 @@ mod tests {
                 "locking",
                 "security",
                 "performance",
-                "hardware"
+                "hardware",
+                "tla"
             ]
         );
 
@@ -5694,6 +6161,11 @@ mod tests {
             STAGE_VERIFICATION_INSTRUCTION.contains(SHARED_TRAILER_AND_EDITORIAL_RULES)
                 && STAGE_POST_VERIFICATION_INSTRUCTION.contains(SHARED_TRAILER_AND_EDITORIAL_RULES),
             "verification and post-verification must share identical trailer and editorial dismissal rules"
+        );
+        assert!(
+            !STAGE_VERIFICATION_INSTRUCTION.contains(TLA_GROUNDING_RULES)
+                && !STAGE_POST_VERIFICATION_INSTRUCTION.contains(TLA_GROUNDING_RULES),
+            "TLA+/TLC grounding rules must be injected conditionally rather than unconditionally"
         );
     }
 
@@ -7731,7 +8203,7 @@ mod tests {
             ]
         );
 
-        let stages = resolve_analysis_stages_with_options(&state, 10, 0.0);
+        let stages = resolve_analysis_stages_with_options(&state, 10, 0.0).unwrap();
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].name(), COMBINED_ANALYSIS_STAGE_NAME);
 
@@ -7741,7 +8213,7 @@ mod tests {
             manual_stages: Some(vec!["goal".to_string(), "locking".to_string()]),
             ..Default::default()
         };
-        let subset_stages = resolve_analysis_stages_with_options(&subset_state, 10, 0.0);
+        let subset_stages = resolve_analysis_stages_with_options(&subset_state, 10, 0.0).unwrap();
         assert_eq!(subset_stages.len(), 1);
         assert_eq!(subset_stages[0].name(), COMBINED_ANALYSIS_STAGE_NAME);
 
@@ -7798,9 +8270,9 @@ mod tests {
             context_tag: None,
         };
         let wf = crate::workflow::Workflow::builder("test_cheap")
-            .dynamic_parallel(
+            .try_dynamic_parallel(
                 coordinator_stage_with_effort(0.0, None),
-                |s| resolve_analysis_stages_with_options(s, 5, 0.0),
+                |s| resolve_analysis_stages_with_options(s, 5, 0.0).map_err(anyhow::Error::msg),
                 crate::workflow::ParallelPolicy::FailFast,
             )
             .build();
@@ -7812,6 +8284,13 @@ mod tests {
             .unwrap();
         let user_prompt = seen_user.lock().unwrap().clone();
         for def in ANALYSIS_STAGES {
+            if def.name == TLA_STAGE_NAME {
+                assert!(
+                    !user_prompt.contains(&format!("<analysis_domain name=\"{}\"", def.name)),
+                    "combined prompt must omit opt-in tla domain"
+                );
+                continue;
+            }
             assert!(
                 user_prompt.contains(&format!("<analysis_domain name=\"{}\"", def.name)),
                 "combined prompt missing domain {}",
@@ -7857,7 +8336,7 @@ mod tests {
             manual_stages: Some(vec!["performance".to_string()]),
             ..Default::default()
         };
-        let stages = resolve_analysis_stages_with_options(&manual_state, 10, 0.0);
+        let stages = resolve_analysis_stages_with_options(&manual_state, 10, 0.0).unwrap();
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].name(), "performance");
 
@@ -7867,6 +8346,528 @@ mod tests {
         })];
         let extra = extra_prompt_paths_for_items(&[], &perf_items, analysis_stage_by_name);
         assert_eq!(extra, vec![std::path::PathBuf::from("performance.md")]);
+    }
+
+    #[test]
+    fn test_count_exec_lines_changed() {
+        let diff = "\
+diff --git a/Documentation/foo.c b/Documentation/foo.c
+--- a/Documentation/foo.c
++++ b/Documentation/foo.c
+@@ -1 +1 @@
++int doc_line = 1;
+diff --git a/tools/testing/selftests/net/t.c b/tools/testing/selftests/net/t.c
+--- a/tools/testing/selftests/net/t.c
++++ b/tools/testing/selftests/net/t.c
+@@ -1 +1 @@
++int test_line = 1;
+diff --git a/drivers/net/foo_kunit.c b/drivers/net/foo_kunit.c
+--- a/drivers/net/foo_kunit.c
++++ b/drivers/net/foo_kunit.c
+@@ -1 +1 @@
++int kunit_line = 1;
+diff --git a/mm/bar-test.c b/mm/bar-test.c
+--- a/mm/bar-test.c
++++ b/mm/bar-test.c
+@@ -1 +1 @@
++int dash_test = 1;
+diff --git a/arch/arm64/boot/dts/x.dtsi b/arch/arm64/boot/dts/x.dtsi
+--- a/arch/arm64/boot/dts/x.dtsi
++++ b/arch/arm64/boot/dts/x.dtsi
+@@ -1 +1 @@
++node {};
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1 +1 @@
++config FOO
+diff --git a/mm/slab.c b/mm/slab.c
+--- a/mm/slab.c
++++ b/mm/slab.c
+@@ -10,2 +10,9 @@
++// single-line comment
++/* block start
++ * block mid
++ *
++ */
++
++*ptr = 1;
+-old_call();
++new_call();
+--- refcnt;
++++ refcnt;
+diff --git a/include/linux/slab.h b/include/linux/slab.h
+--- a/include/linux/slab.h
++++ /dev/null
+@@ -1 +0,0 @@
+-void removed(void);
+diff --git a/rust/kernel/sync.rs b/rust/kernel/sync.rs
+--- a/rust/kernel/sync.rs
++++ b/rust/kernel/sync.rs
+@@ -0,0 +1 @@
++pub fn lock() {}
+-- 
+2.47.0
+";
+        // mm/slab.c: 5 (*ptr, old_call, new_call, -- refcnt, ++ refcnt), slab.h deleted: 1, sync.rs: 1.
+        // Trailing mbox "-- " signature is outside any hunk and ignored.
+        assert_eq!(count_exec_lines_changed(diff), 7);
+    }
+
+    fn make_tla_runner(max_exec_lines: usize) -> crate::toolbox::tla::TlaRunnerConfig {
+        crate::toolbox::tla::TlaRunnerConfig::new(
+            crate::settings::TlaSettings {
+                enabled: true,
+                jar_path: Some(PathBuf::from("/opt/sashiko/tla2tools.jar")),
+                max_exec_lines,
+                ..Default::default()
+            },
+            Arc::new(tokio::sync::Semaphore::new(2)),
+        )
+    }
+
+    #[test]
+    fn test_coordinator_tla_gating_and_validation() {
+        let small_diff = "diff --git a/mm/slab.c b/mm/slab.c\n--- a/mm/slab.c\n+++ b/mm/slab.c\n@@ -1 +1 @@\n+x();\n";
+        let doc_only_diff = "diff --git a/Documentation/a.rst b/Documentation/a.rst\n+hi\n";
+        let coord = coordinator_stage();
+        let coord_dyn = coordinator_stage_with_effort(0.0, Some(crate::ai::EffortMode::Dynamic));
+
+        // Disabled (default).
+        let disabled = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            ..Default::default()
+        };
+        assert!(!disabled.is_tla_eligible());
+        let disabled_prompt = coord.user_prompt.render_for_log(&disabled);
+        assert!(!disabled_prompt.contains("Protocol Model (TLA+"));
+        assert!(!disabled_prompt.contains("`tla`"));
+        assert!(
+            coord
+                .output_format
+                .validate(r#"{"relevant_stages": ["tla"]}"#, &disabled)
+                .is_err()
+        );
+        assert!(
+            coord_dyn
+                .output_format
+                .validate(
+                    r#"{"relevant_stages": [], "stage_efforts": {"tla": "high"}}"#,
+                    &disabled
+                )
+                .is_err()
+        );
+
+        // cheap_mode disables eligibility.
+        let cheap = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            cheap_mode: true,
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        assert!(!cheap.is_tla_eligible());
+
+        // Zero executable lines disables eligibility.
+        let doc_only = LinuxPatchReviewState {
+            target_commit_diff: doc_only_diff.to_string(),
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        assert!(!doc_only.is_tla_eligible());
+
+        // Over max_exec_lines disables eligibility.
+        let big_diff = format!(
+            "diff --git a/mm/slab.c b/mm/slab.c\n@@ -1 +1,5 @@\n{}",
+            "+x();\n".repeat(5)
+        );
+        let over_limit = LinuxPatchReviewState {
+            target_commit_diff: big_diff,
+            tla: Some(make_tla_runner(4)),
+            ..Default::default()
+        };
+        assert!(!over_limit.is_tla_eligible());
+
+        // Eligible: advertised and accepted.
+        let eligible = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        assert!(eligible.is_tla_eligible());
+        let eligible_prompt = coord.user_prompt.render_for_log(&eligible);
+        assert!(eligible_prompt.contains("Protocol Model (TLA+/TLC)"));
+        assert!(eligible_prompt.contains("STRICTLY OPT-IN"));
+        assert!(eligible_prompt.contains("`tla`"));
+        assert!(
+            coord
+                .output_format
+                .validate(r#"{"relevant_stages": ["locking", "tla"]}"#, &eligible)
+                .is_ok()
+        );
+        assert!(
+            coord_dyn
+                .output_format
+                .validate(
+                    r#"{"relevant_stages": ["tla"], "stage_efforts": {"goal": "medium", "tla": "high"}}"#,
+                    &eligible
+                )
+                .is_ok()
+        );
+
+        // Validator error and retry feedback include tla if and only if eligible.
+        let disabled_err = coord
+            .output_format
+            .validate(r#"{"relevant_stages": ["bogus"]}"#, &disabled)
+            .unwrap_err();
+        assert!(!disabled_err.contains("tla"));
+        let disabled_dyn_err = coord_dyn
+            .output_format
+            .validate(
+                r#"{"relevant_stages": ["bogus"], "stage_efforts": {"goal": "medium"}}"#,
+                &disabled,
+            )
+            .unwrap_err();
+        assert!(!disabled_dyn_err.contains("tla"));
+        assert!(
+            !coord
+                .output_format
+                .format_feedback_with_state("invalid json", &disabled)
+                .contains("tla")
+        );
+        let eligible_err = coord
+            .output_format
+            .validate(r#"{"relevant_stages": ["bogus"]}"#, &eligible)
+            .unwrap_err();
+        assert!(eligible_err.contains("tla"));
+        let eligible_dyn_err = coord_dyn
+            .output_format
+            .validate(
+                r#"{"relevant_stages": ["bogus"], "stage_efforts": {"goal": "medium"}}"#,
+                &eligible,
+            )
+            .unwrap_err();
+        assert!(eligible_dyn_err.contains("tla"));
+        assert!(
+            coord
+                .output_format
+                .format_feedback_with_state("invalid json", &eligible)
+                .contains("tla")
+        );
+    }
+
+    #[test]
+    fn test_extra_prompt_paths_excludes_tla_guide_while_keeping_provenance() {
+        let tla_item = json!({
+            "stage": "tla",
+            "description": "interleaving race"
+        });
+        let (stages, prompts) = extract_item_stages_and_prompts(&tla_item, analysis_stage_by_name);
+        assert_eq!(stages, vec!["tla"]);
+        assert!(prompts.iter().any(|p| p == "tla.md"));
+
+        let items = vec![
+            tla_item,
+            json!({
+                "stage": "tla",
+                "prompts": ["kernel/tla.md", "tla.md"],
+                "description": "nested path"
+            }),
+        ];
+        let extra = extra_prompt_paths_for_items(&[], &items, analysis_stage_by_name);
+        assert!(extra.is_empty(), "expected tla.md excluded, got {extra:?}");
+    }
+
+    #[test]
+    fn test_tla_grounding_rules_are_injected_only_when_active() {
+        let small_diff = "diff --git a/mm/slab.c b/mm/slab.c\n--- a/mm/slab.c\n+++ a/mm/slab.c\n@@ -1 +1 @@\n+x();\n";
+        let shard = verification_shard_stage_with_effort("verification", vec![], 5, 0.0, None);
+        let legacy = verification_stage(5, 0.0);
+        let post = post_verification_stage_with_effort(
+            "post-verification-1",
+            vec![json!({"id": "I1", "description": "test"})],
+            5,
+            0.0,
+            None,
+        );
+
+        let disabled = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            ..Default::default()
+        };
+        assert!(!should_include_tla_grounding(&disabled));
+        let disabled_shard = shard.user_prompt.render_for_log(&disabled);
+        let disabled_legacy = legacy.user_prompt.render_for_log(&disabled);
+        let disabled_post = post.user_prompt.render_for_log(&disabled);
+        assert!(!disabled_shard.contains(TLA_GROUNDING_RULES));
+        assert!(!disabled_legacy.contains(TLA_GROUNDING_RULES));
+        assert!(!disabled_post.contains(TLA_GROUNDING_RULES));
+        assert!(!disabled_shard.contains("tla_grounding_section"));
+        assert!(!disabled_post.contains("tla_grounding_section"));
+
+        // Enabled but not selected by coordinator keeps prompts byte-identical to disabled.
+        let unselected = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            tla: Some(make_tla_runner(800)),
+            planned_stages: vec!["locking".to_string()],
+            ..Default::default()
+        };
+        assert!(!should_include_tla_grounding(&unselected));
+        assert_eq!(
+            shard.user_prompt.render_for_log(&unselected),
+            disabled_shard
+        );
+        assert_eq!(
+            legacy.user_prompt.render_for_log(&unselected),
+            disabled_legacy
+        );
+        assert_eq!(post.user_prompt.render_for_log(&unselected), disabled_post);
+
+        // Non-Linux projects never get TLA grounding even if state has tla items.
+        let non_linux = LinuxPatchReviewState {
+            project: crate::project::ReviewProfile::Project(crate::project::ProjectId::Gcc),
+            all_concerns: vec![json!({"stage": "tla", "description": "race"})],
+            ..Default::default()
+        };
+        assert!(!should_include_tla_grounding(&non_linux));
+
+        // Selected when eligible injects identical TLA grounding rules in all three stages.
+        let selected = LinuxPatchReviewState {
+            target_commit_diff: small_diff.to_string(),
+            tla: Some(make_tla_runner(800)),
+            planned_stages: vec!["locking".to_string(), "tla".to_string()],
+            ..Default::default()
+        };
+        assert!(should_include_tla_grounding(&selected));
+        assert!(
+            shard
+                .user_prompt
+                .render_for_log(&selected)
+                .contains(TLA_GROUNDING_RULES)
+        );
+        assert!(
+            legacy
+                .user_prompt
+                .render_for_log(&selected)
+                .contains(TLA_GROUNDING_RULES)
+        );
+        assert!(
+            post.user_prompt
+                .render_for_log(&selected)
+                .contains(TLA_GROUNDING_RULES)
+        );
+
+        // Presence of a tla concern/dismissal/cluster also triggers grounding.
+        let from_item = LinuxPatchReviewState {
+            deduplicated_clusters: vec![json!({
+                "id": "G1",
+                "concerns": [],
+                "dismissed_concerns": [{"stage": "tla", "description": "checked"}]
+            })],
+            ..Default::default()
+        };
+        assert!(should_include_tla_grounding(&from_item));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_analysis_stages_rejects_unavailable_or_incompatible_manual_tla() {
+        // Default state (no planned/manual stages, no tla) excludes tla.
+        let default_stages =
+            resolve_analysis_stages_with_options(&LinuxPatchReviewState::default(), 50, 0.0)
+                .unwrap();
+        assert!(default_stages.iter().all(|s| s.name() != TLA_STAGE_NAME));
+        assert_eq!(default_stages.len(), ANALYSIS_STAGES.len() - 1);
+
+        // Planned (non-manual) tla continues to be skipped without error when unavailable or cheap.
+        let planned_unconfigured = LinuxPatchReviewState {
+            planned_stages: vec!["goal".to_string(), "tla".to_string()],
+            ..Default::default()
+        };
+        let resolved_planned =
+            resolve_analysis_stages_with_options(&planned_unconfigured, 50, 0.0).unwrap();
+        assert_eq!(resolved_planned.len(), 1);
+        assert_eq!(resolved_planned[0].name(), "goal");
+
+        // Explicit --stages tla without config returns an error.
+        let mut manual_unconfigured = LinuxPatchReviewState {
+            manual_stages: Some(vec!["tla".to_string()]),
+            ..Default::default()
+        };
+        assert!(resolve_analysis_stages_with_options(&manual_unconfigured, 50, 0.0).is_err());
+
+        // WorkflowEngine propagates the error instead of exiting cleanly with zero stages.
+        struct UnusedProvider;
+        #[async_trait::async_trait]
+        impl crate::ai::AiProvider for UnusedProvider {
+            async fn generate_content(
+                &self,
+                _req: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                panic!("provider must not be invoked when manual stages are invalid");
+            }
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "unused".to_string(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let env = crate::workflow::WorkflowEnv {
+            provider: Arc::new(UnusedProvider),
+            tools: Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf())),
+            base_dir: std::path::Path::new("projects/linux/prompts"),
+            context_tag: None,
+        };
+        let wf = build_linux_patch_review_workflow();
+        assert!(
+            crate::workflow::WorkflowEngine::execute(&wf, &env, &mut manual_unconfigured, None)
+                .await
+                .is_err()
+        );
+
+        // Explicit --stages with tla and cheap_mode or analysis returns an error.
+        let manual_cheap = LinuxPatchReviewState {
+            manual_stages: Some(vec!["goal".to_string(), "tla".to_string()]),
+            cheap_mode: true,
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        assert!(resolve_analysis_stages_with_options(&manual_cheap, 50, 0.0).is_err());
+
+        let manual_combined = LinuxPatchReviewState {
+            manual_stages: Some(vec!["tla".to_string(), "analysis".to_string()]),
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        assert!(resolve_analysis_stages_with_options(&manual_combined, 50, 0.0).is_err());
+
+        // Unknown-only manual stages return an error instead of running zero stages.
+        let manual_unknown = LinuxPatchReviewState {
+            manual_stages: Some(vec!["nonexistent".to_string()]),
+            ..Default::default()
+        };
+        assert!(resolve_analysis_stages_with_options(&manual_unknown, 50, 0.0).is_err());
+
+        // Explicit --stages prior-feedback with no prior_version_context returns an error.
+        let manual_prior_empty = LinuxPatchReviewState {
+            manual_stages: Some(vec!["prior-feedback".to_string()]),
+            ..Default::default()
+        };
+        assert!(resolve_analysis_stages_with_options(&manual_prior_empty, 50, 0.0).is_err());
+
+        // Explicit --stages tla when enabled runs even if diff exceeds max_exec_lines.
+        let manual_enabled = LinuxPatchReviewState {
+            manual_stages: Some(vec!["tla".to_string()]),
+            target_commit_diff: "diff --git a/mm/a.c b/mm/a.c\n@@ -0,0 +1,2 @@\n+a();\n+b();\n"
+                .to_string(),
+            tla: Some(make_tla_runner(1)),
+            ..Default::default()
+        };
+        let resolved_enabled =
+            resolve_analysis_stages_with_options(&manual_enabled, 100, 0.0).unwrap();
+        assert_eq!(resolved_enabled.len(), 1);
+        assert_eq!(resolved_enabled[0].name(), TLA_STAGE_NAME);
+    }
+
+    #[tokio::test]
+    async fn test_tla_stage_scopes_run_tlc_without_exposing_to_siblings() {
+        type RecordedToolCalls = Arc<std::sync::Mutex<Vec<(bool, Vec<String>)>>>;
+
+        struct RecordToolsProvider {
+            seen: RecordedToolCalls,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::ai::AiProvider for RecordToolsProvider {
+            async fn generate_content(
+                &self,
+                req: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                let user = req
+                    .messages
+                    .iter()
+                    .rfind(|m| m.role == crate::ai::AiRole::User)
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or_default();
+                let is_tla = user.contains("Protocol model verification (TLA+)");
+                let names: Vec<String> = req
+                    .tools
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect();
+                self.seen.lock().unwrap().push((is_tla, names));
+                Ok(crate::ai::AiResponse {
+                    content: Some(r#"{"concerns": [], "dismissed_concerns": []}"#.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "record-tools".to_string(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_tools = Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf()));
+        let expected_base: Vec<String> = base_tools
+            .get_declarations_for_patch()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let env = crate::workflow::WorkflowEnv {
+            provider: Arc::new(RecordToolsProvider {
+                seen: Arc::clone(&seen),
+            }),
+            tools: Arc::clone(&base_tools),
+            base_dir: std::path::Path::new("projects/linux/prompts"),
+            context_tag: None,
+        };
+        let state = LinuxPatchReviewState {
+            manual_stages: Some(vec!["locking".to_string(), "tla".to_string()]),
+            target_commit_diff: "diff --git a/mm/a.c b/mm/a.c\n@@ -0,0 +1 @@\n+a();\n".to_string(),
+            tla: Some(make_tla_runner(800)),
+            ..Default::default()
+        };
+        let stages = resolve_analysis_stages_with_options(&state, 100, 0.0).unwrap();
+        assert_eq!(stages.len(), 2);
+        let seen_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_turns_cb = Arc::clone(&seen_turns);
+        let cb = move |ev: crate::workflow::WorkflowEvent| {
+            if let crate::workflow::WorkflowEvent::StageTurn {
+                stage_name,
+                max_turns,
+                ..
+            } = ev
+            {
+                seen_turns_cb.lock().unwrap().push((stage_name, max_turns));
+            }
+        };
+        for stage in &stages {
+            let _ = stage
+                .execute_isolated(&env, &state, Some(&cb))
+                .await
+                .unwrap();
+        }
+
+        let turns = seen_turns.lock().unwrap();
+        assert!(turns.contains(&(TLA_STAGE_NAME, TLA_STAGE_MAX_TURNS)));
+        assert!(turns.contains(&("locking", 100)));
+
+        let recorded = seen.lock().unwrap();
+        let (_, tla_tools) = recorded.iter().find(|(is_tla, _)| *is_tla).unwrap();
+        let (_, lock_tools) = recorded.iter().find(|(is_tla, _)| !*is_tla).unwrap();
+        assert!(tla_tools.contains(&crate::toolbox::tla::RUN_TLC_TOOL_NAME.to_string()));
+        assert!(!lock_tools.contains(&crate::toolbox::tla::RUN_TLC_TOOL_NAME.to_string()));
+        assert_eq!(lock_tools, &expected_base);
     }
 
     #[test]
@@ -8437,9 +9438,9 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
 
         // Run coordinator -> parallel exploratory stages.
         let wf = crate::workflow::Workflow::builder("test_coordinator_swarm")
-            .dynamic_parallel(
+            .try_dynamic_parallel(
                 coordinator_stage_with_effort(0.0, Some(crate::ai::EffortMode::High)),
-                |s| resolve_analysis_stages_with_options(s, 5, 0.0),
+                |s| resolve_analysis_stages_with_options(s, 5, 0.0).map_err(anyhow::Error::msg),
                 crate::workflow::ParallelPolicy::BestEffort,
             )
             .build();
@@ -8545,7 +9546,7 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         assert!(lock_user.contains("MANDATORY release on dismissal/drop"));
 
         // Verify pre-fan-out initial_board_seed snapshot is immune to concurrent peer posts.
-        let pre_stages = resolve_analysis_stages_with_options(&state, 5, 0.0);
+        let pre_stages = resolve_analysis_stages_with_options(&state, 5, 0.0).unwrap();
         assert!(
             pre_stages.iter().any(|s| s.name() == "locking"),
             "locking stage present"

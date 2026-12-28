@@ -325,16 +325,41 @@ pub async fn run_git_review(
     .await
 }
 
+pub(crate) async fn tla_jar_is_available(tla: &crate::settings::TlaSettings) -> bool {
+    if !tla.is_available() {
+        return false;
+    }
+    match tla.jar_path.as_deref() {
+        Some(jar) => tokio::fs::metadata(jar)
+            .await
+            .map(|meta| meta.is_file())
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
 pub async fn run_worker(
     input: ReviewInput,
     options: WorkerOptions,
     settings: &Settings,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
-    if options.project == crate::project::ReviewProfile::Gnome
-        && let Some(stages) = &settings.review.stages
-    {
-        crate::workflows::gnome_patch_review::validate_manual_stages(stages)?;
+    if let Some(stages) = &settings.review.stages {
+        match options.project {
+            crate::project::ReviewProfile::Gnome => {
+                crate::workflows::gnome_patch_review::validate_manual_stages(stages)?;
+            }
+            crate::project::ReviewProfile::Project(crate::project::ProjectId::Linux) => {
+                let tla_available = tla_jar_is_available(&settings.review.tla).await;
+                crate::workflows::linux_patch_review::validate_manual_stages(
+                    stages,
+                    settings.review.cheap,
+                    tla_available,
+                )
+                .map_err(anyhow::Error::msg)?;
+            }
+            _ => {}
+        }
     }
     // Handed in, because the process read them once already: nothing here opens
     // the settings file, and nothing here merges an override onto it.
@@ -597,6 +622,7 @@ async fn review_single_patch(
     spec_corpus: Option<&Arc<crate::toolbox::spec_tools::IndexedSpecCorpus>>,
     timeout_seconds: u64,
     local_exec_budget: &Arc<std::sync::atomic::AtomicUsize>,
+    tla_runner: Option<&crate::toolbox::tla::TlaRunnerConfig>,
     run_provider: Option<&Arc<dyn crate::ai::AiProvider>>,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
@@ -722,7 +748,8 @@ async fn review_single_patch(
                 use_code_notes: settings.review.use_code_notes,
                 code_notes_scope: settings.review.code_notes_scope,
             },
-        );
+        )
+        .with_tla(tla_runner.cloned());
 
         let p_index = p.index;
         let progress_cb = progress.map(|cb| {
@@ -1653,6 +1680,30 @@ async fn run_worker_in_worktree(
     ));
     // One build budget for the whole review, shared by every patch and retry.
     let local_exec_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // One shared TLA+ concurrency semaphore across all patches in this process.
+    let tla_runner = if options.project
+        == crate::project::ReviewProfile::Project(crate::project::ProjectId::Linux)
+        && settings.review.tla.is_available()
+    {
+        if tla_jar_is_available(&settings.review.tla).await {
+            Some(crate::toolbox::tla::TlaRunnerConfig::new(
+                settings.review.tla.clone(),
+                Arc::new(Semaphore::new(
+                    settings.review.tla.effective_max_concurrency(),
+                )),
+            ))
+        } else {
+            if let Some(jar) = settings.review.tla.jar_path.as_deref() {
+                tracing::warn!(
+                    "[review.tla] is enabled but jar_path ({}) does not exist or is not a file; disabling the tla stage for this run",
+                    jar.display()
+                );
+            }
+            None
+        }
+    } else {
+        None
+    };
 
     // These warnings depend only on the run, so emit them once rather than
     // once per patch and retry. Daemon workers never set `current_tree` and
@@ -1696,6 +1747,7 @@ async fn run_worker_in_worktree(
             let llm_semaphore = &llm_semaphore;
             let quota = &quota;
             let local_exec_budget = &local_exec_budget;
+            let tla_runner = tla_runner.as_ref();
             let run_provider = run_provider.as_ref();
             let spec_corpus = spec_corpus.as_ref();
             async move {
@@ -1717,6 +1769,7 @@ async fn run_worker_in_worktree(
                     spec_corpus,
                     timeout_seconds,
                     local_exec_budget,
+                    tla_runner,
                     run_provider,
                     progress,
                 )
@@ -2513,6 +2566,139 @@ mod tests {
         let _ = |options: WorkerOptions, settings: &Settings| {
             assert_send(&run_worker_from_stdin(options, settings));
         };
+    }
+
+    #[tokio::test]
+    async fn tla_jar_is_available_checks_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("tla2tools.jar");
+        let missing = dir.path().join("missing.jar");
+        let subdir = dir.path().join("subdir");
+        std::fs::write(&jar, b"jar").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        let disabled = crate::settings::TlaSettings {
+            enabled: false,
+            jar_path: Some(jar.clone()),
+            ..Default::default()
+        };
+        assert!(!tla_jar_is_available(&disabled).await);
+
+        let unset = crate::settings::TlaSettings {
+            enabled: true,
+            jar_path: None,
+            ..Default::default()
+        };
+        assert!(!tla_jar_is_available(&unset).await);
+
+        let not_found = crate::settings::TlaSettings {
+            enabled: true,
+            jar_path: Some(missing),
+            ..Default::default()
+        };
+        assert!(!tla_jar_is_available(&not_found).await);
+
+        let is_dir = crate::settings::TlaSettings {
+            enabled: true,
+            jar_path: Some(subdir),
+            ..Default::default()
+        };
+        assert!(!tla_jar_is_available(&is_dir).await);
+
+        let valid = crate::settings::TlaSettings {
+            enabled: true,
+            jar_path: Some(jar),
+            ..Default::default()
+        };
+        assert!(tla_jar_is_available(&valid).await);
+    }
+
+    #[tokio::test]
+    async fn run_worker_rejects_unavailable_or_incompatible_linux_tla_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("tla2tools.jar");
+        std::fs::write(&jar, b"jar").unwrap();
+        let empty_input = || ReviewInput {
+            id: 0,
+            subject: "test".to_string(),
+            patches: Vec::new(),
+            known_disclosures: Vec::new(),
+            candidate_bugs: Vec::new(),
+        };
+        let linux_opts = || WorkerOptions {
+            project: crate::project::ReviewProfile::Project(crate::project::ProjectId::Linux),
+            ..WorkerOptions::default()
+        };
+        let base_settings = || {
+            let mut s =
+                Settings::from_file(Path::new(env!("CARGO_MANIFEST_DIR")).join("Settings.toml"))
+                    .unwrap();
+            s.git.repository_path.clear();
+            s.review.tla = Default::default();
+            s
+        };
+
+        // Disabled [review.tla] rejects --stages tla before touching the repo.
+        let mut disabled = base_settings();
+        disabled.review.stages = Some(vec!["tla".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &disabled, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tla") && err.contains("jar_path"), "{err}");
+
+        // Enabled with missing jar file rejects --stages tla.
+        let mut missing_jar = base_settings();
+        missing_jar.review.tla.enabled = true;
+        missing_jar.review.tla.jar_path = Some(dir.path().join("absent.jar"));
+        missing_jar.review.stages = Some(vec!["tla".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &missing_jar, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tla") && err.contains("jar_path"), "{err}");
+
+        // Valid jar combined with --cheap or analysis rejects --stages tla.
+        let mut cheap = base_settings();
+        cheap.review.tla.enabled = true;
+        cheap.review.tla.jar_path = Some(jar.clone());
+        cheap.review.cheap = true;
+        cheap.review.stages = Some(vec!["goal".to_string(), "tla".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &cheap, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tla") && err.contains("--cheap"), "{err}");
+
+        let mut combined = base_settings();
+        combined.review.tla.enabled = true;
+        combined.review.tla.jar_path = Some(jar.clone());
+        combined.review.stages = Some(vec!["tla".to_string(), "analysis".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &combined, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tla") && err.contains("analysis"), "{err}");
+
+        // Unknown-only stages reject with zero runnable stages error.
+        let mut unknown = base_settings();
+        unknown.review.stages = Some(vec!["nonexistent".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &unknown, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("zero runnable"), "{err}");
+
+        // Valid jar + --stages tla passes manual-stage validation and reaches repo check.
+        let mut valid = base_settings();
+        valid.review.tla.enabled = true;
+        valid.review.tla.jar_path = Some(jar);
+        valid.review.stages = Some(vec!["tla".to_string()]);
+        let err = run_worker(empty_input(), linux_opts(), &valid, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Missing repository path"), "{err}");
     }
 
     /// A provider that does nothing; the decoration tests only care about

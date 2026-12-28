@@ -373,6 +373,7 @@ pub struct Worker {
     effort: Option<crate::ai::EffortMode>,
     use_code_notes: bool,
     code_notes_scope: CodeNotesScope,
+    tla: Option<crate::toolbox::tla::TlaRunnerConfig>,
 }
 
 impl Worker {
@@ -402,7 +403,14 @@ impl Worker {
             effort: config.effort,
             use_code_notes: config.use_code_notes,
             code_notes_scope: config.code_notes_scope,
+            tla: None,
         }
+    }
+
+    /// Attaches the optional TLA+ (TLC) runner configuration for Linux reviews.
+    pub fn with_tla(mut self, tla: Option<crate::toolbox::tla::TlaRunnerConfig>) -> Self {
+        self.tla = tla;
+        self
     }
 
     pub async fn run(
@@ -667,6 +675,9 @@ impl Worker {
             review_date: chrono::Utc::now().format("%A, %B %d, %Y").to_string(),
             swarm_board: (self.project == ReviewProfile::Project(ProjectId::Linux) && !self.cheap)
                 .then(|| Arc::new(crate::toolbox::swarm_board::SwarmBoard::new())),
+            tla: (self.project == ReviewProfile::Project(ProjectId::Linux))
+                .then(|| self.tla.clone())
+                .flatten(),
         };
 
         if self.global_history.is_empty() {
