@@ -45,6 +45,20 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Install headless JRE and stock tla2tools.jar v1.8.0 (classfile major 55,
+# Java 11; no CommunityModules) for the optional TLA+ stage (disabled by
+# default in Settings.toml unless explicitly enabled).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/sashiko \
+    && curl -fsSL \
+        "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" \
+        -o /opt/sashiko/tla2tools.jar \
+    && echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  /opt/sashiko/tla2tools.jar" \
+        | sha256sum -c - \
+    && chmod 0444 /opt/sashiko/tla2tools.jar
+
 # Configure Git to rewrite git:// to https:// for hosts known to support Smart HTTP
 RUN git config --global url."https://git.kernel.org/".insteadOf "git://git.kernel.org/" && \
     git config --global url."https://github.com/".insteadOf "git://github.com/" && \
