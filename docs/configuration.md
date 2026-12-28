@@ -586,6 +586,45 @@ sashiko docs build \
 
 See [designs/DESIGN_EXTERNAL_DOCS.md](../designs/DESIGN_EXTERNAL_DOCS.md) for the full retrieval and trust-boundary design.
 
+#### Optional TLA+ (TLC) Protocol-Model Stage (`[review.tla]`)
+
+Off by default in `Settings.toml`. Enables the strictly opt-in `tla` expert stage for Linux patch reviews, backed by a sandboxed, stage-scoped `run_tlc` tool. The container image built by `Dockerfile` bundles `openjdk-17-jre-headless` and stock `tla2tools.jar` `v1.8.0` at `/opt/sashiko/tla2tools.jar`, but the stage remains disabled unless explicitly enabled (for example via `SASHIKO__REVIEW__TLA__ENABLED=true` and `SASHIKO__REVIEW__TLA__JAR_PATH=/opt/sashiko/tla2tools.jar` on `sashiko.dev`).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable the opt-in `tla` stage for Linux reviews. When `false`, coordinator prompts and tool declarations are unchanged. |
+| `jar_path` | string | -- | Absolute path to a stock `tla2tools.jar` (must not contain a Java classpath separator such as `:`, or `;` on Windows). Required when `enabled = true`; Sashiko never auto-discovers it from the working directory. |
+| `java_binary` | string | `"java"` | Absolute path or bare executable name for the Java runtime (must be non-empty, contain no NUL or whitespace, and if relative contain no `/` or `\` path separators). |
+| `max_concurrency` | integer | `2` | Maximum concurrent TLC/PlusCal JVMs per process (`1..=16`). In `sashiko review`, patches in a series run concurrently and share one semaphore. In daemon mode each active review runs in its own `sashiko worker` subprocess with its own semaphore (and a single turn may issue parallel `run_tlc` calls), so daemon-wide peak JVMs can reach up to `review.concurrency * max_concurrency`. |
+| `max_heap_mb` | integer | `512` | Per-JVM maximum heap in MiB (`-Xmx`, `64..=4096`). |
+| `workers` | integer | `2` | TLC worker threads and JVM `ActiveProcessorCount` (`1..=8`). |
+| `max_depth` | integer | `50` | Default and upper-bound BFS depth (`-depth`, `1..=100`). |
+| `timeout_secs` | integer | `30` | Wall-clock timeout per TLC run in seconds (`1..=120`; PlusCal translation is capped at `min(15, timeout_secs)`). |
+| `max_calls_per_stage` | integer | `6` | Maximum accepted `run_tlc` invocations per `tla` stage (`1..=20`). |
+| `max_exec_lines` | integer | `800` | Maximum changed executable lines in `.c`/`.h`/`.rs` files (excluding docs, tests, bindings, scripts, configs, blanks, and comments) for the coordinator to consider `tla` (`1..=10000`). |
+
+Install a JRE and download the **stock** `tla2tools.jar` release from the upstream TLA+ releases page (for example into `~/.local/share/tla/tla2tools.jar` or `/opt/sashiko/tla2tools.jar`). Do **not** install `apt install tla` (that is the unrelated GNU Arch VCS) and do **not** put `CommunityModules` on the classpath (it adds external I/O and command-execution modules).
+
+```toml
+[review.tla]
+enabled = true
+jar_path = "/opt/sashiko/tla2tools.jar"
+java_binary = "java"
+max_concurrency = 2
+max_heap_mb = 512
+workers = 2
+max_depth = 50
+timeout_secs = 30
+max_calls_per_stage = 6
+max_exec_lines = 800
+```
+
+> **Untrusted checkouts:** Like `[[review.docs]]`, `[review.tla]` entries loaded from a settings file inside the reviewed checkout, target repository, or reused worktree are ignored. Configure `[review.tla]` in an out-of-tree `--settings` or `SASHIKO_CONFIG` file, `~/.config/sashiko.toml`, or `SASHIKO__REVIEW__TLA__*` environment variables (for example `SASHIKO__REVIEW__TLA__ENABLED=true` and `SASHIKO__REVIEW__TLA__JAR_PATH=/opt/sashiko/tla2tools.jar`). Partial environment overrides fail closed to disabled.
+
+> **Explicit `--stages tla` and reuse:** Requesting `--stages tla` when `[review.tla]` is disabled or missing an existing `jar_path`, or combining `tla` with `--cheap` or `analysis`, returns an error rather than running zero stages. When `skip_unchanged_clean` is enabled, Sashiko tracks TLA coverage separately (`reviews.tla`), so pre-TLA clean reviews are not reused for TLA-enabled or `--stages tla` runs.
+
+See [designs/DESIGN_TLA_STAGE.md](../designs/DESIGN_TLA_STAGE.md) for gating rules, sandbox limits, and pilot evaluation notes.
+
 ### `[linux_bug]`
 
 Controls pre-existing bug tracking and background analysis for the configured project (`linux`, `gcc`, `sashiko`, `qemu`, `zephyr`, `e2fsprogs`, `llvm`, `binutils-gdb`, or `openjdk`).
