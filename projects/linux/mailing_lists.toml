@@ -149,6 +149,9 @@ reply_to = ["author", "list"]
 ["intel-xe@lists.freedesktop.org"]
 reply_to = ["author", "list"]
 
+["io-uring@vger.kernel.org"]
+embargo_hours = 24
+
 ["linux-arm-msm@vger.kernel.org"]
 reply_to = ["author", "list"]
 
