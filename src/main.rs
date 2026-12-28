@@ -5582,7 +5582,7 @@ async fn process_parsed_article(
                     .unwrap_or_default()
                     .as_secs() as i64
             });
-            Some(base_time + (max_embargo_hours as i64) * 3600)
+            Some(base_time.saturating_add(i64::from(max_embargo_hours).saturating_mul(3600)))
         } else {
             None
         };
@@ -5908,10 +5908,12 @@ fn extract_subject_prefixes(subject: &str) -> Vec<String> {
 
 // Helper function to map To/Cc to Subsystems
 #[cfg(feature = "server")]
-fn calculate_embargo_hours(
+fn resolve_list_delay_hours(
     subject: &str,
     subsystems: &[(String, String)],
     policy: &sashiko::email_policy::EmailPolicyConfig,
+    default_hours: u32,
+    select: impl Fn(&sashiko::email_policy::MailingListPolicy) -> Option<u32>,
 ) -> u32 {
     let subject_prefixes = extract_subject_prefixes(subject);
     let mut matched_subsystem_policies = Vec::new();
@@ -5930,20 +5932,17 @@ fn calculate_embargo_hours(
     let mut prefix_matched_delays = Vec::new();
 
     for sp in &matched_subsystem_policies {
-        if let Some(delay) = sp.embargo_hours {
+        if let Some(delay) = select(sp) {
             explicit_delays.push(delay);
 
-            if !sp.subject_prefixes.is_empty() {
-                for prefix in &subject_prefixes {
-                    if sp
-                        .subject_prefixes
+            if !sp.subject_prefixes.is_empty()
+                && subject_prefixes.iter().any(|prefix| {
+                    sp.subject_prefixes
                         .iter()
                         .any(|p| p.eq_ignore_ascii_case(prefix))
-                    {
-                        prefix_matched_delays.push(delay);
-                        break;
-                    }
-                }
+                })
+            {
+                prefix_matched_delays.push(delay);
             }
         }
     }
@@ -5954,11 +5953,25 @@ fn calculate_embargo_hours(
         explicit_delays
     };
 
-    if !delays_to_consider.is_empty() {
-        *delays_to_consider.iter().min().unwrap()
-    } else {
-        policy.defaults.embargo_hours
-    }
+    delays_to_consider
+        .into_iter()
+        .min()
+        .unwrap_or(default_hours)
+}
+
+#[cfg(feature = "server")]
+fn calculate_embargo_hours(
+    subject: &str,
+    subsystems: &[(String, String)],
+    policy: &sashiko::email_policy::EmailPolicyConfig,
+) -> u32 {
+    resolve_list_delay_hours(
+        subject,
+        subsystems,
+        policy,
+        policy.defaults.embargo_hours,
+        |sp| sp.embargo_hours,
+    )
 }
 
 #[cfg(feature = "server")]
@@ -8249,6 +8262,69 @@ mod tests {
             calculate_embargo_hours("[RFC PATCH bpf-next] foo", &subs, &policy),
             0
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn test_resolve_list_delay_hours_for_respin_pacing() {
+        use sashiko::email_policy::{DefaultListPolicy, EmailPolicyConfig, MailingListPolicy};
+        use std::collections::HashMap;
+
+        let mut lists = HashMap::new();
+        lists.insert(
+            "netdev@vger.kernel.org".to_string(),
+            MailingListPolicy {
+                embargo_hours: Some(24),
+                respin_pacing_hours: Some(48),
+                subject_prefixes: vec!["net".to_string(), "net-next".to_string()],
+                ..Default::default()
+            },
+        );
+        lists.insert(
+            "bpf@vger.kernel.org".to_string(),
+            MailingListPolicy {
+                embargo_hours: Some(0),
+                respin_pacing_hours: Some(0),
+                subject_prefixes: vec!["bpf".to_string(), "bpf-next".to_string()],
+                ..Default::default()
+            },
+        );
+        lists.insert(
+            "linux-mm@kvack.org".to_string(),
+            MailingListPolicy {
+                subject_prefixes: vec!["mm".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let policy = EmailPolicyConfig {
+            defaults: DefaultListPolicy::default(),
+            lists,
+        };
+        let resolve = |subj: &str, subs: &[(String, String)]| {
+            resolve_list_delay_hours(
+                subj,
+                subs,
+                &policy,
+                policy.defaults.respin_pacing_hours,
+                |sp| sp.respin_pacing_hours,
+            )
+        };
+
+        // List without explicit respin_pacing_hours inherits default 24h even with matching prefix.
+        let mm = vec![("mm".to_string(), "linux-mm@kvack.org".to_string())];
+        assert_eq!(resolve("[PATCH mm v2] foo", &mm), 24);
+
+        // Cross-posted without matching prefix takes min (explicit 0 disables pacing).
+        let both = vec![
+            ("netdev".to_string(), "netdev@vger.kernel.org".to_string()),
+            ("bpf".to_string(), "bpf@vger.kernel.org".to_string()),
+        ];
+        assert_eq!(resolve("[PATCH v2] foo", &both), 0);
+
+        // Subject prefix selects the targeted list when it sets respin_pacing_hours.
+        assert_eq!(resolve("[PATCH net-next v2] foo", &both), 48);
+        assert_eq!(resolve("[PATCH bpf-next v2] foo", &both), 0);
     }
 
     #[cfg(feature = "server")]

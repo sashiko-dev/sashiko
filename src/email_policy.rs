@@ -112,6 +112,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Default minimum spacing in hours between a mailing-list revision and its
+/// previous version when no maintainer replied or released the prior embargo.
+pub const DEFAULT_RESPIN_PACING_HOURS: u32 = 24;
+
+fn default_respin_pacing_hours() -> u32 {
+    DEFAULT_RESPIN_PACING_HOURS
+}
+
 /// Whether reviews mention pre-existing bugs that relate to the patch, and
 /// how severe such a bug must be. See
 /// designs/DESIGN_RELATED_PREEXISTING_BUGS.md.
@@ -241,6 +249,8 @@ pub struct DefaultListPolicy {
     pub patchwork: PatchworkPolicy,
     #[serde(default)]
     pub embargo_hours: u32,
+    #[serde(default = "default_respin_pacing_hours")]
+    pub respin_pacing_hours: u32,
     #[serde(default, alias = "related_preexisting")]
     pub report_preexisting_bugs: RelatedPreexistingPolicy,
 }
@@ -257,6 +267,7 @@ impl Default for DefaultListPolicy {
             ignored_emails: Vec::new(),
             patchwork: PatchworkPolicy::default(),
             embargo_hours: 0,
+            respin_pacing_hours: DEFAULT_RESPIN_PACING_HOURS,
             report_preexisting_bugs: RelatedPreexistingPolicy::default(),
         }
     }
@@ -492,6 +503,7 @@ pub struct MailingListPolicy {
     #[serde(default)]
     pub patchwork: PatchworkPolicy,
     pub embargo_hours: Option<u32>,
+    pub respin_pacing_hours: Option<u32>,
     #[serde(default, alias = "related_preexisting")]
     pub report_preexisting_bugs: RelatedPreexistingOverride,
     #[serde(default)]
@@ -1658,5 +1670,51 @@ mod tests {
                 "expected validation error for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_respin_pacing_hours_defaults_and_overrides() {
+        let empty = EmailPolicyConfig::default();
+        assert_eq!(
+            empty.defaults.respin_pacing_hours,
+            DEFAULT_RESPIN_PACING_HOURS
+        );
+
+        let parsed = EmailPolicyConfig::parse_content(
+            r#"
+            [defaults]
+            embargo_hours = 0
+
+            ["linux-mm@kvack.org"]
+            ["bpf@vger.kernel.org"]
+            respin_pacing_hours = 0
+            ["netdev@vger.kernel.org"]
+            respin_pacing_hours = 48
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.defaults.respin_pacing_hours, 24);
+        assert_eq!(parsed.lists["linux-mm@kvack.org"].respin_pacing_hours, None);
+        assert_eq!(
+            parsed.lists["bpf@vger.kernel.org"].respin_pacing_hours,
+            Some(0)
+        );
+        assert_eq!(
+            parsed.lists["netdev@vger.kernel.org"].respin_pacing_hours,
+            Some(48)
+        );
+
+        let disabled = EmailPolicyConfig::parse_content(
+            r#"
+            [defaults]
+            respin_pacing_hours = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(disabled.defaults.respin_pacing_hours, 0);
+
+        assert!(
+            EmailPolicyConfig::parse_content("[defaults]\nrespin_pacing_hours = -1\n").is_err()
+        );
     }
 }
