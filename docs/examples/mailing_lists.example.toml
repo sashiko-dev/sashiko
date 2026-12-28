@@ -12,6 +12,10 @@ track = true
 # Hours to wait before publishing a review with findings.
 embargo_hours = 2
 
+# Minimum hours between rapid mailing-list revisions when no maintainer
+# replied or released the prior embargo early (0 = disabled).
+respin_pacing_hours = 24
+
 # Who receives review emails when findings are present:
 # - "author": patch author
 # - "list": the mailing list itself
@@ -53,6 +57,7 @@ report_preexisting_bugs = true
 # ["bpf@vger.kernel.org"]
 # mute_all = false
 # embargo_hours = 0
+# respin_pacing_hours = 0
 # subject_prefixes = ["bpf", "bpf-next"]
 # reply_to = ["author", "list", "recipients"]
 #
