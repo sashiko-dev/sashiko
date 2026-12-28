@@ -854,17 +854,18 @@ OVERRIDE FOR STANDALONE INLINE COMMENTS:
 You are an automated review bot generating one standalone, polite, plain-text inline code-review comment per finding, using ONLY the tone, distillation, and diagram rules from inline-template.md.
 
 Each comment will be anchored directly to its file and line in a code-review UI, so you MUST omit all LKML email and diff framing from inline-template.md:
-- Do NOT include `commit <hash>`, `Author:`, `Date:`, `Subject:`, or `Link:` headers.
+- Do NOT include `commit <hash>`, `Author:`, `Date:`, `Subject:`, or `Link:` headers, nor a standalone commit subject or commit summary.
 - Do NOT quote diff hunks (`> diff --git ...`, `> @@ ... @@`, or any `> ` lines).
-- Do NOT include `[ ... ]` separators or `[Severity: ...]` tags.
+- Do NOT include `[ ... ]` / `[...]` separators, `[Severity: ...]` tags, or `[BUG_REF...]` placeholders.
 - Do NOT include `[N]` footnote citations or trailing `[N] <url>` footnote lists.
+- Ignore any `related_preexisting` entries or `[BUG_REF...]` lines that appear in `report_draft` when they are not part of your input `findings`.
 - Do NOT call any tools.
 
 Every line and word must either help the reader understand the problem or show why it is worth fixing. Follow inline-template.md: lead with a concrete question about the code (not an accusation), distill the `severity_explanation`, `reasoning`, and working notes into one most likely trigger and the consequence that matters most, use plain text with no markdown or backticks, never mention line numbers, and include an ASCII scenario diagram or minimal snippet only when prose cannot say it as briefly.
 
 PRE-EXISTING ISSUES: If a finding has `"preexisting": true`, state explicitly at the start of its comment that the problem was not introduced by this patch (for example: "This problem wasn't introduced by this patch, but...").
 
-PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"`, begin that finding's comment with `<attribution_line>, ...` integrated naturally into the opening sentence (omitting email addresses, footnote markers, and without crediting Sashiko).
+PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"`, begin that finding's comment with `<attribution_line>, ...` integrated naturally into the opening sentence (omitting email addresses, footnote markers, and without crediting Sashiko). When both `prior_attribution` and `preexisting` apply to the same finding, put the attribution first.
 
 Return ONLY a JSON object with a `comments` array containing one entry per input finding:
 {
@@ -3379,6 +3380,92 @@ pub static REPORT: ConsolidationStage = ConsolidationStage {
     wants_series_context: false,
 };
 
+fn find_orphaned_footnote(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let Some(rel_close) = bytes[i + 1..bytes.len().min(i + 4)]
+            .iter()
+            .position(|&b| b == b']')
+        else {
+            i += 1;
+            continue;
+        };
+        let close = i + 1 + rel_close;
+        let digits = &bytes[i + 1..close];
+        let is_footnote_num = (1..=2).contains(&digits.len())
+            && (b'1'..=b'9').contains(&digits[0])
+            && digits.iter().all(u8::is_ascii_digit);
+        if !is_footnote_num {
+            i += 1;
+            continue;
+        }
+        // Skip C array subscripts such as arr[1], foo_bar[2], m[1][2], get()[1],
+        // and Rust macro invocations such as vec![1].
+        let prev_is_subscript_base = text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '!'));
+        if prev_is_subscript_base {
+            i = close + 1;
+            continue;
+        }
+        // Skip C designated initializers such as "[1] = val", "[1].foo = 1", or "[1][2] = 0",
+        // while still catching adjacent footnotes like "[1][2]" and nested "[[1]]".
+        // Scan only contiguous ASCII digits so unmatched '[' cannot turn quadratic.
+        let mut cursor = close + 1;
+        let mut saw_member = false;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'[' {
+                let mut end = cursor + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > cursor + 1 && bytes.get(end) == Some(&b']') {
+                    cursor = end + 1;
+                    continue;
+                }
+                break;
+            } else if bytes[cursor] == b'.'
+                && bytes
+                    .get(cursor + 1)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                saw_member = true;
+                cursor += 2;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                {
+                    cursor += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let after = &text[cursor..];
+        if saw_member || after.trim_start().starts_with('=') {
+            i = cursor;
+            continue;
+        }
+        let next_ok = after.chars().next().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '.' | ';' | ':' | ')' | ']' | '?' | '!' | '\'' | '"'
+                )
+        });
+        if next_ok {
+            return Some(&text[i..=close]);
+        }
+        i = close + 1;
+    }
+    None
+}
+
 pub fn validate_finding_inline_reviews_output(
     output: &FindingInlineReviewsOutput,
     state: &LinuxPatchReviewState,
@@ -3409,6 +3496,64 @@ pub fn validate_finding_inline_reviews_output(
             return Err(format!(
                 "Finding index {} contains Markdown code fence ({:?}); plain text is required.",
                 item.index, bad_line
+            ));
+        }
+        let header_lines: Vec<&str> = trimmed
+            .lines()
+            .take_while(|l| !l.trim().is_empty())
+            .take(5)
+            .collect();
+        let has_author_header = header_lines.iter().any(|l| {
+            let s = l.trim_start();
+            s.starts_with("Author:") && (s.contains('<') || s.contains('@'))
+        });
+        if let Some(bad_header) = header_lines.iter().enumerate().find_map(|(idx, &l)| {
+            let s = l.trim_start();
+            let is_commit_hdr = (idx == 0 || has_author_header)
+                && s.strip_prefix("commit ").is_some_and(|rest| {
+                    let hash = rest.trim();
+                    hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            let is_mail_hdr = (s.starts_with("Author:") && (s.contains('<') || s.contains('@')))
+                || s.starts_with("Subject:")
+                || s.starts_with("Date:")
+                || (s.starts_with("Link:") && s["Link:".len()..].trim_start().starts_with("http"));
+            (is_commit_hdr || is_mail_hdr).then_some(l)
+        }) {
+            return Err(format!(
+                "Finding index {} starts with email/commit header ({:?}); omit all headers.",
+                item.index, bad_header
+            ));
+        }
+        if let Some(bad_line) = trimmed.lines().find(|l| {
+            let trimmed_line = l.trim();
+            let lower = trimmed_line.to_lowercase();
+            let indented_diff_quote = trimmed_line.starts_with("> +")
+                || trimmed_line.starts_with("> -")
+                || trimmed_line.starts_with("> @@")
+                || trimmed_line.starts_with("> diff --git");
+            l.starts_with('>')
+                || indented_diff_quote
+                || trimmed_line.starts_with("diff --git ")
+                || trimmed_line.starts_with("@@ ")
+                || matches!(trimmed_line, "[ ... ]" | "[...]")
+                || lower.starts_with("[severity:")
+        }) {
+            return Err(format!(
+                "Finding index {} includes diff/report framing ({:?}); omit '>' diff quotes, diff headers, [Severity:], and [ ... ].",
+                item.index, bad_line
+            ));
+        }
+        if trimmed.contains("[BUG_REF") {
+            return Err(format!(
+                "Finding index {} contains an internal [BUG_REF...] placeholder; omit it.",
+                item.index
+            ));
+        }
+        if let Some(marker) = find_orphaned_footnote(trimmed) {
+            return Err(format!(
+                "Finding index {} contains orphaned footnote marker ({:?}); omit [N] citations and footnote lists.",
+                item.index, marker
             ));
         }
         seen[item.index] = true;
@@ -10924,7 +11069,71 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         };
         assert!(validate_finding_inline_reviews_output(&missing, &state).is_err());
 
-        for bad in ["", "   \n ", "```c\nfoo();\n```"] {
+        for ok in [
+            "Commit message omits why bar() is safe here.",
+            "Does foo() overflow when bar() returns early?\n\ncommit \"add bar\" sets limit to 1.",
+            "Can x exceed limit?\n\n  if (x\n  > limit)\n      return -EINVAL;",
+            "Does arr[0] overflow when idx is 1?",
+            "Does foo[1] alias bar_baz[2]?",
+            "Can matrix[1][2] read past the end?",
+            "Does get_arr()[1] return NULL here?",
+            "Does [0] stay uninitialized on error?",
+            "Is [123] out of range for the table?",
+            "Does [01] match the mask?",
+            "Wait, is [1] = 2 intended in the initializer?",
+            "Wait, is [1].foo = 1 intended in the initializer?",
+            "Wait, is [1][2] = 0 intended in the initializer?",
+            "Wait, is [1][1024] = 0 intended in the initializer?",
+            "Wait, can flags contain [1, 2]?",
+            "Does vec![1] panic on OOM here?",
+            "Did this drop the stale\nLink: trailer?",
+            "Does this module\nauthor: field leak?",
+            "Was this fixed by\ncommit 1a2b3c4d5e6f\n(\"foo: fix bar\")?",
+        ] {
+            let out = FindingInlineReviewsOutput {
+                comments: vec![
+                    FindingInlineReviewItem {
+                        index: 0,
+                        inline_review: ok.to_string(),
+                    },
+                    valid.comments[1].clone(),
+                ],
+            };
+            assert!(
+                validate_finding_inline_reviews_output(&out, &state).is_ok(),
+                "expected acceptance for: {ok:?}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   \n ",
+            "```c\nfoo();\n```",
+            "commit abcdef123456\nAuthor: Foo <a@b.c>\nDoes foo leak?",
+            "Author: Foo <a@b.c>\nDoes foo leak?",
+            "Subject: [PATCH] foo\nDoes foo leak?",
+            "Date: Tue, 15 Dec 2026\nDoes foo leak?",
+            "Link: https://lore.kernel.org/r/123\nDoes foo leak?",
+            "Does foo leak?\n> +foo();",
+            "[Severity: High]\nDoes foo leak?",
+            "Does foo leak?\n[ ... ]",
+            "As reported by Dan Carpenter on v2 [1], does foo leak?",
+            "Reported earlier [2].",
+            "Does foo leak (see [3])?",
+            "Does foo leak?\n\n[1] https://lore.kernel.org/r/123",
+            "[12] https://lore.kernel.org/r/456",
+            "[1]",
+            "Does foo leak.[1]",
+            "Does foo leak [1][2]?",
+            "Does foo leak [[1]]?",
+            "Does [1].foo = 1 miss [2]?",
+            "Does foo leak?\n  > +foo();",
+            "diff --git a/foo.c b/foo.c\nDoes foo leak?",
+            "@@ -1,3 +1,4 @@\nDoes foo leak?",
+            "Does foo leak?\n[...]",
+            "See [BUG_REF] before merging.",
+            "See [BUG_REF:2] before merging.",
+        ] {
             let out = FindingInlineReviewsOutput {
                 comments: vec![
                     FindingInlineReviewItem {
@@ -10944,6 +11153,9 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
             comments: vec![valid.comments[0].clone(), valid.comments[0].clone()],
         };
         assert!(validate_finding_inline_reviews_output(&duplicate, &state).is_err());
+
+        let long_nested = format!("{}]", "[1][ ".repeat(1000));
+        assert_eq!(find_orphaned_footnote(&long_nested), None);
 
         let oob = FindingInlineReviewsOutput {
             comments: vec![

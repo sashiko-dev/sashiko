@@ -2391,6 +2391,10 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0]["problem"], "mm: memory leak in foo()");
         assert_eq!(findings[0]["preexisting"], true);
+        assert_eq!(
+            findings[0]["inline_review"],
+            "This problem wasn't introduced by this patch, but does foo() leak buf on error?"
+        );
         assert!(
             out_preexisting["review_inline"]
                 .as_str()
@@ -2701,5 +2705,111 @@ mod tests {
         assert!(rendered_ext.contains("@ include(\"x\")"));
         assert!(rendered_ext.contains("source=\"all_docs\""));
         assert!(rendered_ext.contains("title=\"Third-Party Spec (p.1)\""));
+    }
+
+    #[tokio::test]
+    async fn test_finding_inline_reviews_failure_is_non_fatal() {
+        struct MockFailingInlineReviewsProvider {
+            inline_calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::ai::AiProvider for MockFailingInlineReviewsProvider {
+            async fn generate_content(
+                &self,
+                request: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                let last_user = request
+                    .messages
+                    .iter()
+                    .rfind(|m| m.role == crate::ai::AiRole::User)
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or_default();
+
+                if last_user.contains("# Per-finding inline review comment generation") {
+                    self.inline_calls.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("simulated provider failure in finding-inline-reviews");
+                }
+
+                let content = if last_user.contains("# Analyze commit main goal") {
+                    r#"{"concerns": [{"type": "Bug", "description": "foo() leaks buf", "reasoning": "Missing kfree", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
+                } else if last_user.contains("# Verification and severity estimation")
+                    || last_user.contains("# Consolidate, classify, and verify concerns")
+                {
+                    r#"{"findings": [{"source_ids": ["C1"], "problem": "foo() leaks buf", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
+                } else if last_user.contains("# LKML-friendly report generation") {
+                    "commit sha1\nAuthor: Test <test@example.com>\n\nSubject\n\n> +int x;\n\n[Severity: High]\nfoo() leaks buf.\n"
+                } else {
+                    r#"{"concerns": [], "dismissed_concerns": []}"#
+                };
+
+                Ok(crate::ai::AiResponse {
+                    content: Some(content.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "mock".to_string(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let prompts_dir = temp_dir.path().join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        let patchset = serde_json::json!({
+            "id": 1,
+            "patch_index": 1,
+            "patches": [{"index": 1, "diff": "diff --git a/foo.c b/foo.c\n+int x;", "commit_id": "sha1"}]
+        });
+        let inline_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut worker = Worker::new(
+            std::sync::Arc::new(MockFailingInlineReviewsProvider {
+                inline_calls: inline_calls.clone(),
+            }),
+            std::sync::Arc::new(crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf())),
+            PromptRegistry::new(prompts_dir),
+            WorkerConfig {
+                project: ProjectId::Linux.into(),
+                max_input_tokens: 10000,
+                max_interactions: 3,
+                temperature: 0.0,
+                series_range: None,
+                baseline_sha: Some("base_sha".to_string()),
+                custom_prompt: None,
+                stages: Some(vec!["goal".to_string()]),
+                cheap: false,
+                skip_report: false,
+                report_preexisting: false,
+                related_preexisting: Default::default(),
+                effort: None,
+                use_code_notes: false,
+                code_notes_scope: Default::default(),
+            },
+        );
+        let output = worker.run(patchset, None).await.unwrap().output.unwrap();
+        assert_eq!(output["findings"].as_array().unwrap().len(), 1);
+        assert!(output["findings"][0].get("inline_review").is_none());
+        assert!(
+            output["review_inline"]
+                .as_str()
+                .unwrap()
+                .contains("foo() leaks buf.")
+        );
+        assert_eq!(inline_calls.load(Ordering::SeqCst), 1);
+        assert!(output["failed_stages"].as_array().unwrap().is_empty());
+        let stages = output["review_map"]["stages"].as_array().unwrap();
+        let inline_stage = stages
+            .iter()
+            .find(|s| s["name"] == "finding-inline-reviews")
+            .expect("finding-inline-reviews stage should be recorded in review_map");
+        assert!(inline_stage["error"].as_str().is_some());
     }
 }

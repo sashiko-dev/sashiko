@@ -26,7 +26,8 @@ instead.
 - Persist each finding's `inline_review` inside the existing serialized review
   JSON in `ai_interactions.output_raw` (no new SQLite column or schema
   migration) and expose it through `/api/patch`, `/api/review`, and
-  `sashiko review`.
+  `sashiko review --format json` (plain text omits it and `--agent` skips the
+  stage).
 - Keep the new stage non-fatal so a provider or validation failure never aborts
   or marks a completed review as failed.
 
@@ -88,12 +89,16 @@ and `.skip_if(|s| s.skip_report || s.findings.is_empty())`:
   plain text with no markdown, backticks, or line numbers), single
   trigger/consequence distillation, and minimal ASCII diagrams only when prose
   cannot say it as briefly. Explicitly forbid `commit`/`Author:`/`Date:`/`Subject:`/`Link:`
-  headers, `> ` diff-hunk quotes, `[ ... ]` separators, `[Severity: ...]` tags,
-  and `[N]` footnote citations or trailing `[N] <url>` footnote lists (since
-  standalone inline comments carry no shared footer). Pre-existing findings
-  still open by noting the issue was not introduced by the patch, and printable
+  headers, standalone commit subject or summary, `> ` or indented diff-hunk
+  quotes, `diff --git ` / `@@ ` lines, `[ ... ]` / `[...]` separators,
+  `[Severity: ...]` tags, `[BUG_REF...]` placeholders, and `[N]` footnote
+  citations or trailing `[N] <url>` footnote lists (since standalone inline
+  comments carry no shared footer). Tell the model to ignore any
+  `related_preexisting` entries or `[BUG_REF...]` lines appearing in
+  `report_draft` when absent from input `findings`. Pre-existing findings still
+  open by noting the issue was not introduced by the patch, and printable
   `prior_attribution` lines integrate naturally without email addresses or
-  footnote markers.
+  footnote markers (when both apply, attribution comes first).
 - **Execution policy**:
   - `tools: ToolScope::None` (pure synthesis; no tool calls).
   - `max_turns: 1` (single synthesis turn per attempt; `SessionRunner`
@@ -126,15 +131,22 @@ strings for retry on:
 2. Empty or whitespace-only `inline_review`.
 3. Markdown code fences (any line whose trimmed start begins with ```` ``` ````).
 4. Commit or email headers in the opening paragraph (first 5 non-empty lines
-   before the first blank line): `author:`, `subject:`, `date:`, `link:`, or
-   `commit <7+ hex digits>`.
-5. Diff or report framing lines: lines starting with `>`, trimmed `[ ... ]`, or
-   trimmed-start case-insensitive `[severity:`.
+   before the first blank line, case-sensitive after `trim_start()`):
+   - `Author:` when the line also contains `<` or `@`,
+   - `Subject:` or `Date:`,
+   - `Link:` when the trimmed value starts with `http`, or
+   - `commit <7+ hex digits>` at line index 0 or when an `Author:` header is
+     also present in the opening paragraph.
+5. Diff or report framing lines: lines starting with `>`, trimmed lines starting
+   with indented diff quotes (`> +`, `> -`, `> @@`, `> diff --git`), trimmed
+   lines starting with `diff --git ` or `@@ `, trimmed `[ ... ]` or `[...]`,
+   trimmed-start case-insensitive `[severity:`, or any `[BUG_REF` substring.
 6. Orphaned footnote markers or definitions (`[1]`..`[99]`) that are not C
-   array subscripts (rejecting standalone citations such as `on v2 [1],`,
-   `(see [2])`, or `[1] https://...` while allowing `arr[0]`, `buf[1]`,
-   `m[1][2]`, `get_arr()[1]`, `[0]`, and designated initializers such as
-   `[1] = val`).
+   array subscripts, Rust macro invocations, or designated initializers
+   (rejecting standalone citations such as `on v2 [1],`, `(see [2])`,
+   `[1][2]`, `[[1]]`, or `[1] https://...` while allowing `arr[0]`, `buf[1]`,
+   `m[1][2]`, `get_arr()[1]`, `vec![1]`, `[0]`, and designated initializers such
+   as `[1] = val`, `[1].foo = 1`, `[1][2] = 0`, and `[1][1024] = 0`).
 
 ### 4.4 Progress, Review Map, and Benchmark Wiring
 
