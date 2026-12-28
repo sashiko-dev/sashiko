@@ -1244,6 +1244,22 @@ impl MaintainersIndex {
         self.is_global_maintainer(address) || self.section_access_for_address(address).is_some()
     }
 
+    /// Whether `address` holds maintainer/reviewer read-write standing: a
+    /// catch-all maintainer (such as THE REST), an `M:` or `R:` entry in
+    /// `MAINTAINERS` (unless removed or downgraded via `bugs_access.toml`), or
+    /// an explicit `read_write` grant in `bugs_access.toml`. Read-only
+    /// `bugs_access.toml` observer grants return `false`.
+    pub fn has_read_write_access_for_address(&self, address: &str) -> bool {
+        self.is_global_maintainer(address)
+            || self
+                .section_access_for_address(address)
+                .is_some_and(|sections| {
+                    sections
+                        .values()
+                        .any(|&level| level == AccessLevel::ReadWrite)
+                })
+    }
+
     /// Whether the address is listed on a section that claims the whole tree,
     /// which today means THE REST and therefore Linus Torvalds.
     ///
@@ -2448,5 +2464,44 @@ F:\tmm/mmap.c
             matcher.match_files(["mm/vma.c", "mm/mmap.c"]),
             vec!["MEMORY MAPPING".to_string()]
         );
+    }
+
+    #[test]
+    fn test_has_read_write_access_for_address() {
+        let text = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+R:\tBob <bob@example.org>
+L:\tlinux-mm@kvack.org
+F:\tmm/
+
+THE REST
+M:\tLinus <torvalds@example.org>
+F:\t*
+";
+        let mut idx = MaintainersIndex::from_reader(text.as_bytes()).unwrap();
+        idx.set_bugs_access(vec![crate::bugs_access::RawAccessGrant {
+            section: Some("MEMORY MAPPING".to_string()),
+            read: vec!["observer@example.org".to_string()],
+            read_write: vec!["delegate@example.org".to_string()],
+            exclude_emails: vec!["bob@example.org".to_string()],
+            ..Default::default()
+        }]);
+
+        assert!(idx.has_read_write_access_for_address("ALICE@example.org"));
+        assert!(idx.has_read_write_access_for_address("torvalds@example.org"));
+        assert!(idx.has_read_write_access_for_address("delegate@example.org"));
+        assert!(idx.has_access_for_address("observer@example.org"));
+        assert!(!idx.has_read_write_access_for_address("observer@example.org"));
+        assert!(!idx.has_read_write_access_for_address("bob@example.org"));
+        assert!(!idx.has_read_write_access_for_address("linux-mm@kvack.org"));
+        assert!(!idx.has_read_write_access_for_address("stranger@example.org"));
+
+        // Without exclusion, R: has ReadWrite standing.
+        let plain = MaintainersIndex::from_reader(text.as_bytes()).unwrap();
+        assert!(plain.has_read_write_access_for_address("bob@example.org"));
     }
 }

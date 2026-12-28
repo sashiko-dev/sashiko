@@ -576,25 +576,70 @@ impl Database {
 
     /// Drops the reservations of `patch_message_id` that were never mailed,
     /// so a review whose email is muted or skipped does not block a later
-    /// review from reporting the same bugs.
+    /// review from reporting the same bugs. Preserves reservations shared with
+    /// another live unsuppressed patchset (using this handle's claimed
+    /// patchset, if any, as the caller's own patchset).
     pub async fn release_preexisting_reservations(&self, patch_message_id: &str) -> Result<u64> {
+        self.release_preexisting_reservations_inner(
+            self.patchset_claim
+                .map(|c| c.patchset_id)
+                .or_else(|| self.embargo_release_claim.map(|c| c.patchset_id)),
+            patch_message_id,
+        )
+        .await
+    }
+
+    /// Drops the unmailed reservations of `patch_message_id` owned by
+    /// `patchset_id`, preserving them when another live unsuppressed patchset
+    /// also references `patch_message_id`.
+    pub async fn release_preexisting_reservations_for_patchset(
+        &self,
+        patchset_id: i64,
+        patch_message_id: &str,
+    ) -> Result<u64> {
+        self.release_preexisting_reservations_inner(Some(patchset_id), patch_message_id)
+            .await
+    }
+
+    async fn release_preexisting_reservations_inner(
+        &self,
+        patchset_id: Option<i64>,
+        patch_message_id: &str,
+    ) -> Result<u64> {
         let tx = self.begin_immediate_transaction().await?;
         // Same fence as reserving: a superseded worker leaves the newer
         // generation's reservations alone.
         if !self
             .with_connection((*tx).clone())
-            .is_patchset_claim_active_for_outbox(None)
+            .is_outbox_write_authorized(patchset_id)
             .await?
         {
             return Ok(0);
         }
-        let released = tx
-            .execute(
+        let released = if let Some(pid) = patchset_id {
+            tx.execute(
                 "DELETE FROM preexisting_disclosures
-                  WHERE patch_message_id = ? AND disclosed_at IS NULL",
+                  WHERE patch_message_id = ?1
+                    AND disclosed_at IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM patches p2
+                        JOIN patchsets ps2 ON ps2.id = p2.patchset_id
+                        WHERE p2.message_id = ?1
+                          AND ps2.id != ?2
+                          AND COALESCE(ps2.status, '') != 'Cancelled'
+                          AND ps2.notifications_suppressed = 0
+                    )",
+                libsql::params![patch_message_id, pid],
+            )
+            .await?
+        } else {
+            tx.execute(
+                "DELETE FROM preexisting_disclosures
+                  WHERE patch_message_id = ?1 AND disclosed_at IS NULL",
                 libsql::params![patch_message_id],
             )
-            .await?;
+            .await?
+        };
         tx.commit().await?;
         Ok(released)
     }
@@ -898,6 +943,76 @@ mod tests {
         assert_eq!(
             fingerprints(&db.preexisting_disclosures_for_patch("p1@x").await.unwrap()),
             vec!["a"]
+        );
+
+        // A suppressed twin releasing reservations must preserve disclosures
+        // shared with another live unsuppressed patchset.
+        let twin_id = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts)
+                 VALUES ('[PATCH] twin', 'Pending', 'B <b@x>', 1001, 1, 1) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "INSERT INTO patches (patchset_id, message_id, part_index, diff) VALUES (?, 'p1@x', 1, 'diff')",
+            libsql::params![twin_id],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE patchsets SET notifications_suppressed = 1 WHERE id = ?",
+            libsql::params![ps_id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            worker2
+                .release_preexisting_reservations_for_patchset(ps_id, "p1@x")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            fingerprints(&db.preexisting_disclosures_for_patch("p1@x").await.unwrap()),
+            vec!["a"]
+        );
+        // Once the twin is also cancelled, ps_id can release the reservation.
+        db.execute(
+            "UPDATE patchsets SET status = 'Cancelled' WHERE id = ?",
+            libsql::params![twin_id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            worker2
+                .release_preexisting_reservations_for_patchset(ps_id, "p1@x")
+                .await
+                .unwrap(),
+            1
+        );
+
+        // An unclaimed handle (patchset_id = None) calling the legacy
+        // release_preexisting_reservations() still releases a patch's own
+        // reservation when a single live unsuppressed patchset references it.
+        db.execute(
+            "UPDATE patchsets SET notifications_suppressed = 0 WHERE id = ?",
+            libsql::params![ps_id],
+        )
+        .await
+        .unwrap();
+        db.reserve_preexisting_disclosures(
+            "p1@x",
+            &[candidate("c", &["mm/foo.c"])],
+            same_fingerprint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.release_preexisting_reservations("p1@x").await.unwrap(),
+            1
         );
     }
 

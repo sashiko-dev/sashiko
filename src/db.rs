@@ -213,7 +213,7 @@ const READ_POOL_SIZE: usize = 8;
 /// Latest SQLite schema migration version (`PRAGMA user_version`) applied by
 /// [`Database::migrate`].
 #[cfg(feature = "server")]
-pub const LATEST_SCHEMA_VERSION: u32 = 27;
+pub const LATEST_SCHEMA_VERSION: u32 = 28;
 
 #[cfg(feature = "server")]
 const BLOCKING_READ_POOL_SIZE: usize = 4;
@@ -300,7 +300,9 @@ pub struct Database {
     bug_model: Option<String>,
     bug_claim: Option<BugAnalysisClaim>,
     patchset_claim: Option<PatchsetReviewClaim>,
+    embargo_release_claim: Option<EmbargoReleaseClaimScope>,
     auto_review: bool,
+    defer_completion: bool,
 }
 
 /// Guards an open transaction on the transaction `libsql::Connection` so
@@ -415,6 +417,16 @@ struct PatchsetReviewClaim {
     generation: i64,
 }
 
+/// Ownership of one embargo-release claim, fencing out stale outbox and
+/// disclosure writes inside each write transaction if a rerun, supersession,
+/// or lease takeover invalidates the token.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EmbargoReleaseClaimScope {
+    patchset_id: i64,
+    token: EmbargoReleaseToken,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Subsystem {
     pub id: i64,
@@ -463,6 +475,142 @@ pub enum FailedToApplyOutcome {
     MarkedFailedToApply,
     RequeuedForLateCover,
     Superseded,
+}
+
+/// Active embargo-release mode once a claim token has been acquired.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbargoReleaseMode {
+    /// Caller should queue deferred notifications and clear `embargo_until`.
+    Release,
+    /// Caller must clear `embargo_until` without queueing notifications.
+    Suppressed,
+}
+
+/// Outcome of attempting to insert or refresh a per-patch review email row.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewOutboxInsert {
+    /// Inserted or refreshed the outbox row (and stamped disclosures when `Pending`).
+    Queued,
+    /// Skipped because the claim is inactive, the patchset is cancelled or
+    /// suppressed, or an unreplaceable outbox row already exists.
+    Skipped,
+    /// Skipped because `patchsets.embargo_until` is set and the caller does not
+    /// hold an [`EmbargoReleaseToken`]; callers must leave unstamped
+    /// `preexisting_disclosures` reservations intact for embargo release.
+    Embargoed,
+}
+
+/// Complete `Incomplete`/`Fetching` patchset awaiting startup recovery
+/// promotion (no active `fetch_queue` entry) that is eligible for respin
+/// pacing evaluation before transitioning to `Pending`/`Awaiting Review`.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone)]
+pub struct StrandedCompletePatchset {
+    pub id: i64,
+    pub subject: String,
+    pub date: i64,
+    pub to_recipients: String,
+    pub cc_recipients: String,
+    pub subsystems: Vec<(String, String)>,
+}
+
+/// Stored subject, recipient headers, and linked subsystems for a patchset,
+/// used to resolve effective delay policies across all arrived parts.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone)]
+pub struct PatchsetRoutingMetadata {
+    pub subject: String,
+    pub to_recipients: String,
+    pub cc_recipients: String,
+    pub subsystems: Vec<(String, String)>,
+}
+
+/// Fences an in-flight embargo release against `rerun_patchset`, concurrent
+/// supersession, and lease takeover.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbargoReleaseToken {
+    pub started_at: i64,
+    pub target_review_count: i64,
+    pub generation: i64,
+}
+
+/// Outcome of atomically claiming an embargoed patchset for release.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbargoReleaseClaim {
+    /// Patchset is not eligible for release or is already claimed.
+    NotEligible,
+    /// Claim acquired; caller should queue deferred notifications and clear
+    /// `embargo_until`.
+    Release,
+    /// Claim acquired for a superseded patchset whose notifications are
+    /// suppressed; caller must clear `embargo_until` without queueing mail.
+    Suppressed,
+}
+
+#[cfg(feature = "server")]
+struct PacingPatchsetRow {
+    id: i64,
+    status: String,
+    date: i64,
+    total_parts: u32,
+    received_parts: u32,
+    cover_letter_message_id: Option<String>,
+    author: String,
+    mr_url: Option<String>,
+    mr_number: Option<i64>,
+    previous_patchset_id: Option<i64>,
+    embargo_until: Option<i64>,
+    visible_at: Option<i64>,
+    embargo_released_early: bool,
+}
+
+#[cfg(feature = "server")]
+fn is_failed_for_pacing(status: &str) -> bool {
+    matches!(status, "Failed" | "Failed To Apply" | "FailedToApply")
+}
+
+#[cfg(feature = "server")]
+impl PacingPatchsetRow {
+    fn is_closed_to_new_parts(&self) -> bool {
+        self.status == "Cancelled"
+            || ((self.status == "Reviewed" || is_failed_for_pacing(&self.status))
+                && self.received_parts >= self.total_parts)
+    }
+}
+
+#[cfg(feature = "server")]
+fn compute_pacing_embargo_until(
+    ancestor: &PacingPatchsetRow,
+    window_secs: i64,
+    effective_base: i64,
+    now: i64,
+) -> Option<i64> {
+    if ancestor.embargo_released_early || effective_base.saturating_add(window_secs) <= now {
+        return None;
+    }
+    if ancestor.status == "Reviewed" && ancestor.embargo_until.is_none_or(|e| e <= now) {
+        let anchor = ancestor
+            .visible_at
+            .or(ancestor.embargo_until)
+            .unwrap_or(ancestor.date)
+            .min(now);
+        if now.saturating_sub(anchor) < window_secs {
+            Some(anchor.saturating_add(window_secs))
+        } else {
+            None
+        }
+    } else if ancestor.embargo_until.is_some_and(|e| e > now)
+        || now.saturating_sub(ancestor.date) < window_secs
+    {
+        let until = effective_base.saturating_add(window_secs);
+        (until > now).then_some(until)
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "server")]
@@ -623,7 +771,8 @@ const CLEAN_PATCHSET_PREDICATE: &str = "
         SELECT 1 FROM patches pd
         JOIN preexisting_disclosures d ON d.patch_message_id = pd.message_id
         WHERE pd.patchset_id = p.id AND d.disclosed_at IS NULL
-    )";
+    )
+    AND COALESCE(p.notifications_suppressed, 0) = 0";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MessageRow {
@@ -2433,7 +2582,9 @@ impl Database {
             bug_model: model,
             bug_claim: self.bug_claim.clone(),
             patchset_claim: self.patchset_claim,
+            embargo_release_claim: self.embargo_release_claim,
             auto_review: self.auto_review,
+            defer_completion: self.defer_completion,
         }
     }
 
@@ -2452,7 +2603,9 @@ impl Database {
             bug_model: self.bug_model.clone(),
             bug_claim: self.bug_claim.clone(),
             patchset_claim: self.patchset_claim,
+            embargo_release_claim: self.embargo_release_claim,
             auto_review: self.auto_review,
+            defer_completion: self.defer_completion,
         }
     }
 
@@ -2474,7 +2627,9 @@ impl Database {
                 owner: owner.into(),
             }),
             patchset_claim: self.patchset_claim,
+            embargo_release_claim: self.embargo_release_claim,
             auto_review: self.auto_review,
+            defer_completion: self.defer_completion,
         }
     }
 
@@ -2501,7 +2656,31 @@ impl Database {
                 patchset_id,
                 generation,
             }),
+            embargo_release_claim: self.embargo_release_claim,
             auto_review: self.auto_review,
+            defer_completion: self.defer_completion,
+        }
+    }
+
+    /// Binds embargo-release outbox and pre-existing disclosure writes to the
+    /// exact [`EmbargoReleaseToken`] claimed for `patchset_id`.
+    pub fn with_embargo_release_token(&self, patchset_id: i64, token: EmbargoReleaseToken) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            read_pool: self.read_pool.clone(),
+            read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
+            tx_conn: self.tx_conn.clone(),
+            tx_lock: self.tx_lock.clone(),
+            in_transaction: self.in_transaction,
+            bug_actor: self.bug_actor.clone(),
+            bug_tool: self.bug_tool.clone(),
+            bug_model: self.bug_model.clone(),
+            bug_claim: self.bug_claim.clone(),
+            patchset_claim: self.patchset_claim,
+            embargo_release_claim: Some(EmbargoReleaseClaimScope { patchset_id, token }),
+            auto_review: self.auto_review,
+            defer_completion: self.defer_completion,
         }
     }
 
@@ -2521,7 +2700,33 @@ impl Database {
             bug_model: self.bug_model.clone(),
             bug_claim: self.bug_claim.clone(),
             patchset_claim: self.patchset_claim,
+            embargo_release_claim: self.embargo_release_claim,
             auto_review,
+            defer_completion: self.defer_completion,
+        }
+    }
+
+    /// Scopes whether `create_patchset*` and `create_patch*` leave complete
+    /// patchsets in `Incomplete`/`Fetching` until the caller invokes
+    /// [`Self::finalize_patchset_completion`], so post-patch lineage
+    /// reconciliation and respin pacing finish before workers claim them.
+    pub fn with_deferred_completion(&self, defer_completion: bool) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            read_pool: self.read_pool.clone(),
+            read_cursor: self.read_cursor.clone(),
+            blocking_read_pool: self.blocking_read_pool.clone(),
+            tx_conn: self.tx_conn.clone(),
+            tx_lock: self.tx_lock.clone(),
+            in_transaction: self.in_transaction,
+            bug_actor: self.bug_actor.clone(),
+            bug_tool: self.bug_tool.clone(),
+            bug_model: self.bug_model.clone(),
+            bug_claim: self.bug_claim.clone(),
+            patchset_claim: self.patchset_claim,
+            embargo_release_claim: self.embargo_release_claim,
+            auto_review: self.auto_review,
+            defer_completion,
         }
     }
 
@@ -2680,6 +2885,36 @@ impl Database {
         } else {
             Ok(true)
         }
+    }
+
+    /// Checks whether both any attached worker claim and any attached
+    /// [`EmbargoReleaseToken`] (matching `embargo_release_started_at`,
+    /// `target_review_count`, `meta('embargo_release_gen:<id>')`, terminal
+    /// status, and `notifications_suppressed = 0`) remain valid for outbox or
+    /// pre-existing disclosure writes.
+    async fn is_outbox_write_authorized(&self, expected_patchset_id: Option<i64>) -> Result<bool> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let tx_db = self.with_connection(self.tx_conn.clone());
+        if !tx_db
+            .is_patchset_claim_active_for_outbox(expected_patchset_id)
+            .await?
+        {
+            return Ok(false);
+        }
+        let Some(scope) = self.embargo_release_claim else {
+            return Ok(true);
+        };
+        if expected_patchset_id.is_some_and(|pid| pid != scope.patchset_id) {
+            return Ok(false);
+        }
+        Ok(tx_db
+            .query_embargo_release_token_mode(scope.patchset_id, scope.token)
+            .await?
+            == Some(EmbargoReleaseMode::Release))
     }
 
     /// Releases the active generation marker in `meta` if it still belongs to
@@ -3199,7 +3434,9 @@ impl Database {
             bug_model: None,
             bug_claim: None,
             patchset_claim: None,
+            embargo_release_claim: None,
             auto_review: true,
+            defer_completion: false,
         })
     }
 
@@ -3940,6 +4177,129 @@ impl Database {
             tx.commit().await?;
         }
 
+        if current_version < 28 {
+            info!("Applying database migration version 28 (respin pacing columns)...");
+            // Add any missing columns in a short write transaction and capture
+            // snapshot MAX(id) without bumping user_version or building indexes
+            // yet, mirroring migration 26 so concurrent writers are not blocked
+            // across the backfill or index builds.
+            let backfill_max_id: Option<i64> = {
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    rows.next().await?.context("missing user_version")?.get(0)?
+                };
+                if locked_version >= 28 {
+                    debug!(
+                        "Database already at version {} under the migration lock; skipping version 28.",
+                        locked_version
+                    );
+                    tx.rollback().await?;
+                    None
+                } else {
+                    let mut has_visible_at = false;
+                    let mut has_embargo_released_early = false;
+                    let mut has_notifications_suppressed = false;
+                    let mut has_canonical_author_email = false;
+                    {
+                        let mut cols = tx.query("PRAGMA table_info(patchsets)", ()).await?;
+                        while let Some(row) = cols.next().await? {
+                            let name: String = row.get(1)?;
+                            has_visible_at |= name.eq_ignore_ascii_case("visible_at");
+                            has_embargo_released_early |=
+                                name.eq_ignore_ascii_case("embargo_released_early");
+                            has_notifications_suppressed |=
+                                name.eq_ignore_ascii_case("notifications_suppressed");
+                            has_canonical_author_email |=
+                                name.eq_ignore_ascii_case("canonical_author_email");
+                        }
+                    }
+                    if !has_visible_at
+                        && !has_embargo_released_early
+                        && !has_notifications_suppressed
+                        && !has_canonical_author_email
+                    {
+                        tx.execute_batch(include_str!("migrations/028_respin_pacing.sql"))
+                            .await?;
+                    } else {
+                        if !has_visible_at {
+                            tx.execute("ALTER TABLE patchsets ADD COLUMN visible_at INTEGER", ())
+                                .await?;
+                        }
+                        if !has_embargo_released_early {
+                            tx.execute(
+                                "ALTER TABLE patchsets ADD COLUMN embargo_released_early INTEGER NOT NULL DEFAULT 0",
+                                (),
+                            )
+                            .await?;
+                        }
+                        if !has_notifications_suppressed {
+                            tx.execute(
+                                "ALTER TABLE patchsets ADD COLUMN notifications_suppressed INTEGER NOT NULL DEFAULT 0",
+                                (),
+                            )
+                            .await?;
+                        }
+                        if !has_canonical_author_email {
+                            tx.execute(
+                                "ALTER TABLE patchsets ADD COLUMN canonical_author_email TEXT",
+                                (),
+                            )
+                            .await?;
+                        }
+                    }
+                    let max_id: i64 = {
+                        let mut rows = tx
+                            .query("SELECT COALESCE(MAX(id), 0) FROM patchsets", ())
+                            .await?;
+                        match rows.next().await? {
+                            Some(row) => row.get(0)?,
+                            None => 0,
+                        }
+                    };
+                    tx.commit().await?;
+                    Some(max_id)
+                }
+            };
+
+            if let Some(max_id) = backfill_max_id {
+                self.backfill_canonical_author_email_chunked(max_id).await?;
+                let tx = self.begin_immediate_transaction().await?;
+                let locked_version: u32 = {
+                    let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                    match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    }
+                };
+                if locked_version < 28 {
+                    tx.execute("PRAGMA user_version = 28", ()).await?;
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+            }
+        }
+
+        let has_email_outbox = {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'email_outbox'",
+                    (),
+                )
+                .await?;
+            rows.next().await?.is_some()
+        };
+        if has_email_outbox {
+            self.execute(
+                "CREATE INDEX IF NOT EXISTS idx_email_outbox_legacy_null_patchset
+                 ON email_outbox(in_reply_to)
+                 WHERE patch_id IS NULL AND patchset_id IS NULL",
+                (),
+            )
+            .await?;
+        }
         self.execute(
             "CREATE INDEX IF NOT EXISTS idx_forge_outbox_delivery
              ON forge_outbox(status, provider, next_retry_at)",
@@ -3977,6 +4337,13 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_patchsets_poll_revision ON patchsets(mr_number, {}, id DESC) WHERE mr_number IS NOT NULL",
             Self::forge_poll_repo_key_sql()
         ), ()).await?;
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_patchsets_multi_angle_author_date
+             ON patchsets(canonical_author_email, date DESC)
+             WHERE canonical_author_email IS NOT NULL AND mr_number IS NULL",
+            (),
+        )
+        .await?;
 
         let has_bugs = {
             let mut rows = self
@@ -4022,6 +4389,95 @@ impl Database {
         );
 
         Ok(())
+    }
+
+    /// Backfills `canonical_author_email` for existing `patchsets` rows up to
+    /// `max_id` in bounded 500-rowid primary-key chunks so each write
+    /// transaction stays short and an interrupted upgrade resumes idempotently.
+    async fn backfill_canonical_author_email_chunked(&self, max_id: i64) -> Result<()> {
+        self.backfill_canonical_author_email_with_chunk_size(max_id, 500)
+            .await
+            .map(|_| ())
+    }
+
+    async fn backfill_canonical_author_email_with_chunk_size(
+        &self,
+        max_id: i64,
+        chunk_rows: i64,
+    ) -> Result<usize> {
+        let mut last_id: i64 = 0;
+        let mut chunks_processed = 0usize;
+        while last_id < max_id {
+            let tx = self.begin_immediate_transaction().await?;
+            let locked_version: u32 = {
+                let mut rows = tx.query("PRAGMA user_version", ()).await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if locked_version >= 28 {
+                tx.rollback().await?;
+                break;
+            }
+
+            let next_upper: Option<i64> = {
+                let mut rows = tx
+                    .query(
+                        "SELECT MAX(id) FROM (
+                            SELECT id FROM patchsets
+                             WHERE id > ?1 AND id <= ?2
+                             ORDER BY id ASC
+                             LIMIT ?3
+                         )",
+                        libsql::params![last_id, max_id, chunk_rows],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => row.get(0).ok().flatten(),
+                    None => None,
+                }
+            };
+            let Some(upper_id) = next_upper else {
+                tx.rollback().await?;
+                break;
+            };
+
+            let batch: Vec<(i64, String)> = {
+                let mut rows = tx
+                    .query(
+                        &format!(
+                            "SELECT id, author FROM patchsets
+                              WHERE id > ?1
+                                AND id <= ?2
+                                AND canonical_author_email IS NULL
+                                AND author IS NOT NULL
+                                AND ({})",
+                            Self::MULTI_ANGLE_AUTHOR_PREDICATE
+                        ),
+                        libsql::params![last_id, upper_id],
+                    )
+                    .await?;
+                let mut items = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    items.push((row.get::<i64>(0)?, row.get::<String>(1)?));
+                }
+                items
+            };
+            for (id, author) in batch {
+                if let Some(canon) = Self::multi_angle_canonical_email(&author) {
+                    tx.execute(
+                        "UPDATE patchsets SET canonical_author_email = ? WHERE id = ?",
+                        libsql::params![canon, id],
+                    )
+                    .await?;
+                }
+            }
+            tx.commit().await?;
+            last_id = upper_id;
+            chunks_processed += 1;
+        }
+        Ok(chunks_processed)
     }
 
     /// Backfills `bug_files` for existing `bug_enrichments` rows up to `max_id`
@@ -10626,9 +11082,10 @@ impl Database {
                     )
                     .await?;
                 } else {
+                    let final_canon_author = Self::multi_angle_canonical_email(final_author);
                     self.execute(
-                            "UPDATE patchsets SET thread_id = ?, author = ?, total_parts = ?, parser_version = ?, to_recipients = ?, cc_recipients = ?, version = COALESCE(?, version, 1) WHERE id = ?",
-                            libsql::params![thread_id, final_author, final_total, parser_version, to, cc, explicit_ver, id],
+                            "UPDATE patchsets SET thread_id = ?, author = ?, canonical_author_email = ?, total_parts = ?, parser_version = ?, to_recipients = ?, cc_recipients = ?, version = COALESCE(?, version, 1) WHERE id = ?",
+                            libsql::params![thread_id, final_author, final_canon_author, final_total, parser_version, to, cc, explicit_ver, id],
                         )
                         .await?;
                 }
@@ -10654,10 +11111,13 @@ impl Database {
                     .await?;
                 }
 
-                self.execute(
+                let reopened = self
+                    .execute(
                         "UPDATE patchsets
                          SET status = 'Incomplete',
                              failed_reason = NULL,
+                             notifications_suppressed = 0,
+                             embargo_release_started_at = NULL,
                              submitter_email = CASE
                                  WHEN status = 'Failed'
                                   AND ? = 0
@@ -10675,11 +11135,21 @@ impl Database {
                         libsql::params![existing_parser_version, normalized_submitter.clone(), id],
                     )
                     .await?;
+                if reopened > 0 {
+                    self.execute(
+                        "DELETE FROM meta WHERE key = 'embargo_release_gen:' || CAST(? AS TEXT)",
+                        libsql::params![id],
+                    )
+                    .await?;
+                }
 
-                self.execute(
-                    "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
-                    libsql::params![self.completion_status(), id],
-                ).await?;
+                if !self.defer_completion {
+                    self.execute(
+                        "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
+                        libsql::params![self.completion_status(), id],
+                    )
+                    .await?;
+                }
 
                 return Ok(Some(id));
             }
@@ -10907,24 +11377,29 @@ impl Database {
                             subject,
                             cover_body.as_deref(),
                         ) {
+                            let requeue_status = if self.defer_completion {
+                                ReviewStatus::Incomplete.as_str()
+                            } else {
+                                self.completion_status()
+                            };
                             let requeued = self
                                 .execute(
                                     "UPDATE patchsets
-                                        SET status = 'Pending',
+                                        SET status = ?,
                                             baseline_id = NULL,
                                             baseline_logs = NULL,
                                             failed_reason = NULL
                                       WHERE id = ?
                                         AND status IN ('Failed To Apply', 'FailedToApply')
                                         AND cover_letter_message_id = ?",
-                                    libsql::params![id, clid],
+                                    libsql::params![requeue_status, id, clid],
                                 )
                                 .await?;
                             if requeued > 0 {
                                 self.reset_patchset_review_state(id).await?;
                                 info!(
-                                    "Patchset {} received late cover letter {} with baseline/prerequisite metadata; requeued from Failed To Apply to Pending",
-                                    id, clid
+                                    "Patchset {} received late cover letter {} with baseline/prerequisite metadata; requeued from Failed To Apply to {}",
+                                    id, clid, requeue_status
                                 );
                             }
                         }
@@ -11190,17 +11665,28 @@ impl Database {
                     .await?;
 
                     // Preserve Sent/Sending patchset-level outbox rows across
-                    // duplicate patchset merges and avoid duplicate rows per kind.
+                    // duplicate patchset merges and avoid duplicate rows per kind
+                    // (matching email-mode Patchwork rows on (to_addresses,
+                    // in_reply_to) because they share kind 'review_notification'
+                    // with patch_id IS NULL).
                     tx.execute(
                         "DELETE FROM email_outbox
                           WHERE patch_id IS NULL
                             AND patchset_id = ?
                             AND status NOT IN ('Sent', 'Sending', 'Locked')
-                            AND kind IN (
-                                SELECT kind FROM email_outbox
-                                 WHERE patch_id IS NULL
-                                   AND patchset_id = ?
-                                   AND status IN ('Sent', 'Sending', 'Locked')
+                            AND EXISTS (
+                                SELECT 1 FROM email_outbox meo
+                                 WHERE meo.patch_id IS NULL
+                                   AND meo.patchset_id = ?
+                                   AND meo.status IN ('Sent', 'Sending', 'Locked')
+                                   AND meo.kind = email_outbox.kind
+                                   AND (
+                                       meo.kind != 'review_notification'
+                                       OR (
+                                           meo.to_addresses = email_outbox.to_addresses
+                                           AND meo.in_reply_to = email_outbox.in_reply_to
+                                       )
+                                   )
                             )",
                         libsql::params![target_id, merge_from_id],
                     )
@@ -11215,6 +11701,13 @@ impl Database {
                                  WHERE teo.patch_id IS NULL
                                    AND teo.patchset_id = ?
                                    AND teo.kind = email_outbox.kind
+                                   AND (
+                                       teo.kind != 'review_notification'
+                                       OR (
+                                           teo.to_addresses = email_outbox.to_addresses
+                                           AND teo.in_reply_to = email_outbox.in_reply_to
+                                       )
+                                   )
                             )",
                         libsql::params![target_id, merge_from_id, target_id],
                     )
@@ -11524,9 +12017,83 @@ impl Database {
                         )
                         .await?;
                     }
+                    let other_embargo_meta: Option<(Option<i64>, Option<i64>, i64, i64)> = {
+                        let mut e_rows = tx
+                            .read_conn()
+                            .query(
+                                "SELECT embargo_until, visible_at, embargo_released_early, notifications_suppressed
+                                   FROM patchsets WHERE id = ?",
+                                libsql::params![merge_from_id],
+                            )
+                            .await?;
+                        let val = if let Some(e_row) = e_rows.next().await? {
+                            Some((
+                                e_row.get::<Option<i64>>(0)?,
+                                e_row.get::<Option<i64>>(1)?,
+                                e_row.get::<i64>(2)?,
+                                e_row.get::<i64>(3)?,
+                            ))
+                        } else {
+                            None
+                        };
+                        drop(e_rows);
+                        val
+                    };
+                    if let Some((other_embargo, other_visible, other_early, other_suppressed)) =
+                        other_embargo_meta
+                    {
+                        tx.execute(
+                            "UPDATE patchsets
+                                SET embargo_until = CASE
+                                        WHEN embargo_released_early != 0 AND ? != 0 THEN
+                                            CASE
+                                                WHEN embargo_until IS NULL THEN ?
+                                                WHEN ? IS NULL THEN embargo_until
+                                                ELSE MIN(embargo_until, ?)
+                                            END
+                                        WHEN embargo_released_early != 0 THEN embargo_until
+                                        WHEN ? != 0 THEN ?
+                                        WHEN ? IS NULL THEN embargo_until
+                                        WHEN embargo_until IS NULL OR embargo_until < ? THEN ?
+                                        ELSE embargo_until
+                                    END,
+                                    visible_at = CASE
+                                        WHEN ? IS NULL THEN visible_at
+                                        WHEN visible_at IS NULL OR visible_at > ? THEN ?
+                                        ELSE visible_at
+                                    END,
+                                    embargo_released_early = MAX(embargo_released_early, ?),
+                                    notifications_suppressed = MAX(notifications_suppressed, ?)
+                              WHERE id = ?",
+                            libsql::params![
+                                other_early,
+                                other_embargo,
+                                other_embargo,
+                                other_embargo,
+                                other_early,
+                                other_embargo,
+                                other_embargo,
+                                other_embargo,
+                                other_embargo,
+                                other_visible,
+                                other_visible,
+                                other_visible,
+                                other_early,
+                                other_suppressed,
+                                target_id
+                            ],
+                        )
+                        .await?;
+                    }
                     tx.execute(
                         "UPDATE patchsets SET previous_patchset_id = ? WHERE previous_patchset_id = ? AND id != ?",
                         libsql::params![target_id, merge_from_id, target_id],
+                    )
+                    .await?;
+
+                    tx.execute(
+                        "DELETE FROM meta WHERE key = 'embargo_release_gen:' || CAST(? AS TEXT)",
+                        libsql::params![merge_from_id],
                     )
                     .await?;
 
@@ -11583,9 +12150,10 @@ impl Database {
                 )
                 .await?;
             } else {
+                let canon_author = Self::multi_angle_canonical_email(author);
                 self.execute(
-                        "UPDATE patchsets SET author = ?, total_parts = ?, parser_version = ?, to_recipients = ?, cc_recipients = ?, version = COALESCE(?, version, 1) WHERE id = ?",
-                        libsql::params![author, final_total, parser_version, to, cc, explicit_ver, target_id],
+                        "UPDATE patchsets SET author = ?, canonical_author_email = ?, total_parts = ?, parser_version = ?, to_recipients = ?, cc_recipients = ?, version = COALESCE(?, version, 1) WHERE id = ?",
+                        libsql::params![author, canon_author, final_total, parser_version, to, cc, explicit_ver, target_id],
                     )
                     .await?;
             }
@@ -11627,19 +12195,29 @@ impl Database {
                 Some(email) => (1i64, email),
                 None => (0i64, None),
             };
-            self.execute(
-                "UPDATE patchsets
-                     SET status = 'Incomplete',
-                         failed_reason = NULL,
-                         submitter_email = CASE WHEN ? THEN ? ELSE submitter_email END
-                     WHERE id = ?
-                       AND (status = 'Fetching'
-                            OR (status = 'Failed'
-                                AND (COALESCE(received_parts, 0) = 0
-                                     OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
-                libsql::params![replace_submitter, replacement_submitter, target_id],
-            )
-            .await?;
+            let reopened = self
+                .execute(
+                    "UPDATE patchsets
+                         SET status = 'Incomplete',
+                             failed_reason = NULL,
+                             notifications_suppressed = 0,
+                             embargo_release_started_at = NULL,
+                             submitter_email = CASE WHEN ? THEN ? ELSE submitter_email END
+                         WHERE id = ?
+                           AND (status = 'Fetching'
+                                OR (status = 'Failed'
+                                    AND (COALESCE(received_parts, 0) = 0
+                                         OR COALESCE(received_parts, 0) < COALESCE(total_parts, 1))))",
+                    libsql::params![replace_submitter, replacement_submitter, target_id],
+                )
+                .await?;
+            if reopened > 0 {
+                self.execute(
+                    "DELETE FROM meta WHERE key = 'embargo_release_gen:' || CAST(? AS TEXT)",
+                    libsql::params![target_id],
+                )
+                .await?;
+            }
 
             // Recalculate received parts for target (in case we merged)
             self.execute(
@@ -11648,10 +12226,13 @@ impl Database {
             )
             .await?;
 
-            self.execute(
-                "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
-                libsql::params![self.completion_status(), target_id],
-            ).await?;
+            if !self.defer_completion {
+                self.execute(
+                    "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
+                    libsql::params![self.completion_status(), target_id],
+                )
+                .await?;
+            }
 
             return Ok(Some(target_id));
         }
@@ -11711,11 +12292,12 @@ impl Database {
                 Some(explicit_ver.unwrap_or(1))
             };
 
+        let canon_author = Self::multi_angle_canonical_email(author);
         let id = self
             .query_returning_i64(
-                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version, submitter_email)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version, normalized_submitter],
+                "INSERT INTO patchsets (thread_id, cover_letter_message_id, subject, author, canonical_author_email, date, total_parts, received_parts, status, parser_version, to_recipients, cc_recipients, subject_index, baseline_id, baseline_part_index, skip_filters, only_filters, version, submitter_email)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'Incomplete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                libsql::params![thread_id, final_cover_id.as_deref(), subject, author, canon_author, date, total_parts, parser_version, to, cc, if part_index == 0 && Self::is_reply_subject(subject) { 9999 } else { part_index }, baseline_id, baseline_id.map(|_| part_index), skip_filters_json.clone(), only_filters_json.clone(), initial_version, normalized_submitter],
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to retrieve patchset ID after insert"))?;
@@ -11764,6 +12346,7 @@ impl Database {
             // compressed diff should not add memory-copy time to the lock.
             let diff_to_write = compressed_diff.clone();
             let tx = self.begin_immediate_transaction().await?;
+            let completion_status = (!self.defer_completion).then(|| self.completion_status());
             match Self::write_patch_transaction(
                 tx,
                 old_patch,
@@ -11772,7 +12355,7 @@ impl Database {
                 part_index,
                 diff_to_write,
                 selected_patch_id,
-                self.completion_status(),
+                completion_status,
             )
             .await?
             {
@@ -11797,7 +12380,7 @@ impl Database {
         part_index: u32,
         diff: libsql::Value,
         git_patch_id: Option<String>,
-        completion_status: &'static str,
+        completion_status: Option<&'static str>,
     ) -> Result<PatchWriteOutcome> {
         if old_patch.is_none() {
             let collision_exists = {
@@ -11863,14 +12446,36 @@ impl Database {
         )
         .await?;
 
-        tx.execute(
-            "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
-            libsql::params![completion_status, patchset_id],
-        )
-        .await?;
+        if let Some(completion_status) = completion_status {
+            tx.execute(
+                "UPDATE patchsets SET status = ? WHERE id = ? AND received_parts >= total_parts AND status IN ('Incomplete', 'Fetching')",
+                libsql::params![completion_status, patchset_id],
+            )
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(PatchWriteOutcome::Written(patch_id))
+    }
+
+    /// Promotes a patchset from `Incomplete` or `Fetching` to the handle's
+    /// completion status (`Pending` or `Awaiting Review`) once all expected
+    /// parts have been received. `Cancelled`, merged (deleted), terminal,
+    /// placeholder (`total_parts <= 0` or `NULL`), and still-incomplete rows
+    /// are left untouched.
+    pub async fn finalize_patchset_completion(&self, id: i64) -> Result<bool> {
+        let updated = self
+            .execute(
+                "UPDATE patchsets
+                    SET status = ?
+                  WHERE id = ?
+                    AND COALESCE(total_parts, 0) > 0
+                    AND received_parts >= total_parts
+                    AND status IN ('Incomplete', 'Fetching')",
+                libsql::params![self.completion_status(), id],
+            )
+            .await?;
+        Ok(updated > 0)
     }
 
     fn build_search(
@@ -11960,25 +12565,266 @@ impl Database {
         Ok(())
     }
 
-    /// Embargo a patchset, unless it is one a message can no longer change.
+    /// Embargo a patchset, unless it is one a message can no longer change or
+    /// its embargo was already released early by a maintainer.
     ///
-    /// A series that has been reviewed has had its embargo decided already,
-    /// and an embargo placed on it afterwards would hold back nothing while
-    /// showing the series as Embargoed.
+    /// Preserves the later timestamp (`MAX`) so a shorter list embargo or a
+    /// late-arriving part never weakens an existing static or pacing embargo.
     pub async fn set_patchset_embargo_until_if_non_terminal(
         &self,
         id: i64,
         embargo_until: i64,
     ) -> Result<()> {
-        self.execute(
-            &format!(
-                "UPDATE patchsets SET embargo_until = ?
-                     WHERE id = ? AND NOT {CLOSED_TO_NEW_PARTS_SQL}"
-            ),
-            libsql::params![embargo_until, id],
-        )
-        .await?;
+        let _ = self
+            .set_patchset_embargo_until_if_non_terminal_updated(id, embargo_until)
+            .await?;
         Ok(())
+    }
+
+    async fn set_patchset_embargo_until_if_non_terminal_updated(
+        &self,
+        id: i64,
+        embargo_until: i64,
+    ) -> Result<bool> {
+        let updated = self
+            .execute(
+                &format!(
+                    "UPDATE patchsets
+                        SET embargo_until = ?
+                      WHERE id = ?
+                        AND NOT {CLOSED_TO_NEW_PARTS_SQL}
+                        AND embargo_released_early = 0
+                        AND (embargo_until IS NULL OR embargo_until < ?)"
+                ),
+                libsql::params![embargo_until, id, embargo_until],
+            )
+            .await?;
+        Ok(updated > 0)
+    }
+
+    async fn read_pacing_patchset_row(&self, id: i64) -> Result<Option<PacingPatchsetRow>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT id, COALESCE(status, 'Incomplete'), COALESCE(date, 0),
+                        COALESCE(total_parts, 1), COALESCE(received_parts, 0),
+                        cover_letter_message_id, COALESCE(author, ''),
+                        mr_url, mr_number, previous_patchset_id,
+                        embargo_until, visible_at, embargo_released_early
+                   FROM patchsets
+                  WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let row = match rows.next().await? {
+            Some(r) => Some(PacingPatchsetRow {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                date: r.get(2)?,
+                total_parts: r.get::<u32>(3)?,
+                received_parts: r.get::<u32>(4)?,
+                cover_letter_message_id: r.get(5)?,
+                author: r.get(6)?,
+                mr_url: r.get(7)?,
+                mr_number: r.get(8)?,
+                previous_patchset_id: r.get(9)?,
+                embargo_until: r.get(10)?,
+                visible_at: r.get(11)?,
+                embargo_released_early: r.get::<i64>(12)? != 0,
+            }),
+            None => None,
+        };
+        drop(rows);
+        Ok(row)
+    }
+
+    async fn find_pacing_ancestor(
+        &self,
+        patchset_id: i64,
+        start_prev_id: i64,
+    ) -> Result<Option<PacingPatchsetRow>> {
+        const MAX_PACING_ANCESTOR_HOPS: usize = 32;
+        let mut visited = std::collections::HashSet::from([patchset_id]);
+        let mut curr_id = start_prev_id;
+        for _ in 0..MAX_PACING_ANCESTOR_HOPS {
+            if !visited.insert(curr_id) {
+                return Ok(None);
+            }
+            let Some(row) = self.read_pacing_patchset_row(curr_id).await? else {
+                return Ok(None);
+            };
+            if !is_failed_for_pacing(&row.status) {
+                return Ok(Some(row));
+            }
+            let Some(next_id) = row.previous_patchset_id else {
+                return Ok(None);
+            };
+            curr_id = next_id;
+        }
+        Ok(None)
+    }
+
+    /// Evaluates the flat `pacing_hours` respin-pacing rule for `patchset_id`
+    /// at server timestamp `now` and arrival timestamp `base_time`, raising
+    /// `embargo_until` monotonically via `MAX` when pacing applies.
+    ///
+    /// Returns `Ok(Some(until))` when `embargo_until` was raised to `until`,
+    /// or `Ok(None)` when pacing does not apply (or an equal/longer embargo is
+    /// already set). Never holds `tx_lock` across the maintainer-reply walk.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_respin_pacing_at(
+        &self,
+        patchset_id: i64,
+        pacing_hours: u32,
+        base_time: i64,
+        now: i64,
+        incoming_message_id: Option<&str>,
+        acl: &crate::settings::AclSettings,
+        maintainers: Option<&crate::maintainers::MaintainersIndex>,
+    ) -> Result<Option<i64>> {
+        if pacing_hours == 0 {
+            return Ok(None);
+        }
+        let window_secs = i64::from(pacing_hours).saturating_mul(3600);
+        let effective_base = base_time.min(now);
+        if effective_base.saturating_add(window_secs) <= now {
+            return Ok(None);
+        }
+
+        let Some(curr) = self.read_pacing_patchset_row(patchset_id).await? else {
+            return Ok(None);
+        };
+        if curr.mr_url.is_some()
+            || curr.mr_number.is_some()
+            || curr.embargo_released_early
+            || curr.is_closed_to_new_parts()
+            || crate::access::is_maintainer_or_admin(&curr.author, acl, maintainers)
+        {
+            return Ok(None);
+        }
+        let Some(start_prev_id) = curr.previous_patchset_id else {
+            return Ok(None);
+        };
+        let Some(ancestor) = self
+            .find_pacing_ancestor(patchset_id, start_prev_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(candidate) =
+            compute_pacing_embargo_until(&ancestor, window_secs, effective_base, now)
+        else {
+            return Ok(None);
+        };
+
+        let mut extra_skip = Vec::new();
+        if let Some(ref clid) = curr.cover_letter_message_id {
+            extra_skip.push(clid.as_str());
+        }
+        if let Some(mid) = incoming_message_id {
+            extra_skip.push(mid);
+        }
+        if self
+            .patchset_has_maintainer_reply(
+                ancestor.id,
+                &[curr.author.as_str(), ancestor.author.as_str()],
+                &extra_skip,
+                acl,
+                maintainers,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+
+        let updated = self
+            .set_patchset_embargo_until_if_non_terminal_updated(patchset_id, candidate)
+            .await?;
+        if updated {
+            info!(
+                "Applied {}h respin pacing embargo (until {}) to patchset {} based on ancestor {}",
+                pacing_hours, candidate, patchset_id, ancestor.id
+            );
+            Ok(Some(candidate))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Reads `embargo_until` from the serialized write connection so callers
+    /// never miss a recently committed embargo behind a stale WAL snapshot.
+    pub async fn get_patchset_embargo_until(&self, id: i64) -> Result<Option<i64>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT embargo_until FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let val = if let Some(row) = rows.next().await? {
+            row.get::<Option<i64>>(0)?
+        } else {
+            None
+        };
+        drop(rows);
+        Ok(val)
+    }
+
+    /// Reads `notifications_suppressed` from the serialized write connection.
+    pub async fn is_patchset_notifications_suppressed(&self, id: i64) -> Result<bool> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT notifications_suppressed FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let suppressed = if let Some(row) = rows.next().await? {
+            row.get::<i64>(0)? != 0
+        } else {
+            false
+        };
+        drop(rows);
+        Ok(suppressed)
+    }
+
+    /// Reads `previous_patchset_id` from the serialized write connection so
+    /// post-insert lineage checks observe freshly committed links.
+    pub async fn get_previous_patchset_id_fresh(&self, id: i64) -> Result<Option<i64>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT previous_patchset_id FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let prev = if let Some(row) = rows.next().await? {
+            row.get::<Option<i64>>(0)?
+        } else {
+            None
+        };
+        drop(rows);
+        Ok(prev)
     }
 
     fn same_forge_request(a: Option<&str>, b: Option<&str>, number: Option<i64>) -> bool {
@@ -12174,12 +13020,22 @@ impl Database {
     }
 
     pub async fn clear_patchset_embargo(&self, id: i64) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
         let updated = self
             .execute(
                 "UPDATE patchsets
-                 SET embargo_until = NULL, embargo_release_started_at = NULL
+                 SET embargo_until = NULL,
+                     embargo_release_started_at = NULL,
+                     visible_at = CASE
+                         WHEN status = 'Reviewed' AND visible_at IS NULL THEN
+                             CASE
+                                 WHEN embargo_until IS NOT NULL AND embargo_until < ? THEN embargo_until
+                                 ELSE ?
+                             END
+                         ELSE visible_at
+                     END
                  WHERE id = ?",
-                libsql::params![id],
+                libsql::params![now, now, id],
             )
             .await?;
         if updated > 0
@@ -12195,14 +13051,16 @@ impl Database {
     }
 
     /// Expires an active review embargo on a patchset immediately by setting
-    /// `embargo_until` to `now` while keeping it non-NULL so the background
-    /// embargo release worker still flushes held-back email, Patchwork, and
-    /// forge outbox notifications before clearing `embargo_until`.
+    /// `embargo_until` to `now` (and marking `embargo_released_early = 1`)
+    /// while keeping it non-NULL so the background embargo release worker
+    /// still flushes held-back email, Patchwork, and forge outbox
+    /// notifications before clearing `embargo_until`.
     pub async fn release_patchset_embargo(&self, id: i64, now: i64) -> Result<bool> {
         let rows = self
             .execute(
                 "UPDATE patchsets
-                 SET embargo_until = ?
+                 SET embargo_until = ?,
+                     embargo_released_early = 1
                  WHERE id = ? AND embargo_until IS NOT NULL AND embargo_until > ?",
                 libsql::params![now, id, now],
             )
@@ -14311,18 +15169,185 @@ impl Database {
     }
 
     pub async fn claim_patchset_embargo_release(&self, id: i64, now: i64) -> Result<bool> {
+        Ok(!matches!(
+            self.claim_patchset_embargo_release_state(id, now).await?,
+            EmbargoReleaseClaim::NotEligible
+        ))
+    }
+
+    /// Atomically claims an eligible embargoed patchset for release and returns
+    /// its release mode together with a fencing token, verifying any active
+    /// worker claim generation first.
+    pub async fn claim_patchset_embargo_release_with_token(
+        &self,
+        id: i64,
+        now: i64,
+    ) -> Result<Option<(EmbargoReleaseMode, EmbargoReleaseToken)>> {
+        let tx_guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.begin_immediate_transaction().await?)
+        };
+        let tx_db = match tx_guard.as_ref() {
+            Some(tx) => self.with_connection((**tx).clone()),
+            None => self.with_connection(self.conn.clone()),
+        };
+
+        if !tx_db.is_patchset_claim_active_for_outbox(Some(id)).await? {
+            if let Some(tx) = tx_guard {
+                tx.commit().await?;
+            }
+            return Ok(None);
+        }
+
         let sql = format!(
             "UPDATE patchsets AS p SET embargo_release_started_at = ?
              WHERE p.id = ?
                AND p.status IN ('Reviewed', 'Failed', 'Failed To Apply')
                AND p.embargo_until IS NOT NULL
                AND (p.embargo_release_started_at IS NULL OR p.embargo_release_started_at <= ?)
-               AND (p.embargo_until <= ? OR (p.status = 'Reviewed' AND ({CLEAN_PATCHSET_PREDICATE})))"
+               AND (p.embargo_until <= ? OR (p.status = 'Reviewed' AND ({CLEAN_PATCHSET_PREDICATE})))
+             RETURNING notifications_suppressed, COALESCE(target_review_count, 1)"
         );
-        let updated = self
-            .execute(&sql, libsql::params![now, id, now - 600, now])
-            .await?;
-        Ok(updated == 1)
+        let claimed_row = {
+            let mut rows = tx_db
+                .tx_conn
+                .query(&sql, libsql::params![now, id, now - 600, now])
+                .await?;
+            if let Some(row) = rows.next().await? {
+                let suppressed: i64 = row.get(0)?;
+                let target_review_count: i64 = row.get(1)?;
+                Some((suppressed, target_review_count))
+            } else {
+                None
+            }
+        };
+        let claimed = if let Some((suppressed, target_review_count)) = claimed_row {
+            // Allocate a strictly monotonic generation so even a same-second
+            // rerun on a Failed patchset (where target_review_count stays
+            // unchanged) or backward clock skew cannot reuse a release token.
+            let generation = tx_db
+                .query_returning_i64(
+                    "INSERT INTO meta (key, value) VALUES ('embargo_release_seq', '1')
+                     ON CONFLICT(key) DO UPDATE SET
+                         value = CAST(CAST(meta.value AS INTEGER) + 1 AS TEXT)
+                     RETURNING CAST(value AS INTEGER)",
+                    (),
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Failed to allocate embargo release generation"))?;
+            tx_db
+                .execute(
+                    "INSERT INTO meta (key, value)
+                     VALUES ('embargo_release_gen:' || CAST(? AS TEXT), CAST(? AS TEXT))
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    libsql::params![id, generation],
+                )
+                .await?;
+            let mode = if suppressed == 0 {
+                EmbargoReleaseMode::Release
+            } else {
+                EmbargoReleaseMode::Suppressed
+            };
+            Some((
+                mode,
+                EmbargoReleaseToken {
+                    started_at: now,
+                    target_review_count,
+                    generation,
+                },
+            ))
+        } else {
+            None
+        };
+        if let Some(tx) = tx_guard {
+            tx.commit().await?;
+        }
+        Ok(claimed)
+    }
+
+    /// Reads the current release mode for `token` on `self.tx_conn`. Caller
+    /// must already hold `self.tx_lock` (or be inside `self.in_transaction`).
+    async fn query_embargo_release_token_mode(
+        &self,
+        id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<Option<EmbargoReleaseMode>> {
+        let suppressed: Option<i64> = {
+            let mut rows = self
+                .tx_conn
+                .query(
+                    "SELECT notifications_suppressed
+                       FROM patchsets
+                      WHERE id = ?
+                        AND status IN ('Reviewed', 'Failed', 'Failed To Apply')
+                        AND embargo_release_started_at = ?
+                        AND COALESCE(target_review_count, 1) = ?
+                        AND EXISTS (
+                            SELECT 1 FROM meta m
+                             WHERE m.key = 'embargo_release_gen:' || CAST(patchsets.id AS TEXT)
+                               AND CAST(m.value AS INTEGER) = ?
+                        )",
+                    libsql::params![
+                        id,
+                        token.started_at,
+                        token.target_review_count,
+                        token.generation
+                    ],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => Some(row.get::<i64>(0)?),
+                None => None,
+            }
+        };
+        Ok(suppressed.map(|flag| {
+            if flag == 0 {
+                EmbargoReleaseMode::Release
+            } else {
+                EmbargoReleaseMode::Suppressed
+            }
+        }))
+    }
+
+    /// Checks on the serialized write connection whether `token` is still the
+    /// active embargo-release claim for terminal patchset `id` (and whether any
+    /// worker claim on this handle is still active), returning its current mode
+    /// or `None` if the claim was lost (for example, to `rerun_patchset`).
+    pub async fn check_embargo_release_token(
+        &self,
+        id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<Option<EmbargoReleaseMode>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let tx_db = self.with_connection(self.tx_conn.clone());
+        if !tx_db.is_patchset_claim_active_for_outbox(Some(id)).await? {
+            return Ok(None);
+        }
+        tx_db.query_embargo_release_token_mode(id, token).await
+    }
+
+    /// Atomically claims an eligible embargoed patchset for release and reports
+    /// whether its deferred notifications were suppressed by a newer version.
+    pub async fn claim_patchset_embargo_release_state(
+        &self,
+        id: i64,
+        now: i64,
+    ) -> Result<EmbargoReleaseClaim> {
+        Ok(
+            match self
+                .claim_patchset_embargo_release_with_token(id, now)
+                .await?
+            {
+                None => EmbargoReleaseClaim::NotEligible,
+                Some((EmbargoReleaseMode::Release, _)) => EmbargoReleaseClaim::Release,
+                Some((EmbargoReleaseMode::Suppressed, _)) => EmbargoReleaseClaim::Suppressed,
+            },
+        )
     }
 
     pub async fn clear_patchset_embargo_release_claim(&self, id: i64) -> Result<()> {
@@ -14332,6 +15357,205 @@ impl Database {
         )
         .await?;
         Ok(())
+    }
+
+    /// Releases `embargo_release_started_at` only if `token` still matches the
+    /// active embargo-release claim.
+    pub async fn clear_patchset_embargo_release_claim_for(
+        &self,
+        id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<()> {
+        let tx_guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.begin_immediate_transaction().await?)
+        };
+        let tx_db = match tx_guard.as_ref() {
+            Some(tx) => self.with_connection((**tx).clone()),
+            None => self.with_connection(self.conn.clone()),
+        };
+        let updated = tx_db
+            .execute(
+                "UPDATE patchsets
+                    SET embargo_release_started_at = NULL
+                  WHERE id = ?
+                    AND embargo_release_started_at = ?
+                    AND COALESCE(target_review_count, 1) = ?
+                    AND EXISTS (
+                        SELECT 1 FROM meta m
+                         WHERE m.key = 'embargo_release_gen:' || CAST(patchsets.id AS TEXT)
+                           AND CAST(m.value AS INTEGER) = ?
+                    )",
+                libsql::params![
+                    id,
+                    token.started_at,
+                    token.target_review_count,
+                    token.generation
+                ],
+            )
+            .await?;
+        if updated > 0 {
+            tx_db
+                .execute(
+                    "DELETE FROM meta WHERE key = 'embargo_release_gen:' || CAST(? AS TEXT)",
+                    libsql::params![id],
+                )
+                .await?;
+        }
+        if let Some(tx) = tx_guard {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_embargo_row_for_claim_in_tx(
+        &self,
+        id: i64,
+        now: i64,
+        token: EmbargoReleaseToken,
+        require_suppressed: bool,
+    ) -> Result<bool> {
+        let suppressed_clause = if require_suppressed {
+            "notifications_suppressed != 0"
+        } else {
+            "notifications_suppressed = 0"
+        };
+        let updated = self
+            .execute(
+                &format!(
+                    "UPDATE patchsets
+                        SET embargo_until = NULL,
+                            embargo_release_started_at = NULL,
+                            visible_at = CASE
+                                WHEN status = 'Reviewed' AND visible_at IS NULL THEN
+                                    CASE
+                                        WHEN embargo_until IS NOT NULL AND embargo_until < ? THEN embargo_until
+                                        ELSE ?
+                                    END
+                                ELSE visible_at
+                            END
+                      WHERE id = ?
+                        AND status IN ('Reviewed', 'Failed', 'Failed To Apply')
+                        AND embargo_release_started_at = ?
+                        AND COALESCE(target_review_count, 1) = ?
+                        AND EXISTS (
+                            SELECT 1 FROM meta m
+                             WHERE m.key = 'embargo_release_gen:' || CAST(patchsets.id AS TEXT)
+                               AND CAST(m.value AS INTEGER) = ?
+                        )
+                        AND {suppressed_clause}"
+                ),
+                libsql::params![
+                    now,
+                    now,
+                    id,
+                    token.started_at,
+                    token.target_review_count,
+                    token.generation
+                ],
+            )
+            .await?;
+        if updated > 0 {
+            self.execute(
+                "DELETE FROM meta WHERE key = 'embargo_release_gen:' || CAST(? AS TEXT)",
+                libsql::params![id],
+            )
+            .await?;
+        }
+        Ok(updated > 0)
+    }
+
+    /// Atomically clears `embargo_until` for an unsuppressed terminal patchset
+    /// only while `token` and any worker claim generation remain active.
+    pub async fn clear_patchset_embargo_for_claim(
+        &self,
+        id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        let tx_guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.begin_immediate_transaction().await?)
+        };
+        let tx_db = match tx_guard.as_ref() {
+            Some(tx) => self.with_connection((**tx).clone()),
+            None => self.with_connection(self.conn.clone()),
+        };
+
+        let cleared = if tx_db.check_embargo_release_token(id, token).await?
+            == Some(EmbargoReleaseMode::Release)
+        {
+            tx_db
+                .clear_embargo_row_for_claim_in_tx(id, now, token, false)
+                .await?
+        } else {
+            false
+        };
+        if let Some(tx) = tx_guard {
+            tx.commit().await?;
+        }
+        if cleared
+            && !self.in_transaction
+            && let Err(e) = self.record_patchset_release_rollups(id).await
+        {
+            warn!(
+                "Failed to record post-embargo rollup telemetry for patchset {}: {}",
+                id, e
+            );
+        }
+        Ok(cleared)
+    }
+
+    /// Atomically verifies `token`, terminal status, worker claim generation,
+    /// and `notifications_suppressed != 0`, cancels any straggler outbox rows
+    /// and releases eligible `preexisting_disclosures`, then clears
+    /// `embargo_until` without queueing notifications.
+    pub async fn clear_suppressed_embargo_for_claim(
+        &self,
+        id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        let tx_guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.begin_immediate_transaction().await?)
+        };
+        let tx_db = match tx_guard.as_ref() {
+            Some(tx) => self.with_connection((**tx).clone()),
+            None => self.with_connection(self.conn.clone()),
+        };
+
+        let cleared = if tx_db.check_embargo_release_token(id, token).await?
+            == Some(EmbargoReleaseMode::Suppressed)
+        {
+            tx_db
+                .cancel_outbox_and_release_disclosures_for_suppressed(
+                    id,
+                    "Cancelled: superseded by newer series version",
+                )
+                .await?;
+            tx_db
+                .clear_embargo_row_for_claim_in_tx(id, now, token, true)
+                .await?
+        } else {
+            false
+        };
+        if let Some(tx) = tx_guard {
+            tx.commit().await?;
+        }
+        if cleared
+            && !self.in_transaction
+            && let Err(e) = self.record_patchset_release_rollups(id).await
+        {
+            warn!(
+                "Failed to record post-embargo rollup telemetry for patchset {}: {}",
+                id, e
+            );
+        }
+        Ok(cleared)
     }
 
     pub async fn get_completed_reviews_for_release(
@@ -14644,6 +15868,7 @@ impl Database {
                 .await?;
             return Ok(updated > 0);
         }
+        let now = chrono::Utc::now().timestamp();
         if let Some(claim) = self.patchset_claim {
             if claim.patchset_id != id {
                 return Ok(false);
@@ -14651,7 +15876,15 @@ impl Database {
             let updated = self
                 .execute(
                     "UPDATE patchsets
-                        SET status = ?, failed_reason = ?
+                        SET status = ?,
+                            failed_reason = ?,
+                            visible_at = CASE
+                                WHEN ? = 'Reviewed'
+                                     AND visible_at IS NULL
+                                     AND (embargo_until IS NULL OR embargo_until <= ?)
+                                THEN ?
+                                ELSE visible_at
+                            END
                       WHERE id = ?
                         AND status = 'In Review'
                         AND EXISTS (
@@ -14659,15 +15892,33 @@ impl Database {
                              WHERE m.key = 'patchset_active_gen:' || CAST(patchsets.id AS TEXT)
                                AND CAST(m.value AS INTEGER) = ?
                         )",
-                    libsql::params![status, failed_reason, id, claim.generation],
+                    libsql::params![
+                        status,
+                        failed_reason,
+                        status,
+                        now,
+                        now,
+                        id,
+                        claim.generation
+                    ],
                 )
                 .await?;
             Ok(updated > 0)
         } else {
             let updated = self
                 .execute(
-                    "UPDATE patchsets SET status = ?, failed_reason = ? WHERE id = ? AND status != 'Cancelled'",
-                    libsql::params![status, failed_reason, id],
+                    "UPDATE patchsets
+                        SET status = ?,
+                            failed_reason = ?,
+                            visible_at = CASE
+                                WHEN ? = 'Reviewed'
+                                     AND visible_at IS NULL
+                                     AND (embargo_until IS NULL OR embargo_until <= ?)
+                                THEN ?
+                                ELSE visible_at
+                            END
+                      WHERE id = ? AND status != 'Cancelled'",
+                    libsql::params![status, failed_reason, status, now, now, id],
                 )
                 .await?;
             Ok(updated > 0)
@@ -14882,9 +16133,17 @@ impl Database {
 
         self.execute(
             "UPDATE patchwork_outbox
-                 SET status = 'Cancelled', error_log = ?, locked_at = NULL
+                 SET status = 'Cancelled', error_log = ?1, locked_at = NULL
                  WHERE status = 'Pending'
-                   AND patch_msg_id IN (SELECT message_id FROM patches WHERE patchset_id = ?)",
+                   AND patch_msg_id IN (SELECT message_id FROM patches WHERE patchset_id = ?2)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM patches p2
+                       JOIN patchsets ps2 ON ps2.id = p2.patchset_id
+                       WHERE p2.message_id = patchwork_outbox.patch_msg_id
+                         AND ps2.id != ?2
+                         AND COALESCE(ps2.status, '') != 'Cancelled'
+                         AND ps2.notifications_suppressed = 0
+                   )",
             libsql::params![reason.to_string(), id],
         )
         .await?;
@@ -15146,6 +16405,28 @@ impl Database {
             OR INSTR(SUBSTR(author, INSTR(author, '<') + 1), '<') > 0
             OR INSTR(author, '>') != LENGTH(RTRIM(author))
         )";
+
+    fn is_multi_angle_author(author: &str) -> bool {
+        let Some(first_lt) = author.find('<') else {
+            return false;
+        };
+        // Match SQLite's `RTRIM(author)` (ASCII space only); `'>'` is a single
+        // UTF-8 byte so `gt + 1 == trimmed_len` holds iff the first `'>'` is
+        // the final character regardless of multi-byte characters earlier.
+        let trimmed_len = author.trim_end_matches(' ').len();
+        let missing_or_non_trailing_gt = author
+            .find('>')
+            .is_none_or(|gt| gt < first_lt || gt + 1 != trimmed_len);
+        let has_second_lt = author[first_lt + 1..].contains('<');
+        missing_or_non_trailing_gt || has_second_lt
+    }
+
+    fn multi_angle_canonical_email(author: &str) -> Option<String> {
+        if !Self::is_multi_angle_author(author) {
+            return None;
+        }
+        crate::patch::extract_canonical_mailbox(author).map(str::to_ascii_lowercase)
+    }
 
     fn author_email_candidates(author: &str) -> [String; 4] {
         let email = crate::patch::extract_canonical_mailbox(author)
@@ -16151,15 +17432,32 @@ impl Database {
 
     fn subject_author_candidates_sql() -> String {
         // Indexed normalized author-email + date range lookup via
-        // idx_patchsets_author_email_date, excluding multi-angle rows so
-        // spoofed first-bracket headers cannot evict a victim's predecessors.
+        // idx_patchsets_author_email_date (excluding multi-angle rows so
+        // spoofed first-bracket headers cannot evict a victim's predecessors),
+        // unioned with the keyed partial index
+        // idx_patchsets_multi_angle_author_date on canonical_author_email for
+        // O(log N) lookup of multi-angle predecessors even under a spoof flood.
+        // No shared outer LIMIT 100 is applied so each branch keeps its full
+        // 100-row budget (at most 200 rows total).
         format!(
-            "SELECT {LINEAGE_CANDIDATE_COLUMNS}
-               FROM patchsets
-              WHERE {author_expr} IN (?1, ?2, ?3, ?4)
-                AND NOT ({multi_angle})
-                AND date >= ?5 AND date < ?6 AND id != ?7 AND mr_number IS NULL
-              ORDER BY date DESC LIMIT 100",
+            "SELECT * FROM (
+                 SELECT {LINEAGE_CANDIDATE_COLUMNS}
+                   FROM patchsets
+                  WHERE {author_expr} IN (?1, ?2, ?3, ?4)
+                    AND NOT ({multi_angle})
+                    AND date >= ?5 AND date < ?6 AND id != ?7 AND mr_number IS NULL
+                  ORDER BY date DESC LIMIT 100
+             )
+             UNION
+             SELECT * FROM (
+                 SELECT {LINEAGE_CANDIDATE_COLUMNS}
+                   FROM patchsets
+                  WHERE canonical_author_email IN (?1, ?2, ?3, ?4)
+                    AND canonical_author_email IS NOT NULL
+                    AND date >= ?5 AND date < ?6 AND id != ?7 AND mr_number IS NULL
+                  ORDER BY date DESC LIMIT 100
+             )
+             ORDER BY date DESC",
             author_expr = Self::AUTHOR_EMAIL_EXPR,
             multi_angle = Self::MULTI_ANGLE_AUTHOR_PREDICATE,
         )
@@ -16309,7 +17607,130 @@ impl Database {
             );
             return Ok(1);
         }
+        // When pred is already terminal and still embargoed, suppress its
+        // deferred notifications without clearing embargo_until (so an author
+        // cannot expose pred on the Web UI early by sending a dummy v(n+1)),
+        // and cancel any unsent outbox rows.
+        self.suppress_superseded_patchset_notifications(pred.id)
+            .await?;
         Ok(0)
+    }
+
+    async fn cancel_outbox_and_release_disclosures_for_suppressed(
+        &self,
+        id: i64,
+        reason: &str,
+    ) -> Result<()> {
+        // Capture patches whose Pending review notification is cancelled before
+        // EmailWorker claims it, so disclosures stamped at enqueue time can be
+        // cleared when no other live or sent review email exists for the patch.
+        let mut cancelled_pending_msg_ids = Vec::new();
+        {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT DISTINCT p.message_id
+                       FROM email_outbox e
+                       JOIN patches p ON p.id = e.patch_id
+                      WHERE p.patchset_id = ?
+                        AND e.kind = 'review_notification'
+                        AND e.status = 'Pending'",
+                    libsql::params![id],
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                cancelled_pending_msg_ids.push(row.get::<String>(0)?);
+            }
+        }
+
+        self.cancel_outbox_for_patchset(id, reason).await?;
+
+        // Release unstamped reservations immediately so a superseded embargoed
+        // patchset does not block later revisions for RESERVATION_TTL_SECS,
+        // keeping reservations shared with another live unsuppressed patchset.
+        self.execute(
+            "DELETE FROM preexisting_disclosures
+              WHERE disclosed_at IS NULL
+                AND patch_message_id IN (SELECT message_id FROM patches WHERE patchset_id = ?1)
+                AND NOT EXISTS (
+                    SELECT 1 FROM patches p2
+                    JOIN patchsets ps2 ON ps2.id = p2.patchset_id
+                    WHERE p2.message_id = preexisting_disclosures.patch_message_id
+                      AND ps2.id != ?1
+                      AND COALESCE(ps2.status, '') != 'Cancelled'
+                      AND ps2.notifications_suppressed = 0
+                )",
+            libsql::params![id],
+        )
+        .await?;
+
+        for msg_id in cancelled_pending_msg_ids {
+            self.execute(
+                "DELETE FROM preexisting_disclosures
+                  WHERE patch_message_id = ?1
+                    AND disclosed_at IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM email_outbox e
+                        JOIN patches p ON p.id = e.patch_id
+                        WHERE p.message_id = ?1
+                          AND e.kind = 'review_notification'
+                          AND e.status IN ('Sent', 'Sending', 'Locked', 'Pending', 'Embargoed')
+                    )",
+                libsql::params![msg_id],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Suppresses notifications on a terminal patchset (embargoed or
+    /// unembargoed) without clearing `embargo_until`. When the terminal row is
+    /// matched, cancels any unsent `Pending`/`Embargoed` outbox rows (leaving
+    /// `Sent`, `Sending`, and `Failed` rows intact), releases unstamped
+    /// `preexisting_disclosures` not held by another live unsuppressed
+    /// patchset, and clears `disclosed_at` rows whose only `Pending` review
+    /// notification was just cancelled. Returns `true` if a terminal row was
+    /// matched.
+    pub async fn suppress_superseded_patchset_notifications(&self, id: i64) -> Result<bool> {
+        let tx_guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.begin_immediate_transaction().await?)
+        };
+        let tx_db = match tx_guard.as_ref() {
+            Some(tx) => self.with_connection((**tx).clone()),
+            None => self.with_connection(self.conn.clone()),
+        };
+
+        let updated = tx_db
+            .execute(
+                "UPDATE patchsets
+                    SET notifications_suppressed = 1
+                  WHERE id = ?
+                    AND status IN ('Reviewed', 'Failed', 'Failed To Apply')",
+                libsql::params![id],
+            )
+            .await?;
+        if updated > 0 {
+            tx_db
+                .cancel_outbox_and_release_disclosures_for_suppressed(
+                    id,
+                    "Cancelled: superseded by newer series version",
+                )
+                .await?;
+        }
+
+        if let Some(tx) = tx_guard {
+            tx.commit().await?;
+        }
+        if updated > 0 {
+            info!(
+                "Suppressed notifications for superseded terminal patchset {}",
+                id
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn reconcile_superseded_series_patchsets(
@@ -16347,11 +17768,15 @@ impl Database {
 
         let should_increment = current_status.as_deref() == Some("Reviewed");
 
-        // 2. Reset patchset status to Pending; the new attempt records its
-        // own failure reason, if any.
+        // 2. Reset patchset status to Pending; reset_patchset_review_state
+        // clears notifications_suppressed, embargo_release_started_at, and
+        // active/release claim generations under the same transaction.
         tx_db
             .execute(
-                "UPDATE patchsets SET status = 'Pending', failed_reason = NULL WHERE id = ?",
+                "UPDATE patchsets
+                    SET status = 'Pending',
+                        failed_reason = NULL
+                  WHERE id = ?",
                 libsql::params![id],
             )
             .await?;
@@ -16366,8 +17791,9 @@ impl Database {
                 .await?;
         }
 
-        // 4. Reset active claim generation, non-terminal/failed patch statuses,
-        // and associated failed/cancelled/interrupted review and outbox rows.
+        // 4. Reset active claim generation, suppression/release-token state,
+        // non-terminal/failed patch statuses, and associated failed/cancelled/
+        // interrupted review and outbox rows.
         tx_db.reset_patchset_review_state(id).await?;
 
         tx.commit().await?;
@@ -16376,8 +17802,20 @@ impl Database {
 
     async fn reset_patchset_review_state(&self, id: i64) -> Result<()> {
         self.execute(
-            "DELETE FROM meta WHERE key = 'patchset_active_gen:' || CAST(? AS TEXT)",
+            "UPDATE patchsets
+                SET notifications_suppressed = 0,
+                    embargo_release_started_at = NULL
+              WHERE id = ?",
             libsql::params![id],
+        )
+        .await?;
+        self.execute(
+            "DELETE FROM meta
+              WHERE key IN (
+                  'patchset_active_gen:' || CAST(? AS TEXT),
+                  'embargo_release_gen:' || CAST(? AS TEXT)
+              )",
+            libsql::params![id, id],
         )
         .await?;
         self.execute(
@@ -16469,7 +17907,23 @@ impl Database {
             "DELETE FROM email_outbox
               WHERE patch_id IS NULL
                 AND patchset_id = ?
-                AND status IN ('Pending', 'Embargoed', 'Skipped', 'Muted', 'Disabled', 'Dry-Run', 'Cancelled')",
+                AND status IN ('Pending', 'Embargoed', 'Skipped', 'Muted', 'Disabled', 'Dry-Run', 'Cancelled')
+                AND NOT (
+                    kind = 'review_notification'
+                    AND status != 'Cancelled'
+                    AND COALESCE(email_outbox.in_reply_to, '') != ''
+                    AND EXISTS (
+                        SELECT 1 FROM patches p
+                        JOIN reviews r_ok ON r_ok.patch_id = p.id
+                        WHERE p.patchset_id = email_outbox.patchset_id
+                          AND TRIM(TRIM(TRIM(p.message_id), '<>')) = TRIM(TRIM(TRIM(email_outbox.in_reply_to), '<>'))
+                          AND (
+                              r_ok.status = 'Reviewed'
+                              OR (r_ok.status = 'Skipped'
+                                  AND r_ok.inherited_from_review_id IS NOT NULL)
+                          )
+                    )
+                )",
             libsql::params![id],
         )
         .await?;
@@ -17279,7 +18733,160 @@ impl Database {
         Ok(())
     }
 
+    /// Lists complete `Incomplete`/`Fetching` NNTP-ingested patchsets with no
+    /// active `fetch_queue` entry so startup recovery can reconcile lineage and
+    /// evaluate respin pacing before promoting them.
+    pub async fn get_stranded_complete_nntp_patchsets(
+        &self,
+    ) -> Result<Vec<StrandedCompletePatchset>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let mut rows = self
+            .tx_conn
+            .query(
+                "SELECT ps.id, COALESCE(ps.subject, ''), COALESCE(ps.date, 0),
+                        COALESCE(ps.to_recipients, ''), COALESCE(ps.cc_recipients, '')
+                   FROM patchsets ps
+                  WHERE ps.status IN ('Incomplete', 'Fetching')
+                    AND COALESCE(ps.total_parts, 0) > 0
+                    AND ps.received_parts >= ps.total_parts
+                    AND ps.mr_url IS NULL
+                    AND ps.mr_number IS NULL
+                    AND ps.submitter_email IS NULL
+                    AND COALESCE(ps.subject, '') != '(placeholder)'
+                    AND COALESCE(ps.cover_letter_message_id, '') NOT LIKE '%@sashiko.local'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM fetch_queue fq
+                         WHERE fq.status IN ('Pending', 'Fetching')
+                           AND fq.article_id IN (
+                               TRIM(COALESCE(ps.cover_letter_message_id, ''), '<>'),
+                               REPLACE(
+                                   TRIM(COALESCE(ps.cover_letter_message_id, ''), '<>'),
+                                   '@sashiko.local',
+                                   ''
+                               )
+                           )
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM patches p
+                        JOIN messages m ON m.message_id = p.message_id
+                        WHERE p.patchset_id = ps.id
+                          AND (
+                              m.mailing_list IN ('api-submit', 'git-fetch', 'manual')
+                              OR m.mailing_list LIKE 'git-import%'
+                              OR m.git_blob_hash IS NOT NULL
+                          )
+                    )
+                    AND (
+                        ps.cover_letter_message_id IS NULL
+                        OR NOT EXISTS (
+                            SELECT 1 FROM messages mc
+                             WHERE mc.message_id = ps.cover_letter_message_id
+                               AND (
+                                   mc.mailing_list IN ('api-submit', 'git-fetch', 'manual')
+                                   OR mc.mailing_list LIKE 'git-import%'
+                                   OR mc.git_blob_hash IS NOT NULL
+                               )
+                        )
+                    )
+                  ORDER BY ps.id ASC",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(StrandedCompletePatchset {
+                id: row.get(0)?,
+                subject: row.get(1)?,
+                date: row.get(2)?,
+                to_recipients: row.get(3)?,
+                cc_recipients: row.get(4)?,
+                subsystems: Vec::new(),
+            });
+        }
+        drop(rows);
+        for ps in &mut out {
+            ps.subsystems = self.fetch_patchset_subsystems_locked(ps.id).await?;
+        }
+        Ok(out)
+    }
+
+    async fn fetch_patchset_subsystems_locked(
+        &self,
+        patchset_id: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let mut subsystems = Vec::new();
+        let mut sub_rows = self
+            .tx_conn
+            .query(
+                "SELECT s.name, s.mailing_list_address
+                   FROM subsystems s
+                   JOIN patchsets_subsystems pss ON pss.subsystem_id = s.id
+                  WHERE pss.patchset_id = ?",
+                libsql::params![patchset_id],
+            )
+            .await?;
+        while let Some(srow) = sub_rows.next().await? {
+            subsystems.push((srow.get(0)?, srow.get(1)?));
+        }
+        Ok(subsystems)
+    }
+
+    /// Loads a patchset's stored subject, recipient headers, and linked
+    /// subsystems on the serialized write connection so delay policies see all
+    /// accumulated parts of the series.
+    pub async fn get_patchset_routing_metadata(
+        &self,
+        patchset_id: i64,
+    ) -> Result<Option<PatchsetRoutingMetadata>> {
+        let _guard = if self.in_transaction {
+            None
+        } else {
+            Some(self.tx_lock.lock().await)
+        };
+        let row_data: Option<(String, String, String)> = {
+            let mut rows = self
+                .tx_conn
+                .query(
+                    "SELECT COALESCE(subject, ''), COALESCE(to_recipients, ''), COALESCE(cc_recipients, '')
+                       FROM patchsets
+                      WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?)),
+                None => None,
+            }
+        };
+        let Some((subject, to_recipients, cc_recipients)) = row_data else {
+            return Ok(None);
+        };
+        let subsystems = self.fetch_patchset_subsystems_locked(patchset_id).await?;
+        Ok(Some(PatchsetRoutingMetadata {
+            subject,
+            to_recipients,
+            cc_recipients,
+            subsystems,
+        }))
+    }
+
     pub async fn fail_interrupted_fetching_patchsets(&self) -> Result<u64> {
+        self.fail_interrupted_fetching_patchsets_excluding_promotion(&[])
+            .await
+    }
+
+    /// Startup recovery for interrupted `Fetching`/`Incomplete` patchsets,
+    /// leaving any IDs in `skip_ids` untouched (for example, stranded NNTP
+    /// rows whose startup pacing evaluation hit a transient DB error).
+    pub async fn fail_interrupted_fetching_patchsets_excluding_promotion(
+        &self,
+        skip_ids: &[i64],
+    ) -> Result<u64> {
+        let skip_json = serde_json::to_string(skip_ids)?;
         let tx = self.begin_immediate_transaction().await?;
 
         // Reset any remote git fetches interrupted mid-flight (or marked Done
@@ -17294,6 +18901,34 @@ impl Database {
             (),
         )
         .await?;
+
+        // Promote any patchset that already holds all expected parts and has no
+        // active fetch request (for example, a crash between a deferred patch
+        // write and finalize_patchset_completion) before re-queueing Done fetch
+        // rows or marking leftover Fetching rows Failed.
+        tx.execute(
+            "UPDATE patchsets
+                SET status = ?1
+              WHERE status IN ('Incomplete', 'Fetching')
+                AND COALESCE(total_parts, 0) > 0
+                AND received_parts >= total_parts
+                AND id NOT IN (SELECT value FROM json_each(?2))
+                AND NOT EXISTS (
+                    SELECT 1 FROM fetch_queue fq
+                     WHERE fq.status IN ('Pending', 'Fetching')
+                       AND fq.article_id IN (
+                           TRIM(COALESCE(patchsets.cover_letter_message_id, ''), '<>'),
+                           REPLACE(
+                               TRIM(COALESCE(patchsets.cover_letter_message_id, ''), '<>'),
+                               '@sashiko.local',
+                               ''
+                           )
+                       )
+                )",
+            libsql::params![self.completion_status(), skip_json.as_str()],
+        )
+        .await?;
+
         tx.execute(
             "UPDATE fetch_queue
              SET status = 'Pending', locked_at = NULL
@@ -17322,7 +18957,27 @@ impl Database {
         // URL) that an earlier startup sweep wrongly transitioned from
         // 'Incomplete' to 'Failed'.
         tx.execute(
-            "UPDATE patchsets SET status = 'Incomplete', failed_reason = NULL
+            "DELETE FROM meta
+              WHERE key IN (
+                  SELECT 'embargo_release_gen:' || CAST(id AS TEXT)
+                    FROM patchsets
+                   WHERE status = 'Failed'
+                     AND failed_reason = 'Interrupted before fetch completed'
+                     AND COALESCE(received_parts, 0) = 0
+                     AND COALESCE(total_parts, 0) > 0
+                     AND COALESCE(subject, '') != '(placeholder)'
+                     AND COALESCE(cover_letter_message_id, '') NOT LIKE '%@sashiko.local'
+                     AND mr_url IS NULL
+              )",
+            (),
+        )
+        .await?;
+        tx.execute(
+            "UPDATE patchsets
+                SET status = 'Incomplete',
+                    failed_reason = NULL,
+                    notifications_suppressed = 0,
+                    embargo_release_started_at = NULL
              WHERE status = 'Failed'
                AND failed_reason = 'Interrupted before fetch completed'
                AND COALESCE(received_parts, 0) = 0
@@ -17339,6 +18994,7 @@ impl Database {
                 "UPDATE patchsets
                  SET status = 'Failed', failed_reason = 'Interrupted before fetch completed'
                  WHERE status = 'Fetching'
+                   AND id NOT IN (SELECT value FROM json_each(?1))
                    AND NOT EXISTS (
                        SELECT 1 FROM fetch_queue fq
                        WHERE fq.status IN ('Pending', 'Fetching')
@@ -17351,7 +19007,7 @@ impl Database {
                              )
                          )
                    )",
-                (),
+                libsql::params![skip_json.as_str()],
             )
             .await?;
         tx.commit().await?;
@@ -17572,25 +19228,78 @@ impl Database {
         disclose_for: Option<&str>,
         related_preexisting_count: usize,
     ) -> Result<bool> {
+        Ok(self
+            .insert_review_email_outbox_outcome(
+                patch_id,
+                status,
+                to_addresses,
+                cc_addresses,
+                subject,
+                in_reply_to,
+                references_hdr,
+                body,
+                disclose_for,
+                related_preexisting_count,
+            )
+            .await?
+            == ReviewOutboxInsert::Queued)
+    }
+
+    /// Like [`Self::insert_review_email_outbox`], returning the exact
+    /// [`ReviewOutboxInsert`] outcome so callers can distinguish an active
+    /// embargo (without an [`EmbargoReleaseToken`]) from other skips and keep
+    /// unstamped `preexisting_disclosures` reservations intact until release.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_review_email_outbox_outcome(
+        &self,
+        patch_id: i64,
+        status: &str,
+        to_addresses: &str,
+        cc_addresses: &str,
+        subject: &str,
+        in_reply_to: &str,
+        references_hdr: &str,
+        body: &str,
+        disclose_for: Option<&str>,
+        related_preexisting_count: usize,
+    ) -> Result<ReviewOutboxInsert> {
         // Prevent duplicate emails for the same patch; if an unsent row from an
         // aborted attempt exists, refresh its payload with the latest review.
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
-        if !tx_db.is_patchset_claim_active_for_outbox(None).await? {
-            return Ok(false);
-        }
-        let mut ps_rows = tx
-            .query(
-                "SELECT ps.status FROM patches p JOIN patchsets ps ON ps.id = p.patchset_id WHERE p.id = ?",
-                libsql::params![patch_id],
-            )
-            .await?;
-        if let Some(ps_row) = ps_rows.next().await?
-            && ps_row.get::<Option<String>>(0)?.as_deref() == Some("Cancelled")
+        let ps_state: Option<(i64, Option<String>, i64, Option<i64>)> = {
+            let mut ps_rows = tx
+                .query(
+                    "SELECT ps.id, ps.status, ps.notifications_suppressed, ps.embargo_until
+                       FROM patches p JOIN patchsets ps ON ps.id = p.patchset_id
+                      WHERE p.id = ?",
+                    libsql::params![patch_id],
+                )
+                .await?;
+            match ps_rows.next().await? {
+                Some(ps_row) => Some((
+                    ps_row.get::<i64>(0)?,
+                    ps_row.get::<Option<String>>(1)?,
+                    ps_row.get::<i64>(2)?,
+                    ps_row.get::<Option<i64>>(3)?,
+                )),
+                None => None,
+            }
+        };
+        if !tx_db
+            .is_outbox_write_authorized(ps_state.as_ref().map(|(id, _, _, _)| *id))
+            .await?
         {
-            return Ok(false);
+            return Ok(ReviewOutboxInsert::Skipped);
         }
-        drop(ps_rows);
+        if let Some((_, ps_status, ps_suppressed, ps_embargo_until)) = ps_state {
+            if ps_status.as_deref() == Some("Cancelled") || ps_suppressed != 0 {
+                return Ok(ReviewOutboxInsert::Skipped);
+            }
+            if self.embargo_release_claim.is_none() && ps_embargo_until.is_some() {
+                return Ok(ReviewOutboxInsert::Embargoed);
+            }
+        }
         let existing = {
             let mut rows = tx
                 .query(
@@ -17645,14 +19354,14 @@ impl Database {
                         status,
                     );
                 }
-                return Ok(true);
+                return Ok(ReviewOutboxInsert::Queued);
             }
             tracing::debug!(
                 "Email outbox entry already exists for patch_id {} (status {}), skipping to prevent duplicates.",
                 patch_id,
                 existing_status
             );
-            return Ok(false);
+            return Ok(ReviewOutboxInsert::Skipped);
         }
 
         let created_at = chrono::Utc::now().timestamp();
@@ -17676,7 +19385,7 @@ impl Database {
         Self::stamp_disclosures_in(&tx, status, disclose_for).await?;
         tx.commit().await?;
         Self::record_initial_outbox_outcome(crate::metrics::OutboxChannel::Email, status);
-        Ok(true)
+        Ok(ReviewOutboxInsert::Queued)
     }
 
     /// Returns true if `patch_id` already has a non-Cancelled `email_outbox`
@@ -17736,7 +19445,10 @@ impl Database {
     /// Inserts or refreshes a patchset-level email (`PatchsetSummary` or
     /// `PatchsetFailure`), deduplicating on `(patchset_id, kind)` with
     /// `patch_id IS NULL`. Returns `false` if the claim is no longer active,
-    /// the patchset is `Cancelled`, or an already-sent/in-flight row exists.
+    /// the patchset is `Cancelled` or suppressed, `PatchsetSummary` is queued
+    /// while `embargo_until` is set without an [`EmbargoReleaseToken`]
+    /// (`PatchsetFailure` remains immediate), or an already-sent/in-flight row
+    /// exists.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_patchset_email_outbox(
         &self,
@@ -17752,24 +19464,34 @@ impl Database {
     ) -> Result<bool> {
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
-        if !tx_db
-            .is_patchset_claim_active_for_outbox(Some(patchset_id))
-            .await?
+        if !tx_db.is_outbox_write_authorized(Some(patchset_id)).await? {
+            return Ok(false);
+        }
+        let ps_state: Option<(Option<String>, i64, Option<i64>)> = {
+            let mut ps_rows = tx
+                .query(
+                    "SELECT status, notifications_suppressed, embargo_until FROM patchsets WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            match ps_rows.next().await? {
+                Some(ps_row) => Some((
+                    ps_row.get::<Option<String>>(0)?,
+                    ps_row.get::<i64>(1)?,
+                    ps_row.get::<Option<i64>>(2)?,
+                )),
+                None => None,
+            }
+        };
+        if let Some((ps_status, ps_suppressed, ps_embargo_until)) = ps_state
+            && (ps_status.as_deref() == Some("Cancelled")
+                || ps_suppressed != 0
+                || (kind == EmailKind::PatchsetSummary
+                    && self.embargo_release_claim.is_none()
+                    && ps_embargo_until.is_some()))
         {
             return Ok(false);
         }
-        let mut ps_rows = tx
-            .query(
-                "SELECT status FROM patchsets WHERE id = ?",
-                libsql::params![patchset_id],
-            )
-            .await?;
-        if let Some(ps_row) = ps_rows.next().await?
-            && ps_row.get::<Option<String>>(0)?.as_deref() == Some("Cancelled")
-        {
-            return Ok(false);
-        }
-        drop(ps_rows);
 
         let kind_str = kind.as_str();
         let existing = {
@@ -17902,18 +19624,20 @@ impl Database {
         tx.execute(
             "UPDATE email_outbox
              SET status = 'Cancelled',
-                 error_log = 'Cancelled because patchset was cancelled',
+                 error_log = 'Cancelled because patchset was cancelled or superseded',
                  locked_at = NULL
              WHERE status IN ('Pending', 'Embargoed')
                AND (
                    EXISTS (
                        SELECT 1 FROM patches p
                        JOIN patchsets ps ON ps.id = p.patchset_id
-                       WHERE p.id = email_outbox.patch_id AND ps.status = 'Cancelled'
+                       WHERE p.id = email_outbox.patch_id
+                         AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
                    )
                    OR EXISTS (
                        SELECT 1 FROM patchsets ps
-                       WHERE ps.id = email_outbox.patchset_id AND ps.status = 'Cancelled'
+                       WHERE ps.id = email_outbox.patchset_id
+                         AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
                    )
                )",
             (),
@@ -17997,17 +19721,46 @@ impl Database {
 
     pub async fn sweep_ghost_emails(&self) -> Result<u64> {
         let ten_mins_ago = chrono::Utc::now().timestamp() - 600;
-        let count = self.execute(
-            "UPDATE email_outbox SET status = 'Pending', locked_at = NULL WHERE status = 'Sending' AND locked_at < ?",
-            libsql::params![ten_mins_ago]
-        ).await?;
+        let tx = self.begin_immediate_transaction().await?;
+        tx.execute(
+            "UPDATE email_outbox
+                SET status = 'Cancelled',
+                    error_log = 'Cancelled because patchset was cancelled or superseded',
+                    locked_at = NULL
+              WHERE status = 'Sending'
+                AND locked_at < ?
+                AND (
+                    EXISTS (
+                        SELECT 1 FROM patches p
+                        JOIN patchsets ps ON ps.id = p.patchset_id
+                        WHERE p.id = email_outbox.patch_id
+                          AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM patchsets ps
+                        WHERE ps.id = email_outbox.patchset_id
+                          AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
+                    )
+                )",
+            libsql::params![ten_mins_ago],
+        )
+        .await?;
+        let count = tx
+            .execute(
+                "UPDATE email_outbox SET status = 'Pending', locked_at = NULL WHERE status = 'Sending' AND locked_at < ?",
+                libsql::params![ten_mins_ago],
+            )
+            .await?;
+        tx.commit().await?;
         Ok(count)
     }
 
     // -- Patchwork outbox operations --
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_patchwork_outbox(
         &self,
+        patchset_id: i64,
         patch_msg_id: &str,
         api_url: &str,
         check_state: &str,
@@ -18017,27 +19770,34 @@ impl Database {
     ) -> Result<()> {
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
-        if !tx_db.is_patchset_claim_active_for_outbox(None).await? {
+        if !tx_db.is_outbox_write_authorized(Some(patchset_id)).await? {
             return Ok(());
         }
-        let mut ps_rows = tx
-            .query(
-                "SELECT 1 FROM patches p
-                 JOIN patchsets ps ON ps.id = p.patchset_id
-                 WHERE p.message_id = ? AND ps.status = 'Cancelled'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM patches p2
-                       JOIN patchsets ps2 ON ps2.id = p2.patchset_id
-                       WHERE p2.message_id = ? AND COALESCE(ps2.status, '') != 'Cancelled'
-                   )
-                 LIMIT 1",
-                libsql::params![patch_msg_id, patch_msg_id],
-            )
-            .await?;
-        if ps_rows.next().await?.is_some() {
+        let ps_state: Option<(Option<String>, i64, Option<i64>)> = {
+            let mut ps_rows = tx
+                .query(
+                    "SELECT status, notifications_suppressed, embargo_until FROM patchsets WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            match ps_rows.next().await? {
+                Some(ps_row) => Some((
+                    ps_row.get::<Option<String>>(0)?,
+                    ps_row.get::<i64>(1)?,
+                    ps_row.get::<Option<i64>>(2)?,
+                )),
+                None => None,
+            }
+        };
+        let Some((ps_status, ps_suppressed, ps_embargo_until)) = ps_state else {
+            return Ok(());
+        };
+        if ps_status.as_deref() == Some("Cancelled")
+            || ps_suppressed != 0
+            || (self.embargo_release_claim.is_none() && ps_embargo_until.is_some())
+        {
             return Ok(());
         }
-        drop(ps_rows);
         let existing = {
             let mut rows = tx
                 .query(
@@ -18095,13 +19855,21 @@ impl Database {
         tx.execute(
             "UPDATE patchwork_outbox
              SET status = 'Cancelled',
-                 error_log = 'Cancelled because patchset was cancelled',
+                 error_log = 'Cancelled because patchset was cancelled or superseded',
                  locked_at = NULL
              WHERE status = 'Pending'
                AND EXISTS (
                    SELECT 1 FROM patches p
                    JOIN patchsets ps ON ps.id = p.patchset_id
-                   WHERE p.message_id = patchwork_outbox.patch_msg_id AND ps.status = 'Cancelled'
+                   WHERE p.message_id = patchwork_outbox.patch_msg_id
+                     AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM patches p2
+                   JOIN patchsets ps2 ON ps2.id = p2.patchset_id
+                   WHERE p2.message_id = patchwork_outbox.patch_msg_id
+                     AND COALESCE(ps2.status, '') != 'Cancelled'
+                     AND ps2.notifications_suppressed = 0
                )",
             (),
         )
@@ -18194,11 +19962,37 @@ impl Database {
 
     pub async fn sweep_ghost_patchwork(&self) -> Result<u64> {
         let ten_mins_ago = chrono::Utc::now().timestamp() - 600;
-        let count = self.execute(
+        let tx = self.begin_immediate_transaction().await?;
+        tx.execute(
+            "UPDATE patchwork_outbox
+                SET status = 'Cancelled',
+                    error_log = 'Cancelled because patchset was cancelled or superseded',
+                    locked_at = NULL
+              WHERE status = 'Sending'
+                AND locked_at < ?
+                AND EXISTS (
+                    SELECT 1 FROM patches p
+                    JOIN patchsets ps ON ps.id = p.patchset_id
+                    WHERE p.message_id = patchwork_outbox.patch_msg_id
+                      AND (ps.status = 'Cancelled' OR ps.notifications_suppressed != 0)
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM patches p2
+                    JOIN patchsets ps2 ON ps2.id = p2.patchset_id
+                    WHERE p2.message_id = patchwork_outbox.patch_msg_id
+                      AND COALESCE(ps2.status, '') != 'Cancelled'
+                      AND ps2.notifications_suppressed = 0
+                )",
+            libsql::params![ten_mins_ago],
+        )
+        .await?;
+        let count = tx
+            .execute(
                 "UPDATE patchwork_outbox SET status = 'Pending', locked_at = NULL WHERE status = 'Sending' AND locked_at < ?",
                 libsql::params![ten_mins_ago],
             )
             .await?;
+        tx.commit().await?;
         Ok(count)
     }
 
@@ -18525,11 +20319,27 @@ impl Database {
     }
 
     pub async fn release_embargoed_forge_outbox(&self, patchset_id: i64) -> Result<u64> {
-        let count = self.execute(
-                "UPDATE forge_outbox SET status = 'Pending' WHERE patchset_id = ? AND status = 'Embargoed'",
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        if !tx_db.is_outbox_write_authorized(Some(patchset_id)).await? {
+            return Ok(0);
+        }
+        let count = tx
+            .execute(
+                "UPDATE forge_outbox
+                    SET status = 'Pending'
+                  WHERE patchset_id = ?
+                    AND status = 'Embargoed'
+                    AND EXISTS (
+                        SELECT 1 FROM patchsets ps
+                         WHERE ps.id = forge_outbox.patchset_id
+                           AND COALESCE(ps.status, '') != 'Cancelled'
+                           AND ps.notifications_suppressed = 0
+                    )",
                 libsql::params![patchset_id],
             )
             .await?;
+        tx.commit().await?;
         Ok(count)
     }
 
@@ -19004,11 +20814,15 @@ impl Database {
 
     /// Insert a patchwork notification email into the email outbox.
     ///
-    /// Uses patch_id = NULL to avoid colliding with the per-patch dedup
-    /// guard in insert_email_outbox(). The EmailWorker processes these
-    /// rows normally since it picks up any row with status = 'Pending'.
+    /// Uses `patch_id = NULL` (with `patchset_id` populated) to avoid colliding
+    /// with the per-patch dedup guard in `insert_email_outbox()` while still
+    /// allowing `cancel_outbox_for_patchset()`, `lock_pending_email()`, and
+    /// `sweep_ghost_emails()` to cancel rows for cancelled or suppressed
+    /// patchsets.
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_patchwork_notification(
         &self,
+        patchset_id: i64,
         status: &str,
         to_address: &str,
         subject: &str,
@@ -19016,41 +20830,81 @@ impl Database {
         references_hdr: &str,
         body: &str,
     ) -> Result<()> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT 1 FROM email_outbox
-                 WHERE patch_id IS NULL AND to_addresses = ? AND subject = ? AND in_reply_to = ?",
-                libsql::params![
-                    serde_json::to_string(&[to_address])
-                        .map_err(|e| libsql::Error::Misuse(e.to_string()))?,
-                    subject,
-                    in_reply_to
-                ],
-            )
-            .await?;
-        if rows.next().await?.is_some() {
-            return Ok(());
-        }
-        drop(rows);
-
-        let created_at = chrono::Utc::now().timestamp();
         let to_json = serde_json::to_string(&[to_address])
             .map_err(|e| libsql::Error::Misuse(e.to_string()))?;
-        self.execute(
-                "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
-                 VALUES (NULL, ?, ?, '[]', ?, ?, ?, ?, ?)",
-                libsql::params![
-                    status,
-                    to_json,
-                    subject,
-                    in_reply_to,
-                    references_hdr,
-                    body,
-                    created_at,
-                ],
-            )
-            .await?;
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        if !tx_db.is_outbox_write_authorized(Some(patchset_id)).await? {
+            return Ok(());
+        }
+        let ps_state: Option<(Option<String>, i64, Option<i64>)> = {
+            let mut ps_rows = tx
+                .query(
+                    "SELECT status, notifications_suppressed, embargo_until FROM patchsets WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            match ps_rows.next().await? {
+                Some(ps_row) => Some((
+                    ps_row.get::<Option<String>>(0)?,
+                    ps_row.get::<i64>(1)?,
+                    ps_row.get::<Option<i64>>(2)?,
+                )),
+                None => None,
+            }
+        };
+        if let Some((ps_status, ps_suppressed, ps_embargo_until)) = ps_state
+            && (ps_status.as_deref() == Some("Cancelled")
+                || ps_suppressed != 0
+                || (self.embargo_release_claim.is_none() && ps_embargo_until.is_some()))
+        {
+            return Ok(());
+        }
+        let already_exists = {
+            let mut rows = tx
+                .query(
+                    "SELECT 1 FROM email_outbox
+                      WHERE patchset_id = ?1
+                        AND patch_id IS NULL
+                        AND to_addresses = ?2
+                        AND subject = ?3
+                        AND in_reply_to = ?4
+                        AND status != 'Cancelled'
+                      UNION ALL
+                     SELECT 1 FROM email_outbox
+                      WHERE patch_id IS NULL
+                        AND patchset_id IS NULL
+                        AND in_reply_to = ?4
+                        AND to_addresses = ?2
+                        AND subject = ?3
+                        AND status != 'Cancelled'
+                      LIMIT 1",
+                    libsql::params![patchset_id, to_json.clone(), subject, in_reply_to],
+                )
+                .await?;
+            rows.next().await?.is_some()
+        };
+        if already_exists {
+            return Ok(());
+        }
+
+        let created_at = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO email_outbox (patch_id, patchset_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (NULL, ?, ?, ?, '[]', ?, ?, ?, ?, ?)",
+            libsql::params![
+                patchset_id,
+                status,
+                to_json,
+                subject,
+                in_reply_to,
+                references_hdr,
+                body,
+                created_at,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -22603,6 +24457,7 @@ mod tests {
             .await?;
         db.set_review_inherited_from(inherited, source).await?;
         db.insert_patchwork_outbox(
+            ps_id,
             "<dup@example.org>",
             "https://patchwork.example.org/api",
             "success",
@@ -33444,6 +35299,7 @@ mod tests {
         .unwrap();
 
         db.insert_patchwork_outbox(
+            ps_cancelled,
             "msg-outbox-cancelled",
             "https://pw.example/api/patches/1/checks/",
             "success",
@@ -33454,6 +35310,7 @@ mod tests {
         .await
         .unwrap();
         db.insert_patchwork_outbox(
+            ps_pending,
             "msg-outbox-pending",
             "https://pw.example/api/patches/2/checks/",
             "success",
@@ -38298,6 +40155,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         )
         .await?;
         db.insert_patchwork_outbox(
+            ps_id,
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -38424,6 +40282,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         )
         .await?;
         db.insert_patchwork_outbox(
+            ps_id,
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -38546,6 +40405,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         assert!(eo_refresh.next().await?.is_none());
 
         db.insert_patchwork_outbox(
+            ps_id,
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "success",
@@ -38555,6 +40415,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         )
         .await?;
         db.insert_patchwork_outbox(
+            ps_id,
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -42723,5 +44584,4821 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         for h in handles {
             h.await.unwrap();
         }
+    }
+
+    async fn insert_single_patch_version(
+        db: &Database,
+        msg_id: &str,
+        in_reply_to: Option<&str>,
+        subject: &str,
+        author: &str,
+        date: i64,
+        version: Option<u32>,
+    ) -> (i64, i64, i64) {
+        let tid = match in_reply_to {
+            Some(parent) => db.ensure_thread_for_message(parent, date).await.unwrap(),
+            None => db.create_thread(msg_id, subject, date).await.unwrap(),
+        };
+        db.create_message(
+            msg_id,
+            tid,
+            in_reply_to,
+            author,
+            subject,
+            date,
+            "body",
+            "linux-mm@kvack.org",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_id = db
+            .create_patchset(
+                tid,
+                Some(msg_id),
+                msg_id,
+                subject,
+                author,
+                date,
+                1,
+                3,
+                "linux-mm@kvack.org",
+                "",
+                version,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let patch_id = db
+            .create_patch(ps_id, msg_id, 1, "diff --git a/x b/x\n")
+            .await
+            .unwrap();
+        (tid, ps_id, patch_id)
+    }
+
+    #[tokio::test]
+    async fn test_migrate_v28_idempotent_and_embargo_monotonic_and_merge() {
+        let db = setup_db().await;
+        // Re-running migrate on v27 with all 3 columns already present is a no-op.
+        db.execute("PRAGMA user_version = 27", ()).await.unwrap();
+        db.migrate().await.unwrap();
+        // Genuinely test partial-column v27->v28 migration and canonical_author_email backfill.
+        let now_mig = chrono::Utc::now().timestamp();
+        let (_, ma_mig_ps, _) = insert_single_patch_version(
+            &db,
+            "mig-ma@example.org",
+            None,
+            "[PATCH] mm: mig ma",
+            "\"<decoy@x>\" <Real@Example.ORG>",
+            now_mig - 500,
+            Some(1),
+        )
+        .await;
+        let (_, norm_mig_ps, _) = insert_single_patch_version(
+            &db,
+            "mig-norm@example.org",
+            None,
+            "[PATCH] mm: mig norm",
+            "Normal <norm@example.org>",
+            now_mig - 500,
+            Some(1),
+        )
+        .await;
+        db.execute(
+            "DROP INDEX IF EXISTS idx_patchsets_multi_angle_author_date",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute("ALTER TABLE patchsets DROP COLUMN visible_at", ())
+            .await
+            .unwrap();
+        db.execute(
+            "ALTER TABLE patchsets DROP COLUMN notifications_suppressed",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "ALTER TABLE patchsets DROP COLUMN canonical_author_email",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute("PRAGMA user_version = 27", ()).await.unwrap();
+        db.migrate().await.unwrap();
+        let mut v_rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
+        assert_eq!(
+            v_rows.next().await.unwrap().unwrap().get::<u32>(0).unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
+        let mut cols = db
+            .conn
+            .query("PRAGMA table_info(patchsets)", ())
+            .await
+            .unwrap();
+        let mut col_names = Vec::new();
+        while let Some(c) = cols.next().await.unwrap() {
+            col_names.push(c.get::<String>(1).unwrap());
+        }
+        assert!(col_names.iter().any(|n| n == "visible_at"));
+        assert!(col_names.iter().any(|n| n == "embargo_released_early"));
+        assert!(col_names.iter().any(|n| n == "notifications_suppressed"));
+        assert!(col_names.iter().any(|n| n == "canonical_author_email"));
+        let mut ma_rows = db
+            .conn
+            .query(
+                "SELECT canonical_author_email FROM patchsets WHERE id = ?",
+                libsql::params![ma_mig_ps],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ma_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<Option<String>>(0)
+                .unwrap()
+                .as_deref(),
+            Some("real@example.org")
+        );
+        let mut norm_rows = db
+            .conn
+            .query(
+                "SELECT canonical_author_email FROM patchsets WHERE id = ?",
+                libsql::params![norm_mig_ps],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            norm_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<Option<String>>(0)
+                .unwrap(),
+            None
+        );
+
+        // Verify both partial indexes exist after migrate() and exercise
+        // multi-chunk backfill (chunk_rows = 1) across valid, normal, and
+        // unparseable trailing-text rows.
+        for idx_name in [
+            "idx_email_outbox_legacy_null_patchset",
+            "idx_patchsets_multi_angle_author_date",
+        ] {
+            let mut idx_rows = db
+                .conn
+                .query(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    libsql::params![idx_name],
+                )
+                .await
+                .unwrap();
+            assert!(
+                idx_rows.next().await.unwrap().is_some(),
+                "missing index {idx_name}"
+            );
+        }
+        let (_, bad_mig_ps, _) = insert_single_patch_version(
+            &db,
+            "mig-bad@example.org",
+            None,
+            "[PATCH] mm: mig bad",
+            "\"<victim@example.org>\"@attacker.example",
+            now_mig - 500,
+            Some(1),
+        )
+        .await;
+        db.execute("UPDATE patchsets SET canonical_author_email = NULL", ())
+            .await
+            .unwrap();
+        db.execute("PRAGMA user_version = 27", ()).await.unwrap();
+        let chunks = db
+            .backfill_canonical_author_email_with_chunk_size(bad_mig_ps, 1)
+            .await
+            .unwrap();
+        assert!(chunks >= 3, "expected >= 3 chunks, got {chunks}");
+        db.migrate().await.unwrap();
+        let get_canon = |id: i64| {
+            let db = &db;
+            async move {
+                let mut r = db
+                    .conn
+                    .query(
+                        "SELECT canonical_author_email FROM patchsets WHERE id = ?",
+                        libsql::params![id],
+                    )
+                    .await
+                    .unwrap();
+                r.next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<Option<String>>(0)
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            get_canon(ma_mig_ps).await.as_deref(),
+            Some("real@example.org")
+        );
+        assert_eq!(get_canon(norm_mig_ps).await, None);
+        assert_eq!(get_canon(bad_mig_ps).await, None);
+
+        let now = chrono::Utc::now().timestamp();
+        let (tid, ps_id, _) = insert_single_patch_version(
+            &db,
+            "mono-1@example.org",
+            None,
+            "[PATCH] mm: monotonic",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        // Monotonic MAX: shorter embargo never weakens longer embargo.
+        db.set_patchset_embargo_until_if_non_terminal(ps_id, now + 3600)
+            .await
+            .unwrap();
+        db.set_patchset_embargo_until_if_non_terminal(ps_id, now + 1800)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_id).await.unwrap(),
+            Some(now + 3600)
+        );
+        db.set_patchset_embargo_until_if_non_terminal(ps_id, now + 7200)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_id).await.unwrap(),
+            Some(now + 7200)
+        );
+
+        // Manual early release sets embargo_released_early and blocks re-embargoing.
+        assert!(db.release_patchset_embargo(ps_id, now).await.unwrap());
+        db.set_patchset_embargo_until_if_non_terminal(ps_id, now + 99_999)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_id).await.unwrap(),
+            Some(now)
+        );
+
+        // Merging two partial patchsets preserves MAX(embargo_until), MIN(visible_at), and flags.
+        db.create_message(
+            "m-p1@example.org",
+            tid,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 1/2] mm: merge",
+            now - 50,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_a = db
+            .create_patchset(
+                tid,
+                Some("m-p1@example.org"),
+                "m-p1@example.org",
+                "[PATCH 1/2] mm: merge",
+                "Dev <dev@example.org>",
+                now - 50,
+                2,
+                3,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_patchset_embargo_until(ps_a, now + 1000)
+            .await
+            .unwrap();
+        let tid_b = db
+            .create_thread("m-p2@example.org", "[PATCH 2/2] mm: merge", now - 49)
+            .await
+            .unwrap();
+        db.create_message(
+            "m-p2@example.org",
+            tid_b,
+            Some("m-cover@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 2/2] mm: merge",
+            now - 49,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_b = db
+            .create_patchset(
+                tid_b,
+                Some("m-p2@example.org"),
+                "m-p2@example.org",
+                "[PATCH 2/2] mm: merge",
+                "Dev <dev@example.org>",
+                now - 49,
+                2,
+                3,
+                "",
+                "",
+                None,
+                2,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(ps_a, ps_b);
+        db.execute(
+            "UPDATE patchsets SET embargo_until = ?, visible_at = ?, embargo_released_early = 0, notifications_suppressed = 1 WHERE id = ?",
+            libsql::params![now + 5000, now - 10, ps_b],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, '7')",
+            libsql::params![format!("embargo_release_gen:{ps_b}")],
+        )
+        .await
+        .unwrap();
+        db.create_patch(ps_a, "m-p1@example.org", 1, "diff1")
+            .await
+            .unwrap();
+        db.create_patch(ps_b, "m-p2@example.org", 2, "diff2")
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE messages SET in_reply_to = 'm-cover@example.org' WHERE message_id = 'm-p1@example.org'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "m-cover@example.org",
+            tid,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/2] mm: merge",
+            now - 51,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let merged = db
+            .create_patchset(
+                tid,
+                Some("m-cover@example.org"),
+                "m-cover@example.org",
+                "[PATCH 0/2] mm: merge",
+                "Dev <dev@example.org>",
+                now - 51,
+                2,
+                3,
+                "",
+                "",
+                None,
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged, ps_a);
+        let mut merged_gen = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM meta WHERE key = ?",
+                libsql::params![format!("embargo_release_gen:{ps_b}")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            merged_gen
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap(),
+            0
+        );
+        let row = db.read_pacing_patchset_row(ps_a).await.unwrap().unwrap();
+        assert_eq!(row.embargo_until, Some(now + 5000));
+        assert_eq!(row.visible_at, Some(now - 10));
+        assert!(!row.embargo_released_early);
+        assert!(db.is_patchset_notifications_suppressed(ps_a).await.unwrap());
+
+        // Merging an early-released half (at now - 5) with an orphan half carrying
+        // a later embargo (now + 5000) must keep the released half's timestamp.
+        let tid_e1 = db
+            .create_thread("me-p1@example.org", "[PATCH 1/2] mm: early merge", now - 40)
+            .await
+            .unwrap();
+        db.create_message(
+            "me-p1@example.org",
+            tid_e1,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 1/2] mm: early merge",
+            now - 40,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let pe_a = db
+            .create_patchset(
+                tid_e1,
+                Some("me-p1@example.org"),
+                "me-p1@example.org",
+                "[PATCH 1/2] mm: early merge",
+                "Dev <dev@example.org>",
+                now - 40,
+                2,
+                3,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_patchset_embargo_until(pe_a, now + 5000)
+            .await
+            .unwrap();
+        let tid_e2 = db
+            .create_thread("me-p2@example.org", "[PATCH 2/2] mm: early merge", now - 39)
+            .await
+            .unwrap();
+        db.create_message(
+            "me-p2@example.org",
+            tid_e2,
+            Some("me-cover@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 2/2] mm: early merge",
+            now - 39,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let pe_b = db
+            .create_patchset(
+                tid_e2,
+                Some("me-p2@example.org"),
+                "me-p2@example.org",
+                "[PATCH 2/2] mm: early merge",
+                "Dev <dev@example.org>",
+                now - 39,
+                2,
+                3,
+                "",
+                "",
+                None,
+                2,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "UPDATE patchsets SET embargo_until = ?, embargo_released_early = 1 WHERE id = ?",
+            libsql::params![now - 5, pe_b],
+        )
+        .await
+        .unwrap();
+        db.create_patch(pe_a, "me-p1@example.org", 1, "diff1")
+            .await
+            .unwrap();
+        db.create_patch(pe_b, "me-p2@example.org", 2, "diff2")
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE messages SET in_reply_to = 'me-cover@example.org' WHERE message_id = 'me-p1@example.org'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "me-cover@example.org",
+            tid_e1,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/2] mm: early merge",
+            now - 41,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let merged_e = db
+            .create_patchset(
+                tid_e1,
+                Some("me-cover@example.org"),
+                "me-cover@example.org",
+                "[PATCH 0/2] mm: early merge",
+                "Dev <dev@example.org>",
+                now - 41,
+                2,
+                3,
+                "",
+                "",
+                None,
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_e, pe_a);
+        let erow = db.read_pacing_patchset_row(pe_a).await.unwrap().unwrap();
+        assert_eq!(erow.embargo_until, Some(now - 5));
+        assert!(erow.embargo_released_early);
+    }
+
+    #[tokio::test]
+    async fn test_visible_at_and_respin_pacing_schedule_and_resets() {
+        let db = setup_db().await;
+        let maint_text = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+R:\tBob <bob@example.org>
+F:\tmm/
+";
+        let maint =
+            crate::maintainers::MaintainersIndex::from_reader(maint_text.as_bytes()).unwrap();
+        let acl = crate::settings::AclSettings::default();
+        let author = "Dev <dev@example.org>";
+        let now = 1_800_000_000_i64;
+        let hour = 3600_i64;
+
+        // v1 is never paced.
+        let (t1, v1, _) = insert_single_patch_version(
+            &db,
+            "p-v1@example.org",
+            None,
+            "[PATCH] mm: fix leak",
+            author,
+            now - 10 * hour,
+            Some(1),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(v1, 24, now - 10 * hour, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Reviewed & unembargoed v1 with visible_at = now - 2h -> v2 paced to visible_at + 24h.
+        db.execute(
+            "UPDATE patchsets SET status = 'Reviewed', visible_at = ? WHERE id = ?",
+            libsql::params![now - 2 * hour, v1],
+        )
+        .await
+        .unwrap();
+        let (_, v2, _) = insert_single_patch_version(
+            &db,
+            "p-v2@example.org",
+            None,
+            "[PATCH v2] mm: fix leak",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.get_previous_patchset_id_fresh(v2).await.unwrap(),
+            Some(v1)
+        );
+        assert_eq!(
+            db.apply_respin_pacing_at(v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            Some((now - 2 * hour) + 24 * hour)
+        );
+        // Existing longer static embargo wins (MAX).
+        db.set_patchset_embargo_until(v2, now + 48 * hour)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_patchset_embargo_until(v2).await.unwrap(),
+            Some(now + 48 * hour)
+        );
+
+        // Walk past Failed To Apply (v3) to v2 (still embargoed) -> v4 paced to effective_base + 24h.
+        let (_, v3, _) = insert_single_patch_version(
+            &db,
+            "p-v3@example.org",
+            None,
+            "[PATCH v3] mm: fix leak",
+            author,
+            now + 60,
+            Some(3),
+        )
+        .await;
+        db.update_patchset_status(v3, "Failed To Apply")
+            .await
+            .unwrap();
+        // v2 was Reviewed? Make v2 Reviewed & embargoed so we also exercise active embargo branch.
+        db.execute(
+            "UPDATE patchsets SET status = 'Reviewed', embargo_until = ? WHERE id = ?",
+            libsql::params![now + 48 * hour, v2],
+        )
+        .await
+        .unwrap();
+        let (_, v4, _) = insert_single_patch_version(
+            &db,
+            "p-v4@example.org",
+            None,
+            "[PATCH v4] mm: fix leak",
+            author,
+            now + 120,
+            Some(4),
+        )
+        .await;
+        // Forged future base_time is clamped to now + 120.
+        assert_eq!(
+            db.apply_respin_pacing_at(
+                v4,
+                24,
+                now + 999 * hour,
+                now + 120,
+                None,
+                &acl,
+                Some(&maint)
+            )
+            .await
+            .unwrap(),
+            Some(now + 120 + 24 * hour)
+        );
+        // Historical backfill (base_time > 24h before now) is skipped.
+        assert_eq!(
+            db.apply_respin_pacing_at(v4, 24, now - 48 * hour, now + 120, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+        // Disabled (0h) is skipped.
+        assert_eq!(
+            db.apply_respin_pacing_at(v4, 0, now + 120, now + 120, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Early release of v1 resets pacing for a child of v1.
+        db.execute(
+            "UPDATE patchsets SET embargo_released_early = 1 WHERE id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE patchsets SET status = 'Pending', previous_patchset_id = ?, embargo_until = NULL WHERE id = ?",
+            libsql::params![v1, v2],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Maintainer reply (nested under Sashiko + author note) resets pacing; spoofed & self replies do not.
+        db.execute(
+            "UPDATE patchsets SET embargo_released_early = 0 WHERE id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "sashiko-outbox-9@sashiko.dev",
+            t1,
+            Some("p-v1@example.org"),
+            "Sashiko <sashiko-bot@kernel.org>",
+            "Re: [PATCH] mm: fix leak",
+            now - 1800,
+            "review",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "self-reply@example.org",
+            t1,
+            Some("sashiko-outbox-9@sashiko.dev"),
+            "Dev <dev+tag@example.org>",
+            "Re: [PATCH] mm: fix leak",
+            now - 1200,
+            "thanks",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "spoof-reply@example.org",
+            t1,
+            Some("self-reply@example.org"),
+            "\"<alice@example.org>\" <evil@example.com>",
+            "Re: [PATCH] mm: fix leak",
+            now - 900,
+            "lgtm",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Still no real maintainer reply -> still paced.
+        assert!(
+            db.apply_respin_pacing_at(v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        db.execute(
+            "UPDATE patchsets SET embargo_until = NULL WHERE id = ?",
+            libsql::params![v2],
+        )
+        .await
+        .unwrap();
+        // Real reviewer (R:) replies under the author's note -> resets pacing.
+        db.create_message(
+            "bob-reply@example.org",
+            t1,
+            Some("self-reply@example.org"),
+            "Bob <bob@example.org>",
+            "Re: [PATCH] mm: fix leak",
+            now - 600,
+            "looks good",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Maintainer-authored series is never paced.
+        let (_, _, _) = insert_single_patch_version(
+            &db,
+            "m-v1@example.org",
+            None,
+            "[PATCH] mm: maint change",
+            "Alice <alice@example.org>",
+            now - 300,
+            Some(1),
+        )
+        .await;
+        let (_, m_v2, _) = insert_single_patch_version(
+            &db,
+            "m-v2@example.org",
+            None,
+            "[PATCH v2] mm: maint change",
+            "Alice <alice@example.org>",
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(m_v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Expired visible_at window (> 24h) is not paced.
+        let (_, o_v1, _) = insert_single_patch_version(
+            &db,
+            "o-v1@example.org",
+            None,
+            "[PATCH] mm: old change",
+            author,
+            now - 48 * hour,
+            Some(1),
+        )
+        .await;
+        db.execute(
+            "UPDATE patchsets SET status = 'Reviewed', visible_at = ? WHERE id = ?",
+            libsql::params![now - 25 * hour, o_v1],
+        )
+        .await
+        .unwrap();
+        let (_, o_v2, _) = insert_single_patch_version(
+            &db,
+            "o-v2@example.org",
+            None,
+            "[PATCH v2] mm: old change",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(o_v2, 24, now, now, None, &acl, Some(&maint))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // clear_patchset_embargo stamps visible_at = MIN(embargo_until, now) for Reviewed.
+        let real_now = chrono::Utc::now().timestamp();
+        let (_, c_clean, _) = insert_single_patch_version(
+            &db,
+            "c-clean@example.org",
+            None,
+            "[PATCH] mm: clean clear",
+            author,
+            real_now - 600,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until(c_clean, real_now + 86_400)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(c_clean, "Reviewed")
+            .await
+            .unwrap();
+        // Still actively embargoed -> visible_at remains NULL.
+        assert_eq!(
+            db.read_pacing_patchset_row(c_clean)
+                .await
+                .unwrap()
+                .unwrap()
+                .visible_at,
+            None
+        );
+        db.clear_patchset_embargo(c_clean).await.unwrap();
+        let clean_vis = db
+            .read_pacing_patchset_row(c_clean)
+            .await
+            .unwrap()
+            .unwrap()
+            .visible_at
+            .expect("visible_at stamped on clear");
+        assert!(clean_vis >= real_now && clean_vis <= real_now + 10);
+
+        let (_, c_exp, _) = insert_single_patch_version(
+            &db,
+            "c-exp@example.org",
+            None,
+            "[PATCH] mm: expired clear",
+            author,
+            real_now - 7200,
+            Some(1),
+        )
+        .await;
+        db.execute(
+            "UPDATE patchsets SET status = 'Reviewed', embargo_until = ? WHERE id = ?",
+            libsql::params![real_now - 3600, c_exp],
+        )
+        .await
+        .unwrap();
+        db.clear_patchset_embargo(c_exp).await.unwrap();
+        assert_eq!(
+            db.read_pacing_patchset_row(c_exp)
+                .await
+                .unwrap()
+                .unwrap()
+                .visible_at,
+            Some(real_now - 3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_superseded_embargoed_patchset_suppression_and_outbox_guards() {
+        let db = setup_db().await;
+        let author = "Dev <dev@example.org>";
+        let now = chrono::Utc::now().timestamp();
+
+        let (t1, v1, v1_p1) = insert_single_patch_version(
+            &db,
+            "sup-v1@example.org",
+            None,
+            "[PATCH] mm: suppress test",
+            author,
+            now - 600,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until(v1, now + 86_400)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(v1, "Reviewed")
+            .await
+            .unwrap();
+        // Seed a Sent row (must survive), a Pending patchset row (must cancel), and a stale Sending row (must cancel on sweep).
+        db.execute(
+            "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (?, 'Sent', '[]', '[]', 's', 'm', 'm', 'b', ?)",
+            libsql::params![v1_p1, now - 100],
+        )
+        .await
+        .unwrap();
+        let pending_id = db
+            .query_returning_i64(
+                "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+                 VALUES (NULL, ?, 'patchset_failure', 'Pending', '[]', '[]', 's', 'm', 'm', 'b', ?)
+                 RETURNING id",
+                libsql::params![v1, now - 50],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let ghost_id = db
+            .query_returning_i64(
+                "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, locked_at, created_at)
+                 VALUES (NULL, ?, 'patchset_summary', 'Sending', '[]', '[]', 's', 'm', 'm', 'b', ?, ?)
+                 RETURNING id",
+                libsql::params![v1, now - 1200, now - 1200],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Ingesting v2 links & supersedes v1 without clearing v1's embargo_until.
+        let (_, v2, _) = insert_single_patch_version(
+            &db,
+            "sup-v2@example.org",
+            None,
+            "[PATCH v2] mm: suppress test",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.get_previous_patchset_id_fresh(v2).await.unwrap(),
+            Some(v1)
+        );
+        assert_eq!(
+            db.get_patchset_status(v1).await.unwrap().as_deref(),
+            Some("Reviewed")
+        );
+        assert_eq!(
+            db.get_patchset_embargo_until(v1).await.unwrap(),
+            Some(now + 86_400)
+        );
+        assert!(db.is_patchset_notifications_suppressed(v1).await.unwrap());
+
+        let get_status = |id: i64| {
+            let db = db.clone();
+            async move {
+                let mut rows = db
+                    .conn
+                    .query(
+                        "SELECT status FROM email_outbox WHERE id = ?",
+                        libsql::params![id],
+                    )
+                    .await
+                    .unwrap();
+                rows.next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<String>(0)
+                    .unwrap()
+            }
+        };
+        assert_eq!(get_status(pending_id).await, "Cancelled");
+        // In-flight Sending row is untouched by cancel_outbox_for_patchset.
+        assert_eq!(get_status(ghost_id).await, "Sending");
+        let mut sent_rows = db
+            .conn
+            .query(
+                "SELECT status FROM email_outbox WHERE patch_id = ?",
+                libsql::params![v1_p1],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "Sent"
+        );
+
+        // sweep_ghost_emails cancels the stale Sending row instead of resurrecting it to Pending.
+        assert_eq!(db.sweep_ghost_emails().await.unwrap(), 0);
+        assert_eq!(get_status(ghost_id).await, "Cancelled");
+
+        // insert_*_email_outbox rejects suppressed patchsets.
+        db.create_message(
+            "sup-v1-p2@example.org",
+            t1,
+            Some("sup-v1@example.org"),
+            author,
+            "[PATCH] mm: suppress test p2",
+            now - 599,
+            "body",
+            "linux-mm@kvack.org",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let v1_p2 = db
+            .create_patch(v1, "sup-v1-p2@example.org", 2, "diff\n")
+            .await
+            .unwrap();
+        assert!(
+            !db.insert_review_email_outbox(
+                v1_p2, "Pending", "[]", "[]", "s", "m", "m", "b", None, 0,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.insert_patchset_email_outbox(
+                v1,
+                EmailKind::PatchsetSummary,
+                "Pending",
+                "[]",
+                "[]",
+                "s",
+                "m",
+                "m",
+                "b",
+            )
+            .await
+            .unwrap()
+        );
+        // A pre-existing Pending row on a suppressed patchset is cancelled by lock_pending_email.
+        let stray_id = db
+            .query_returning_i64(
+                "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+                 VALUES (NULL, ?, 'patchset_summary', 'Pending', '[]', '[]', 's', 'm', 'm', 'b', ?)
+                 RETURNING id",
+                libsql::params![v1, now],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.lock_pending_email().await.unwrap().is_none());
+        assert_eq!(get_status(stray_id).await, "Cancelled");
+
+        // Claiming expired embargo reports Suppressed (not Release).
+        db.set_patchset_embargo_until(v1, now - 10).await.unwrap();
+        assert_eq!(
+            db.claim_patchset_embargo_release_state(v1, now)
+                .await
+                .unwrap(),
+            EmbargoReleaseClaim::Suppressed
+        );
+
+        // Explicit rerun clears notifications_suppressed.
+        db.rerun_patchset(v1).await.unwrap();
+        assert!(!db.is_patchset_notifications_suppressed(v1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_patchset_has_maintainer_reply_skips_v2_and_fails_closed_at_bound() {
+        let db = setup_db().await;
+        let maint_text = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+F:\tmm/
+";
+        let maint =
+            crate::maintainers::MaintainersIndex::from_reader(maint_text.as_bytes()).unwrap();
+        let acl = crate::settings::AclSettings::default();
+        let author = "Dev <dev@example.org>";
+
+        let (t1, v1, _) = insert_single_patch_version(
+            &db,
+            "r-v1@example.org",
+            None,
+            "[PATCH] mm: thread guard",
+            author,
+            1000,
+            Some(1),
+        )
+        .await;
+        // v2 threaded under v1; a maintainer replies to v2, NOT v1.
+        let (_, _, _) = insert_single_patch_version(
+            &db,
+            "r-v2@example.org",
+            Some("r-v1@example.org"),
+            "[PATCH v2] mm: thread guard",
+            author,
+            2000,
+            Some(2),
+        )
+        .await;
+        db.create_message(
+            "alice-on-v2@example.org",
+            t1,
+            Some("r-v2@example.org"),
+            "Alice <alice@example.org>",
+            "Re: [PATCH v2] mm: thread guard",
+            2100,
+            "lgtm",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !db.patchset_has_maintainer_reply(v1, &[author], &[], &acl, Some(&maint))
+                .await
+                .unwrap()
+        );
+
+        // 256 non-maintainer replies before Alice's 257th fail closed (false).
+        for i in 0..256 {
+            db.create_message(
+                &format!("noise-{i}@example.org"),
+                t1,
+                Some("r-v1@example.org"),
+                "User <user@example.org>",
+                "Re: [PATCH] mm: thread guard",
+                1001 + i,
+                "ping",
+                "",
+                "",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        db.create_message(
+            "alice-257@example.org",
+            t1,
+            Some("r-v1@example.org"),
+            "Alice <alice@example.org>",
+            "Re: [PATCH] mm: thread guard",
+            1500,
+            "late reply",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !db.patchset_has_maintainer_reply(v1, &[author], &[], &acl, Some(&maint))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_patchwork_and_forge_suppression_guards_and_pacing_edge_cases() {
+        let db = setup_db().await;
+        let author = "Dev <dev@example.org>";
+        let now = chrono::Utc::now().timestamp();
+        let acl = crate::settings::AclSettings::default();
+        let maint_text = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+F:\tmm/
+";
+        let maint =
+            crate::maintainers::MaintainersIndex::from_reader(maint_text.as_bytes()).unwrap();
+
+        let (t1, v1, _) = insert_single_patch_version(
+            &db,
+            "pw-v1@example.org",
+            None,
+            "[PATCH] mm: pw guard",
+            author,
+            now - 600,
+            Some(1),
+        )
+        .await;
+        // Seed API-mode Patchwork row and email-mode Patchwork row before
+        // embargoing v1 (simulating rows queued before a late cover letter),
+        // then embargo, complete, and seed an embargoed forge row.
+        db.insert_patchwork_outbox(
+            v1,
+            "pw-v1@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "ok",
+            "https://sashiko.dev/1",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_notification(
+            v1,
+            "Pending",
+            "pw-bot@example.org",
+            "Re: [PATCH] mm: pw guard",
+            "pw-v1@example.org",
+            "pw-v1@example.org",
+            "check ok",
+        )
+        .await
+        .unwrap();
+        db.set_patchset_embargo_until(v1, now + 3600).await.unwrap();
+        db.complete_patchset_review_status(v1, "Reviewed")
+            .await
+            .unwrap();
+        db.insert_forge_outbox(
+            v1,
+            "github",
+            "org/repo",
+            7,
+            Some("abc"),
+            "body",
+            "https://sashiko.dev/1",
+            "Embargoed",
+        )
+        .await
+        .unwrap();
+
+        // Email-mode Patchwork stored patchset_id so suppression cancels it.
+        let mut pw_email_ps = db
+            .conn
+            .query(
+                "SELECT patchset_id FROM email_outbox WHERE patch_id IS NULL AND to_addresses LIKE '%pw-bot@example.org%'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pw_email_ps
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap(),
+            v1
+        );
+
+        assert!(
+            db.suppress_superseded_patchset_notifications(v1)
+                .await
+                .unwrap()
+        );
+
+        // insert_patchwork_outbox must NOT revive the Cancelled row when suppressed.
+        db.insert_patchwork_outbox(
+            v1,
+            "pw-v1@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "revive attempt",
+            "https://sashiko.dev/1",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        let mut pw_st = db
+            .conn
+            .query(
+                "SELECT status FROM patchwork_outbox WHERE patch_msg_id = 'pw-v1@example.org'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pw_st
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "Cancelled"
+        );
+
+        // lock_pending_patchwork cancels a Pending row on a suppressed patchset.
+        db.execute(
+            "UPDATE patchwork_outbox SET status = 'Pending' WHERE patch_msg_id = 'pw-v1@example.org'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(db.lock_pending_patchwork().await.unwrap().is_none());
+        let mut pw_st2 = db
+            .conn
+            .query(
+                "SELECT status FROM patchwork_outbox WHERE patch_msg_id = 'pw-v1@example.org'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pw_st2
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "Cancelled"
+        );
+
+        // sweep_ghost_patchwork cancels a stale Sending row on a suppressed patchset.
+        db.execute(
+            "UPDATE patchwork_outbox SET status = 'Sending', locked_at = ? WHERE patch_msg_id = 'pw-v1@example.org'",
+            libsql::params![now - 1200],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.sweep_ghost_patchwork().await.unwrap(), 0);
+        let mut pw_st3 = db
+            .conn
+            .query(
+                "SELECT status FROM patchwork_outbox WHERE patch_msg_id = 'pw-v1@example.org'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pw_st3
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "Cancelled"
+        );
+
+        // If another live unsuppressed patchset shares the same message_id, Patchwork is allowed.
+        let t_live = db
+            .create_thread(
+                "pw-live-cov@example.org",
+                "[PATCH] mm: live twin",
+                now - 500,
+            )
+            .await
+            .unwrap();
+        db.create_message(
+            "pw-live-cov@example.org",
+            t_live,
+            None,
+            "Other <other@example.org>",
+            "[PATCH] mm: live twin",
+            now - 500,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_live = db
+            .create_patchset(
+                t_live,
+                Some("pw-live-cov@example.org"),
+                "pw-live-cov@example.org",
+                "[PATCH] mm: live twin",
+                "Other <other@example.org>",
+                now - 500,
+                1,
+                3,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "INSERT INTO patches (patchset_id, message_id, part_index, diff) VALUES (?, 'pw-v1@example.org', 1, 'd')",
+            libsql::params![ps_live],
+        )
+        .await
+        .unwrap();
+        // Suppressed v1 must NOT revive the row even though ps_live shares the
+        // same patch message_id; ps_live itself may enqueue it.
+        db.insert_patchwork_outbox(
+            v1,
+            "pw-v1@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "suppressed twin must stay blocked",
+            "https://sashiko.dev/sup",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        assert!(db.lock_pending_patchwork().await.unwrap().is_none());
+
+        db.insert_patchwork_outbox(
+            ps_live,
+            "pw-v1@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "live twin ok",
+            "https://sashiko.dev/live",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        assert!(db.lock_pending_patchwork().await.unwrap().is_some());
+
+        // Email-mode Patchwork row was cancelled on suppression and new inserts are rejected.
+        db.insert_patchwork_notification(
+            v1,
+            "Pending",
+            "pw-bot@example.org",
+            "Re: [PATCH] mm: pw guard NEW",
+            "pw-v1@example.org",
+            "pw-v1@example.org",
+            "should be skipped",
+        )
+        .await
+        .unwrap();
+        let mut pw_em_cnt = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patch_id IS NULL AND patchset_id = ? AND status = 'Pending'",
+                libsql::params![v1],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pw_em_cnt
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap(),
+            0
+        );
+
+        // Suppression also blocks Patchwork inserts after embargo_until is NULL.
+        db.execute(
+            "UPDATE patchsets SET embargo_until = NULL WHERE id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_outbox(
+            v1,
+            "pw-v1@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "suppressed unembargoed",
+            "https://sashiko.dev/sup2",
+            "sashiko-sup",
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_notification(
+            v1,
+            "Pending",
+            "pw-bot@example.org",
+            "Re: [PATCH] mm: pw guard NEW 2",
+            "pw-v1@example.org",
+            "pw-v1@example.org",
+            "should stay skipped",
+        )
+        .await
+        .unwrap();
+        let sup_pw_cnt: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM patchwork_outbox WHERE context = 'sashiko-sup'",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(sup_pw_cnt, 0);
+        let sup_em_cnt: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patch_id IS NULL AND patchset_id = ? AND status = 'Pending'",
+                libsql::params![v1],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(sup_em_cnt, 0);
+
+        // release_embargoed_forge_outbox skips suppressed patchsets (even if still Embargoed).
+        db.execute(
+            "UPDATE forge_outbox SET status = 'Embargoed' WHERE patchset_id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.release_embargoed_forge_outbox(v1).await.unwrap(), 0);
+        db.execute(
+            "UPDATE patchsets SET notifications_suppressed = 0 WHERE id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.release_embargoed_forge_outbox(v1).await.unwrap(), 1);
+
+        // u32::MAX overflow safety (no panic or negative wrap).
+        let (_, _, _) = insert_single_patch_version(
+            &db,
+            "ovf-v1@example.org",
+            None,
+            "[PATCH] mm: overflow",
+            author,
+            now - 100,
+            Some(1),
+        )
+        .await;
+        let (_, ovf_v2, _) = insert_single_patch_version(
+            &db,
+            "ovf-v2@example.org",
+            None,
+            "[PATCH v2] mm: overflow",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        let ovf_until = db
+            .apply_respin_pacing_at(ovf_v2, u32::MAX, now, now, None, &acl, None)
+            .await
+            .unwrap()
+            .expect("u32::MAX pacing should succeed without wrap");
+        assert!(ovf_until > now);
+
+        // Unembargoed Cancelled ancestor: recent -> paced, old -> not paced.
+        let (_, can_old, _) = insert_single_patch_version(
+            &db,
+            "can-old@example.org",
+            None,
+            "[PATCH] mm: cancelled old",
+            author,
+            now - 48 * 3600,
+            Some(1),
+        )
+        .await;
+        db.cancel_patchset(can_old, true).await.unwrap();
+        let (_, can_old_v2, _) = insert_single_patch_version(
+            &db,
+            "can-old-v2@example.org",
+            None,
+            "[PATCH v2] mm: cancelled old",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(can_old_v2, 24, now, now, None, &acl, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let (_, can_rec, _) = insert_single_patch_version(
+            &db,
+            "can-rec@example.org",
+            None,
+            "[PATCH] mm: cancelled recent",
+            author,
+            now - 300,
+            Some(1),
+        )
+        .await;
+        db.cancel_patchset(can_rec, true).await.unwrap();
+        let (_, can_rec_v2, _) = insert_single_patch_version(
+            &db,
+            "can-rec-v2@example.org",
+            None,
+            "[PATCH v2] mm: cancelled recent",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(can_rec_v2, 24, now, now, None, &acl, None)
+                .await
+                .unwrap(),
+            Some(now + 24 * 3600)
+        );
+
+        // All-failed ancestor chain -> None.
+        let (_, fail_v1, _) = insert_single_patch_version(
+            &db,
+            "fail-v1@example.org",
+            None,
+            "[PATCH] mm: all failed",
+            author,
+            now - 300,
+            Some(1),
+        )
+        .await;
+        db.update_patchset_status(fail_v1, "Failed To Apply")
+            .await
+            .unwrap();
+        let (_, fail_v2, _) = insert_single_patch_version(
+            &db,
+            "fail-v2@example.org",
+            None,
+            "[PATCH v2] mm: all failed",
+            author,
+            now,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.apply_respin_pacing_at(fail_v2, 24, now, now, None, &acl, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Cycle in Failed ancestors -> terminates and returns None.
+        let cyc_a = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts)
+                 VALUES ('[PATCH] cyc a', 'Failed', ?, ?, 1, 1) RETURNING id",
+                libsql::params![author, now - 200],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let cyc_b = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts, previous_patchset_id)
+                 VALUES ('[PATCH] cyc b', 'Failed', ?, ?, 1, 1, ?) RETURNING id",
+                libsql::params![author, now - 100, cyc_a],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "UPDATE patchsets SET previous_patchset_id = ? WHERE id = ?",
+            libsql::params![cyc_b, cyc_a],
+        )
+        .await
+        .unwrap();
+        let cyc_cur = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts, previous_patchset_id)
+                 VALUES ('[PATCH] cyc cur', 'Pending', ?, ?, 1, 1, ?) RETURNING id",
+                libsql::params![author, now, cyc_b],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(cyc_cur, 24, now, now, None, &acl, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 32-hop limit: 32 Failed hops before a recent Pending root returns None.
+        let mut prev = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts)
+                 VALUES ('[PATCH] hop root', 'Pending', ?, ?, 1, 1) RETURNING id",
+                libsql::params![author, now - 500],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for i in 0..32 {
+            prev = db
+                .query_returning_i64(
+                    "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts, previous_patchset_id)
+                     VALUES (?, 'Failed', ?, ?, 1, 1, ?) RETURNING id",
+                    libsql::params![format!("[PATCH] hop {i}"), author, now - 400 + i, prev],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let hop_cur = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts, previous_patchset_id)
+                 VALUES ('[PATCH] hop cur', 'Pending', ?, ?, 1, 1, ?) RETURNING id",
+                libsql::params![author, now, prev],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(hop_cur, 24, now, now, None, &acl, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // incoming_message_id prevents walking into a reply attached to an uninserted part.
+        db.execute(
+            "UPDATE patchsets SET status = 'Pending', embargo_until = NULL WHERE id = ?",
+            libsql::params![v1],
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "incoming-p2@example.org",
+            t1,
+            Some("pw-v1@example.org"),
+            author,
+            "[PATCH v2 2/2] mm: pw guard",
+            now - 10,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "alice-on-incoming-p2@example.org",
+            t1,
+            Some("incoming-p2@example.org"),
+            "Alice <alice@example.org>",
+            "Re: [PATCH v2 2/2] mm: pw guard",
+            now - 5,
+            "lgtm",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let v2_cur = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts, previous_patchset_id, cover_letter_message_id)
+                 VALUES ('[PATCH v2 0/2] mm: pw guard', 'Incomplete', ?, ?, 2, 0, ?, NULL) RETURNING id",
+                libsql::params![author, now, v1],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.apply_respin_pacing_at(
+                v2_cur,
+                24,
+                now,
+                now,
+                Some("incoming-p2@example.org"),
+                &acl,
+                Some(&maint),
+            )
+            .await
+            .unwrap(),
+            Some(now + 24 * 3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_patchset_has_maintainer_reply_skips_260_submissions_and_uses_indexes() {
+        let db = setup_db().await;
+        let maint_text = "\
+Maintainers List
+----------------
+
+MEMORY MAPPING
+M:\tAlice <alice@example.org>
+F:\tmm/
+";
+        let maint =
+            crate::maintainers::MaintainersIndex::from_reader(maint_text.as_bytes()).unwrap();
+        let acl = crate::settings::AclSettings::default();
+        let author = "Dev <dev@example.org>";
+
+        let tid = db
+            .create_thread("big-cov@example.org", "[PATCH 0/260] mm: huge", 1000)
+            .await
+            .unwrap();
+        db.create_message(
+            "big-cov@example.org",
+            tid,
+            None,
+            author,
+            "[PATCH 0/260] mm: huge",
+            1000,
+            "cover",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_id = db
+            .create_patchset(
+                tid,
+                Some("big-cov@example.org"),
+                "big-cov@example.org",
+                "[PATCH 0/260] mm: huge",
+                author,
+                1000,
+                260,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for i in 1..=260u32 {
+            let mid = format!("big-p{i}@example.org");
+            db.create_message(
+                &mid,
+                tid,
+                Some("big-cov@example.org"),
+                author,
+                &format!("[PATCH {i}/260] mm: part {i}"),
+                1000 + i64::from(i),
+                "",
+                "",
+                "",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO patches (patchset_id, message_id, part_index, diff) VALUES (?, ?, ?, 'd')",
+                libsql::params![ps_id, mid, i64::from(i)],
+            )
+            .await
+            .unwrap();
+        }
+        // Also ensure an extra_skip_msg_ids entry does not displace the reply.
+        db.create_message(
+            "big-v2-cov@example.org",
+            tid,
+            Some("big-cov@example.org"),
+            author,
+            "[PATCH v2 0/260] mm: huge",
+            1500,
+            "v2",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_message(
+            "alice-after-260@example.org",
+            tid,
+            Some("big-cov@example.org"),
+            "Alice <alice@example.org>",
+            "Re: [PATCH 0/260] mm: huge",
+            2000,
+            "Reviewed-by: Alice",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.patchset_has_maintainer_reply(
+                ps_id,
+                &[author],
+                &["<big-v2-cov@example.org>"],
+                &acl,
+                Some(&maint),
+            )
+            .await
+            .unwrap(),
+            "260 own patches must not exhaust the maintainer-reply BFS budget"
+        );
+
+        async fn collect_plan(mut rows: libsql::Rows) -> String {
+            let mut details = Vec::new();
+            while let Some(r) = rows.next().await.unwrap() {
+                details.push(r.get::<String>(3).unwrap());
+            }
+            details.join("\n")
+        }
+
+        let bfs_plan = collect_plan(
+            db.read_conn()
+                .query(
+                    "EXPLAIN QUERY PLAN
+                     SELECT m.id, m.message_id, m.in_reply_to, m.references_hdr,
+                            COALESCE(m.author, ''), COALESCE(m.subject, ''), COALESCE(m.date, 0)
+                       FROM messages m
+                      WHERE m.in_reply_to IS NOT NULL
+                        AND m.in_reply_to IN (SELECT value FROM json_each(?1))
+                        AND m.message_id NOT IN (SELECT value FROM json_each(?2))
+                        AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = m.message_id)
+                        AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = TRIM(TRIM(TRIM(m.message_id), '<>')))
+                        AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = '<' || TRIM(TRIM(TRIM(m.message_id), '<>')) || '>')
+                        AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = m.message_id)
+                        AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = TRIM(TRIM(TRIM(m.message_id), '<>')))
+                        AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = '<' || TRIM(TRIM(TRIM(m.message_id), '<>')) || '>')
+                      ORDER BY m.date ASC, m.id ASC
+                      LIMIT ?3",
+                    libsql::params![r#"["big-cov@example.org"]"#, "[]", 256i64],
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(bfs_plan.contains("idx_messages_in_reply_to"), "{bfs_plan}");
+        assert!(bfs_plan.contains("idx_patches_message_id"), "{bfs_plan}");
+        assert!(
+            bfs_plan.contains("idx_patchsets_cover_message_id"),
+            "{bfs_plan}"
+        );
+        assert!(!bfs_plan.contains("SCAN m"), "{bfs_plan}");
+        assert!(!bfs_plan.contains("SCAN p"), "{bfs_plan}");
+        assert!(!bfs_plan.contains("SCAN ps"), "{bfs_plan}");
+
+        let pw_plan = collect_plan(
+            db.read_conn()
+                .query(
+                    "EXPLAIN QUERY PLAN
+                     SELECT 1 FROM email_outbox
+                      WHERE patchset_id = ?1
+                        AND patch_id IS NULL
+                        AND to_addresses = ?2
+                        AND subject = ?3
+                        AND in_reply_to = ?4
+                        AND status != 'Cancelled'
+                      UNION ALL
+                     SELECT 1 FROM email_outbox
+                      WHERE patch_id IS NULL
+                        AND patchset_id IS NULL
+                        AND in_reply_to = ?4
+                        AND to_addresses = ?2
+                        AND subject = ?3
+                        AND status != 'Cancelled'
+                      LIMIT 1",
+                    libsql::params![ps_id, r#"["pw@example.org"]"#, "subj", "msg"],
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            pw_plan.contains("idx_email_outbox_patchset_id"),
+            "{pw_plan}"
+        );
+        assert!(
+            pw_plan.contains("idx_email_outbox_legacy_null_patchset"),
+            "{pw_plan}"
+        );
+        assert!(!pw_plan.contains("SCAN email_outbox"), "{pw_plan}");
+    }
+
+    #[tokio::test]
+    async fn test_suppress_unembargoed_and_preexisting_disclosures_and_clean_guard() {
+        let db = setup_db().await;
+        let author = "Dev <dev@example.org>";
+        let now = chrono::Utc::now().timestamp();
+        let make_disclosure = |fp: &str| NewPreexistingDisclosure {
+            fingerprint: fp.to_string(),
+            problem: "related bug".to_string(),
+            severity: Severity::High,
+            relation: DisclosureRelation::SameCode,
+            locations_json: "[]".to_string(),
+            bug_key_json: "{}".to_string(),
+            report_text: "note".to_string(),
+            files: vec!["mm/foo.c".to_string()],
+            bug_id: None,
+            bugid: None,
+        };
+        let count_disclosures = |mid: &'static str| {
+            let db = db.clone();
+            async move {
+                db.conn
+                    .query(
+                        "SELECT COUNT(*) FROM preexisting_disclosures WHERE patch_message_id = ?",
+                        libsql::params![mid],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<i64>(0)
+                    .unwrap()
+            }
+        };
+
+        // 1. Non-terminal patchset: returns false and leaves outbox/disclosures alone.
+        let (_, pend_ps, pend_p) = insert_single_patch_version(
+            &db,
+            "sup-pend@example.org",
+            None,
+            "[PATCH] mm: pending",
+            author,
+            now - 100,
+            Some(1),
+        )
+        .await;
+        db.reserve_preexisting_disclosures(
+            "sup-pend@example.org",
+            &[make_disclosure("fp-pend")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.insert_review_email_outbox(
+                pend_p,
+                "Pending",
+                "[]",
+                "[]",
+                "s",
+                "m",
+                "m",
+                "b",
+                Some("sup-pend@example.org"),
+                0,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.suppress_superseded_patchset_notifications(pend_ps)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.is_patchset_notifications_suppressed(pend_ps)
+                .await
+                .unwrap()
+        );
+        assert!(db.has_active_email_outbox_for_patch(pend_p).await.unwrap());
+        assert_eq!(count_disclosures("sup-pend@example.org").await, 1);
+
+        // 2. Unembargoed terminal patchset: sets notifications_suppressed, clears
+        // stamped disclosure of cancelled Pending email, keeps Sent disclosure.
+        let (tu, unemb_ps, unemb_p1) = insert_single_patch_version(
+            &db,
+            "sup-unemb-p1@example.org",
+            None,
+            "[PATCH] mm: unemb",
+            author,
+            now - 200,
+            Some(1),
+        )
+        .await;
+        db.create_message(
+            "sup-unemb-p2@example.org",
+            tu,
+            Some("sup-unemb-p1@example.org"),
+            author,
+            "[PATCH 2/2] mm: unemb",
+            now - 199,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let unemb_p2 = db
+            .create_patch(unemb_ps, "sup-unemb-p2@example.org", 2, "diff\n")
+            .await
+            .unwrap();
+        db.reserve_preexisting_disclosures(
+            "sup-unemb-p1@example.org",
+            &[make_disclosure("fp-unemb-pending")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        db.reserve_preexisting_disclosures(
+            "sup-unemb-p2@example.org",
+            &[make_disclosure("fp-unemb-sent")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.insert_review_email_outbox(
+                unemb_p1,
+                "Pending",
+                "[]",
+                "[]",
+                "s",
+                "m",
+                "m",
+                "b",
+                Some("sup-unemb-p1@example.org"),
+                0,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            db.insert_review_email_outbox(
+                unemb_p2,
+                "Pending",
+                "[]",
+                "[]",
+                "s",
+                "m",
+                "m",
+                "b",
+                Some("sup-unemb-p2@example.org"),
+                0,
+            )
+            .await
+            .unwrap()
+        );
+        db.execute(
+            "UPDATE email_outbox SET status = 'Sent' WHERE patch_id = ?",
+            libsql::params![unemb_p2],
+        )
+        .await
+        .unwrap();
+        db.complete_patchset_review_status(unemb_ps, "Reviewed")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(unemb_ps)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.is_patchset_notifications_suppressed(unemb_ps)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count_disclosures("sup-unemb-p1@example.org").await, 0);
+        assert_eq!(count_disclosures("sup-unemb-p2@example.org").await, 1);
+        assert!(
+            !db.insert_patchset_email_outbox(
+                unemb_ps,
+                EmailKind::PatchsetSummary,
+                "Pending",
+                "[]",
+                "[]",
+                "s",
+                "m",
+                "m",
+                "b",
+            )
+            .await
+            .unwrap()
+        );
+
+        // 3. Embargoed Reviewed patchset with only an unstamped disclosure:
+        // suppression releases the disclosure (unless shared with a live twin)
+        // AND CLEAN_PATCHSET_PREDICATE prevents early release before expiry.
+        let (te, emb_ps, emb_p) = insert_single_patch_version(
+            &db,
+            "sup-emb-p1@example.org",
+            None,
+            "[PATCH] mm: emb rel",
+            author,
+            now - 300,
+            Some(1),
+        )
+        .await;
+        let _ = te;
+        let rev_id = db
+            .create_review(emb_ps, Some(emb_p), "mock", "model", None, None)
+            .await
+            .unwrap();
+        db.complete_review(rev_id, "Reviewed", "ok", None, None, None, None)
+            .await
+            .unwrap();
+        db.reserve_preexisting_disclosures(
+            "sup-emb-p1@example.org",
+            &[make_disclosure("fp-emb")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        db.set_patchset_embargo_until(emb_ps, now + 86_400)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(emb_ps, "Reviewed")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(emb_ps)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count_disclosures("sup-emb-p1@example.org").await, 0);
+        // Must remain hidden while embargo_until is still in the future.
+        assert!(
+            !db.get_releasable_embargoed_patchsets(now, 50)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.id == emb_ps)
+        );
+        assert_eq!(
+            db.claim_patchset_embargo_release_with_token(emb_ps, now)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Shared unstamped disclosure with a live unsuppressed twin survives.
+        let (_, twin_a, _) = insert_single_patch_version(
+            &db,
+            "sup-shared@example.org",
+            None,
+            "[PATCH] mm: shared",
+            author,
+            now - 400,
+            Some(1),
+        )
+        .await;
+        let twin_b = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts)
+                 VALUES ('[PATCH] mm: shared twin', 'Pending', 'Other <o@example.org>', ?, 1, 1) RETURNING id",
+                libsql::params![now - 350],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "INSERT INTO patches (patchset_id, message_id, part_index, diff) VALUES (?, 'sup-shared@example.org', 1, 'd')",
+            libsql::params![twin_b],
+        )
+        .await
+        .unwrap();
+        db.reserve_preexisting_disclosures(
+            "sup-shared@example.org",
+            &[make_disclosure("fp-shared")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        db.complete_patchset_review_status(twin_a, "Reviewed")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(twin_a)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count_disclosures("sup-shared@example.org").await, 1);
+
+        // Expired suppressed embargo clears cleanly and releases any late disclosure.
+        db.reserve_preexisting_disclosures(
+            "sup-emb-p1@example.org",
+            &[make_disclosure("fp-emb-late")],
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        db.set_patchset_embargo_until(emb_ps, now - 10)
+            .await
+            .unwrap();
+        let (mode, tok) = db
+            .claim_patchset_embargo_release_with_token(emb_ps, now)
+            .await
+            .unwrap()
+            .expect("expired suppressed patchset must be claimable");
+        assert_eq!(mode, EmbargoReleaseMode::Suppressed);
+        assert!(
+            db.clear_suppressed_embargo_for_claim(emb_ps, tok)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count_disclosures("sup-emb-p1@example.org").await, 0);
+        assert_eq!(db.get_patchset_embargo_until(emb_ps).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_deferred_completion_finalize_and_startup_recovery() {
+        let db = setup_db().await;
+        let deferred = db.with_deferred_completion(true);
+        let author = "Dev <dev@example.org>";
+        let now = chrono::Utc::now().timestamp();
+
+        let (_, v1, _) = insert_single_patch_version(
+            &db,
+            "def-v1@example.org",
+            None,
+            "[PATCH] mm: deferred",
+            author,
+            now - 500,
+            Some(1),
+        )
+        .await;
+        let t2 = db
+            .create_thread("def-v2@example.org", "[PATCH v2] mm: deferred", now)
+            .await
+            .unwrap();
+        db.create_message(
+            "def-v2@example.org",
+            t2,
+            None,
+            author,
+            "[PATCH v2] mm: deferred",
+            now,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let v2 = deferred
+            .create_patchset(
+                t2,
+                Some("def-v2@example.org"),
+                "def-v2@example.org",
+                "[PATCH v2] mm: deferred",
+                author,
+                now,
+                1,
+                3,
+                "",
+                "",
+                Some(2),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        deferred
+            .create_patch_with_git_patch_id(v2, "def-v2@example.org", 1, "diff\n", None)
+            .await
+            .unwrap();
+        // Still Incomplete even with received_parts == total_parts, and lineage is linked.
+        assert_eq!(
+            db.get_patchset_status(v2).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+        assert_eq!(
+            db.get_previous_patchset_id_fresh(v2).await.unwrap(),
+            Some(v1)
+        );
+        // Finalize promotes to Awaiting Review when auto_review is false.
+        assert!(
+            db.with_auto_review(false)
+                .finalize_patchset_completion(v2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_patchset_status(v2).await.unwrap().as_deref(),
+            Some("Awaiting Review")
+        );
+        // Second finalize is a no-op; missing/deleted row is a no-op.
+        assert!(!db.finalize_patchset_completion(v2).await.unwrap());
+        assert!(!db.finalize_patchset_completion(999_999).await.unwrap());
+
+        // Cancelled and placeholder/incomplete rows are never promoted.
+        let cancelled = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, total_parts, received_parts)
+                 VALUES ('[PATCH] can', 'Cancelled', 1, 1) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let placeholder = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, total_parts, received_parts)
+                 VALUES ('(placeholder)', 'Incomplete', 0, 0) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let partial = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, total_parts, received_parts)
+                 VALUES ('[PATCH 1/2] part', 'Incomplete', 2, 1) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!db.finalize_patchset_completion(cancelled).await.unwrap());
+        assert!(!db.finalize_patchset_completion(placeholder).await.unwrap());
+        assert!(!db.finalize_patchset_completion(partial).await.unwrap());
+
+        // Startup recovery promotes complete Incomplete and unbacked complete Fetching rows.
+        let stranded_inc = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, total_parts, received_parts)
+                 VALUES ('[PATCH] stranded inc', 'Incomplete', 1, 1) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stranded_fetch = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, total_parts, received_parts)
+                 VALUES ('[PATCH] stranded fetch', 'Fetching', 2, 2) RETURNING id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let interrupted_fetch = db
+            .create_fetching_patchset(
+                "def-interrupted@example.org",
+                "(placeholder)",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.fail_interrupted_fetching_patchsets().await.unwrap(), 1);
+        assert_eq!(
+            db.get_patchset_status(stranded_inc)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            db.get_patchset_status(stranded_fetch)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            db.get_patchset_status(interrupted_fetch)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Failed")
+        );
+        assert_eq!(
+            db.get_patchset_status(cancelled).await.unwrap().as_deref(),
+            Some("Cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_insert_patchwork_notification_skips_cancelled_and_scopes_to_patchset() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let (_, ps1, _) = insert_single_patch_version(
+            &db,
+            "pwn-1@example.org",
+            None,
+            "[PATCH] mm: pwn",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        let (_, ps2, _) = insert_single_patch_version(
+            &db,
+            "pwn-2@example.org",
+            None,
+            "[PATCH] mm: pwn twin",
+            "Other <other@example.org>",
+            now - 90,
+            Some(1),
+        )
+        .await;
+        let count_pending = |ps_id: i64| {
+            let db = db.clone();
+            async move {
+                db.conn
+                    .query(
+                        "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ? AND patch_id IS NULL AND status = 'Pending'",
+                        libsql::params![ps_id],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<i64>(0)
+                    .unwrap()
+            }
+        };
+
+        db.insert_patchwork_notification(
+            ps1,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: pwn",
+            "pwn-1@example.org",
+            "pwn-1@example.org",
+            "ok",
+        )
+        .await
+        .unwrap();
+        // Live duplicate on same patchset is deduplicated.
+        db.insert_patchwork_notification(
+            ps1,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: pwn",
+            "pwn-1@example.org",
+            "pwn-1@example.org",
+            "dup",
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending(ps1).await, 1);
+
+        // Live twin patchset with identical headers is NOT blocked.
+        db.insert_patchwork_notification(
+            ps2,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: pwn",
+            "pwn-1@example.org",
+            "pwn-1@example.org",
+            "twin ok",
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending(ps2).await, 1);
+
+        // After cancelling ps1's row, a rerun can insert a fresh Pending row.
+        db.cancel_outbox_for_patchset(ps1, "cancelled")
+            .await
+            .unwrap();
+        assert_eq!(count_pending(ps1).await, 0);
+        db.insert_patchwork_notification(
+            ps1,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: pwn",
+            "pwn-1@example.org",
+            "pwn-1@example.org",
+            "rerun ok",
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending(ps1).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_embargo_release_token_fenced_against_rerun_and_suppression() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let (_, ps_id, p_id) = insert_single_patch_version(
+            &db,
+            "fence-1@example.org",
+            None,
+            "[PATCH] mm: fence",
+            "Dev <dev@example.org>",
+            now - 1000,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until(ps_id, now - 10)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(ps_id, "Reviewed")
+            .await
+            .unwrap();
+        let (mode, tok1) = db
+            .claim_patchset_embargo_release_with_token(ps_id, now)
+            .await
+            .unwrap()
+            .expect("should claim");
+        assert_eq!(mode, EmbargoReleaseMode::Release);
+
+        // rerun_patchset clears embargo_release_started_at and invalidates tok1.
+        db.rerun_patchset(ps_id).await.unwrap();
+        let started_at: Option<i64> = db
+            .conn
+            .query(
+                "SELECT embargo_release_started_at FROM patchsets WHERE id = ?",
+                libsql::params![ps_id],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(started_at, None);
+        assert_eq!(
+            db.check_embargo_release_token(ps_id, tok1).await.unwrap(),
+            None
+        );
+
+        // Seed a rerun outbox row while ps_id is Pending and still embargoed;
+        // stale tok1 must not cancel it or clear embargo_until.
+        db.execute(
+            "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (?, 'Pending', '[]', '[]', 's', 'm', 'm', 'b', ?)",
+            libsql::params![p_id, now],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !db.clear_patchset_embargo_for_claim(ps_id, tok1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.clear_suppressed_embargo_for_claim(ps_id, tok1)
+                .await
+                .unwrap()
+        );
+        assert!(db.has_active_email_outbox_for_patch(p_id).await.unwrap());
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_id).await.unwrap(),
+            Some(now - 10)
+        );
+
+        // Even on a Failed patchset rerun and re-claimed in the same second `now`,
+        // monotonic generation prevents tok_f1 from interfering with tok_f2.
+        let (_, f_ps, f_p) = insert_single_patch_version(
+            &db,
+            "fence-fail@example.org",
+            None,
+            "[PATCH] mm: fence fail",
+            "Dev <dev@example.org>",
+            now - 1000,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until(f_ps, now - 5).await.unwrap();
+        db.complete_patchset_review_status(f_ps, "Failed")
+            .await
+            .unwrap();
+        let (_, tok_f1) = db
+            .claim_patchset_embargo_release_with_token(f_ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        db.rerun_patchset(f_ps).await.unwrap();
+        db.complete_patchset_review_status(f_ps, "Failed")
+            .await
+            .unwrap();
+        let (_, tok_f2) = db
+            .claim_patchset_embargo_release_with_token(f_ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(tok_f1.generation, tok_f2.generation);
+        assert!(
+            db.with_embargo_release_token(f_ps, tok_f2)
+                .insert_review_email_outbox(f_p, "Pending", "[]", "[]", "s", "m", "m", "b", None, 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.clear_patchset_embargo_for_claim(f_ps, tok_f1)
+                .await
+                .unwrap()
+        );
+        db.clear_patchset_embargo_release_claim_for(f_ps, tok_f1)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.check_embargo_release_token(f_ps, tok_f2).await.unwrap(),
+            Some(EmbargoReleaseMode::Release)
+        );
+        // Concurrent supersession switches tok_f2 to Suppressed and blocks unsuppressed clear.
+        assert!(
+            db.suppress_superseded_patchset_notifications(f_ps)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.check_embargo_release_token(f_ps, tok_f2).await.unwrap(),
+            Some(EmbargoReleaseMode::Suppressed)
+        );
+        assert!(
+            !db.clear_patchset_embargo_for_claim(f_ps, tok_f2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.clear_suppressed_embargo_for_claim(f_ps, tok_f1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.clear_suppressed_embargo_for_claim(f_ps, tok_f2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.get_patchset_embargo_until(f_ps).await.unwrap(), None);
+
+        // Stale worker claim generation is rejected.
+        let (_, cg_ps, _) = insert_single_patch_version(
+            &db,
+            "fence-gen@example.org",
+            None,
+            "[PATCH] mm: fence gen",
+            "Dev <dev@example.org>",
+            now - 1000,
+            Some(1),
+        )
+        .await;
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, '2')",
+            libsql::params![format!("patchset_active_gen:{cg_ps}")],
+        )
+        .await
+        .unwrap();
+        db.set_patchset_embargo_until(cg_ps, now - 5).await.unwrap();
+        db.complete_patchset_review_status(cg_ps, "Reviewed")
+            .await
+            .unwrap();
+        let stale_worker = db.with_patchset_claim(cg_ps, 1);
+        let active_worker = db.with_patchset_claim(cg_ps, 2);
+        assert_eq!(
+            stale_worker
+                .claim_patchset_embargo_release_with_token(cg_ps, now)
+                .await
+                .unwrap(),
+            None
+        );
+        let (_, tok_cg) = active_worker
+            .claim_patchset_embargo_release_with_token(cg_ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stale_worker
+                .check_embargo_release_token(cg_ps, tok_cg)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            active_worker
+                .clear_patchset_embargo_for_claim(cg_ps, tok_cg)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_complete_patchset_review_visible_at_variants() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let get_visible = |id: i64| {
+            let db = db.clone();
+            async move {
+                db.conn
+                    .query(
+                        "SELECT visible_at FROM patchsets WHERE id = ?",
+                        libsql::params![id],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<Option<i64>>(0)
+                    .unwrap()
+            }
+        };
+
+        // Unclaimed unembargoed Reviewed stamps visible_at.
+        let (_, ps_unclaimed, _) = insert_single_patch_version(
+            &db,
+            "vis-unc@example.org",
+            None,
+            "[PATCH] mm: vis unc",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        assert!(
+            db.complete_patchset_review(ps_unclaimed, "Reviewed", None)
+                .await
+                .unwrap()
+        );
+        assert!(get_visible(ps_unclaimed).await.is_some());
+
+        // Claimed unembargoed Reviewed stamps visible_at; stale claim fails and leaves NULL.
+        let (_, ps_claimed, _) = insert_single_patch_version(
+            &db,
+            "vis-clm@example.org",
+            None,
+            "[PATCH] mm: vis clm",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        db.execute(
+            "UPDATE patchsets SET status = 'In Review' WHERE id = ?",
+            libsql::params![ps_claimed],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, '5')",
+            libsql::params![format!("patchset_active_gen:{ps_claimed}")],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !db.with_patchset_claim(ps_claimed, 4)
+                .complete_patchset_review(ps_claimed, "Reviewed", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(get_visible(ps_claimed).await, None);
+        assert!(
+            db.with_patchset_claim(ps_claimed, 5)
+                .complete_patchset_review(ps_claimed, "Reviewed", None)
+                .await
+                .unwrap()
+        );
+        let first_visible = get_visible(ps_claimed).await.expect("visible_at stamped");
+
+        // Rerun preserves existing visible_at (both unclaimed and claimed).
+        db.execute(
+            "UPDATE patchsets SET visible_at = ? WHERE id = ?",
+            libsql::params![first_visible - 500, ps_claimed],
+        )
+        .await
+        .unwrap();
+        db.rerun_patchset(ps_claimed).await.unwrap();
+        assert!(
+            db.complete_patchset_review(ps_claimed, "Reviewed", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(get_visible(ps_claimed).await, Some(first_visible - 500));
+
+        // Non-Reviewed statuses leave visible_at NULL (unclaimed and claimed).
+        for (i, status) in ["Failed", "Failed To Apply", "Cancelled"]
+            .iter()
+            .enumerate()
+        {
+            let (_, ps_nr, _) = insert_single_patch_version(
+                &db,
+                &format!("vis-nr-{i}@example.org"),
+                None,
+                &format!("[PATCH] mm: vis nr {i}"),
+                "Dev <dev@example.org>",
+                now - 100,
+                Some(1),
+            )
+            .await;
+            db.execute(
+                "UPDATE patchsets SET status = 'In Review' WHERE id = ?",
+                libsql::params![ps_nr],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO meta (key, value) VALUES (?, '1')",
+                libsql::params![format!("patchset_active_gen:{ps_nr}")],
+            )
+            .await
+            .unwrap();
+            assert!(
+                db.with_patchset_claim(ps_nr, 1)
+                    .complete_patchset_review(ps_nr, status, Some("reason"))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(get_visible(ps_nr).await, None, "status={status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_patchset_merge_email_mode_patchwork_outbox() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let tid_a = db
+            .create_thread("pwm-p1@example.org", "[PATCH 1/2] mm: pwm", now - 50)
+            .await
+            .unwrap();
+        db.create_message(
+            "pwm-p1@example.org",
+            tid_a,
+            Some("pwm-cov@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 1/2] mm: pwm",
+            now - 50,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_a = db
+            .create_patchset(
+                tid_a,
+                Some("pwm-p1@example.org"),
+                "pwm-p1@example.org",
+                "[PATCH 1/2] mm: pwm",
+                "Dev <dev@example.org>",
+                now - 50,
+                2,
+                3,
+                "",
+                "",
+                None,
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let tid_b = db
+            .create_thread("pwm-p2@example.org", "[PATCH 2/2] mm: pwm", now - 49)
+            .await
+            .unwrap();
+        db.create_message(
+            "pwm-p2@example.org",
+            tid_b,
+            Some("pwm-cov@example.org"),
+            "Dev <dev@example.org>",
+            "[PATCH 2/2] mm: pwm",
+            now - 49,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps_b = db
+            .create_patchset(
+                tid_b,
+                Some("pwm-p2@example.org"),
+                "pwm-p2@example.org",
+                "[PATCH 2/2] mm: pwm",
+                "Dev <dev@example.org>",
+                now - 49,
+                2,
+                3,
+                "",
+                "",
+                None,
+                2,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(ps_a, ps_b);
+        db.create_patch(ps_a, "pwm-p1@example.org", 1, "diff1")
+            .await
+            .unwrap();
+        db.create_patch(ps_b, "pwm-p2@example.org", 2, "diff2")
+            .await
+            .unwrap();
+
+        let seed = |ps_id: i64, to: &'static str, irt: &'static str, status: &'static str| {
+            let db = db.clone();
+            async move {
+                db.execute(
+                    "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+                     VALUES (NULL, ?, 'review_notification', ?, ?, '[]', 's', ?, ?, 'b', ?)",
+                    libsql::params![ps_id, status, format!(r#"["{to}"]"#), irt, irt, now],
+                )
+                .await
+                .unwrap();
+            }
+        };
+        // Distinct (to_addresses, in_reply_to) on both halves must survive.
+        seed(ps_a, "pw@example.org", "pwm-p1@example.org", "Pending").await;
+        seed(ps_b, "pw@example.org", "pwm-p2@example.org", "Pending").await;
+        seed(ps_b, "pw2@example.org", "pwm-p1@example.org", "Pending").await;
+        // Duplicate: target Pending vs merge_from Sent -> Sent wins.
+        seed(ps_a, "pw@example.org", "dup-sent@example.org", "Pending").await;
+        seed(ps_b, "pw@example.org", "dup-sent@example.org", "Sent").await;
+        // Duplicate: target Sending vs merge_from Pending -> Sending wins.
+        seed(ps_a, "pw@example.org", "dup-snd@example.org", "Sending").await;
+        seed(ps_b, "pw@example.org", "dup-snd@example.org", "Pending").await;
+        // Duplicate: Pending vs Pending -> single Pending row.
+        seed(ps_a, "pw@example.org", "dup-pnd@example.org", "Pending").await;
+        seed(ps_b, "pw@example.org", "dup-pnd@example.org", "Pending").await;
+
+        db.create_message(
+            "pwm-cov@example.org",
+            tid_a,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH 0/2] mm: pwm",
+            now - 51,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let merged = db
+            .create_patchset(
+                tid_a,
+                Some("pwm-cov@example.org"),
+                "pwm-cov@example.org",
+                "[PATCH 0/2] mm: pwm",
+                "Dev <dev@example.org>",
+                now - 51,
+                2,
+                3,
+                "",
+                "",
+                None,
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged, ps_a);
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT patchset_id, to_addresses, in_reply_to, status
+                   FROM email_outbox
+                  WHERE patch_id IS NULL
+                  ORDER BY to_addresses ASC, in_reply_to ASC, status ASC",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(r) = rows.next().await.unwrap() {
+            got.push((
+                r.get::<i64>(0).unwrap(),
+                r.get::<String>(1).unwrap(),
+                r.get::<String>(2).unwrap(),
+                r.get::<String>(3).unwrap(),
+            ));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (
+                    ps_a,
+                    r#"["pw2@example.org"]"#.to_string(),
+                    "pwm-p1@example.org".to_string(),
+                    "Pending".to_string(),
+                ),
+                (
+                    ps_a,
+                    r#"["pw@example.org"]"#.to_string(),
+                    "dup-pnd@example.org".to_string(),
+                    "Pending".to_string(),
+                ),
+                (
+                    ps_a,
+                    r#"["pw@example.org"]"#.to_string(),
+                    "dup-sent@example.org".to_string(),
+                    "Sent".to_string(),
+                ),
+                (
+                    ps_a,
+                    r#"["pw@example.org"]"#.to_string(),
+                    "dup-snd@example.org".to_string(),
+                    "Sending".to_string(),
+                ),
+                (
+                    ps_a,
+                    r#"["pw@example.org"]"#.to_string(),
+                    "pwm-p1@example.org".to_string(),
+                    "Pending".to_string(),
+                ),
+                (
+                    ps_a,
+                    r#"["pw@example.org"]"#.to_string(),
+                    "pwm-p2@example.org".to_string(),
+                    "Pending".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_outbox_preserves_live_twin_patchwork_outbox() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let (_, ps_sup, _) = insert_single_patch_version(
+            &db,
+            "twin-pw@example.org",
+            None,
+            "[PATCH] mm: twin pw",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        let ps_live = db
+            .query_returning_i64(
+                "INSERT INTO patchsets (subject, status, author, date, total_parts, received_parts)
+                 VALUES ('[PATCH] mm: twin pw live', 'Pending', 'Other <o@example.org>', ?, 1, 1) RETURNING id",
+                libsql::params![now - 50],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "INSERT INTO patches (patchset_id, message_id, part_index, diff) VALUES (?, 'twin-pw@example.org', 1, 'd')",
+            libsql::params![ps_live],
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_outbox(
+            ps_live,
+            "twin-pw@example.org",
+            "https://pw.example.org/api",
+            "success",
+            "ok",
+            "https://sashiko.dev/live",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        db.complete_patchset_review_status(ps_sup, "Reviewed")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps_sup)
+                .await
+                .unwrap()
+        );
+        let status: String = db
+            .conn
+            .query(
+                "SELECT status FROM patchwork_outbox WHERE patch_msg_id = 'twin-pw@example.org'",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(status, "Pending");
+
+        // Once the live twin is cancelled, the row cancels cleanly.
+        assert!(db.cancel_patchset(ps_live, true).await.unwrap());
+        let status2: String = db
+            .conn
+            .query(
+                "SELECT status FROM patchwork_outbox WHERE patch_msg_id = 'twin-pw@example.org'",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(status2, "Cancelled");
+    }
+
+    #[tokio::test]
+    async fn test_insert_patchwork_notification_dedups_legacy_null_patchset_row() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let (_, ps1, _) = insert_single_patch_version(
+            &db,
+            "legacy-pw@example.org",
+            None,
+            "[PATCH] mm: legacy pw",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        // Seed a pre-v28 row with patch_id = NULL and patchset_id = NULL.
+        db.execute(
+            "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (NULL, NULL, 'review_notification', 'Sent', '[\"pw@example.org\"]', '[]', 'Re: [PATCH] mm: legacy pw', 'legacy-pw@example.org', 'legacy-pw@example.org', 'old', ?)",
+            libsql::params![now - 50],
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_notification(
+            ps1,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: legacy pw",
+            "legacy-pw@example.org",
+            "legacy-pw@example.org",
+            "dup",
+        )
+        .await
+        .unwrap();
+        let count_pending: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ? AND status = 'Pending'",
+                libsql::params![ps1],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(count_pending, 0);
+
+        // If the legacy row is Cancelled, inserting a new row succeeds.
+        db.execute(
+            "UPDATE email_outbox SET status = 'Cancelled' WHERE patchset_id IS NULL",
+            (),
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_notification(
+            ps1,
+            "Pending",
+            "pw@example.org",
+            "Re: [PATCH] mm: legacy pw",
+            "legacy-pw@example.org",
+            "legacy-pw@example.org",
+            "fresh",
+        )
+        .await
+        .unwrap();
+        let count_pending2: i64 = db
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM email_outbox WHERE patchset_id = ? AND status = 'Pending'",
+                libsql::params![ps1],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(count_pending2, 1);
+    }
+
+    #[tokio::test]
+    async fn test_reset_preserves_reviewed_patchwork_emails_and_reopen_clears_release_state() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let author = "Dev <dev@example.org>";
+        let tid = db
+            .create_thread("rst-p1@example.org", "[PATCH 1/2] mm: rst", now - 200)
+            .await
+            .unwrap();
+        for (idx, mid) in [(1, "rst-p1@example.org"), (2, "rst-p2@example.org")] {
+            db.create_message(
+                mid,
+                tid,
+                Some("rst-cov@example.org"),
+                author,
+                &format!("[PATCH {idx}/2] mm: rst"),
+                now - 200 + idx,
+                "",
+                "",
+                "",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let ps = db
+            .create_patchset(
+                tid,
+                Some("rst-p1@example.org"),
+                "rst-p1@example.org",
+                "[PATCH 1/2] mm: rst",
+                author,
+                now - 199,
+                2,
+                3,
+                "",
+                "",
+                Some(1),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let p1 = db
+            .create_patch(ps, "rst-p1@example.org", 1, "diff1\n")
+            .await
+            .unwrap();
+        let p2 = db
+            .create_patch(ps, "rst-p2@example.org", 2, "diff2\n")
+            .await
+            .unwrap();
+        let r1 = db
+            .create_review(ps, Some(p1), "mock", "model", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r1, "Reviewed", "ok", None, None, None, None)
+            .await
+            .unwrap();
+        let r2 = db
+            .create_review(ps, Some(p2), "mock", "model", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r2, "Failed", "err", None, None, None, None)
+            .await
+            .unwrap();
+
+        // Seed Pending + Dry-Run + Cancelled Patchwork emails on p1, Pending on p2, and a failure summary.
+        for (kind, status, to, irt) in [
+            (
+                "review_notification",
+                "Pending",
+                r#"["pw@example.org"]"#,
+                "rst-p1@example.org",
+            ),
+            (
+                "review_notification",
+                "Dry-Run",
+                r#"["pw-dry@example.org"]"#,
+                "rst-p1@example.org",
+            ),
+            (
+                "review_notification",
+                "Cancelled",
+                r#"["pw-can@example.org"]"#,
+                "rst-p1@example.org",
+            ),
+            (
+                "review_notification",
+                "Pending",
+                r#"["pw@example.org"]"#,
+                "rst-p2@example.org",
+            ),
+            (
+                "patchset_failure",
+                "Pending",
+                r#"["author@example.org"]"#,
+                "rst-p1@example.org",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO email_outbox (patch_id, patchset_id, kind, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+                 VALUES (NULL, ?, ?, ?, ?, '[]', 's', ?, ?, 'b', ?)",
+                libsql::params![ps, kind, status, to, irt, irt, now - 10],
+            )
+            .await
+            .unwrap();
+        }
+        db.set_patchset_embargo_until(ps, now - 5).await.unwrap();
+        db.complete_patchset_review_status(ps, "Failed To Apply")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps)
+                .await
+                .unwrap()
+        );
+        let (_, stale_tok) = db
+            .claim_patchset_embargo_release_with_token(ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        // Reset p1's Pending email back to Pending (suppression had cancelled it) to test partial-failure rerun preservation.
+        db.execute(
+            "UPDATE email_outbox SET status = 'Pending' WHERE patchset_id = ? AND to_addresses = '[\"pw@example.org\"]'",
+            libsql::params![ps],
+        )
+        .await
+        .unwrap();
+
+        // Late cover letter with baseline metadata re-queues Failed To Apply.
+        // With defer_completion = true, status becomes Incomplete (not Pending),
+        // and suppression + release token state are cleared.
+        db.create_message(
+            "rst-cov@example.org",
+            tid,
+            None,
+            author,
+            "[PATCH 0/2] mm: rst",
+            now - 200,
+            "base-commit: 0123456789abcdef0123456789abcdef01234567\n",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let requeued_id = db
+            .with_deferred_completion(true)
+            .create_patchset(
+                tid,
+                Some("rst-cov@example.org"),
+                "rst-cov@example.org",
+                "[PATCH 0/2] mm: rst",
+                author,
+                now - 200,
+                2,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requeued_id, ps);
+        assert_eq!(
+            db.get_patchset_status(ps).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+        assert!(!db.is_patchset_notifications_suppressed(ps).await.unwrap());
+        let (started, gen_exists): (Option<i64>, i64) = {
+            let mut r = db
+                .conn
+                .query(
+                    "SELECT embargo_release_started_at,
+                            (SELECT COUNT(*) FROM meta WHERE key = ?)
+                       FROM patchsets WHERE id = ?",
+                    libsql::params![format!("embargo_release_gen:{ps}"), ps],
+                )
+                .await
+                .unwrap();
+            let row = r.next().await.unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(started, None);
+        assert_eq!(gen_exists, 0);
+        // Even if the requeued run fails again immediately, stale_tok is rejected.
+        db.complete_patchset_review_status(ps, "Failed To Apply")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.check_embargo_release_token(ps, stale_tok).await.unwrap(),
+            None
+        );
+
+        // Only p1's Pending and Dry-Run Patchwork emails survive.
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT kind, status, to_addresses, in_reply_to
+                   FROM email_outbox
+                  WHERE patch_id IS NULL AND patchset_id = ?
+                  ORDER BY status ASC",
+                libsql::params![ps],
+            )
+            .await
+            .unwrap();
+        let mut kept = Vec::new();
+        while let Some(r) = rows.next().await.unwrap() {
+            kept.push((
+                r.get::<String>(0).unwrap(),
+                r.get::<String>(1).unwrap(),
+                r.get::<String>(2).unwrap(),
+                r.get::<String>(3).unwrap(),
+            ));
+        }
+        assert_eq!(
+            kept,
+            vec![
+                (
+                    "review_notification".to_string(),
+                    "Dry-Run".to_string(),
+                    r#"["pw-dry@example.org"]"#.to_string(),
+                    "rst-p1@example.org".to_string(),
+                ),
+                (
+                    "review_notification".to_string(),
+                    "Pending".to_string(),
+                    r#"["pw@example.org"]"#.to_string(),
+                    "rst-p1@example.org".to_string(),
+                ),
+            ]
+        );
+
+        // Late cover-letter requeue respects auto_review = false (Awaiting Review)
+        // when defer_completion is false.
+        let tid2 = db
+            .create_thread("rst2-p1@example.org", "[PATCH 1/1] mm: rst2", now - 100)
+            .await
+            .unwrap();
+        db.create_message(
+            "rst2-p1@example.org",
+            tid2,
+            Some("rst2-cov@example.org"),
+            author,
+            "[PATCH 1/1] mm: rst2",
+            now - 100,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps2 = db
+            .create_patchset(
+                tid2,
+                Some("rst2-p1@example.org"),
+                "rst2-p1@example.org",
+                "[PATCH 1/1] mm: rst2",
+                author,
+                now - 100,
+                1,
+                3,
+                "",
+                "",
+                Some(1),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_patch(ps2, "rst2-p1@example.org", 1, "d\n")
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(ps2, "Failed To Apply")
+            .await
+            .unwrap();
+        db.create_message(
+            "rst2-cov@example.org",
+            tid2,
+            None,
+            author,
+            "[PATCH 0/1] mm: rst2",
+            now - 101,
+            "base-commit: 0123456789abcdef0123456789abcdef01234567\n",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.with_auto_review(false)
+            .create_patchset(
+                tid2,
+                Some("rst2-cov@example.org"),
+                "rst2-cov@example.org",
+                "[PATCH 0/1] mm: rst2",
+                author,
+                now - 101,
+                1,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_status(ps2).await.unwrap().as_deref(),
+            Some("Awaiting Review")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_partial_failure_reopen_clears_suppression_and_release_token() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let author = "Dev <dev@example.org>";
+        let tid = db
+            .create_thread("reop-cov@example.org", "[PATCH 0/2] mm: reop", now - 100)
+            .await
+            .unwrap();
+        db.create_message(
+            "reop-cov@example.org",
+            tid,
+            None,
+            author,
+            "[PATCH 0/2] mm: reop",
+            now - 100,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ps = db
+            .create_patchset(
+                tid,
+                Some("reop-cov@example.org"),
+                "reop-cov@example.org",
+                "[PATCH 0/2] mm: reop",
+                author,
+                now - 100,
+                2,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_patchset_embargo_until(ps, now - 5).await.unwrap();
+        db.complete_patchset_review_status(ps, "Failed")
+            .await
+            .unwrap();
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps)
+                .await
+                .unwrap()
+        );
+        let (_, tok) = db
+            .claim_patchset_embargo_release_with_token(ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        // Re-delivering the cover letter reopens the 0/2 Failed patchset to Incomplete.
+        let reopened_id = db
+            .create_patchset(
+                tid,
+                Some("reop-cov@example.org"),
+                "reop-cov@example.org",
+                "[PATCH 0/2] mm: reop",
+                author,
+                now - 100,
+                2,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened_id, ps);
+        assert_eq!(
+            db.get_patchset_status(ps).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+        assert!(!db.is_patchset_notifications_suppressed(ps).await.unwrap());
+        let (started, gen_cnt): (Option<i64>, i64) = {
+            let mut r = db
+                .conn
+                .query(
+                    "SELECT embargo_release_started_at,
+                            (SELECT COUNT(*) FROM meta WHERE key = ?)
+                       FROM patchsets WHERE id = ?",
+                    libsql::params![format!("embargo_release_gen:{ps}"), ps],
+                )
+                .await
+                .unwrap();
+            let row = r.next().await.unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(started, None);
+        assert_eq!(gen_cnt, 0);
+        db.complete_patchset_review_status(ps, "Failed")
+            .await
+            .unwrap();
+        assert_eq!(db.check_embargo_release_token(ps, tok).await.unwrap(), None);
+
+        // create_fetching_patchset_with_submitter also clears suppression & release state.
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps)
+                .await
+                .unwrap()
+        );
+        let (_, tok2) = db
+            .claim_patchset_embargo_release_with_token(ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_fetching_patchset(
+            "reop-cov@example.org",
+            "[PATCH 0/2] mm: reop",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!db.is_patchset_notifications_suppressed(ps).await.unwrap());
+        db.complete_patchset_review_status(ps, "Failed")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.check_embargo_release_token(ps, tok2).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stale_embargo_release_token_rejected_on_outbox_and_disclosures() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let msg = "tok-fence-1@example.org";
+        let (_, ps, patch_id) = insert_single_patch_version(
+            &db,
+            msg,
+            None,
+            "[PATCH] mm: token fence",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        let (_, other_ps, _) = insert_single_patch_version(
+            &db,
+            "tok-fence-other@example.org",
+            None,
+            "[PATCH] mm: other",
+            "Dev <dev@example.org>",
+            now - 90,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until_if_non_terminal(ps, now - 10)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(ps, "Reviewed")
+            .await
+            .unwrap();
+
+        let (mode, tok1) = db
+            .claim_patchset_embargo_release_with_token(ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode, EmbargoReleaseMode::Release);
+        let scoped1 = db.with_embargo_release_token(ps, tok1);
+
+        // Wrong patchset ID is rejected even while tok1 is active.
+        assert!(
+            !scoped1
+                .insert_patchset_email_outbox(
+                    other_ps,
+                    EmailKind::PatchsetSummary,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    "other@x",
+                    "",
+                    "body",
+                )
+                .await
+                .unwrap()
+        );
+
+        // rerun_patchset resets status to Pending and invalidates tok1; seed the
+        // new attempt's reservation and embargoed forge row afterwards so we
+        // verify scoped1 cannot stamp, release, or delete them.
+        db.rerun_patchset(ps).await.unwrap();
+        db.execute(
+            "INSERT INTO preexisting_disclosures
+                (patch_message_id, fingerprint, problem, severity, relation, locations_json, bug_key_json, report_text, reserved_at)
+             VALUES (?1, 'fp1', 'bug', 4, 'same_code', '[]', '{}', 'note', ?2)",
+            libsql::params![msg, now],
+        )
+        .await
+        .unwrap();
+        db.insert_forge_outbox(
+            ps,
+            "github",
+            "org/repo",
+            42,
+            None,
+            "body",
+            "https://example.org",
+            "Embargoed",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !scoped1
+                .insert_review_email_outbox(
+                    patch_id,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                    Some(msg),
+                    1,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !scoped1
+                .insert_patchset_email_outbox(
+                    ps,
+                    EmailKind::PatchsetSummary,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                )
+                .await
+                .unwrap()
+        );
+        scoped1
+            .insert_patchwork_outbox(
+                ps,
+                msg,
+                "https://pw.example/api",
+                "success",
+                "ok",
+                "https://pw.example/1",
+                "sashiko",
+            )
+            .await
+            .unwrap();
+        scoped1
+            .insert_patchwork_notification(ps, "Pending", "pw@example", "subj", msg, "", "body")
+            .await
+            .unwrap();
+        assert_eq!(scoped1.release_embargoed_forge_outbox(ps).await.unwrap(), 0);
+        assert_eq!(
+            scoped1
+                .release_preexisting_reservations_for_patchset(ps, msg)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let count_i64 = |sql: &'static str| {
+            let db = &db;
+            async move {
+                let mut r = db.conn.query(sql, ()).await.unwrap();
+                r.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        assert_eq!(count_i64("SELECT COUNT(*) FROM email_outbox").await, 0);
+        assert_eq!(count_i64("SELECT COUNT(*) FROM patchwork_outbox").await, 0);
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM forge_outbox WHERE status = 'Embargoed'").await,
+            1
+        );
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM preexisting_disclosures WHERE disclosed_at IS NULL")
+                .await,
+            1
+        );
+
+        // Even after the rerun finishes and a new token is claimed, tok1 stays
+        // rejected while tok2 succeeds until the patchset is suppressed.
+        db.set_patchset_embargo_until_if_non_terminal(ps, now - 10)
+            .await
+            .unwrap();
+        db.complete_patchset_review_status(ps, "Reviewed")
+            .await
+            .unwrap();
+        let (_, tok2) = db
+            .claim_patchset_embargo_release_with_token(ps, now + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped1.release_embargoed_forge_outbox(ps).await.unwrap(), 0);
+        let scoped2 = db.with_embargo_release_token(ps, tok2);
+        assert_eq!(scoped2.release_embargoed_forge_outbox(ps).await.unwrap(), 1);
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            scoped2
+                .release_preexisting_reservations_for_patchset(ps, msg)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            !scoped2
+                .insert_patchset_email_outbox(
+                    ps,
+                    EmailKind::PatchsetSummary,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unscoped_outbox_inserts_skip_while_embargoed() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let msg = "emb-guard-1@example.org";
+        let (_, ps, patch_id) = insert_single_patch_version(
+            &db,
+            msg,
+            None,
+            "[PATCH] mm: embargo insert guard",
+            "Dev <dev@example.org>",
+            now - 100,
+            Some(1),
+        )
+        .await;
+        db.set_patchset_embargo_until_if_non_terminal(ps, now - 10)
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO preexisting_disclosures
+                (patch_message_id, fingerprint, problem, severity, relation, locations_json, bug_key_json, report_text, reserved_at)
+             VALUES (?1, 'fp-emb', 'bug', 4, 'same_code', '[]', '{}', 'note', ?2)",
+            libsql::params![msg, now],
+        )
+        .await
+        .unwrap();
+
+        // Without an EmbargoReleaseToken, review, summary, and Patchwork inserts
+        // skip while embargo_until IS NOT NULL (and leave disclosures unstamped);
+        // PatchsetFailure remains immediate.
+        assert_eq!(
+            db.insert_review_email_outbox_outcome(
+                patch_id,
+                "Pending",
+                "[\"a@b\"]",
+                "[]",
+                "subj",
+                msg,
+                "",
+                "body",
+                Some(msg),
+                1,
+            )
+            .await
+            .unwrap(),
+            ReviewOutboxInsert::Embargoed
+        );
+        assert!(
+            !db.insert_review_email_outbox(
+                patch_id,
+                "Pending",
+                "[\"a@b\"]",
+                "[]",
+                "subj",
+                msg,
+                "",
+                "body",
+                Some(msg),
+                1,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.insert_patchset_email_outbox(
+                ps,
+                EmailKind::PatchsetSummary,
+                "Pending",
+                "[\"a@b\"]",
+                "[]",
+                "subj",
+                msg,
+                "",
+                "body",
+            )
+            .await
+            .unwrap()
+        );
+        db.insert_patchwork_outbox(
+            ps,
+            msg,
+            "https://pw.example/api",
+            "success",
+            "ok",
+            "https://pw.example/1",
+            "sashiko",
+        )
+        .await
+        .unwrap();
+        db.insert_patchwork_notification(ps, "Pending", "pw@example", "subj", msg, "", "body")
+            .await
+            .unwrap();
+        assert!(
+            db.insert_patchset_email_outbox(
+                ps,
+                EmailKind::PatchsetFailure,
+                "Pending",
+                "[\"a@b\"]",
+                "[]",
+                "fail",
+                msg,
+                "",
+                "body",
+            )
+            .await
+            .unwrap()
+        );
+
+        let count_i64 = |sql: &'static str| {
+            let db = &db;
+            async move {
+                let mut r = db.conn.query(sql, ()).await.unwrap();
+                r.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM email_outbox WHERE kind != 'patchset_failure'").await,
+            0
+        );
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM email_outbox WHERE kind = 'patchset_failure'").await,
+            1
+        );
+        assert_eq!(count_i64("SELECT COUNT(*) FROM patchwork_outbox").await, 0);
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM preexisting_disclosures WHERE disclosed_at IS NULL")
+                .await,
+            1
+        );
+
+        // Once claimed for embargo release, a token-scoped handle succeeds and
+        // stamps the pending disclosure.
+        db.complete_patchset_review_status(ps, "Reviewed")
+            .await
+            .unwrap();
+        let (mode, tok) = db
+            .claim_patchset_embargo_release_with_token(ps, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode, EmbargoReleaseMode::Release);
+        let scoped = db.with_embargo_release_token(ps, tok);
+        assert_eq!(
+            scoped
+                .insert_review_email_outbox_outcome(
+                    patch_id,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                    Some(msg),
+                    1,
+                )
+                .await
+                .unwrap(),
+            ReviewOutboxInsert::Queued
+        );
+        assert!(
+            scoped
+                .insert_patchset_email_outbox(
+                    ps,
+                    EmailKind::PatchsetSummary,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                )
+                .await
+                .unwrap()
+        );
+        scoped
+            .insert_patchwork_outbox(
+                ps,
+                msg,
+                "https://pw.example/api",
+                "success",
+                "ok",
+                "https://pw.example/1",
+                "sashiko",
+            )
+            .await
+            .unwrap();
+        scoped
+            .insert_patchwork_notification(ps, "Pending", "pw@example", "subj", msg, "", "body")
+            .await
+            .unwrap();
+        assert_eq!(
+            count_i64("SELECT COUNT(*) FROM email_outbox WHERE kind != 'patchset_failure'").await,
+            3
+        );
+        assert_eq!(count_i64("SELECT COUNT(*) FROM patchwork_outbox").await, 1);
+        assert_eq!(
+            count_i64(
+                "SELECT COUNT(*) FROM preexisting_disclosures WHERE disclosed_at IS NOT NULL"
+            )
+            .await,
+            1
+        );
+
+        // Once the review email is Sent, a subsequent insert returns Skipped.
+        db.execute(
+            "UPDATE email_outbox SET status = 'Sent' WHERE patch_id = ?",
+            libsql::params![patch_id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scoped
+                .insert_review_email_outbox_outcome(
+                    patch_id,
+                    "Pending",
+                    "[\"a@b\"]",
+                    "[]",
+                    "subj",
+                    msg,
+                    "",
+                    "body",
+                    None,
+                    0,
+                )
+                .await
+                .unwrap(),
+            ReviewOutboxInsert::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stranded_nntp_filters_and_skip_ids_recovery() {
+        let db = setup_db().await;
+        let deferred = db.with_deferred_completion(true);
+        let now = chrono::Utc::now().timestamp();
+        let author = "Dev <dev@example.org>";
+
+        let seed =
+            |mid: &'static str, list: &'static str, status: &'static str, with_patch: bool| {
+                let db = &db;
+                let deferred = &deferred;
+                async move {
+                    let subj = format!("[PATCH] mm: stranded {mid}");
+                    let tid = db.create_thread(mid, &subj, now).await.unwrap();
+                    db.create_message_with_references(
+                        mid,
+                        tid,
+                        None,
+                        author,
+                        &subj,
+                        now,
+                        "body",
+                        "linux-mm@kvack.org",
+                        "",
+                        None,
+                        Some(list),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    let ps = deferred
+                        .create_patchset(
+                            tid,
+                            Some(mid),
+                            mid,
+                            &subj,
+                            author,
+                            now,
+                            1,
+                            3,
+                            "linux-mm@kvack.org",
+                            "",
+                            Some(1),
+                            1,
+                            None,
+                            true,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if with_patch {
+                        deferred.create_patch(ps, mid, 1, "diff\n").await.unwrap();
+                    }
+                    if status != "Incomplete" {
+                        db.execute(
+                            "UPDATE patchsets SET status = ?1 WHERE id = ?2",
+                            libsql::params![status, ps],
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    ps
+                }
+            };
+
+        let elig_inc = seed("st-elig-inc@x", "org.kvack.linux-mm", "Incomplete", true).await;
+        let sid = db
+            .ensure_subsystem("linux-mm", "linux-mm@kvack.org")
+            .await
+            .unwrap();
+        db.add_subsystem_to_patchset(elig_inc, sid).await.unwrap();
+        let elig_fetch = seed("st-elig-fetch@x", "org.kvack.linux-mm", "Fetching", true).await;
+        let promote_inc = seed("st-promote-inc@x", "org.kvack.linux-mm", "Incomplete", true).await;
+
+        let mr_ps = seed("st-mr@x", "org.kvack.linux-mm", "Incomplete", true).await;
+        db.execute(
+            "UPDATE patchsets SET mr_url = 'https://github.com/o/r/pull/1' WHERE id = ?",
+            libsql::params![mr_ps],
+        )
+        .await
+        .unwrap();
+
+        let sub_ps = seed("st-sub@x", "org.kvack.linux-mm", "Incomplete", true).await;
+        db.execute(
+            "UPDATE patchsets SET submitter_email = 'u@example.org' WHERE id = ?",
+            libsql::params![sub_ps],
+        )
+        .await
+        .unwrap();
+
+        let _fq_ps = seed("st-fq@x", "org.kvack.linux-mm", "Incomplete", true).await;
+        db.execute(
+            "INSERT INTO fetch_queue (repo_url, commit_range, article_id, status, created_at)
+             VALUES ('', '', 'st-fq@x', 'Pending', ?)",
+            libsql::params![now],
+        )
+        .await
+        .unwrap();
+
+        let _blob_ps = seed("st-blob@x", "org.kvack.linux-mm", "Incomplete", true).await;
+        db.execute(
+            "UPDATE messages SET git_blob_hash = 'deadbeef' WHERE message_id = 'st-blob@x'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let _api_ps = seed("st-api@x", "api-submit", "Incomplete", true).await;
+        let _import_ps = seed("st-import@x", "git-import:HEAD~1..HEAD", "Incomplete", true).await;
+        let _incomplete_ps = seed("st-incomp@x", "org.kvack.linux-mm", "Incomplete", false).await;
+
+        // Non-NNTP cover letter paired with an NNTP patch is excluded.
+        let cov_tid = db
+            .create_thread("st-cov-nonnntp@x", "[PATCH 0/1] cov", now)
+            .await
+            .unwrap();
+        db.create_message_with_references(
+            "st-cov-nonnntp@x",
+            cov_tid,
+            None,
+            author,
+            "[PATCH 0/1] cov",
+            now,
+            "",
+            "",
+            "",
+            None,
+            Some("git-fetch"),
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_message_with_references(
+            "st-cov-p1@x",
+            cov_tid,
+            Some("st-cov-nonnntp@x"),
+            author,
+            "[PATCH 1/1] p1",
+            now,
+            "",
+            "",
+            "",
+            None,
+            Some("org.kvack.linux-mm"),
+            None,
+        )
+        .await
+        .unwrap();
+        let cov_ps = deferred
+            .create_patchset(
+                cov_tid,
+                Some("st-cov-nonnntp@x"),
+                "st-cov-p1@x",
+                "[PATCH 0/1] cov",
+                author,
+                now,
+                1,
+                3,
+                "",
+                "",
+                Some(1),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        deferred
+            .create_patch(cov_ps, "st-cov-p1@x", 1, "diff\n")
+            .await
+            .unwrap();
+
+        let stranded = db.get_stranded_complete_nntp_patchsets().await.unwrap();
+        let ids: Vec<i64> = stranded.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![elig_inc, elig_fetch, promote_inc]);
+        assert_eq!(
+            stranded[0].subsystems,
+            vec![("linux-mm".to_string(), "linux-mm@kvack.org".to_string())]
+        );
+
+        let skip_fetch_inc = seed(
+            "st-skip-fetch-inc@x",
+            "org.kvack.linux-mm",
+            "Fetching",
+            false,
+        )
+        .await;
+        let fail_fetch_inc = seed(
+            "st-fail-fetch-inc@x",
+            "org.kvack.linux-mm",
+            "Fetching",
+            false,
+        )
+        .await;
+
+        let failed = db
+            .fail_interrupted_fetching_patchsets_excluding_promotion(&[
+                elig_inc,
+                elig_fetch,
+                skip_fetch_inc,
+            ])
+            .await
+            .unwrap();
+        assert_eq!(failed, 1);
+        assert_eq!(
+            db.get_patchset_status(elig_inc).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+        assert_eq!(
+            db.get_patchset_status(elig_fetch).await.unwrap().as_deref(),
+            Some("Fetching")
+        );
+        assert_eq!(
+            db.get_patchset_status(skip_fetch_inc)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Fetching")
+        );
+        assert_eq!(
+            db.get_patchset_status(fail_fetch_inc)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Failed")
+        );
+        assert_eq!(
+            db.get_patchset_status(promote_inc)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Pending")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_angle_canonical_author_email_index() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+
+        let (_, dec_v1, _) = insert_single_patch_version(
+            &db,
+            "ma-dec-v1@example.org",
+            None,
+            "[PATCH] mm: decoy series",
+            "\"<decoy@other.example>\" <Real@Example.ORG>",
+            now - 500,
+            Some(1),
+        )
+        .await;
+        let (_, dec_v2, _) = insert_single_patch_version(
+            &db,
+            "ma-dec-v2@example.org",
+            None,
+            "[PATCH v2] mm: decoy series",
+            "Real <real@example.org>",
+            now - 100,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.get_previous_patchset_id(dec_v2).await.unwrap(),
+            Some(dec_v1)
+        );
+
+        // 105 spoofed multi-angle rows indexed under evil@attacker.example must
+        // not evict a normal or multi-angle victim v1.
+        let (_, vic_v1, _) = insert_single_patch_version(
+            &db,
+            "ma-vic-v1@example.org",
+            None,
+            "[PATCH] mm: victim normal",
+            "Victim <victim@example.org>",
+            now - 5000,
+            Some(1),
+        )
+        .await;
+        let (_, vic_ma_v1, _) = insert_single_patch_version(
+            &db,
+            "ma-vic-ma-v1@example.org",
+            None,
+            "[PATCH] mm: victim ma",
+            "\"<decoy@x>\" <victim-ma@example.org>",
+            now - 5000,
+            Some(1),
+        )
+        .await;
+        let spoof_tid = db
+            .create_thread("ma-spoof-root@example.org", "flood", now - 4000)
+            .await
+            .unwrap();
+        {
+            let tx = db.begin_immediate_transaction().await.unwrap();
+            for i in 0..105i64 {
+                tx.execute(
+                    "INSERT INTO patchsets (thread_id, subject, author, canonical_author_email, date, total_parts, received_parts, status, subject_index)
+                     VALUES (?1, ?2, ?3, 'evil@attacker.example', ?4, 1, 1, 'Pending', 1)",
+                    libsql::params![
+                        spoof_tid,
+                        format!("[PATCH] mm: spoof normal {i}"),
+                        "\"<victim@example.org>\" <evil@attacker.example>",
+                        now - 3000 + i
+                    ],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO patchsets (thread_id, subject, author, canonical_author_email, date, total_parts, received_parts, status, subject_index)
+                     VALUES (?1, ?2, ?3, 'evil@attacker.example', ?4, 1, 1, 'Pending', 1)",
+                    libsql::params![
+                        spoof_tid,
+                        format!("[PATCH] mm: spoof ma {i}"),
+                        "\"<victim-ma@example.org>\" <evil@attacker.example>",
+                        now - 2000 + i
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let (_, vic_v2, _) = insert_single_patch_version(
+            &db,
+            "ma-vic-v2@example.org",
+            None,
+            "[PATCH v2] mm: victim normal",
+            "Victim <victim@example.org>",
+            now - 100,
+            Some(2),
+        )
+        .await;
+        let (_, vic_ma_v2, _) = insert_single_patch_version(
+            &db,
+            "ma-vic-ma-v2@example.org",
+            None,
+            "[PATCH v2] mm: victim ma",
+            "Victim MA <victim-ma@example.org>",
+            now - 100,
+            Some(2),
+        )
+        .await;
+        assert_eq!(
+            db.get_previous_patchset_id(vic_v2).await.unwrap(),
+            Some(vic_v1)
+        );
+        assert_eq!(
+            db.get_previous_patchset_id(vic_ma_v2).await.unwrap(),
+            Some(vic_ma_v1)
+        );
+
+        // Updating a multi-angle patchset's author back to a normal address
+        // clears canonical_author_email to NULL.
+        let upd_tid = db
+            .create_thread("ma-upd-0@example.org", "[PATCH 0/2] mm: upd", now - 200)
+            .await
+            .unwrap();
+        db.create_message(
+            "ma-upd-0@example.org",
+            upd_tid,
+            None,
+            "\"<decoy@x>\" <upd@example.org>",
+            "[PATCH 0/2] mm: upd",
+            now - 200,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let upd_ps = db
+            .create_patchset(
+                upd_tid,
+                Some("ma-upd-0@example.org"),
+                "ma-upd-0@example.org",
+                "[PATCH 0/2] mm: upd",
+                "\"<decoy@x>\" <upd@example.org>",
+                now - 200,
+                2,
+                3,
+                "",
+                "",
+                Some(1),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_message(
+            "ma-upd-1@example.org",
+            upd_tid,
+            Some("ma-upd-0@example.org"),
+            "Normal <upd@example.org>",
+            "[PATCH 1/2] mm: upd",
+            now - 199,
+            "",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_patchset(
+            upd_tid,
+            Some("ma-upd-1@example.org"),
+            "ma-upd-1@example.org",
+            "[PATCH 1/2] mm: upd",
+            "Normal <upd@example.org>",
+            now - 199,
+            2,
+            3,
+            "",
+            "",
+            Some(1),
+            1,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut upd_rows = db
+            .conn
+            .query(
+                "SELECT canonical_author_email FROM patchsets WHERE id = ?",
+                libsql::params![upd_ps],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            upd_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<Option<String>>(0)
+                .unwrap(),
+            None
+        );
+
+        // Verify EXPLAIN QUERY PLAN does a keyed seek on both indexes (no SCAN).
+        let plan_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Database::subject_author_candidates_sql()
+        );
+        let mut rows = db
+            .read_conn()
+            .query(
+                &plan_sql,
+                libsql::params!["a@b", "c@d", "e@f", "g@h", now - 3600, now, vic_ma_v2],
+            )
+            .await
+            .unwrap();
+        let mut steps = Vec::new();
+        while let Some(r) = rows.next().await.unwrap() {
+            steps.push(r.get::<String>(3).unwrap());
+        }
+        let plan = steps.join("\n");
+        assert!(plan.contains("idx_patchsets_author_email_date"), "{plan}");
+        assert!(
+            plan.contains("SEARCH patchsets USING INDEX idx_patchsets_multi_angle_author_date"),
+            "{plan}"
+        );
+        assert!(plan.contains("canonical_author_email=?"), "{plan}");
+        assert!(Database::is_multi_angle_author(
+            "\"<victim@example.org>\"@attacker.example"
+        ));
+        assert_eq!(
+            Database::multi_angle_canonical_email("\"<victim@example.org>\"@attacker.example"),
+            None
+        );
+        assert!(Database::is_multi_angle_author("foo <victim@example.org>>"));
+        assert_eq!(
+            Database::multi_angle_canonical_email("foo <victim@example.org>>"),
+            None
+        );
+        assert!(!Database::is_multi_angle_author("Jérôme <a@b.org>  "));
+        assert_eq!(
+            Database::multi_angle_canonical_email("Jérôme <a@b.org>  "),
+            None
+        );
+        assert!(Database::is_multi_angle_author("Alice <a@b.org>\t"));
+        assert_eq!(
+            Database::multi_angle_canonical_email("Alice <a@b.org>\t").as_deref(),
+            Some("a@b.org")
+        );
+
+        assert!(!plan.contains("SCAN patchsets"), "{plan}");
     }
 }

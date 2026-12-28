@@ -1075,6 +1075,136 @@ impl Database {
         Ok(false)
     }
 
+    /// Whether any message in the reply subtree of `patchset_id` (its cover
+    /// letter and patches, walked over `messages.in_reply_to`) was authored by
+    /// a non-author maintainer/reviewer or admin.
+    ///
+    /// Skips patch/cover submissions (including a newer `v(n+1)` threaded under
+    /// `patchset_id`) and any Message-ID in `extra_skip_msg_ids`. Continues
+    /// walking beneath Sashiko messages, non-maintainer replies, and author
+    /// self-replies so a maintainer answering any of them is found. Unlike
+    /// [`Self::patch_has_human_replies`], reaching the 256-row bound without a
+    /// maintainer match returns `false` (fail-closed) so flooding a thread with
+    /// non-maintainer replies cannot bypass respin pacing.
+    pub async fn patchset_has_maintainer_reply(
+        &self,
+        patchset_id: i64,
+        excluded_authors: &[&str],
+        extra_skip_msg_ids: &[&str],
+        acl: &crate::settings::AclSettings,
+        maintainers: Option<&MaintainersIndex>,
+    ) -> Result<bool> {
+        const MAX_REPLIES_READ: usize = 256;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut extra_skip_set: BTreeSet<String> = BTreeSet::new();
+        for raw in extra_skip_msg_ids {
+            if !raw.is_empty() {
+                extra_skip_set.insert((*raw).to_string());
+            }
+            let norm = normalize_msgid(raw);
+            if !norm.is_empty() {
+                seen.insert(norm.clone());
+                extra_skip_set.extend(msgid_lookup_candidates(&norm));
+            }
+        }
+        let extra_skip_candidates: Vec<String> = extra_skip_set.into_iter().collect();
+        let extra_skip_json = serde_json::to_string(&extra_skip_candidates)?;
+
+        let mut frontier: Vec<String> = Vec::new();
+        {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT cover_letter_message_id FROM patchsets WHERE id = ?",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            if let Some(row) = rows.next().await?
+                && let Some(clid) = row.get::<Option<String>>(0)?
+            {
+                let norm = normalize_msgid(&clid);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    frontier.push(norm);
+                }
+            }
+        }
+        {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT message_id FROM patches WHERE patchset_id = ? ORDER BY part_index ASC, id ASC LIMIT 256",
+                    libsql::params![patchset_id],
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let norm = normalize_msgid(&row.get::<String>(0)?);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    frontier.push(norm);
+                }
+            }
+        }
+        if frontier.is_empty() {
+            return Ok(false);
+        }
+
+        let excluded_canon: Vec<String> = excluded_authors
+            .iter()
+            .filter_map(|a| crate::patch::canonicalize_email(a))
+            .collect();
+
+        let mut read = 0usize;
+        while !frontier.is_empty() && read < MAX_REPLIES_READ {
+            let parents: Vec<String> = frontier
+                .iter()
+                .flat_map(|norm| msgid_lookup_candidates(norm))
+                .collect();
+            frontier.clear();
+            for chunk in parents.chunks(SQL_IN_BATCH) {
+                if read >= MAX_REPLIES_READ {
+                    break;
+                }
+                let replies = self
+                    .query_non_submission_replies_to(
+                        chunk,
+                        &extra_skip_json,
+                        MAX_REPLIES_READ - read,
+                    )
+                    .await?;
+                if replies.is_empty() {
+                    continue;
+                }
+                let submissions = self.submission_message_norms(&replies).await?;
+                for reply in &replies {
+                    if reply.norm_id.is_empty()
+                        || !seen.insert(reply.norm_id.clone())
+                        || submissions.contains(&reply.norm_id)
+                    {
+                        continue;
+                    }
+                    read += 1;
+                    if !is_sashiko_review_message(&reply.message_id, &reply.author) {
+                        let is_self = crate::patch::canonicalize_email(&reply.author)
+                            .is_some_and(|c| excluded_canon.contains(&c));
+                        if !is_self
+                            && crate::access::is_maintainer_or_admin(
+                                &reply.author,
+                                acl,
+                                maintainers,
+                            )
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    frontier.push(reply.norm_id.clone());
+                    if read >= MAX_REPLIES_READ {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The normalized Message-IDs among `metas` that are themselves a
     /// patch or a cover letter of some patchset.
     async fn submission_message_norms(
@@ -1112,6 +1242,51 @@ impl Database {
             }
         }
         Ok(submissions)
+    }
+
+    /// Queries up to `limit` direct replies to `parent_candidates` in
+    /// `(date, id)` order while excluding patch/cover submissions and
+    /// `extra_skip_json` in SQL before applying `LIMIT`, so a large series's
+    /// own patches cannot consume the read budget ahead of discussion replies.
+    async fn query_non_submission_replies_to(
+        &self,
+        parent_candidates: &[String],
+        extra_skip_json: &str,
+        limit: usize,
+    ) -> Result<Vec<EmailMessageMeta>> {
+        if parent_candidates.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        const SQL: &str = "SELECT m.id, m.message_id, m.in_reply_to, m.references_hdr,
+                    COALESCE(m.author, ''), COALESCE(m.subject, ''), COALESCE(m.date, 0)
+               FROM messages m
+              WHERE m.in_reply_to IS NOT NULL
+                AND m.in_reply_to IN (SELECT value FROM json_each(?1))
+                AND m.message_id NOT IN (SELECT value FROM json_each(?2))
+                AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = m.message_id)
+                AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = TRIM(TRIM(TRIM(m.message_id), '<>')))
+                AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.message_id = '<' || TRIM(TRIM(TRIM(m.message_id), '<>')) || '>')
+                AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = m.message_id)
+                AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = TRIM(TRIM(TRIM(m.message_id), '<>')))
+                AND NOT EXISTS (SELECT 1 FROM patchsets ps WHERE ps.cover_letter_message_id = '<' || TRIM(TRIM(TRIM(m.message_id), '<>')) || '>')
+              ORDER BY m.date ASC, m.id ASC
+              LIMIT ?3";
+        let mut rows = self
+            .read_conn()
+            .query(
+                SQL,
+                libsql::params![
+                    serde_json::to_string(parent_candidates)?,
+                    extra_skip_json,
+                    limit as i64
+                ],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            out.push(EmailMessageMeta::from_row(&r)?);
+        }
+        Ok(out)
     }
 
     async fn query_replies_to(
