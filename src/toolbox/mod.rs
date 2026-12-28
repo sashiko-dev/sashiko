@@ -36,6 +36,7 @@ pub mod git_show;
 pub mod local_exec;
 pub mod spec_builder;
 pub mod spec_tools;
+pub mod tla;
 
 /// A process-wide lock so local_exec builds never run concurrently, even across
 /// the per-patch ToolBox instances that share a worktree. local_exec is an
@@ -263,6 +264,47 @@ impl ToolBox {
             tb.set_virtual_head(vhead);
         }
         tb
+    }
+
+    /// Creates a lightweight `ToolBox` clone sharing the same read-only result
+    /// cache and `Arc`-backed tool registry, plus one extra stage-scoped tool
+    /// (such as `run_tlc` for the `tla` stage) without altering the parent's
+    /// tool declarations.
+    pub fn with_extra_tool(&self, tool: Arc<dyn framework::LlmTool<SashikoToolContext>>) -> Self {
+        let mut registry = self.registry.clone();
+        registry.register_arc(tool);
+        let active_files = self
+            .context
+            .active_patch_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_idents = self
+            .context
+            .active_patch_identifiers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let virtual_head = self
+            .context
+            .virtual_head
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let cache = Arc::clone(&self.cache);
+        Self {
+            context: SashikoToolContext {
+                worktree_path: self.context.worktree_path.clone(),
+                active_patch_files: RwLock::new(active_files),
+                active_patch_identifiers: RwLock::new(active_idents),
+                virtual_head: RwLock::new(virtual_head),
+                spec_corpus: self.context.spec_corpus.clone(),
+                cache: Arc::clone(&cache),
+            },
+            registry,
+            default_stage: self.default_stage.clone(),
+            cache,
+        }
     }
 
     /// Whether on-demand documentation/specification tools are registered on this `ToolBox`.
@@ -564,8 +606,12 @@ impl ToolBox {
             .call(&name_normalized, args, &self.context)
             .await?;
 
-        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, res.clone());
+        let should_cache =
+            name_normalized != tla::RUN_TLC_TOOL_NAME || tla::is_cacheable_result(&res);
+        if should_cache {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, res.clone());
+        }
 
         Ok(res)
     }
@@ -573,3 +619,155 @@ impl ToolBox {
 
 #[cfg(test)]
 mod tools_test;
+
+#[cfg(test)]
+mod extra_tool_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubTlcTool {
+        calls: Arc<AtomicUsize>,
+        status: &'static str,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl framework::LlmTool<SashikoToolContext> for StubTlcTool {
+        fn name(&self) -> &'static str {
+            tla::RUN_TLC_TOOL_NAME
+        }
+        fn description(&self) -> &'static str {
+            "stub run_tlc"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn normalize_args(&self, args: &Value) -> Value {
+            let mut out = args.clone();
+            if let Some(obj) = out.as_object_mut()
+                && let Some(m) = obj.get("module_name").and_then(Value::as_str)
+            {
+                obj.insert("module_name".to_string(), Value::String(m.trim().into()));
+            }
+            out
+        }
+        async fn call(&self, _args: Value, _ctx: &SashikoToolContext) -> Result<Value> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                anyhow::bail!("simulated rejection");
+            }
+            Ok(json!({"status": self.status}))
+        }
+    }
+
+    #[tokio::test]
+    async fn with_extra_tool_isolates_parent_and_shares_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = ToolBox::new(dir.path().to_path_buf());
+        let parent_names: Vec<String> = parent
+            .get_declarations_for_patch()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!parent_names.iter().any(|n| n == tla::RUN_TLC_TOOL_NAME));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let child = parent.with_extra_tool(Arc::new(StubTlcTool {
+            calls: Arc::clone(&calls),
+            status: "ok_no_error",
+            fail: false,
+        }));
+        assert!(
+            child
+                .get_declarations_for_patch()
+                .iter()
+                .any(|t| t.name == tla::RUN_TLC_TOOL_NAME)
+        );
+        assert!(
+            parent
+                .call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": "M"}))
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&parent.cache, &child.cache));
+
+        // Deterministic result hits cache even with trailing whitespace normalized away.
+        child
+            .call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": "M"}))
+            .await
+            .unwrap();
+        child
+            .call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": "  M  "}))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn run_tlc_selective_caching_skips_errors_and_timeouts() {
+        let dir = tempfile::tempdir().unwrap();
+        for status in [
+            "ok_no_error",
+            "invariant_violation",
+            "action_property_violation",
+            "temporal_violation",
+            "deadlock",
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let tb =
+                ToolBox::new(dir.path().to_path_buf()).with_extra_tool(Arc::new(StubTlcTool {
+                    calls: Arc::clone(&calls),
+                    status,
+                    fail: false,
+                }));
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": status}))
+                .await
+                .unwrap();
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": status}))
+                .await
+                .unwrap();
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "expected cache hit for {status}"
+            );
+        }
+
+        for status in ["timeout", "tlc_error", "pcal_error"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let tb =
+                ToolBox::new(dir.path().to_path_buf()).with_extra_tool(Arc::new(StubTlcTool {
+                    calls: Arc::clone(&calls),
+                    status,
+                    fail: false,
+                }));
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": status}))
+                .await
+                .unwrap();
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": status}))
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 2, "must not cache {status}");
+        }
+
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let tb = ToolBox::new(dir.path().to_path_buf()).with_extra_tool(Arc::new(StubTlcTool {
+            calls: Arc::clone(&err_calls),
+            status: "ok_no_error",
+            fail: true,
+        }));
+        assert!(
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": "E"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tb.call(tla::RUN_TLC_TOOL_NAME, json!({"module_name": "E"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(err_calls.load(Ordering::Relaxed), 2);
+    }
+}

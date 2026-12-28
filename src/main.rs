@@ -1201,6 +1201,11 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 "ignoring [[review.docs]] from a settings file inside the checkout; pass --settings <abs-path-outside-checkout>, set SASHIKO_CONFIG or SASHIKO__REVIEW__DOCS__*, or pass --docs <PATH> to enable it"
             );
         }
+        if settings.strip_untrusted_tla(Settings::env_review_tla()) && !suppress_worker_warn {
+            tracing::warn!(
+                "ignoring [review.tla] from a settings file inside the checkout; pass --settings <abs-path-outside-checkout>, set SASHIKO_CONFIG, or set SASHIKO__REVIEW__TLA__* to enable it"
+            );
+        }
     }
 
     let overridden = match settings_result.as_mut() {
@@ -1594,6 +1599,13 @@ fn restrict_daemon_checkout_settings(
     if settings.strip_untrusted_docs(Settings::env_review_docs()) {
         warn!(
             "ignoring [[review.docs]] from {} because it lives inside git.repository_path ({}); move Settings.toml outside the reviewed tree or use SASHIKO__REVIEW__DOCS__*",
+            settings_path.display(),
+            repository_path.display(),
+        );
+    }
+    if settings.strip_untrusted_tla(Settings::env_review_tla()) {
+        warn!(
+            "ignoring [review.tla] from {} because it lives inside git.repository_path ({}); move Settings.toml outside the reviewed tree or use SASHIKO__REVIEW__TLA__*",
             settings_path.display(),
             repository_path.display(),
         );

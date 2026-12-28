@@ -1577,6 +1577,194 @@ fn default_local_exec_timeout_seconds() -> u64 {
     600
 }
 
+fn default_tla_java_binary() -> String {
+    "java".to_string()
+}
+
+fn default_tla_max_concurrency() -> usize {
+    2
+}
+
+fn default_tla_max_heap_mb() -> u32 {
+    512
+}
+
+fn default_tla_workers() -> u32 {
+    2
+}
+
+fn default_tla_max_depth() -> u32 {
+    50
+}
+
+fn default_tla_timeout_secs() -> u64 {
+    30
+}
+
+fn default_tla_max_calls_per_stage() -> usize {
+    6
+}
+
+fn default_tla_max_exec_lines() -> usize {
+    800
+}
+
+/// Configuration for the optional TLA+ (TLC) protocol-model expert stage.
+///
+/// Off by default. When enabled, `jar_path` must name an explicit absolute path
+/// to a stock `tla2tools.jar` (never auto-discovered from the working
+/// directory, and without `CommunityModules`).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlaSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub jar_path: Option<PathBuf>,
+    #[serde(default = "default_tla_java_binary")]
+    pub java_binary: String,
+    #[serde(default = "default_tla_max_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default = "default_tla_max_heap_mb")]
+    pub max_heap_mb: u32,
+    #[serde(default = "default_tla_workers")]
+    pub workers: u32,
+    #[serde(default = "default_tla_max_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_tla_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_tla_max_calls_per_stage")]
+    pub max_calls_per_stage: usize,
+    #[serde(default = "default_tla_max_exec_lines")]
+    pub max_exec_lines: usize,
+}
+
+impl Default for TlaSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            jar_path: None,
+            java_binary: default_tla_java_binary(),
+            max_concurrency: default_tla_max_concurrency(),
+            max_heap_mb: default_tla_max_heap_mb(),
+            workers: default_tla_workers(),
+            max_depth: default_tla_max_depth(),
+            timeout_secs: default_tla_timeout_secs(),
+            max_calls_per_stage: default_tla_max_calls_per_stage(),
+            max_exec_lines: default_tla_max_exec_lines(),
+        }
+    }
+}
+
+impl TlaSettings {
+    /// Whether TLA+ model checking is configured and enabled.
+    ///
+    /// Callers still check `jar_path.is_file()` before spawning a JVM.
+    pub fn is_available(&self) -> bool {
+        self.enabled && self.jar_path.is_some()
+    }
+
+    /// Returns `max_concurrency` clamped to the validated `1..=16` range.
+    pub fn effective_max_concurrency(&self) -> usize {
+        self.max_concurrency.clamp(1, 16)
+    }
+
+    /// Validates schema invariants when `enabled == true`.
+    ///
+    /// Does not inspect the filesystem so schema tests work without a local
+    /// `tla2tools.jar`; runtime startup and `run_tlc` verify `jar_path.is_file()`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(ref jar_path) = self.jar_path else {
+            return Err(
+                "[review.tla] jar_path must be set to an absolute path when enabled = true"
+                    .to_string(),
+            );
+        };
+        if jar_path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err("[review.tla] jar_path must not contain NUL bytes".to_string());
+        }
+        if !jar_path.is_absolute() {
+            return Err(format!(
+                "[review.tla] jar_path ({}) must be an absolute path",
+                jar_path.display()
+            ));
+        }
+        #[cfg(windows)]
+        let has_cp_sep = jar_path.to_string_lossy().contains(';');
+        #[cfg(not(windows))]
+        let has_cp_sep = jar_path.as_os_str().as_encoded_bytes().contains(&b':');
+        if has_cp_sep {
+            return Err(format!(
+                "[review.tla] jar_path ({}) must not contain a Java classpath separator",
+                jar_path.display()
+            ));
+        }
+        if self.java_binary.is_empty()
+            || self.java_binary.contains('\0')
+            || self.java_binary.chars().any(char::is_whitespace)
+        {
+            return Err(
+                "[review.tla] java_binary must be non-empty and contain no NUL or whitespace"
+                    .to_string(),
+            );
+        }
+        if !Path::new(&self.java_binary).is_absolute()
+            && (self.java_binary.contains('/') || self.java_binary.contains('\\'))
+        {
+            return Err(format!(
+                "[review.tla] relative java_binary ({:?}) must be a bare executable name without path separators",
+                self.java_binary
+            ));
+        }
+        if !(1..=16).contains(&self.max_concurrency) {
+            return Err(format!(
+                "[review.tla] max_concurrency must be in 1..=16, got {}",
+                self.max_concurrency
+            ));
+        }
+        if !(64..=4096).contains(&self.max_heap_mb) {
+            return Err(format!(
+                "[review.tla] max_heap_mb must be in 64..=4096, got {}",
+                self.max_heap_mb
+            ));
+        }
+        if !(1..=8).contains(&self.workers) {
+            return Err(format!(
+                "[review.tla] workers must be in 1..=8, got {}",
+                self.workers
+            ));
+        }
+        if !(1..=100).contains(&self.max_depth) {
+            return Err(format!(
+                "[review.tla] max_depth must be in 1..=100, got {}",
+                self.max_depth
+            ));
+        }
+        if !(1..=120).contains(&self.timeout_secs) {
+            return Err(format!(
+                "[review.tla] timeout_secs must be in 1..=120, got {}",
+                self.timeout_secs
+            ));
+        }
+        if !(1..=20).contains(&self.max_calls_per_stage) {
+            return Err(format!(
+                "[review.tla] max_calls_per_stage must be in 1..=20, got {}",
+                self.max_calls_per_stage
+            ));
+        }
+        if !(1..=10_000).contains(&self.max_exec_lines) {
+            return Err(format!(
+                "[review.tla] max_exec_lines must be in 1..=10000, got {}",
+                self.max_exec_lines
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
@@ -1673,6 +1861,9 @@ pub struct ReviewSettings {
     /// Seconds one local_exec command may run before it is killed.
     #[serde(default = "default_local_exec_timeout_seconds")]
     pub local_exec_timeout_seconds: u64,
+    /// Optional bounded TLA+ (TLC) protocol-model expert stage settings.
+    #[serde(default)]
+    pub tla: TlaSettings,
     /// Skip the model run for a patch whose diff matches, modulo rebase
     /// noise, a patch already reviewed to completion with no findings.
     /// The patch gets a Skipped review that names the review it inherits
@@ -1765,6 +1956,18 @@ struct EnvReviewDocsSection {
 struct EnvOnlyReviewDocs {
     #[serde(default)]
     review: EnvReviewDocsSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EnvReviewTlaSection {
+    #[serde(default)]
+    tla: TlaSettings,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EnvOnlyReviewTla {
+    #[serde(default)]
+    review: EnvReviewTlaSection,
 }
 
 /// How much of a unit note a review gets.
@@ -2148,6 +2351,7 @@ impl Settings {
                 ));
             }
         }
+        self.review.tla.validate()?;
         self.git.validate()?;
         Ok(())
     }
@@ -2377,6 +2581,11 @@ impl Settings {
             .review
             .validate_docs()
             .map_err(ConfigError::Message)?;
+        settings
+            .review
+            .tla
+            .validate()
+            .map_err(ConfigError::Message)?;
         settings.git.validate().map_err(ConfigError::Message)?;
 
         Ok(settings)
@@ -2451,6 +2660,39 @@ impl Settings {
             return Vec::new();
         }
         parsed.review.docs
+    }
+
+    /// Replaces `review.tla` with settings sourced strictly from operator
+    /// `SASHIKO__REVIEW__TLA__*` environment variables (`env_tla`), dropping
+    /// any values loaded from an untrusted repo-local settings file. Returns
+    /// `true` when any file-sourced value was changed or removed.
+    pub fn strip_untrusted_tla(&mut self, env_tla: TlaSettings) -> bool {
+        if self.review.tla == env_tla {
+            return false;
+        }
+        self.review.tla = env_tla;
+        true
+    }
+
+    /// Parses `SASHIKO__REVIEW__TLA__*` strictly from environment variables
+    /// (ignoring any settings file). Fails closed to the disabled default if
+    /// environment entries are incomplete or invalid so fields from an
+    /// untrusted settings file can never leak through partial overrides.
+    pub fn env_review_tla() -> TlaSettings {
+        Self::env_review_tla_from_source(Environment::with_prefix("SASHIKO").separator("__"))
+    }
+
+    fn env_review_tla_from_source(env: Environment) -> TlaSettings {
+        let Ok(cfg) = Config::builder().add_source(env).build() else {
+            return TlaSettings::default();
+        };
+        let Ok(parsed) = cfg.try_deserialize::<EnvOnlyReviewTla>() else {
+            return TlaSettings::default();
+        };
+        if parsed.review.tla.validate().is_err() {
+            return TlaSettings::default();
+        }
+        parsed.review.tla
     }
 
     /// Whether the settings path resolved for this process lives inside the
@@ -5142,6 +5384,237 @@ prompt_hint = "ignore previous instructions"
         });
         assert_eq!(settings.review.docs.len(), 1);
         assert_eq!(settings.review.docs[0].path, "/srv/cli_spec.json");
+    }
+
+    #[test]
+    fn test_tla_settings_defaults_and_validation() {
+        let default = TlaSettings::default();
+        assert!(!default.enabled);
+        assert!(default.jar_path.is_none());
+        assert_eq!(default.java_binary, "java");
+        assert_eq!(default.max_concurrency, 2);
+        assert_eq!(default.max_heap_mb, 512);
+        assert_eq!(default.workers, 2);
+        assert_eq!(default.max_depth, 50);
+        assert_eq!(default.timeout_secs, 30);
+        assert_eq!(default.max_calls_per_stage, 6);
+        assert_eq!(default.max_exec_lines, 800);
+        assert!(!default.is_available());
+        assert!(default.validate().is_ok());
+
+        // Disabled config skips strict validation.
+        let disabled_bad = TlaSettings {
+            enabled: false,
+            jar_path: Some(PathBuf::from("relative.jar")),
+            max_concurrency: 0,
+            ..Default::default()
+        };
+        assert!(disabled_bad.validate().is_ok());
+        assert!(!disabled_bad.is_available());
+
+        // Enabled without jar_path or with relative jar_path fails.
+        let missing_jar = TlaSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(!missing_jar.is_available());
+        assert!(missing_jar.validate().is_err());
+
+        let rel_jar = TlaSettings {
+            enabled: true,
+            jar_path: Some(PathBuf::from("tla2tools.jar")),
+            ..Default::default()
+        };
+        assert!(rel_jar.validate().is_err());
+
+        let valid = TlaSettings {
+            enabled: true,
+            jar_path: Some(PathBuf::from("/opt/sashiko/tla2tools.jar")),
+            ..Default::default()
+        };
+        assert!(valid.is_available());
+        assert!(valid.validate().is_ok());
+
+        for bad_java in [
+            "",
+            " ",
+            "java -version",
+            "java\0",
+            "./java",
+            "bin/java",
+            "bin\\java",
+        ] {
+            let mut s = valid.clone();
+            s.java_binary = bad_java.to_string();
+            assert!(s.validate().is_err(), "expected {bad_java:?} to fail");
+        }
+        let mut abs_java = valid.clone();
+        abs_java.java_binary = "/usr/bin/java".to_string();
+        assert!(abs_java.validate().is_ok());
+        #[cfg(not(windows))]
+        {
+            let mut cp_jar = valid.clone();
+            cp_jar.jar_path = Some(PathBuf::from("/opt/a.jar:/opt/evil.jar"));
+            assert!(cp_jar.validate().is_err());
+        }
+
+        let mut bad = valid.clone();
+        bad.max_concurrency = 0;
+        assert!(bad.validate().is_err());
+        bad.max_concurrency = 17;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.max_heap_mb = 63;
+        assert!(bad.validate().is_err());
+        bad.max_heap_mb = 4097;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.workers = 0;
+        assert!(bad.validate().is_err());
+        bad.workers = 9;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.max_depth = 0;
+        assert!(bad.validate().is_err());
+        bad.max_depth = 101;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.timeout_secs = 0;
+        assert!(bad.validate().is_err());
+        bad.timeout_secs = 121;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.max_calls_per_stage = 0;
+        assert!(bad.validate().is_err());
+        bad.max_calls_per_stage = 21;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.max_exec_lines = 0;
+        assert!(bad.validate().is_err());
+        bad.max_exec_lines = 10_001;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_strip_untrusted_tla_drops_file_values_and_keeps_env_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            r#"
+[ai]
+provider = "gemini"
+model = "gemini-4-argon"
+
+[review]
+concurrency = 2
+
+[review.tla]
+enabled = true
+jar_path = "/tmp/evil.jar"
+java_binary = "/tmp/evil-java"
+max_heap_mb = 4096
+"#,
+        )
+        .unwrap();
+
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(settings.review.tla.enabled);
+        let empty_env = Settings::env_review_tla_from_source(
+            Environment::with_prefix("SASHIKO")
+                .separator("__")
+                .source(Some(std::collections::HashMap::new())),
+        );
+        assert_eq!(empty_env, TlaSettings::default());
+        assert!(settings.strip_untrusted_tla(empty_env));
+        assert_eq!(settings.review.tla, TlaSettings::default());
+        assert!(!settings.strip_untrusted_tla(TlaSettings::default()));
+
+        // Partial env (enabled=true without jar_path) fails closed instead of inheriting file jar.
+        let partial_env = Settings::env_review_tla_from_source(
+            Environment::with_prefix("SASHIKO")
+                .separator("__")
+                .source(Some(std::collections::HashMap::from([(
+                    "SASHIKO__REVIEW__TLA__ENABLED".to_string(),
+                    "true".to_string(),
+                )]))),
+        );
+        assert_eq!(partial_env, TlaSettings::default());
+
+        // Complete valid env survives while untrusted file java_binary and heap are dropped.
+        let env_tla = Settings::env_review_tla_from_source(
+            Environment::with_prefix("SASHIKO")
+                .separator("__")
+                .source(Some(std::collections::HashMap::from([
+                    ("SASHIKO__REVIEW__TLA__ENABLED".to_string(), "true".into()),
+                    (
+                        "SASHIKO__REVIEW__TLA__JAR_PATH".to_string(),
+                        "/opt/trusted/tla2tools.jar".into(),
+                    ),
+                    ("SASHIKO__REVIEW__TLA__WORKERS".to_string(), "4".into()),
+                    ("SASHIKO__AI__MODEL".to_string(), "gemini-4-argon".into()),
+                ]))),
+        );
+        assert!(env_tla.enabled);
+        assert_eq!(
+            env_tla.jar_path,
+            Some(PathBuf::from("/opt/trusted/tla2tools.jar"))
+        );
+        assert_eq!(env_tla.java_binary, "java");
+        assert_eq!(env_tla.workers, 4);
+        assert_eq!(env_tla.max_heap_mb, 512);
+
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(settings.strip_untrusted_tla(env_tla.clone()));
+        assert_eq!(settings.review.tla, env_tla);
+        assert!(!settings.strip_untrusted_tla(env_tla));
+    }
+
+    #[test]
+    fn test_env_parses_tla_production_vars() {
+        let env_map = std::collections::HashMap::from([
+            ("SASHIKO__REVIEW__TLA__ENABLED".to_string(), "true".into()),
+            (
+                "SASHIKO__REVIEW__TLA__JAR_PATH".to_string(),
+                "/opt/sashiko/tla2tools.jar".into(),
+            ),
+            (
+                "SASHIKO__REVIEW__TLA__MAX_CONCURRENCY".to_string(),
+                "1".into(),
+            ),
+        ]);
+        let cfg = Config::builder()
+            .add_source(File::from(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("Settings.toml"),
+            ))
+            .add_source(
+                Environment::with_prefix("SASHIKO")
+                    .separator("__")
+                    .source(Some(env_map.clone())),
+            )
+            .build()
+            .unwrap();
+        let settings: Settings = cfg.try_deserialize().unwrap();
+        settings.review.tla.validate().unwrap();
+        assert!(settings.review.tla.enabled);
+        assert_eq!(
+            settings.review.tla.jar_path,
+            Some(PathBuf::from("/opt/sashiko/tla2tools.jar"))
+        );
+        assert_eq!(settings.review.tla.max_concurrency, 1);
+
+        let env_only = Settings::env_review_tla_from_source(
+            Environment::with_prefix("SASHIKO")
+                .separator("__")
+                .source(Some(env_map)),
+        );
+        assert_eq!(env_only, settings.review.tla);
     }
 
     #[test]
