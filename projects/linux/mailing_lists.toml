@@ -42,6 +42,14 @@ cc = []
 # no matched list sets one.
 embargo_hours = 0
 
+# Minimum hours between a mailing-list revision and its previous version
+# when no maintainer replied or released the prior embargo early (0 =
+# disabled). Applies only to mailing-list submissions from
+# non-maintainers; clean reviews still release immediately. Uses the same
+# cross-posting precedence as embargo_hours (lowest explicit value on
+# matched lists, preferring lists matching subject_prefixes).
+respin_pacing_hours = 24
+
 # Author addresses (substring match) whose submissions are ignored and
 # never reviewed. Entries in a list section apply to every list.
 ignored_emails = [

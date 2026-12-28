@@ -5,6 +5,7 @@
 [defaults]
 track = false
 embargo_hours = 0
+respin_pacing_hours = 0
 reply_to = []
 positive_review = "none"
 mute_all = true
