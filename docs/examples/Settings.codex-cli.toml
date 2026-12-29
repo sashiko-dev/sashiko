@@ -22,6 +22,14 @@ model = "gpt-6.1-sol"
 # [[ai.codex_cli.fallbacks]]
 # model = "gpt-6-sol"
 # effort = "high"
+#
+# Pin metadata for a model the local catalog has not refreshed to yet.
+# context_window is required; cyber_access_program is optional and wins
+# over the top-level tier for that model only.
+# [[ai.codex_cli.model_overrides]]
+# model = "gpt-6.3-astra"
+# context_window = 500000
+# cyber_access_program = "daybreak_blue"
 
 [review]
 concurrency = 4

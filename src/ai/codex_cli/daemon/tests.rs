@@ -1850,6 +1850,53 @@ async fn catalog_is_paginated_and_shared_only_within_one_review() {
 }
 
 #[tokio::test]
+async fn catalog_context_window_reaches_capabilities() {
+    let (server, mut provider) = setup();
+    provider.prepared.take();
+    let page = json!({"data":[{"model":"test","contextWindow":123456}]});
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.prepare(), server.catalog(page))
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(provider.get_capabilities().context_window_size, 123456);
+}
+
+#[tokio::test]
+async fn override_window_beats_catalog_window_through_prepare() {
+    let options = json!({
+        "effort": "medium",
+        "auto_start": false,
+        "model_overrides": [{"model": "test", "context_window": 500000}]
+    });
+    let (server, mut provider) = setup_with(options);
+    provider.prepared.take();
+    let page = json!({"data":[{"model":"test","contextWindow":123456}]});
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.prepare_cache(), server.catalog(page))
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(provider.get_capabilities().context_window_size, 500_000);
+}
+
+#[tokio::test]
+async fn zero_context_window_falls_back_to_the_default() {
+    let (server, mut provider) = setup();
+    provider.prepared.take();
+    let page = json!({"data":[{"model":"test","contextWindow":0}]});
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(provider.prepare_cache(), server.catalog(page))
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(provider.get_capabilities().context_window_size, 200_000);
+}
+
+#[tokio::test]
 async fn catalog_setup_and_list_timeouts_are_transient() {
     for during_list in [false, true] {
         let (server, mut provider) = setup();

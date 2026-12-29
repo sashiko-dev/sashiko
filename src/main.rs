@@ -1001,6 +1001,13 @@ async fn shutdown_providers() {
     finish_blocking(sashiko::ai::claude_cli::remove_session_files).await;
 }
 
+/// Whether an operator opted into a checkout-supplied Codex route list via an
+/// environment variable. A blank value does not count: the `config` layer
+/// drops it, so treating it as set would silently keep a repo-local list.
+fn codex_env_opt_in(value: Option<String>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty())
+}
+
 // A checkout cannot opt into starting a daemon that outlives the command,
 // even when the file omits the Codex table or a flag selects the provider.
 fn restrict_codex_start(settings: &mut Settings, env_start: bool) {
@@ -1015,6 +1022,7 @@ fn restrict_codex_start(settings: &mut Settings, env_start: bool) {
             effort: None,
             cyber_access_program: Default::default(),
             fallbacks: Vec::new(),
+            model_overrides: Vec::new(),
         });
     if config.auto_start {
         config.auto_start = false;
@@ -1228,10 +1236,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         settings,
                         std::env::var("SASHIKO__AI__CODEX_CLI__AUTO_START").is_ok(),
                     );
-                    let env_fallbacks = std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").is_ok();
-                    if settings.strip_untrusted_codex_fallbacks(env_fallbacks) {
+                    let env_fallbacks =
+                        codex_env_opt_in(std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").ok());
+                    let env_model_overrides = codex_env_opt_in(
+                        std::env::var("SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES").ok(),
+                    );
+                    if settings.strip_untrusted_codex_routes(env_fallbacks, env_model_overrides) {
                         warn!(
-                            "ignoring checkout-supplied Codex fallbacks; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS"
+                            "ignoring checkout-supplied Codex fallbacks and/or model overrides; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS / SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES"
                         );
                     }
                 }
@@ -1598,12 +1610,19 @@ fn restrict_daemon_checkout_settings(
     settings_path: &Path,
     repository_path: &Path,
     env_start: bool,
+    env_fallbacks: bool,
+    env_model_overrides: bool,
 ) -> bool {
     if !Settings::resolved_in_target_repo(Some(settings_path), repository_path) {
         return false;
     }
     if settings.ai.provider.eq_ignore_ascii_case("codex-cli") {
         restrict_codex_start(settings, env_start);
+        if settings.strip_untrusted_codex_routes(env_fallbacks, env_model_overrides) {
+            warn!(
+                "ignoring checkout-supplied Codex fallbacks and/or model overrides; configure them outside the invocation, target and reused worktrees or in SASHIKO__AI__CODEX_CLI__FALLBACKS / SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES"
+            );
+        }
     }
     restrict_checkout_agy(
         settings,
@@ -1686,6 +1705,8 @@ async fn run_daemon(
         settings_path,
         &repository_path,
         std::env::var("SASHIKO__AI__CODEX_CLI__AUTO_START").is_ok(),
+        codex_env_opt_in(std::env::var("SASHIKO__AI__CODEX_CLI__FALLBACKS").ok()),
+        codex_env_opt_in(std::env::var("SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES").ok()),
     );
 
     if let Some(Err(reason)) = settings
@@ -6691,6 +6712,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_env_opt_in_requires_a_non_empty_value() {
+        assert!(!codex_env_opt_in(None));
+        assert!(!codex_env_opt_in(Some(String::new())));
+        assert!(!codex_env_opt_in(Some("  ".to_string())));
+        assert!(codex_env_opt_in(Some("[]".to_string())));
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn daemon_strips_checkout_codex_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        assert!(
+            sashiko::git_cmd::in_dir(&target)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = target.join("Settings.toml");
+        std::fs::write(
+            &path,
+            r#"[ai]
+provider = "codex-cli"
+model = "primary"
+[ai.codex_cli]
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+[[ai.codex_cli.model_overrides]]
+model = "primary"
+context_window = 500000
+[review]
+concurrency = 2
+"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(restrict_daemon_checkout_settings(
+            &mut settings,
+            &path,
+            &target,
+            false,
+            false,
+            false,
+        ));
+        let codex = settings.ai.codex_cli.as_ref().unwrap();
+        assert!(codex.fallbacks.is_empty());
+        assert!(codex.model_overrides.is_empty());
+    }
+
+    #[test]
     fn checkout_cannot_start_codex_without_an_operator_override() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("caller");
@@ -6755,6 +6828,8 @@ mod tests {
                                 &path,
                                 &target,
                                 env_start.is_some(),
+                                false,
+                                false,
                             ),
                             local
                         ),
