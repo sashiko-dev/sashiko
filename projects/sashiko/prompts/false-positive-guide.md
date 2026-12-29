@@ -70,7 +70,10 @@ are valid LLM findings:
 - Non-exhaustive `match` arms on closed enums (note: wildcard `_ =>` catch-all
   arms that silently do the wrong thing at runtime *are* valid logic bugs
   because they compile cleanly).
-- Unused variables, dead code, or compiler/clippy warnings.
+- Unused variables, unused imports, or dead code that the compiler or
+  clippy itself flags on private items (note: a duplicated or unused `pub`
+  helper in the public API surface is a separate semantic defect, not a
+  compiler warning, and is reportable per review-core.md).
 
 If your finding claims the patch "fails to compile", "breaks the build", or
 "causes a borrow/type/import error", you have misread the code (or missed a

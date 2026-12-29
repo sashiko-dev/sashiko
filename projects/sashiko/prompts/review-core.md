@@ -170,6 +170,14 @@ Evaluate every change for fundamental engineering soundness:
   fall-through silently repeats expensive work (a re-fetch, a full history
   walk, a re-scan) or falls back to a wrong or stale value instead of handling
   the new case.
+- **Dead or duplicated public helper:** Report a `pub` helper with no production
+  callers (a helper in the public API surface, not merely compiler/clippy-flagged
+  dead code such as an unused private item): remove it, unless its callers are
+  completed later in the same series or it is a test/benchmark-only entry point.
+  Also report a helper that duplicates security-sensitive logic already
+  implemented elsewhere (an escaper, path validator, or auth check), even if
+  both copies are still in use: point both sites at one shared
+  escaper/validator/auth helper rather than leave two divergent copies.
 - **Never vibe-guess or report build, compilation, or linter bugs.** Whether
   Rust code compiles, type-checks, borrow-checks, and passes lints is verified
   deterministically (`cargo check`, `cargo test`, `cargo clippy`, `cargo fmt`).
