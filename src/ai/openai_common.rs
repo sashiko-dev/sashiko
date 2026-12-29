@@ -320,11 +320,13 @@ pub fn event_json(event: &SseEvent) -> Result<Value, OpenAiCompatError> {
     }
 }
 
+const TRANSPORT_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// A failure to read the rest of a reply, which another attempt may not
 /// meet.
 fn body_read_error(detail: &str) -> OpenAiCompatError {
     tracing::error!("Failed to read OpenAI response body: {}", detail);
-    OpenAiCompatError::TransientError(Duration::from_secs(30), detail.to_string())
+    OpenAiCompatError::TransientError(TRANSPORT_RETRY_AFTER, detail.to_string())
 }
 
 /// Reads an event-stream reply and returns the document it rebuilds, as
@@ -384,7 +386,7 @@ async fn post_json_once<T: DeserializeOwned>(
             let err_str = redact_secret(&e.to_string());
             tracing::error!("OpenAI request failed (transport): {}", err_str);
             return Err(OpenAiCompatError::TransientError(
-                Duration::from_secs(30),
+                TRANSPORT_RETRY_AFTER,
                 err_str,
             ));
         }
