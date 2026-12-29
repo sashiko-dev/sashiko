@@ -37,7 +37,7 @@ use crate::ai::{
     AiErrorClass, AiProvider, AiRequest, AiResponse, AiResponseProvenance, AiUsage,
     ProviderCapabilities, cache_identity_with, classify_ai_error, get_log_prefix, wait_trace::Wait,
 };
-use crate::settings::{CodexCliSettings, CodexCyberAccess};
+use crate::settings::{CodexCliModelOverride, CodexCliSettings, CodexCyberAccess};
 use crate::utils::redact_secret;
 
 #[derive(
@@ -69,6 +69,10 @@ struct CodexRoute {
     requested_tier: CodexCyberAccess,
     cyber_tier: CyberTier,
     pass_cyber_tier: bool,
+    /// Advertised context window for this route's model. Only the primary
+    /// route's value is surfaced through `ProviderCapabilities`; the daemon
+    /// enforces the real limit.
+    context_window: usize,
 }
 
 type ModelCatalog = HashMap<String, CyberTier>;
@@ -77,6 +81,7 @@ type ModelCatalog = HashMap<String, CyberTier>;
 struct ModelSnapshot {
     tiers: ModelCatalog,
     default_efforts: HashMap<String, String>,
+    context_windows: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +140,9 @@ pub struct CodexCliProvider {
     /// completed turn. This is provenance only; every turn starts on the
     /// primary model, even if an earlier turn needed a fallback.
     response_routes: Mutex<HashMap<uuid::Uuid, (usize, AiResponseProvenance, Instant)>>,
+    /// Per-model metadata overrides from `[ai.codex_cli]`, consulted before
+    /// the live catalog for context window and cyber tier resolution.
+    model_overrides: Vec<CodexCliModelOverride>,
 }
 
 const STAGE_IDLE_TTL: StdDuration = StdDuration::from_secs(12 * 60 * 60);
@@ -147,24 +155,39 @@ impl CodexCliProvider {
     pub fn new(model: String, settings: Option<&CodexCliSettings>) -> Self {
         let requested = settings.map(|s| s.cyber_access_program).unwrap_or_default();
         let enable_experimental_api = settings.is_some_and(|s| !s.fallbacks.is_empty());
+        let model_overrides = settings
+            .map(|s| s.model_overrides.clone())
+            .unwrap_or_default();
+        let primary_tier = override_tier(&model, &model_overrides).unwrap_or(requested);
+        let primary_window = resolved_context_window(&model, &HashMap::new(), &model_overrides);
         let mut routes = vec![CodexRoute {
-            requested_tier: requested,
-            cyber_tier: initial_tier(requested),
-            pass_cyber_tier: requested != CodexCyberAccess::Auto,
+            requested_tier: primary_tier,
+            cyber_tier: initial_tier(primary_tier),
+            pass_cyber_tier: primary_tier != CodexCyberAccess::Auto,
             model,
             effort: settings.and_then(|s| s.effort.clone()),
             default_effort: None,
             enable_experimental_api,
+            context_window: primary_window,
         }];
         if let Some(settings) = settings {
-            routes.extend(settings.fallbacks.iter().map(|fallback| CodexRoute {
-                requested_tier: fallback.cyber_access_program,
-                cyber_tier: initial_tier(fallback.cyber_access_program),
-                pass_cyber_tier: fallback.cyber_access_program != CodexCyberAccess::Auto,
-                model: fallback.model.clone(),
-                effort: fallback.effort.clone(),
-                default_effort: None,
-                enable_experimental_api,
+            routes.extend(settings.fallbacks.iter().map(|fallback| {
+                let requested_tier = override_tier(&fallback.model, &model_overrides)
+                    .unwrap_or(fallback.cyber_access_program);
+                CodexRoute {
+                    requested_tier,
+                    cyber_tier: initial_tier(requested_tier),
+                    pass_cyber_tier: requested_tier != CodexCyberAccess::Auto,
+                    model: fallback.model.clone(),
+                    effort: fallback.effort.clone(),
+                    default_effort: None,
+                    enable_experimental_api,
+                    context_window: resolved_context_window(
+                        &fallback.model,
+                        &HashMap::new(),
+                        &model_overrides,
+                    ),
+                }
             }));
         }
         Self {
@@ -175,6 +198,7 @@ impl CodexCliProvider {
             catalog_refresh: Default::default(),
             prepared: OnceCell::new(),
             response_routes: Mutex::new(HashMap::new()),
+            model_overrides,
         }
     }
 
@@ -191,6 +215,11 @@ impl CodexCliProvider {
                     route.pass_cyber_tier = tier.is_some();
                     route.cyber_tier = tier.unwrap_or(CyberTier::Standard);
                     route.default_effort = snapshot.default_efforts.get(&route.model).cloned();
+                    route.context_window = resolved_context_window(
+                        &route.model,
+                        &snapshot.context_windows,
+                        &self.model_overrides,
+                    );
                 }
                 *lock_unpoisoned(&self.available_models) = available_cyber_models(&snapshot.tiers);
                 Ok::<_, anyhow::Error>(())
@@ -391,8 +420,9 @@ impl AiProvider for CodexCliProvider {
         let routes = lock_unpoisoned(&self.routes);
         ProviderCapabilities {
             model_name: routes[0].model.clone(),
-            // model/list omits the window. Codex enforces the actual limit.
-            context_window_size: 200_000,
+            // The window override is advertised for the primary model only;
+            // fallback windows are resolved but not surfaced here.
+            context_window_size: routes[0].context_window,
         }
     }
 
@@ -491,6 +521,38 @@ fn resolve_tier(
     tier
 }
 
+/// Fallback context window advertised via `ProviderCapabilities` when neither
+/// a per-model override nor the Codex model catalog reports one. The daemon
+/// enforces the real limit; Codex's `model/list` currently omits the window.
+const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
+
+/// Resolve the context window to advertise for a model: an explicit
+/// `model_overrides` entry wins, then the value the Codex model catalog
+/// reports (when `model/list` carries one), then the built-in fallback.
+fn resolved_context_window(
+    model: &str,
+    catalog: &HashMap<String, usize>,
+    overrides: &[CodexCliModelOverride],
+) -> usize {
+    override_for(model, overrides)
+        .map(|o| o.context_window)
+        .or_else(|| catalog.get(model).copied())
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+}
+
+/// The `model_overrides` entry that names `model`, if any.
+fn override_for<'a>(
+    model: &str,
+    overrides: &'a [CodexCliModelOverride],
+) -> Option<&'a CodexCliModelOverride> {
+    overrides.iter().find(|o| o.model == model)
+}
+
+/// The cyber tier a `model_overrides` entry pins for `model`, if any.
+fn override_tier(model: &str, overrides: &[CodexCliModelOverride]) -> Option<CodexCyberAccess> {
+    override_for(model, overrides).and_then(|o| o.cyber_access_program)
+}
+
 fn available_cyber_models(catalog: &ModelCatalog) -> Vec<(String, CyberTier)> {
     let mut models = catalog
         .iter()
@@ -530,6 +592,7 @@ mod tests {
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
+            context_window: DEFAULT_CONTEXT_WINDOW,
         }
     }
 
@@ -598,6 +661,7 @@ mod tests {
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
+            context_window: DEFAULT_CONTEXT_WINDOW,
         };
         assert_eq!(
             higher_tier_suggestions(&standard, std::slice::from_ref(&standard), &available),
@@ -643,6 +707,7 @@ mod tests {
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
+            context_window: DEFAULT_CONTEXT_WINDOW,
         });
         routes.push(CodexRoute {
             model: "blue".into(),
@@ -652,6 +717,7 @@ mod tests {
             requested_tier: CodexCyberAccess::DaybreakBlue,
             cyber_tier: CyberTier::DaybreakBlue,
             pass_cyber_tier: true,
+            context_window: DEFAULT_CONTEXT_WINDOW,
         });
         assert_eq!(routes[1].cyber_tier, routes[0].cyber_tier);
         let blue_route = routes[2].clone();
@@ -729,5 +795,125 @@ effort = "high"
             cfg.fallbacks[0].cyber_access_program,
             CodexCyberAccess::Auto
         );
+    }
+
+    #[test]
+    fn context_window_override_beats_a_missing_catalog_entry() {
+        let catalog = HashMap::new();
+        let overrides = vec![CodexCliModelOverride {
+            model: "gpt-6.3-astra".to_string(),
+            context_window: 500_000,
+            cyber_access_program: None,
+        }];
+        assert_eq!(
+            resolved_context_window("gpt-6.3-astra", &catalog, &overrides),
+            500_000
+        );
+    }
+
+    #[test]
+    fn context_window_override_beats_a_catalog_entry() {
+        let catalog = HashMap::from([("gpt-6.3-astra".to_string(), 272_000)]);
+        let overrides = vec![CodexCliModelOverride {
+            model: "gpt-6.3-astra".to_string(),
+            context_window: 500_000,
+            cyber_access_program: None,
+        }];
+        assert_eq!(
+            resolved_context_window("gpt-6.3-astra", &catalog, &overrides),
+            500_000
+        );
+    }
+
+    #[test]
+    fn missing_override_and_catalog_entry_falls_back_to_the_default() {
+        let catalog = HashMap::new();
+        assert_eq!(
+            resolved_context_window("gpt-6.3-astra", &catalog, &[]),
+            DEFAULT_CONTEXT_WINDOW
+        );
+    }
+
+    #[test]
+    fn catalog_window_applies_without_an_override() {
+        let catalog = HashMap::from([("gpt-6.3-astra".to_string(), 272_000)]);
+        assert_eq!(
+            resolved_context_window("gpt-6.3-astra", &catalog, &[]),
+            272_000
+        );
+    }
+
+    #[test]
+    fn explicit_auto_override_uses_the_catalog_tier() {
+        let settings = CodexCliSettings {
+            auto_start: false,
+            effort: None,
+            cyber_access_program: CodexCyberAccess::Standard,
+            fallbacks: vec![],
+            model_overrides: vec![CodexCliModelOverride {
+                model: "gpt-6.3-astra".to_string(),
+                context_window: 500_000,
+                cyber_access_program: Some(CodexCyberAccess::Auto),
+            }],
+        };
+        let provider = CodexCliProvider::new("gpt-6.3-astra".to_string(), Some(&settings));
+        let routes = lock_unpoisoned(&provider.routes);
+        assert_eq!(routes[0].requested_tier, CodexCyberAccess::Auto);
+        assert!(!routes[0].pass_cyber_tier);
+    }
+
+    #[test]
+    fn per_model_cyber_override_wins_for_that_model_only() {
+        let settings = CodexCliSettings {
+            auto_start: false,
+            effort: None,
+            cyber_access_program: CodexCyberAccess::Standard,
+            fallbacks: vec![
+                crate::settings::CodexCliFallback {
+                    model: "gpt-6-sol".to_string(),
+                    effort: None,
+                    cyber_access_program: CodexCyberAccess::DaybreakRed,
+                },
+                crate::settings::CodexCliFallback {
+                    model: "gpt-7-sol".to_string(),
+                    effort: None,
+                    cyber_access_program: CodexCyberAccess::DaybreakRed,
+                },
+            ],
+            model_overrides: vec![
+                CodexCliModelOverride {
+                    model: "gpt-6.3-astra".to_string(),
+                    context_window: 500_000,
+                    cyber_access_program: Some(CodexCyberAccess::DaybreakBlue),
+                },
+                CodexCliModelOverride {
+                    model: "gpt-7-sol".to_string(),
+                    context_window: 400_000,
+                    cyber_access_program: Some(CodexCyberAccess::DaybreakBlue),
+                },
+            ],
+        };
+        let provider = CodexCliProvider::new("gpt-6.3-astra".to_string(), Some(&settings));
+        let routes = lock_unpoisoned(&provider.routes);
+        // The primary model is named in the override, so the override tier
+        // and window beat the top-level cyber_access_program.
+        assert_eq!(routes[0].requested_tier, CodexCyberAccess::DaybreakBlue);
+        assert_eq!(routes[0].cyber_tier, CyberTier::DaybreakBlue);
+        assert_eq!(routes[0].context_window, 500_000);
+        // A fallback not named in the override keeps its own tier.
+        assert_eq!(routes[1].model, "gpt-6-sol");
+        assert_eq!(routes[1].requested_tier, CodexCyberAccess::DaybreakRed);
+        assert_eq!(routes[1].cyber_tier, CyberTier::DaybreakRed);
+        // A fallback named in the override wins over its own tier and window.
+        assert_eq!(routes[2].model, "gpt-7-sol");
+        assert_eq!(routes[2].requested_tier, CodexCyberAccess::DaybreakBlue);
+        assert_eq!(routes[2].cyber_tier, CyberTier::DaybreakBlue);
+        assert_eq!(routes[2].context_window, 400_000);
+
+        // A model not named in the override keeps the top-level tier.
+        let other = CodexCliProvider::new("gpt-6-sol".to_string(), Some(&settings));
+        let routes = lock_unpoisoned(&other.routes);
+        assert_eq!(routes[0].requested_tier, CodexCyberAccess::Standard);
+        assert_eq!(routes[0].cyber_tier, CyberTier::Standard);
     }
 }

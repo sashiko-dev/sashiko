@@ -821,6 +821,12 @@ pub struct CodexCliSettings {
     /// Each alternative has its own reasoning effort and cyber access tier.
     #[serde(default, deserialize_with = "deserialize_codex_fallbacks")]
     pub fallbacks: Vec<CodexCliFallback>,
+    /// Per-model metadata overrides for models the local Codex catalog has not
+    /// yet refreshed to (or reports stale values for). Each entry pins a
+    /// `context_window` and may pin a `cyber_access_program` for that model
+    /// only; the override wins over both the catalog and the built-in fallback.
+    #[serde(default, deserialize_with = "deserialize_codex_model_overrides")]
+    pub model_overrides: Vec<CodexCliModelOverride>,
 }
 
 // Environment overrides arrive as strings, whereas TOML supplies tables.
@@ -832,6 +838,26 @@ where
     #[serde(untagged)]
     enum Routes {
         Tables(Vec<CodexCliFallback>),
+        Json(String),
+    }
+
+    match Routes::deserialize(deserializer)? {
+        Routes::Tables(routes) => Ok(routes),
+        Routes::Json(json) => serde_json::from_str(&json).map_err(serde::de::Error::custom),
+    }
+}
+
+// Environment overrides arrive as strings, whereas TOML supplies tables.
+fn deserialize_codex_model_overrides<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CodexCliModelOverride>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Routes {
+        Tables(Vec<CodexCliModelOverride>),
         Json(String),
     }
 
@@ -861,6 +887,15 @@ pub struct CodexCliFallback {
     pub effort: Option<String>,
     #[serde(default)]
     pub cyber_access_program: CodexCyberAccess,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCliModelOverride {
+    pub model: String,
+    pub context_window: usize,
+    #[serde(default)]
+    pub cyber_access_program: Option<CodexCyberAccess>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -991,6 +1026,35 @@ impl AiSettings {
                 if fallback.model.trim().is_empty() {
                     return Err(format!(
                         "ai.codex_cli.fallbacks[{}].model must not be empty",
+                        index
+                    ));
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (index, model_override) in cfg.model_overrides.iter().enumerate() {
+                let raw = model_override.model.as_str();
+                let model = raw.trim();
+                if model.is_empty() {
+                    return Err(format!(
+                        "ai.codex_cli.model_overrides[{}].model must not be empty",
+                        index
+                    ));
+                }
+                if model != raw {
+                    return Err(format!(
+                        "ai.codex_cli.model_overrides[{}].model must not have surrounding whitespace",
+                        index
+                    ));
+                }
+                if !seen.insert(model.to_owned()) {
+                    return Err(format!(
+                        "ai.codex_cli.model_overrides[{}].model duplicates an earlier override",
+                        index
+                    ));
+                }
+                if model_override.context_window == 0 {
+                    return Err(format!(
+                        "ai.codex_cli.model_overrides[{}].context_window must be non-zero",
                         index
                     ));
                 }
@@ -2408,15 +2472,23 @@ impl Settings {
 
     /// Only the operator can route review context to another model. The
     /// primary model's tier follows ordinary settings precedence.
-    pub fn strip_untrusted_codex_fallbacks(&mut self, env_fallbacks: bool) -> bool {
-        if !env_fallbacks
-            && let Some(cfg) = self.ai.codex_cli.as_mut()
-            && !cfg.fallbacks.is_empty()
-        {
-            cfg.fallbacks.clear();
-            return true;
+    pub fn strip_untrusted_codex_routes(
+        &mut self,
+        env_fallbacks: bool,
+        env_model_overrides: bool,
+    ) -> bool {
+        let mut stripped = false;
+        if let Some(cfg) = self.ai.codex_cli.as_mut() {
+            if !env_fallbacks && !cfg.fallbacks.is_empty() {
+                cfg.fallbacks.clear();
+                stripped = true;
+            }
+            if !env_model_overrides && !cfg.model_overrides.is_empty() {
+                cfg.model_overrides.clear();
+                stripped = true;
+            }
         }
-        false
+        stripped
     }
 
     /// Replace `review.docs` with entries sourced strictly from the operator's
@@ -4827,6 +4899,195 @@ cyber_access_program = "daybreak_red"
     }
 
     #[test]
+    fn codex_model_overrides_deserialize_and_reject_unknown_fields() {
+        let cfg: CodexCliSettings = toml::from_str(
+            r#"[[model_overrides]]
+model = "gpt-6.3-astra"
+context_window = 500000
+[[model_overrides]]
+model = "some-future-model"
+context_window = 272000
+cyber_access_program = "standard"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.model_overrides.len(), 2);
+        assert_eq!(cfg.model_overrides[0].model, "gpt-6.3-astra");
+        assert_eq!(cfg.model_overrides[0].context_window, 500_000);
+        assert!(cfg.model_overrides[0].cyber_access_program.is_none());
+        assert_eq!(cfg.model_overrides[1].context_window, 272_000);
+        assert_eq!(
+            cfg.model_overrides[1].cyber_access_program,
+            Some(CodexCyberAccess::Standard)
+        );
+        assert!(
+            toml::from_str::<CodexCliSettings>(
+                r#"[[model_overrides]]
+model = "x"
+context_window = 1000
+typo = true
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn codex_model_overrides_env_replaces_the_entire_list() {
+        let load = |json: &str| {
+            Config::builder()
+                .add_source(File::from_str(
+                    r#"[ai.codex_cli]
+[[ai.codex_cli.model_overrides]]
+model = "from-file"
+context_window = 100000
+"#,
+                    config::FileFormat::Toml,
+                ))
+                .add_source(
+                    Environment::with_prefix("SASHIKO")
+                        .separator("__")
+                        .source(Some(
+                            [(
+                                "SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES".into(),
+                                json.to_string(),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        )),
+                )
+                .build()
+                .unwrap()
+                .get::<CodexCliSettings>("ai.codex_cli")
+        };
+        let config = load(r#"[{"model":"first","context_window":500000}]"#).unwrap();
+        assert_eq!(config.model_overrides.len(), 1);
+        assert_eq!(config.model_overrides[0].model, "first");
+        assert_eq!(config.model_overrides[0].context_window, 500_000);
+        assert!(config.model_overrides[0].cyber_access_program.is_none());
+        assert!(load("[]").unwrap().model_overrides.is_empty());
+        assert!(load(r#"[{"model":"test","context_window":1,"typo":true}]"#).is_err());
+        assert!(load("invalid").is_err());
+    }
+
+    #[test]
+    fn codex_model_override_validation_rejects_whitespace_and_duplicates() {
+        let padded: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = " gpt-6.3-astra "
+context_window = 500000
+"#,
+        )
+        .unwrap();
+        assert!(
+            padded
+                .validate()
+                .unwrap_err()
+                .contains("must not have surrounding whitespace")
+        );
+
+        let duplicate: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+context_window = 500000
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+context_window = 400000
+"#,
+        )
+        .unwrap();
+        assert!(
+            duplicate
+                .validate()
+                .unwrap_err()
+                .contains("duplicates an earlier override")
+        );
+    }
+
+    #[test]
+    fn codex_model_override_validation_rejects_empty_model_and_zero_window() {
+        let empty_model: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = " "
+context_window = 500000
+"#,
+        )
+        .unwrap();
+        assert!(
+            empty_model
+                .validate()
+                .unwrap_err()
+                .contains("ai.codex_cli.model_overrides[0].model must not be empty")
+        );
+
+        let zero_window: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+context_window = 0
+"#,
+        )
+        .unwrap();
+        assert!(
+            zero_window
+                .validate()
+                .unwrap_err()
+                .contains("ai.codex_cli.model_overrides[0].context_window must be non-zero")
+        );
+    }
+
+    #[test]
+    fn strip_untrusted_codex_routes_honors_each_env_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        std::fs::write(
+            &path,
+            r#"[ai]
+provider = "codex-cli"
+model = "primary"
+[ai.codex_cli]
+[[ai.codex_cli.fallbacks]]
+model = "gpt-6-sol"
+[[ai.codex_cli.model_overrides]]
+model = "primary"
+context_window = 500000
+[review]
+concurrency = 2
+"#,
+        )
+        .unwrap();
+
+        // Keep fallbacks, strip model_overrides.
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(settings.strip_untrusted_codex_routes(true, false));
+        let codex = settings.ai.codex_cli.as_ref().unwrap();
+        assert_eq!(codex.fallbacks.len(), 1);
+        assert!(codex.model_overrides.is_empty());
+
+        // Keep model_overrides, strip fallbacks.
+        let mut settings = Settings::load(Some(&path)).unwrap();
+        assert!(settings.strip_untrusted_codex_routes(false, true));
+        let codex = settings.ai.codex_cli.as_ref().unwrap();
+        assert!(codex.fallbacks.is_empty());
+        assert_eq!(codex.model_overrides.len(), 1);
+    }
+
+    #[test]
     fn checkout_codex_fallback_filter_preserves_the_primary_tier() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Settings.toml");
@@ -4839,25 +5100,34 @@ model = "primary"
 cyber_access_program = "daybreak_red"
 [[ai.codex_cli.fallbacks]]
 model = "gpt-6-sol"
+[[ai.codex_cli.model_overrides]]
+model = "primary"
+context_window = 500000
+cyber_access_program = "daybreak_blue"
 [review]
 concurrency = 2
 "#,
         )
         .unwrap();
         let mut settings = Settings::load(Some(&path)).unwrap();
-        assert!(!settings.strip_untrusted_codex_fallbacks(true));
+        assert!(!settings.strip_untrusted_codex_routes(true, true));
         assert_eq!(
             settings.ai.codex_cli.as_ref().unwrap().fallbacks[0].model,
             "gpt-6-sol"
         );
-        assert!(settings.strip_untrusted_codex_fallbacks(false));
+        assert_eq!(
+            settings.ai.codex_cli.as_ref().unwrap().model_overrides[0].model,
+            "primary"
+        );
+        assert!(settings.strip_untrusted_codex_routes(false, false));
         let codex = settings.ai.codex_cli.as_ref().unwrap();
         assert_eq!(codex.cyber_access_program, CodexCyberAccess::DaybreakRed);
         assert!(codex.fallbacks.is_empty());
-        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+        assert!(codex.model_overrides.is_empty());
+        assert!(!settings.strip_untrusted_codex_routes(false, false));
 
         settings.ai.codex_cli = None;
-        assert!(!settings.strip_untrusted_codex_fallbacks(false));
+        assert!(!settings.strip_untrusted_codex_routes(false, false));
         assert!(settings.ai.codex_cli.is_none());
     }
 

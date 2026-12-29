@@ -373,6 +373,20 @@ impl Client {
                 {
                     catalog.tiers.insert(model.to_owned(), tier);
                 }
+                // model/list may omit the window. Read it when present so the
+                // catalog can supply one; otherwise the per-model override or
+                // the built-in fallback applies (see resolved_context_window).
+                if let Some(window) = entry["contextWindow"].as_u64()
+                    && window > 0
+                {
+                    ensure!(
+                        window <= usize::MAX as u64,
+                        "oversized Codex context window"
+                    );
+                    catalog
+                        .context_windows
+                        .insert(model.to_owned(), window as usize);
+                }
             }
             match &page["nextCursor"] {
                 Value::Null => return Ok(catalog),

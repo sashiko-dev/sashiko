@@ -726,6 +726,25 @@ Private reasoning is not available in the event stream. See
 [the configuration reference](configuration.md#aicodex_cli) for route
 settings and limits.
 
+**Model metadata override:**
+
+```toml
+[ai.codex_cli]
+[[ai.codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+context_window = 500000
+```
+
+The Codex daemon's `model/list` may not yet advertise a newly released
+model, and it currently omits the context window. A `model_overrides` entry pins the
+window Sashiko advertises for the model through `ProviderCapabilities` and,
+optionally, a per-model `cyber_access_program` that wins over both the
+top-level tier and a fallback route's own tier for that model only. The
+window is advertised metadata for the primary model; the daemon enforces
+the real limit, so only the cyber tier changes what the daemon requests.
+Set `SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES` to a JSON array to replace
+the whole list from the environment, and `[]` to clear it.
+
 **Tracing usage and estimating cost:**
 
 Set `RUST_LOG=warn,sashiko::ai::usage=debug` and capture stderr in
