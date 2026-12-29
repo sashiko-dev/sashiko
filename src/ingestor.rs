@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::db::Database;
-use crate::events::{Event, IngestTracker};
+use crate::events::{Event, IngestTracker, MessageSource};
 pub use crate::mbox::{is_mbox_separator, split_mbox};
 use crate::nntp::NntpClient;
 use crate::settings::Settings;
@@ -610,6 +610,7 @@ impl Ingestor {
                             .send(Event::ArticleFetched {
                                 group: group_name.clone(),
                                 article_id: next_id.to_string(),
+                                source: MessageSource::Nntp,
                                 content: lines,
                                 raw: None,
                                 baseline: None,
@@ -813,6 +814,7 @@ impl Ingestor {
                     .send(Event::ArticleFetched {
                         group: group_name.to_string(),
                         article_id: hash.to_string(),
+                        source: MessageSource::GitArchive,
                         content: Vec::new(),
                         raw: Some(content),
                         baseline: None,
@@ -1778,10 +1780,12 @@ index bbc440c93e08..1123ef3ccf90 100644
             while let Some(Event::ArticleFetched {
                 group,
                 article_id,
+                source,
                 receipt,
                 ..
             }) = receiver.recv().await
             {
+                assert_eq!(source, MessageSource::Nntp);
                 if let Some(mut r) = receipt {
                     r.settle();
                 }
@@ -1932,5 +1936,52 @@ index bbc440c93e08..1123ef3ccf90 100644
         // unaffected by test.lossy's lower lost article number!
         assert_eq!(db.get_last_article_num("test.lossy").await.unwrap(), 3);
         assert_eq!(db.get_last_article_num("test.clean").await.unwrap(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_ingest_git_objects_emits_git_archive_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = crate::git_cmd::in_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "--quiet"]);
+        run_git(&["config", "user.email", "dev@example.org"]);
+        run_git(&["config", "user.name", "Dev"]);
+        std::fs::write(
+            dir.path().join("m"),
+            "From: Dev <dev@example.org>\nMessage-ID: <arch@example.org>\nSubject: hi\n\nbody\n",
+        )
+        .unwrap();
+        run_git(&["add", "m"]);
+        run_git(&["commit", "-q", "-m", "msg"]);
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".into();
+        let db = Arc::new(Database::new(&settings.database).await.unwrap());
+        db.migrate().await.unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let ingestor = Ingestor::new(settings, db, sender, None, true);
+        let count = ingestor
+            .ingest_git_objects("test.archive", dir.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        match receiver.recv().await.unwrap() {
+            Event::ArticleFetched {
+                group,
+                source,
+                receipt,
+                ..
+            } => {
+                assert_eq!(group, "test.archive");
+                assert_eq!(source, MessageSource::GitArchive);
+                assert!(receipt.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

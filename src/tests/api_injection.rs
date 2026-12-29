@@ -624,7 +624,16 @@ async fn submit_over_http(db: &Database, raw: String) -> String {
     let review_settings = Settings::new().unwrap().review;
     for article in articles {
         assert_eq!(
-            process_parsed_article(db, article, None, &policy, &[], &review_settings).await,
+            process_parsed_article(
+                db,
+                article,
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &sashiko::settings::AclSettings::default(),
+            )
+            .await,
             ProcessStatus::Ingested
         );
     }
@@ -685,7 +694,16 @@ async fn ingest_list_messages(db: &Database, messages: &[&[u8]]) {
             receipt: None,
         };
         assert_eq!(
-            process_parsed_article(db, article, None, &policy, &[], &review_settings).await,
+            process_parsed_article(
+                db,
+                article,
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &sashiko::settings::AclSettings::default(),
+            )
+            .await,
             ProcessStatus::Ingested
         );
     }

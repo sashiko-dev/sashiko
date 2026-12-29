@@ -19,7 +19,10 @@ use crate::ai::{
     create_provider_cached,
 };
 use crate::baseline::{BaselineRegistry, BaselineResolution, CommitId, extract_files_from_diff};
-use crate::db::{AiInteractionParams, Database, Finding, PatchsetRow, Severity};
+use crate::db::{
+    AiInteractionParams, Database, EmbargoReleaseMode, EmbargoReleaseToken, Finding, PatchsetRow,
+    Severity,
+};
 use crate::email_policy::EmailPolicyConfig;
 use crate::email_router::{Action as EmailAction, EmailRouter};
 use crate::git_ops::{GitWorktree, PatchApplyFailure, get_commit_hash};
@@ -427,6 +430,24 @@ impl Reviewer {
                 }
             };
             patchset.status = Some(ReviewStatus::InReview.as_str().to_string());
+            let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
+            match claimed_db.get_patchset_embargo_until(patchset.id).await {
+                Ok(fresh) => patchset.embargo_until = fresh,
+                Err(e) => {
+                    error!(
+                        "Failed to refresh embargo_until for claimed patchset {}; failing review to avoid leaking an embargo: {}",
+                        patchset.id, e
+                    );
+                    Self::mark_patchset_failed_unless_cancelled(
+                        &claimed_db,
+                        patchset.id,
+                        &format!("Failed to read embargo_until after claim: {e:#}"),
+                    )
+                    .await;
+                    let _ = claimed_db.release_patchset_claim().await;
+                    continue;
+                }
+            }
 
             // Each claimed series shares one fresh Codex catalog across its
             // stages. Keep the daemon's cache connection and statistics.
@@ -440,7 +461,6 @@ impl Reviewer {
                 self.provider.clone()
             };
 
-            let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
             let context = ReviewContext {
                 review_tasks: self.review_tasks.clone(),
                 semaphore: self.semaphore.clone(),
@@ -620,28 +640,106 @@ impl Reviewer {
         Ok(())
     }
 
+    async fn resolve_effective_embargo_until(
+        db: &Database,
+        patchset_id: i64,
+        cached: Option<i64>,
+    ) -> Result<Option<i64>> {
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        db.get_patchset_embargo_until(patchset_id).await
+    }
+
+    async fn clear_suppressed_embargo(db: &Database, patchset_id: i64) -> Result<()> {
+        db.cancel_outbox_for_patchset(patchset_id, "Cancelled: superseded by newer series version")
+            .await?;
+        db.clear_patchset_embargo(patchset_id).await?;
+        info!(
+            "Cleared embargo for suppressed patchset {} without queueing notifications",
+            patchset_id
+        );
+        Ok(())
+    }
+
+    async fn clear_suppressed_embargo_with_token(
+        db: &Database,
+        patchset_id: i64,
+        token: EmbargoReleaseToken,
+    ) -> Result<()> {
+        if db
+            .clear_suppressed_embargo_for_claim(patchset_id, token)
+            .await?
+        {
+            info!(
+                "Cleared embargo for suppressed patchset {} without queueing notifications",
+                patchset_id
+            );
+        } else {
+            debug!(
+                "Skipped clearing suppressed embargo for patchset {}: release claim was lost or no longer suppressed",
+                patchset_id
+            );
+        }
+        Ok(())
+    }
+
+    async fn check_release_continuation(
+        db: &Database,
+        patchset_id: i64,
+        token: Option<EmbargoReleaseToken>,
+    ) -> Result<bool> {
+        if let Some(tok) = token {
+            match db.check_embargo_release_token(patchset_id, tok).await? {
+                Some(EmbargoReleaseMode::Release) => Ok(true),
+                Some(EmbargoReleaseMode::Suppressed) => {
+                    Self::clear_suppressed_embargo_with_token(db, patchset_id, tok).await?;
+                    Ok(false)
+                }
+                None => {
+                    debug!(
+                        "Aborting embargo release for patchset {}: release claim was lost",
+                        patchset_id
+                    );
+                    Ok(false)
+                }
+            }
+        } else if db.is_patchset_notifications_suppressed(patchset_id).await? {
+            Self::clear_suppressed_embargo(db, patchset_id).await?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
     async fn release_patchset_results(ctx: &ReviewContext, patchset: &PatchsetRow) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if !ctx
+        let Some((mode, token)) = ctx
             .db
-            .claim_patchset_embargo_release(patchset.id, now)
+            .claim_patchset_embargo_release_with_token(patchset.id, now)
             .await?
-        {
+        else {
             debug!(
                 "Patchset {} is no longer eligible for embargo release or is already claimed",
                 patchset.id
             );
             return Ok(());
-        }
-
-        let result = Self::queue_patchset_notifications(ctx, patchset).await;
+        };
+        let result = match mode {
+            EmbargoReleaseMode::Suppressed => {
+                Self::clear_suppressed_embargo_with_token(&ctx.db, patchset.id, token).await
+            }
+            EmbargoReleaseMode::Release => {
+                Self::queue_patchset_notifications_with_token(ctx, patchset, Some(token)).await
+            }
+        };
         if result.is_err()
             && let Err(e) = ctx
                 .db
-                .clear_patchset_embargo_release_claim(patchset.id)
+                .clear_patchset_embargo_release_claim_for(patchset.id, token)
                 .await
         {
             error!(
@@ -836,10 +934,32 @@ impl Reviewer {
                 .all(|f| ignore_files.iter().any(|ignored| f.starts_with(ignored)))
     }
 
+    #[cfg(test)]
     async fn queue_patchset_notifications(
         ctx: &ReviewContext,
         patchset: &PatchsetRow,
     ) -> Result<()> {
+        Self::queue_patchset_notifications_with_token(ctx, patchset, None).await
+    }
+
+    async fn queue_patchset_notifications_with_token(
+        ctx: &ReviewContext,
+        patchset: &PatchsetRow,
+        token: Option<EmbargoReleaseToken>,
+    ) -> Result<()> {
+        if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+            return Ok(());
+        }
+        let scoped_ctx;
+        let release_ctx = if let Some(tok) = token {
+            scoped_ctx = ReviewContext {
+                db: Arc::new(ctx.db.with_embargo_release_token(patchset.id, tok)),
+                ..ctx.clone()
+            };
+            &scoped_ctx
+        } else {
+            ctx
+        };
         if patchset.status.as_deref() == Some("Reviewed") {
             let diffs = ctx.db.get_patch_diffs(patchset.id).await?;
             let is_multi_patch = diffs.len() > 1;
@@ -850,6 +970,9 @@ impl Reviewer {
             );
 
             for review in reviews {
+                if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+                    return Ok(());
+                }
                 if ctx
                     .db
                     .has_active_email_outbox_for_patch(review.patch_id)
@@ -862,7 +985,7 @@ impl Reviewer {
                     .as_deref()
                     .unwrap_or(&review.patch_message_id);
                 Self::queue_notifications_for_patch(
-                    ctx,
+                    release_ctx,
                     patchset.id,
                     Some(review.id),
                     review.patch_id,
@@ -877,12 +1000,18 @@ impl Reviewer {
                 .await?;
             }
 
+            if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+                return Ok(());
+            }
             // A patch that inherited its verdict has no Reviewed row for
             // the loop above, and its Patchwork check was held back too.
             for (patch_msg_id, index) in ctx.db.get_inherited_clean_patches(patchset.id).await? {
+                if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+                    return Ok(());
+                }
                 let ps_msg_id = patchset.message_id.as_deref().unwrap_or(&patch_msg_id);
                 Self::queue_inherited_patchwork_check(
-                    ctx,
+                    release_ctx,
                     patchset.id,
                     &patch_msg_id,
                     ps_msg_id,
@@ -892,12 +1021,32 @@ impl Reviewer {
             }
 
             if is_multi_patch {
-                Self::queue_patchset_summary_email(ctx, patchset).await?;
+                if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+                    return Ok(());
+                }
+                Self::queue_patchset_summary_email(release_ctx, patchset).await?;
             }
         }
 
-        ctx.db.release_embargoed_forge_outbox(patchset.id).await?;
-        ctx.db.clear_patchset_embargo(patchset.id).await?;
+        if !Self::check_release_continuation(&ctx.db, patchset.id, token).await? {
+            return Ok(());
+        }
+        release_ctx
+            .db
+            .release_embargoed_forge_outbox(patchset.id)
+            .await?;
+        if let Some(tok) = token {
+            if !ctx
+                .db
+                .clear_patchset_embargo_for_claim(patchset.id, tok)
+                .await?
+            {
+                Self::clear_suppressed_embargo_with_token(&ctx.db, patchset.id, tok).await?;
+                return Ok(());
+            }
+        } else {
+            ctx.db.clear_patchset_embargo(patchset.id).await?;
+        }
         info!("Embargo released successfully for patchset {}", patchset.id);
         Ok(())
     }
@@ -1018,7 +1167,7 @@ impl Reviewer {
         .await
     }
 
-    async fn review_patchset_task(mut ctx: ReviewContext, patchset: PatchsetRow) {
+    async fn review_patchset_task(mut ctx: ReviewContext, mut patchset: PatchsetRow) {
         let patchset_id = patchset.id;
         if ctx.db.has_patchset_claim() {
             match Self::check_patchset_claim_active_with_retry(&ctx.db, patchset_id).await {
@@ -1711,7 +1860,25 @@ impl Reviewer {
                                 std::time::Duration::from_secs(turnaround),
                             );
                         }
-                        if patchset.embargo_until.is_none_or(|u| u <= now_ts)
+                        let embargo_known = match ctx
+                            .db
+                            .get_patchset_embargo_until(patchset_id)
+                            .await
+                        {
+                            Ok(fresh) => {
+                                patchset.embargo_until = fresh;
+                                true
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Failed to refresh embargo_until on completion for patchset {}; skipping post-review rollups and notifications to avoid leaking an embargo: {}",
+                                    patchset_id, e
+                                );
+                                false
+                            }
+                        };
+                        if embargo_known
+                            && patchset.embargo_until.is_none_or(|u| u <= now_ts)
                             && let Err(e) =
                                 ctx.db.record_patchset_release_rollups(patchset_id).await
                         {
@@ -1720,9 +1887,14 @@ impl Reviewer {
                                 patchset_id, e
                             );
                         }
-                        if let Err(e) =
-                            Self::queue_forge_pr_comment(&ctx.db, &ctx.settings, &patchset, &diffs)
-                                .await
+                        if embargo_known
+                            && let Err(e) = Self::queue_forge_pr_comment(
+                                &ctx.db,
+                                &ctx.settings,
+                                &patchset,
+                                &diffs,
+                            )
+                            .await
                         {
                             error!(
                                 "Failed to queue forge PR comment for patchset {}: {}",
@@ -1738,39 +1910,41 @@ impl Reviewer {
                             status: Some(final_status.to_string()),
                             ..patchset.clone()
                         };
-                        if review_success {
-                            if completed.embargo_until.is_some() {
-                                if let Err(e) =
-                                    Self::release_patchset_results(&ctx, &completed).await
+                        if embargo_known {
+                            if review_success {
+                                if completed.embargo_until.is_some() {
+                                    if let Err(e) =
+                                        Self::release_patchset_results(&ctx, &completed).await
+                                    {
+                                        error!(
+                                            "Failed to release clean patchset {} immediately: {}",
+                                            patchset_id, e
+                                        );
+                                    }
+                                } else if diffs.len() > 1
+                                    && let Err(e) =
+                                        Self::queue_patchset_summary_email(&ctx, &completed).await
                                 {
                                     error!(
-                                        "Failed to release clean patchset {} immediately: {}",
+                                        "Failed to queue series summary email for patchset {}: {}",
                                         patchset_id, e
                                     );
                                 }
-                            } else if diffs.len() > 1
-                                && let Err(e) =
-                                    Self::queue_patchset_summary_email(&ctx, &completed).await
+                            } else if let Err(e) = Self::queue_patchset_failure_email(
+                                &ctx,
+                                &completed,
+                                PatchsetFailureNotice::ReviewFailed {
+                                    total_patches: diffs.len(),
+                                    failed_patch_indices: &failed_patch_indices,
+                                },
+                            )
+                            .await
                             {
                                 error!(
-                                    "Failed to queue series summary email for patchset {}: {}",
+                                    "Failed to queue failure notification email for patchset {}: {}",
                                     patchset_id, e
                                 );
                             }
-                        } else if let Err(e) = Self::queue_patchset_failure_email(
-                            &ctx,
-                            &completed,
-                            PatchsetFailureNotice::ReviewFailed {
-                                total_patches: diffs.len(),
-                                failed_patch_indices: &failed_patch_indices,
-                            },
-                        )
-                        .await
-                        {
-                            error!(
-                                "Failed to queue failure notification email for patchset {}: {}",
-                                patchset_id, e
-                            );
                         }
                     }
                     Ok(false) => {
@@ -1847,13 +2021,23 @@ impl Reviewer {
                             std::time::Duration::from_secs(turnaround),
                         );
                     }
-                    if patchset.embargo_until.is_none_or(|u| u <= now_ts)
-                        && let Err(e) = ctx.db.record_patchset_release_rollups(patchset_id).await
-                    {
-                        warn!(
-                            "Failed to record FailedToApply rollups for patchset {}: {}",
+                    match ctx.db.get_patchset_embargo_until(patchset_id).await {
+                        Ok(fresh) => {
+                            patchset.embargo_until = fresh;
+                            if patchset.embargo_until.is_none_or(|u| u <= now_ts)
+                                && let Err(e) =
+                                    ctx.db.record_patchset_release_rollups(patchset_id).await
+                            {
+                                warn!(
+                                    "Failed to record FailedToApply rollups for patchset {}: {}",
+                                    patchset_id, e
+                                );
+                            }
+                        }
+                        Err(e) => error!(
+                            "Failed to refresh embargo_until on apply failure for patchset {}; skipping release rollups: {}",
                             patchset_id, e
-                        );
+                        ),
                     }
                 }
                 Ok(crate::db::FailedToApplyOutcome::RequeuedForLateCover) => {
@@ -3235,7 +3419,9 @@ impl Reviewer {
             // patch that already recorded an email_outbox row on an earlier
             // attempt must not re-run queueing after unstamped preexisting
             // reservations were released.
-            if embargo_until.is_none()
+            let effective_embargo =
+                Self::resolve_effective_embargo_until(&ctx.db, patchset_id, embargo_until).await?;
+            if effective_embargo.is_none()
                 && let Some(review) = completed.as_ref()
                 && review.has_inline_review
                 && !ctx.db.has_active_email_outbox_for_patch(patch_id).await?
@@ -3276,7 +3462,7 @@ impl Reviewer {
                     patchset_id,
                     input_payload,
                     index,
-                    embargo_until,
+                    effective_embargo,
                 )
                 .await?;
             }
@@ -3438,12 +3624,14 @@ impl Reviewer {
             // Queued before the patch reaches a terminal status, as a model
             // review's notifications are, so a failure leaves the patch
             // where a retry finds the finished row and queues the check.
+            let effective_embargo =
+                Self::resolve_effective_embargo_until(&ctx.db, patchset_id, embargo_until).await?;
             Self::queue_inherited_check_unless_embargoed(
                 ctx,
                 patchset_id,
                 input_payload,
                 index,
-                embargo_until,
+                effective_embargo,
             )
             .await?;
             ctx.db.update_patch_status(patch_id, "Skipped").await?;
@@ -4164,7 +4352,13 @@ impl Reviewer {
                                     // Any patchset carrying embargo_until defers notifications to
                                     // release_patchset_results / queue_patchset_notifications so
                                     // an embargo that elapses mid-review never queues twice.
-                                    if let Some(until) = embargo_until {
+                                    let effective_embargo = Self::resolve_effective_embargo_until(
+                                        &ctx.db,
+                                        patchset_id,
+                                        embargo_until,
+                                    )
+                                    .await?;
+                                    if let Some(until) = effective_embargo {
                                         debug!(
                                             "Review completed under embargo (until {}) for patch {}/{}",
                                             until, patchset_id, index
@@ -13108,5 +13302,536 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         history.push(make_assistant(vec![]));
         history.push(user_msg("format error, retry"));
         assert!(extract_new_tool_output_updates(&history).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_respin_pacing_release_clean_suppressed_and_fresh_embargo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("email_policy.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+            [defaults]
+            reply_to = []
+            positive_review = "none"
+
+            ["linux-usb@vger.kernel.org"]
+            reply_to = ["author", "list"]
+            positive_review = "all"
+            "#,
+        )?;
+
+        let mut settings = Settings::new().unwrap();
+        settings.database.url = ":memory:".to_string();
+        settings.review.email_policy_path = policy_path.to_str().unwrap().to_string();
+        settings.smtp = Some(crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("smtp.example.org".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@sashiko.dev".to_string(),
+            reply_to: None,
+            dry_run: true,
+        });
+
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        let baseline_id = db.create_baseline(None, Some("main"), Some("HEAD")).await?;
+        let ctx = ReviewContext {
+            review_tasks: TaskTracker::new(),
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings: settings.clone(),
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+        };
+        let now = chrono::Utc::now().timestamp();
+
+        let make_row =
+            |id: i64, tid: i64, msg_id: &str, subj: &str, embargo: Option<i64>| PatchsetRow {
+                id,
+                subject: Some(subj.to_string()),
+                status: Some("Reviewed".to_string()),
+                thread_id: Some(tid),
+                author: Some("Dev <dev@example.org>".to_string()),
+                date: Some(now - 600),
+                message_id: Some(msg_id.to_string()),
+                total_parts: Some(1),
+                received_parts: Some(1),
+                mailing_lists: vec![],
+                subsystems: vec![],
+                findings_low: None,
+                findings_medium: None,
+                findings_high: None,
+                findings_critical: None,
+                baseline_id: Some(baseline_id),
+                slug: None,
+                failed_reason: None,
+                skip_filters: None,
+                only_filters: None,
+                target_review_count: Some(1),
+                model_name: None,
+                prompts_git_hash: None,
+                baseline_logs: None,
+                provider: None,
+                embargo_until: embargo,
+                mr_url: None,
+                mr_title: None,
+                mr_number: None,
+                priority: None,
+            };
+
+        // 1. Clean paced v2 releases immediately even with embargo_until in the future.
+        let t_clean = db
+            .create_thread("clean-v2@example.org", "[PATCH v2] usb: clean", now)
+            .await?;
+        db.create_message(
+            "clean-v2@example.org",
+            t_clean,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH v2] usb: clean",
+            now,
+            "body",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_clean = db
+            .create_patchset(
+                t_clean,
+                Some("clean-v2@example.org"),
+                "clean-v2@example.org",
+                "[PATCH v2] usb: clean",
+                "Dev <dev@example.org>",
+                now,
+                1,
+                3,
+                "linux-usb@vger.kernel.org",
+                "",
+                Some(2),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        let p_clean = db
+            .create_patch(ps_clean, "clean-v2@example.org", 1, "diff\n")
+            .await?;
+        let r_clean = db
+            .create_review(
+                ps_clean,
+                Some(p_clean),
+                "mock",
+                "model",
+                Some(baseline_id),
+                None,
+            )
+            .await?;
+        db.complete_review(
+            r_clean,
+            "Reviewed",
+            "ok",
+            Some("ok"),
+            None,
+            Some("No issues."),
+            None,
+        )
+        .await?;
+        db.set_patchset_embargo_until(ps_clean, now + 86_400)
+            .await?;
+        db.complete_patchset_review_status(ps_clean, "Reviewed")
+            .await?;
+
+        // Stale cached embargo_until = None must refresh from DB and defer per-patch queueing.
+        let payload = serde_json::json!({
+            "message_id": "clean-v2@example.org",
+            "patches": [{ "index": 1, "message_id": "clean-v2@example.org" }]
+        });
+        let res = Reviewer::process_patch_review(
+            &ctx,
+            ps_clean,
+            p_clean,
+            1,
+            "HEAD",
+            Some(baseline_id),
+            &payload,
+            None,
+            None,
+            None,
+            "diff\n",
+            None,
+        )
+        .await?;
+        assert!(matches!(res, PatchResult::Success));
+        assert!(
+            !db.has_active_email_outbox_for_patch(p_clean).await?,
+            "stale None embargo_until must re-read DB and defer queueing"
+        );
+
+        let clean_row = make_row(
+            ps_clean,
+            t_clean,
+            "clean-v2@example.org",
+            "[PATCH v2] usb: clean",
+            Some(now + 86_400),
+        );
+        Reviewer::release_patchset_results(&ctx, &clean_row).await?;
+        assert_eq!(db.get_patchset_embargo_until(ps_clean).await?, None);
+        assert!(db.has_active_email_outbox_for_patch(p_clean).await?);
+
+        // 2. Suppressed v1 with findings stays embargoed until expiry, then clears without queueing mail.
+        let t_sup = db
+            .create_thread("sup-rel@example.org", "[PATCH] usb: buggy", now - 600)
+            .await?;
+        db.create_message(
+            "sup-rel@example.org",
+            t_sup,
+            None,
+            "Dev <dev@example.org>",
+            "[PATCH] usb: buggy",
+            now - 600,
+            "body",
+            "linux-usb@vger.kernel.org",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let ps_sup = db
+            .create_patchset(
+                t_sup,
+                Some("sup-rel@example.org"),
+                "sup-rel@example.org",
+                "[PATCH] usb: buggy",
+                "Dev <dev@example.org>",
+                now - 600,
+                1,
+                3,
+                "linux-usb@vger.kernel.org",
+                "",
+                Some(1),
+                1,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        let p_sup = db
+            .create_patch(ps_sup, "sup-rel@example.org", 1, "diff\n")
+            .await?;
+        let r_sup = db
+            .create_review(
+                ps_sup,
+                Some(p_sup),
+                "mock",
+                "model",
+                Some(baseline_id),
+                None,
+            )
+            .await?;
+        db.execute(
+            "INSERT INTO findings (review_id, severity, severity_explanation, problem, suggestion, preexisting)
+             VALUES (?, 2, 'Medium', 'null deref', 'check null', 0)",
+            libsql::params![r_sup],
+        )
+        .await?;
+        db.complete_review(
+            r_sup,
+            "Reviewed",
+            "bug",
+            Some("bug"),
+            None,
+            Some("Inline"),
+            None,
+        )
+        .await?;
+        db.set_patchset_embargo_until(ps_sup, now + 86_400).await?;
+        db.complete_patchset_review_status(ps_sup, "Reviewed")
+            .await?;
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps_sup)
+                .await?
+        );
+
+        let sup_future_row = make_row(
+            ps_sup,
+            t_sup,
+            "sup-rel@example.org",
+            "[PATCH] usb: buggy",
+            Some(now + 86_400),
+        );
+        Reviewer::release_patchset_results(&ctx, &sup_future_row).await?;
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_sup).await?,
+            Some(now + 86_400),
+            "suppressed patchset with findings must stay embargoed until expiry"
+        );
+
+        db.set_patchset_embargo_until(ps_sup, now - 10).await?;
+        let sup_expired_row = make_row(
+            ps_sup,
+            t_sup,
+            "sup-rel@example.org",
+            "[PATCH] usb: buggy",
+            Some(now - 10),
+        );
+        Reviewer::release_patchset_results(&ctx, &sup_expired_row).await?;
+        assert_eq!(db.get_patchset_embargo_until(ps_sup).await?, None);
+        assert!(
+            !db.has_active_email_outbox_for_patch(p_sup).await?,
+            "suppressed patchset must not queue email on expiry"
+        );
+
+        // 3. Stale embargo-release token racing with rerun_patchset must not
+        // cancel rerun outbox rows or clear embargo_until.
+        db.set_patchset_embargo_until(ps_sup, now - 5).await?;
+        assert!(
+            db.suppress_superseded_patchset_notifications(ps_sup)
+                .await?
+        );
+        let (_, stale_tok) = db
+            .claim_patchset_embargo_release_with_token(ps_sup, now)
+            .await?
+            .expect("should claim expired suppressed patchset");
+        db.rerun_patchset(ps_sup).await?;
+        db.execute(
+            "INSERT INTO email_outbox (patch_id, status, to_addresses, cc_addresses, subject, in_reply_to, references_hdr, body, created_at)
+             VALUES (?, 'Pending', '[]', '[]', 's', 'm', 'm', 'b', ?)",
+            libsql::params![p_sup, now],
+        )
+        .await?;
+        Reviewer::clear_suppressed_embargo_with_token(&db, ps_sup, stale_tok).await?;
+        assert_eq!(db.get_patchset_embargo_until(ps_sup).await?, Some(now - 5));
+        assert!(db.has_active_email_outbox_for_patch(p_sup).await?);
+
+        // 4. Late embargo set before queue_notifications writes to the outbox
+        // must skip queueing and preserve unstamped preexisting_disclosures
+        // across Send (Pending and Dry-Run), Mute, and bot-loop paths so
+        // CLEAN_PATCHSET_PREDICATE does not release a disclosure-only patchset
+        // early; once expired, release_patchset_results flushes with a token.
+        let mut live_settings = settings.clone();
+        live_settings.smtp.as_mut().unwrap().dry_run = false;
+        let live_ctx = ReviewContext {
+            settings: live_settings,
+            ..ctx.clone()
+        };
+        let seed_embargoed_disclosure = |mid: &'static str,
+                                         author: &'static str,
+                                         to: &'static str,
+                                         fp: &'static str| {
+            let db = &db;
+            async move {
+                let tid = db
+                    .create_thread(mid, "[PATCH] usb: disclosure only", now - 300)
+                    .await?;
+                db.create_message(
+                    mid,
+                    tid,
+                    None,
+                    author,
+                    "[PATCH] usb: disclosure only",
+                    now - 300,
+                    "Commit body\n\nSigned-off-by: Dev <dev@example.org>\n",
+                    to,
+                    "",
+                    None,
+                    None,
+                )
+                .await?;
+                let ps = db
+                    .create_patchset(
+                        tid,
+                        Some(mid),
+                        mid,
+                        "[PATCH] usb: disclosure only",
+                        author,
+                        now - 300,
+                        1,
+                        3,
+                        to,
+                        "",
+                        Some(1),
+                        1,
+                        None,
+                        true,
+                        None,
+                        None,
+                    )
+                    .await?
+                    .unwrap();
+                let pid = db.create_patch(ps, mid, 1, "diff\n").await?;
+                let rid = db
+                    .create_review(ps, Some(pid), "mock", "model", Some(baseline_id), None)
+                    .await?;
+                db.complete_review(
+                    rid,
+                    "Reviewed",
+                    "ok",
+                    Some("ok"),
+                    None,
+                    Some("Inline"),
+                    None,
+                )
+                .await?;
+                db.execute(
+                    "INSERT INTO preexisting_disclosures
+                        (patch_message_id, fingerprint, problem, severity, relation, locations_json, bug_key_json, report_text, reserved_at)
+                     VALUES (?1, ?2, 'preexisting bug', 4, 'same_code', '[]', '{}', 'note', ?3)",
+                    libsql::params![mid, fp, now],
+                )
+                .await?;
+                db.set_patchset_embargo_until(ps, now + 86_400).await?;
+                Ok::<_, anyhow::Error>((tid, ps, pid, rid))
+            }
+        };
+        let count_disc = |mid: &'static str, stamped: bool| {
+            let db = &db;
+            async move {
+                let sql = if stamped {
+                    "SELECT COUNT(*) FROM preexisting_disclosures WHERE patch_message_id = ? AND disclosed_at IS NOT NULL"
+                } else {
+                    "SELECT COUNT(*) FROM preexisting_disclosures WHERE patch_message_id = ? AND disclosed_at IS NULL"
+                };
+                let mut r = db.conn.query(sql, libsql::params![mid]).await?;
+                Ok::<i64, anyhow::Error>(r.next().await?.unwrap().get(0)?)
+            }
+        };
+
+        let (t_send, ps_send, p_send, r_send) = seed_embargoed_disclosure(
+            "emb-race-send@example.org",
+            "Dev <dev@example.org>",
+            "linux-usb@vger.kernel.org",
+            "fp-race-send",
+        )
+        .await?;
+        let (_, ps_dry, p_dry, r_dry) = seed_embargoed_disclosure(
+            "emb-race-dry@example.org",
+            "Dev <dev@example.org>",
+            "linux-usb@vger.kernel.org",
+            "fp-race-dry",
+        )
+        .await?;
+        let (t_mute, ps_mute, p_mute, r_mute) = seed_embargoed_disclosure(
+            "emb-race-mute@example.org",
+            "Dev <dev@example.org>",
+            "linux-muted@vger.kernel.org",
+            "fp-race-mute",
+        )
+        .await?;
+        let (_, ps_bot, p_bot, r_bot) = seed_embargoed_disclosure(
+            "emb-race-bot@example.org",
+            "Sashiko <sashiko@sashiko.dev>",
+            "linux-usb@vger.kernel.org",
+            "fp-race-bot",
+        )
+        .await?;
+
+        let empty_findings = Vec::new();
+        for (c, ps, rid, pid, mid) in [
+            (
+                &live_ctx,
+                ps_send,
+                r_send,
+                p_send,
+                "emb-race-send@example.org",
+            ),
+            (&ctx, ps_dry, r_dry, p_dry, "emb-race-dry@example.org"),
+            (
+                &live_ctx,
+                ps_mute,
+                r_mute,
+                p_mute,
+                "emb-race-mute@example.org",
+            ),
+            (&live_ctx, ps_bot, r_bot, p_bot, "emb-race-bot@example.org"),
+        ] {
+            Reviewer::queue_notifications(
+                c,
+                ps,
+                Some(rid),
+                pid,
+                mid,
+                mid,
+                1,
+                "Inline",
+                Some(&empty_findings),
+                "ok",
+            )
+            .await?;
+            assert!(
+                !db.has_active_email_outbox_for_patch(pid).await?,
+                "{mid} must not queue email while embargoed without token"
+            );
+            assert_eq!(
+                count_disc(mid, false).await?,
+                1,
+                "{mid} must keep unstamped disclosure while embargoed"
+            );
+        }
+
+        // Disclosure-only patchset stays embargoed while embargo_until > now,
+        // then sends and stamps once expired.
+        db.complete_patchset_review_status(ps_send, "Reviewed")
+            .await?;
+        let send_future = make_row(
+            ps_send,
+            t_send,
+            "emb-race-send@example.org",
+            "[PATCH] usb: disclosure only",
+            Some(now + 86_400),
+        );
+        Reviewer::release_patchset_results(&live_ctx, &send_future).await?;
+        assert_eq!(
+            db.get_patchset_embargo_until(ps_send).await?,
+            Some(now + 86_400)
+        );
+        assert!(!db.has_active_email_outbox_for_patch(p_send).await?);
+        assert_eq!(count_disc("emb-race-send@example.org", false).await?, 1);
+
+        db.set_patchset_embargo_until(ps_send, now - 10).await?;
+        let send_expired = make_row(
+            ps_send,
+            t_send,
+            "emb-race-send@example.org",
+            "[PATCH] usb: disclosure only",
+            Some(now - 10),
+        );
+        Reviewer::release_patchset_results(&live_ctx, &send_expired).await?;
+        assert_eq!(db.get_patchset_embargo_until(ps_send).await?, None);
+        assert!(db.has_active_email_outbox_for_patch(p_send).await?);
+        assert_eq!(count_disc("emb-race-send@example.org", true).await?, 1);
+
+        // Once expired, a muted patchset queues Muted with a token and drops
+        // its unstamped disclosure reservation.
+        db.complete_patchset_review_status(ps_mute, "Reviewed")
+            .await?;
+        db.set_patchset_embargo_until(ps_mute, now - 10).await?;
+        let mute_expired = make_row(
+            ps_mute,
+            t_mute,
+            "emb-race-mute@example.org",
+            "[PATCH] usb: disclosure only",
+            Some(now - 10),
+        );
+        Reviewer::release_patchset_results(&live_ctx, &mute_expired).await?;
+        assert_eq!(db.get_patchset_embargo_until(ps_mute).await?, None);
+        assert!(db.has_active_email_outbox_for_patch(p_mute).await?);
+        assert_eq!(count_disc("emb-race-mute@example.org", false).await?, 0);
+
+        Ok(())
     }
 }
