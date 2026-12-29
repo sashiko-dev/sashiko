@@ -311,6 +311,7 @@ struct Pending {
     stage: Uuid,
     known: usize,
     key: [u8; 32],
+    tools_key: Option<[u8; 32]>,
     kind: PendingKind,
     expires: Instant,
     thread: Continuation,
@@ -349,7 +350,20 @@ struct Prepared {
     prompt: Prompt,
     thread: Option<Continuation>,
     hash: Option<HashWriter>,
+    tools_key: Option<[u8; 32]>,
     replay_reason: Option<&'static str>,
+}
+
+fn tools_digest(tools: Option<&[AiTool]>) -> Result<Option<[u8; 32]>> {
+    let Some(tools) = tools.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let mut hash = HashWriter(Sha256::new());
+    let mut writer = BufWriter::new(&mut hash);
+    serde_json::to_writer(&mut writer, tools)?;
+    writer.flush()?;
+    drop(writer);
+    Ok(Some(hash.0.finalize().into()))
 }
 
 fn prepare(
@@ -367,17 +381,18 @@ fn prepare(
             prompt: Prompt::full(request),
             thread: None,
             hash: None,
+            tools_key: None,
             replay_reason: (request.messages.len() > 1).then_some("untracked"),
         });
     }
 
+    let tools_key = tools_digest(request.tools.as_deref())?;
     let mut hash = HashWriter(Sha256::new());
     let mut writer = BufWriter::new(&mut hash);
     serde_json::to_writer(
         &mut writer,
         &(
             &request.system,
-            &request.tools,
             &request.response_format,
             request.temperature,
             request.reasoning_effort,
@@ -423,6 +438,7 @@ fn prepare(
             prompt: Prompt { text, prefix: None },
             thread: Some(old.thread),
             hash: Some(hash),
+            tools_key,
             replay_reason: None,
         });
     }
@@ -430,9 +446,17 @@ fn prepare(
     let delta = prior.as_ref().filter(|_| matched).and_then(|old| {
         let messages = &request.messages[old.known..];
         match &old.thread {
-            Continuation::Tool(waiting) => waiting.result(messages).map(str::to_owned),
+            Continuation::Tool(waiting) if tools_key.is_some() && tools_key == old.tools_key => {
+                waiting.result(messages).map(str::to_owned)
+            }
+            // Only a pending call can justify keeping the old declarations
+            // after tools are disabled. Validate the result and question.
+            Continuation::Tool(waiting) if mode == ThreadUse::Primary && tools_key.is_none() => {
+                waiting.synthesis_followup(messages).map(render_turns)
+            }
             Continuation::Idle(_)
                 if mode == ThreadUse::Primary
+                    && tools_key == old.tools_key
                     && messages.iter().all(|msg| msg.role == AiRole::User) =>
             {
                 Some(render_turns(messages))
@@ -463,6 +487,7 @@ fn prepare(
         prompt,
         thread,
         hash: Some(hash),
+        tools_key,
         replay_reason,
     })
 }
@@ -517,30 +542,16 @@ impl Daemon {
         }
     }
 
-    fn park(
-        &self,
-        stage: Uuid,
-        known: usize,
-        key: [u8; 32],
-        kind: PendingKind,
-        thread: Continuation,
-        mut stop: tokio::sync::watch::Receiver<bool>,
-    ) {
+    fn park(&self, mut entry: Pending, mut stop: tokio::sync::watch::Receiver<bool>) {
         let (retired, expiring) = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             if *stop.borrow() {
                 return;
             }
-            let retired = idle.take(stage);
+            let retired = idle.take(entry.stage);
             // Assign deadlines in insertion order so only a prefix can expire.
-            idle.entries.push_back(Pending {
-                stage,
-                known,
-                key,
-                kind,
-                expires: Instant::now() + RETAIN,
-                thread,
-            });
+            entry.expires = Instant::now() + RETAIN;
+            idle.entries.push_back(entry);
             (retired, std::mem::replace(&mut idle.expiring, true))
         };
         drop(retired);
@@ -617,6 +628,7 @@ impl Daemon {
             mut prompt,
             thread,
             hash,
+            tools_key,
             replay_reason,
         } = protocol::subprocess(async {
             let request = request.clone();
@@ -625,6 +637,15 @@ impl Daemon {
         .await
         .inspect_err(|_| attempt.outcome = "setup_error")?;
         attempt.replay_reason = replay_reason;
+        // Only a matched tool result followed by a final user prompt
+        // can reach this transition. Probe the drained socket exactly
+        // like any other idle continuation before sending the delta.
+        let thread = match thread {
+            Some(Continuation::Tool(waiting)) if tools.is_empty() => {
+                Some(Continuation::Idle(waiting.finish(&mut attempt).await?))
+            }
+            other => other,
+        };
         let (daemon, (thread, reply)) = if let Some(Continuation::Tool(waiting)) = thread {
             attempt.continued = true;
             attempt.prompt_bytes = prompt.text.len();
@@ -673,7 +694,12 @@ impl Daemon {
                 )
                 .await
                 .inspect_err(|_| attempt.outcome = "setup_error")?;
-            (daemon, thread.run(prompt.text, attempt).await?)
+            (
+                daemon,
+                thread
+                    .run_with_tools(prompt.text, attempt, !tools.is_empty())
+                    .await?,
+            )
         };
         if let (Some(thread), Some(stage)) = (thread, stage) {
             return match reply {
@@ -685,11 +711,15 @@ impl Daemon {
                         })
                         .await??;
                         daemon.park(
-                            stage,
-                            known,
-                            key,
-                            PendingKind::Answer(index),
-                            thread,
+                            Pending {
+                                stage,
+                                known,
+                                key,
+                                tools_key,
+                                kind: PendingKind::Answer(index),
+                                expires: Instant::now(),
+                                thread,
+                            },
                             protocol::shutdown_signal(),
                         );
                         Ok(reply)
@@ -704,13 +734,17 @@ impl Daemon {
                             tokio::task::spawn_blocking(move || retry_hash(&request)).await
                     {
                         daemon.park(
-                            stage,
-                            known - 1,
-                            key,
-                            PendingKind::FailedTurn {
-                                undelivered_tool: rejection.undelivered_tool,
+                            Pending {
+                                stage,
+                                known: known - 1,
+                                key,
+                                tools_key,
+                                kind: PendingKind::FailedTurn {
+                                    undelivered_tool: rejection.undelivered_tool,
+                                },
+                                expires: Instant::now(),
+                                thread,
                             },
-                            thread,
                             protocol::shutdown_signal(),
                         );
                     }

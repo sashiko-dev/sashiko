@@ -63,7 +63,10 @@ pub(super) fn addressed<'a>(
 // not the draft text or the individual progress updates that produced it.
 struct Meter {
     wait: Wait,
+    // Keep the highest coherent snapshot for billing even if the last
+    // update cannot establish a reliable boundary for reuse.
     total: Option<Tokens>,
+    fresh: bool,
     last: Option<Tokens>,
     stream: Stream,
 }
@@ -73,6 +76,7 @@ impl Default for Meter {
         Self {
             wait: daemon_wait("turn"),
             total: None,
+            fresh: false,
             last: None,
             stream: Default::default(),
         }
@@ -102,10 +106,34 @@ impl Usage {
 }
 
 impl Meter {
+    fn update(&mut self, usage: &Value) {
+        if let Some(total) = Tokens::parse(&usage["total"])
+            && let Some(delta) = total.since(self.total)
+        {
+            if delta.has_progress() {
+                self.total = Some(total);
+                self.last = Tokens::parse(&usage["last"]);
+                self.fresh = true;
+            } else if let Some(previous) = &mut self.total {
+                // A repeated total cannot certify a new billing boundary.
+                previous.fill_missing(total);
+                if let Some(last) = Tokens::parse(&usage["last"]) {
+                    self.last.get_or_insert(last).fill_missing(last);
+                }
+            }
+        } else {
+            self.fresh = false;
+        }
+    }
+
     fn usage(&self, thread: &super::Thread) -> Usage {
+        let tokens = self
+            .total
+            .and_then(|n| n.since(thread.usage))
+            .filter(|delta| delta.has_progress());
         Usage {
-            tokens: self.total.and_then(|n| n.since(thread.usage)),
-            last_call: self.last,
+            tokens,
+            last_call: tokens.and(self.last),
             unattributed: thread.usage_gap,
             stream: self.stream,
         }
@@ -138,7 +166,8 @@ pub(super) enum Terminal {
 }
 
 pub(super) struct Turn {
-    id: String,
+    pub(super) id: String,
+    pub(super) allow_tools: bool,
     request_id: u64,
     explicit: bool,
     effort: Option<String>,
@@ -154,9 +183,10 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    pub(super) fn new(id: &str, request_id: u64, attempt: &Attempt) -> Self {
+    pub(super) fn new(id: &str, request_id: u64, attempt: &Attempt, allow_tools: bool) -> Self {
         Self {
             id: id.to_owned(),
+            allow_tools,
             request_id,
             explicit: attempt.program.is_some(),
             effort: attempt.requested_effort.clone(),
@@ -172,6 +202,28 @@ impl Turn {
 
     pub(super) fn completed(&self) -> bool {
         self.terminal.is_some()
+    }
+
+    pub(super) fn has_terminal_error(&self) -> bool {
+        matches!(
+            &self.terminal,
+            Some(Terminal::Failed { error, .. } | Terminal::Interrupted(error)) if !error.is_null()
+        )
+    }
+
+    // No new input was delivered. Preserve backoff on the old turn, and
+    // keep a confirmed terminal refusal non-retryable.
+    pub(super) async fn cleanup_error(&mut self) -> Result<Option<super::RemoteAiError>> {
+        match self.terminal() {
+            Some(Terminal::Failed { error, .. } | Terminal::Interrupted(error))
+                if !error.is_null() =>
+            {
+                Ok(Some(
+                    tokio::task::spawn_blocking(move || super::remote_error(&error)).await?,
+                ))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn has_calls(&self) -> bool {
@@ -219,43 +271,28 @@ impl Turn {
         Ok(true)
     }
 
-    pub(super) async fn observe(
-        &mut self,
-        mut event: Value,
-        names: &[String],
-        live: Option<&mut Stream>,
-    ) -> Result<()> {
-        let params = &event["params"];
-        let method = event["method"].as_str();
-        if self.completed() {
-            ensure!(
-                method != Some("item/tool/call"),
-                "unexpected Codex tool request"
-            );
-            return Ok(());
-        }
-        let progress = &mut self.progress;
-        let meter = &mut progress.meter;
+    fn record_status(&mut self, event: &mut Value) -> Result<&'static str> {
         // Do not publish a remote method name or an unrecognized payload.
-        let label = match method {
+        let label = match event["method"].as_str() {
             Some("item/tool/call") => "item/tool/call",
             Some("item/agentMessage/delta") => "item/agentMessage/delta",
             Some("item/started") => "item/started",
             Some("item/completed") => "item/completed",
             Some("thread/tokenUsage/updated") => "thread/tokenUsage/updated",
-            Some("error") if params["willRetry"] == true => "retry",
+            Some("error") if event["params"]["willRetry"] == true => "retry",
             Some("error") => "error",
             Some("turn/completed") => "turn/completed",
             _ => "other",
         };
-        wait_trace::event(label);
         // Cancellation can drop the trace write after consuming this
         // frame. Commit errors, retries, completion and usage first.
+        let progress = &mut self.progress;
+        let meter = &mut progress.meter;
         match label {
             "retry" => {
                 meter.stream.retry();
-                meter.total = None;
-                meter.last = None;
+                // A retry invalidates the boundary, not the known charges.
+                meter.fresh = false;
                 progress.messages = 0;
                 progress.answer = None;
                 progress.pending_delta = false;
@@ -275,8 +312,7 @@ impl Turn {
                 }
             }
             "thread/tokenUsage/updated" => {
-                meter.total = Tokens::parse(&params["tokenUsage"]["total"]);
-                meter.last = Tokens::parse(&params["tokenUsage"]["last"]);
+                meter.update(&event["params"]["tokenUsage"]);
             }
             "turn/completed" => {
                 // The terminal event may duplicate every item in the turn.
@@ -307,6 +343,27 @@ impl Turn {
             }
             _ => {}
         }
+        Ok(label)
+    }
+
+    pub(super) async fn observe(
+        &mut self,
+        mut event: Value,
+        names: &[String],
+        live: Option<&mut Stream>,
+    ) -> Result<()> {
+        let method = event["method"].as_str();
+        if self.completed() {
+            ensure!(
+                method != Some("item/tool/call"),
+                "unexpected Codex tool request"
+            );
+            return Ok(());
+        }
+        let label = self.record_status(&mut event)?;
+        wait_trace::event(label);
+        let progress = &mut self.progress;
+        let meter = &mut progress.meter;
         let delta = if label == "item/agentMessage/delta"
             && let Some(text) = event["params"]["delta"].as_str()
         {
@@ -340,8 +397,14 @@ impl Turn {
                     progress.error.is_none(),
                     "Codex requested a tool after an error"
                 );
-                let call = self.calls.parse(event, names)?;
-                self.ready.push_back((call, std::mem::take(progress).meter));
+                let call = self.calls.parse(event, names, self.allow_tools)?;
+                // Queue a snapshot for this dispatch but carry the cumulative
+                // peak forward, even if a failure overtakes the queued call.
+                // Only subsequent progress certifies the next boundary.
+                let meter = std::mem::take(progress).meter;
+                progress.meter.total = meter.total;
+                progress.meter.last = meter.last;
+                self.ready.push_back((call, meter));
             }
             "item/completed" if item["type"] == "agentMessage" => {
                 let final_answer = item["phase"].is_null() || item["phase"] == "final_answer";
@@ -370,32 +433,25 @@ impl Turn {
         stream
     }
 
-    // A skipped parallel call may hold the latest cumulative update.
-    fn latest_meter(&self) -> &Meter {
-        let meter = &self.progress.meter;
-        if meter.total.is_none()
-            && let Some((_, latest)) = self.ready.iter().rfind(|(_, m)| m.total.is_some())
-        {
-            return latest;
-        }
-        meter
+    pub(super) fn latest_total(&self) -> Option<Tokens> {
+        self.progress.meter.total
     }
 
-    pub(super) fn latest_total(&self) -> Option<Tokens> {
-        self.latest_meter().total
+    pub(super) fn has_final_usage(&self) -> bool {
+        self.progress.meter.fresh
     }
 
     pub(super) fn failed_usage(&self, thread: &super::Thread) -> Usage {
         Usage {
             stream: self.failed_stream(),
-            ..self.latest_meter().usage(thread)
+            ..self.progress.meter.usage(thread)
         }
     }
 
     pub(super) fn account(&self, attempt: &mut Attempt, thread: &super::Thread) -> Option<Tokens> {
         let blocked = self.calls_blocked();
         let meter = if blocked {
-            self.latest_meter()
+            &self.progress.meter
         } else {
             self.meter()
         };
@@ -414,7 +470,127 @@ impl Turn {
         if self.calls_blocked() {
             return Ok(None);
         }
-        Ok(self.ready.pop_front().map(|(call, _)| call))
+        let Some((call, meter)) = self.ready.pop_front() else {
+            return Ok(None);
+        };
+        if self.allow_tools {
+            return Ok(Some(call));
+        }
+        // Disabled calls belong to the same stream as the next step.
+        let target = self
+            .ready
+            .front_mut()
+            .map_or(&mut self.progress.meter, |(_, next)| next);
+        target.stream.accumulate(meter.stream);
+        Ok(Some(call))
+    }
+
+    pub(super) fn interrupted_tools(&self, pending: Value) -> super::InterruptedTools {
+        let mut tools = super::InterruptedTools {
+            turn: self.id.clone(),
+            requests: std::collections::HashSet::from([pending]),
+            overflowed: self.ready.len() >= super::InterruptedTools::MAX_IDS,
+        };
+        // Issue the interrupt before dropping any queued tool arguments.
+        // On overflow the socket will not be reused, so skip even the IDs.
+        if !tools.overflowed {
+            for (call, _) in &self.ready {
+                tools.remember(call.rpc.clone());
+            }
+        }
+        tools
+    }
+
+    pub(super) async fn account_queued(&mut self) {
+        let meter = &mut self.progress.meter;
+        while let Some((_, queued)) = self.ready.pop_back() {
+            meter.stream.accumulate(queued.stream);
+            tokio::task::consume_budget().await;
+        }
+    }
+
+    // Ordinary cleanup can race a queued tool result or final request.
+    // Keep the diagnostic as well as the last unreported usage, without
+    // accepting calls or authorizing reuse of this discarded thread.
+    pub(super) fn drain_discarded(&mut self, mut event: Value, thread: &str) {
+        let p = &event["params"];
+        if event.get("id").is_some() || p["threadId"] != thread {
+            return;
+        }
+        if super::terminal_for(&event, thread, &self.id)
+            || (p["turnId"] == self.id
+                && p["turn"].get("id").is_none_or(|id| id == &self.id)
+                && matches!(
+                    event["method"].as_str(),
+                    Some("thread/tokenUsage/updated" | "error")
+                ))
+        {
+            // terminal_for already validated the completion status.
+            let _ = self.record_status(&mut event);
+        }
+    }
+
+    // A later idle probe cannot see a closure or another turn consumed
+    // while a tool was running. Active status alone is normal until we
+    // request interruption.
+    pub(super) fn check_lifecycle(
+        &self,
+        event: &Value,
+        thread: &str,
+        stopping: bool,
+    ) -> Result<()> {
+        let params = &event["params"];
+        let valid = match event["method"].as_str() {
+            Some("thread/closed" | "thread/started") => {
+                super::idle_notification(event, thread, None)
+            }
+            Some("thread/status/changed") => {
+                super::idle_notification(event, thread, None)
+                    || (!stopping
+                        && params["threadId"] == thread
+                        && params["status"]["type"] == "active")
+            }
+            Some("turn/started") if params["threadId"] == thread => {
+                !stopping && params["turn"]["id"] == self.id
+            }
+            _ => true,
+        };
+        ensure!(valid, "Codex thread changed during tool execution");
+        Ok(())
+    }
+
+    // Use the live turn's model and effort checks on both sides of the
+    // interrupt acknowledgement. Retain only IDs for late resolutions.
+    pub(super) fn drain_event(
+        &mut self,
+        mut event: Value,
+        thread: &str,
+        model: &str,
+        names: &[String],
+        tools: &mut super::InterruptedTools,
+    ) -> Result<()> {
+        let id = addressed(&event, thread, self.explicit, model, self.effort.as_deref())?;
+        self.check_lifecycle(&event, thread, true)?;
+        ensure!(
+            id.is_none_or(|id| id == self.id),
+            "unexpected Codex turn during interruption"
+        );
+        if event.get("id").is_some() {
+            ensure!(
+                !self.completed()
+                    && event["method"] == "item/tool/call"
+                    && id == Some(self.id.as_str()),
+                "unexpected Codex request during interruption"
+            );
+            if !tools.overflowed {
+                tools.remember(self.calls.parse(event, names, false)?.into_rpc());
+            }
+        } else if id == Some(self.id.as_str())
+            && (!self.completed() || event["method"] == "thread/tokenUsage/updated")
+        {
+            self.record_status(&mut event)?;
+        }
+        Ok(())
     }
 
     // Keep both the writer lock and the blocking write under the turn's
@@ -491,20 +667,100 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn repeated_totals_fill_missing_details_without_certifying_progress() {
+        let mut meter = Meter::default();
+        meter.update(&json!({"total":{"inputTokens":100,"outputTokens":10}}));
+        let detail = json!({"inputTokens":100,"outputTokens":10,
+            "cachedInputTokens":80,"reasoningOutputTokens":5});
+        meter.update(&json!({"total":detail,"last":detail}));
+        assert!(meter.fresh);
+        let baseline = meter.total.unwrap();
+        assert_eq!(baseline.usage().cached_tokens, Some(80));
+        assert_eq!(meter.last.unwrap().usage().reasoning_tokens, Some(5));
+
+        meter.fresh = false;
+        meter.update(
+            &json!({"total":{"inputTokens":100,"outputTokens":10,"cachedInputTokens":7},
+            "last":{"inputTokens":1,"outputTokens":1}}),
+        );
+        assert!(!meter.fresh);
+        assert_eq!(meter.last.unwrap().usage().prompt_tokens, 100);
+        let next = Tokens::parse(&json!({"inputTokens":120,"outputTokens":15,
+            "cachedInputTokens":90,"reasoningOutputTokens":7}))
+        .unwrap();
+        let delta = next.since(meter.total).unwrap().usage();
+        assert_eq!(delta.cached_tokens, Some(10));
+        assert_eq!(delta.reasoning_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    async fn interrupt_collects_ids_without_dropping_the_tool_backlog() {
+        let route = crate::ai::codex_cli::tests::route(Some("medium"));
+        let attempt = Attempt::new(&route, &Default::default());
+        let mut turn = Turn::new("one", 1, &attempt, true);
+        let names = ["lookup".to_owned()];
+        for id in 1..=super::super::InterruptedTools::MAX_IDS {
+            let event = json!({"method":"item/tool/call","id":id,"params":{
+                "tool":"lookup","callId":id.to_string(),"arguments":{}
+            }});
+            turn.observe(event, &names, None).await.unwrap();
+        }
+        let tools = turn.interrupted_tools(json!(0));
+        assert!(tools.overflowed);
+        assert_eq!(tools.requests.len(), 1);
+        assert_eq!(turn.ready.len(), super::super::InterruptedTools::MAX_IDS);
+        tokio::spawn(async move {
+            // Exhaust the task's cooperative budget before finishing.
+            let mut cleanup = Box::pin(turn.account_queued());
+            assert!(futures_util::poll!(&mut cleanup).is_pending());
+            cleanup.await;
+            assert!(!turn.has_calls());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tool_does_not_clear_a_turn_notice_but_a_retry_does() {
+        let route = crate::ai::codex_cli::tests::route(Some("medium"));
+        let attempt = Attempt::new(&route, &Default::default());
+        let names = ["lookup".to_owned()];
+        for retry in [false, true] {
+            let mut turn = Turn::new("one", 1, &attempt, true);
+            let notice = json!({"method":"error","params":{"willRetry":false,
+                "error":{"codexErrorInfo":"cyberPolicy","message":"terminal notice"}}});
+            turn.observe(notice, &names, None).await.unwrap();
+            let call = json!({"method":"item/tool/call","id":1,"params":{
+                "tool":"lookup","callId":"one","arguments":{}
+            }});
+            turn.observe(call, &names, None).await.unwrap();
+            if retry {
+                let event = json!({"method":"error","params":{"willRetry":true}});
+                turn.observe(event, &names, None).await.unwrap();
+            }
+            let end = json!({"method":"turn/completed","params":{
+                "turn":{"id":"one","status":"interrupted"}
+            }});
+            turn.observe(end, &names, None).await.unwrap();
+            assert_eq!(turn.has_terminal_error(), !retry);
+        }
+    }
+
     #[tokio::test]
     async fn cleanup_starts_only_for_the_acknowledged_turn() {
         let route = crate::ai::codex_cli::tests::route(Some("medium"));
         let attempt = Attempt::new(&route, &Default::default());
         let error = json!({"method":"error","params":{"error":{"code":503},"willRetry":false}});
         let retry = json!({"method":"error","params":{"willRetry":true}});
-        let mut turn = Turn::new("one", 1, &attempt);
+        let mut turn = Turn::new("one", 1, &attempt, true);
         turn.observe(error.clone(), &[], None).await.unwrap();
         assert!(turn.deadline().is_none());
         turn.observe(retry.clone(), &[], None).await.unwrap();
         turn.trace_step(None).await.unwrap();
         assert!(turn.deadline().is_none());
 
-        let mut turn = Turn::new("two", 1, &attempt);
+        let mut turn = Turn::new("two", 1, &attempt, true);
         turn.observe(error.clone(), &[], None).await.unwrap();
         assert!(turn.deadline().is_none());
         turn.trace_step(None).await.unwrap();

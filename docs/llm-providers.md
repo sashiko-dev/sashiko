@@ -641,11 +641,15 @@ Sashiko's session runner executes it and returns the result on the
 same turn. Each call counts against the stage's normal turn budget.
 Assistant text is always an answer, never a tool request.
 
-For primary requests, if the history or tool list changes, the result ID
-does not match, or the continuation expires, the next request includes
-the full prompt.
-This includes the tool-free final turn at the budget limit. A retry
-after malformed JSON can reuse an idle thread with known token totals.
+At the turn limit, a primary request can send just the pending tool
+result and the final question. Sashiko interrupts the waiting turn and
+requires both acknowledgement and a matching interruption event before
+reusing the thread. A terminal rejection during this handoff is reported
+without replay. Further tool calls are rejected without running them.
+If the history or tool definitions otherwise change, the result ID does
+not match, or the continuation expires, the next primary request includes
+the full prompt. A retry after malformed JSON can reuse an idle thread
+only with a fresh token total after the last tool call.
 Even with `--resume`, earlier text-protocol responses are not reused.
 
 Independent stages fork separate ephemeral threads from an empty,

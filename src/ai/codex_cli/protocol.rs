@@ -52,7 +52,11 @@ use crate::utils::{redact_secret, utf8_prefix};
 
 const SETUP: Duration = Duration::from_secs(30);
 const CLEANUP: Duration = Duration::from_secs(2);
+const CLEANUP_SLACK: Duration = Duration::from_secs(1);
 const BLOCKING_JSON: usize = 64 * 1024;
+const MAX_DISABLED_TOOL_REJECTIONS: usize = 8;
+const DISABLED_TOOL_LIMIT: &str = "Codex repeatedly called tools after tools were disabled";
+const DISABLED_TOOL_REPLY: &str = r#"{"error":"Tools are disabled on this turn. Do not call any tools; provide your final response directly."}"#;
 
 fn progress_timeout(deadline: Option<Instant>) -> Duration {
     deadline
@@ -104,7 +108,7 @@ pub(super) async fn drain(stop: &watch::Sender<bool>) {
     stop.send_replace(true);
     // A submitted turn may still need its start acknowledgement before
     // we can name it in turn/interrupt.
-    if timeout(SETUP + CLEANUP + Duration::from_secs(1), stop.closed())
+    if timeout(SETUP + CLEANUP + CLEANUP_SLACK, stop.closed())
         .await
         .is_err()
     {
@@ -222,6 +226,30 @@ struct ProgramRejected;
 pub(super) enum SettingsChange {
     Effort(String),
     Unknown,
+}
+
+// A later effort replaces the observed value, but does not certify the
+// rest of a configuration invalidated by an earlier incomplete update.
+#[derive(Default)]
+struct SettingsUpdates {
+    latest: Option<SettingsChange>,
+    stale: bool,
+}
+
+impl SettingsUpdates {
+    fn record(&mut self, event: &Value, thread: &str) {
+        if let Some(change) = observed_settings_change(event, thread) {
+            self.stale |= change == SettingsChange::Unknown;
+            self.latest = Some(change);
+        }
+    }
+
+    fn apply(self, thread: &mut Thread, attempt: Option<&mut Attempt>) {
+        thread.settings_stale |= self.stale;
+        if let Some(change) = self.latest {
+            thread.apply_settings_change(change, attempt);
+        }
+    }
 }
 
 pub(super) fn observed_settings_change(event: &Value, thread: &str) -> Option<SettingsChange> {
@@ -823,6 +851,27 @@ pub(super) struct Thread {
     usage_gap: bool,
     tools: Vec<String>,
     reusable: bool,
+    interrupted: Option<InterruptedTools>,
+}
+
+struct InterruptedTools {
+    turn: String,
+    requests: HashSet<Value>,
+    overflowed: bool,
+}
+
+impl InterruptedTools {
+    // IDs are at most 256 bytes each. Bound the late-resolution state
+    // only, never the number of tools a running turn may use.
+    const MAX_IDS: usize = 256;
+
+    fn remember(&mut self, rpc: Value) {
+        if self.requests.len() < Self::MAX_IDS {
+            self.requests.insert(rpc);
+        } else {
+            self.overflowed = true;
+        }
+    }
 }
 
 pub(super) enum Continuation {
@@ -838,7 +887,8 @@ type Delivery = (Reply, Admission);
 // Keep a path back to that continuation until the next dispatch takes over.
 struct Slot {
     dispatch: Option<Dispatch>,
-    failure: Option<(oneshot::Sender<tools::Failure>, turn::Usage)>,
+    failure: Option<(tools::Pending, turn::Usage)>,
+    handoff: Option<Box<tools::Handoff>>,
 }
 
 struct Dispatch {
@@ -881,9 +931,10 @@ struct Startup<'a> {
     request_id: u64,
     attempt: &'a Attempt,
     early: HashMap<String, Turn>,
+    disabled_calls: Option<usize>,
     failure: Option<anyhow::Error>,
     finished: HashSet<String>,
-    settings_changes: Vec<SettingsChange>,
+    settings_changes: SettingsUpdates,
 }
 
 impl Notify for &mut Startup<'_> {
@@ -896,6 +947,13 @@ impl Notify for &mut Startup<'_> {
         };
         if self.failure.is_some() {
             // Still read the acknowledgement to interrupt the correct turn.
+            if event["method"] == "thread/tokenUsage/updated"
+                && let Some(id) = event["params"]["turnId"].as_str()
+                && let Some(state) = self.early.get_mut(id)
+            {
+                state.drain_discarded(event, self.thread);
+                return Ok(());
+            }
             if let Some(id) = event["params"]["turn"]["id"].as_str()
                 && terminal_for(&event, self.thread, id)
             {
@@ -912,9 +970,7 @@ impl Notify for &mut Startup<'_> {
         ) {
             Ok(Some(id)) if relevant_notification(&event) => id,
             Ok(_) => {
-                if let Some(change) = observed_settings_change(&event, self.thread) {
-                    self.settings_changes.push(change);
-                }
+                self.settings_changes.record(&event, self.thread);
                 return Ok(());
             }
             Err(error) => {
@@ -922,11 +978,26 @@ impl Notify for &mut Startup<'_> {
                 return Ok(());
             }
         };
+        // Enforce the same budget before the acknowledgement, across all
+        // candidate IDs. Do not allocate a queue entry for an excess call.
+        if event["method"] == "item/tool/call"
+            && let Some(count) = &mut self.disabled_calls
+        {
+            if *count == MAX_DISABLED_TOOL_REJECTIONS {
+                self.failure = Some(anyhow::anyhow!(DISABLED_TOOL_LIMIT));
+                return Ok(());
+            }
+            *count += 1;
+        }
         // Stale notifications must not set the new turn's answer or usage.
-        let state = self
-            .early
-            .entry(id.to_owned())
-            .or_insert_with(|| Turn::new(id, self.request_id, self.attempt));
+        let state = self.early.entry(id.to_owned()).or_insert_with(|| {
+            Turn::new(
+                id,
+                self.request_id,
+                self.attempt,
+                self.disabled_calls.is_none(),
+            )
+        });
         if let Err(error) = state.observe(event, self.tools, None).await {
             self.failure = Some(error);
         }
@@ -936,12 +1007,12 @@ impl Notify for &mut Startup<'_> {
 
 enum Step {
     Answer(AiResponse),
-    Tool(tools::Call),
+    Tool(tools::Call, Option<Tokens>),
 }
 
 // The daemon broadcasts lifecycle events for *other* clients too. Only
 // ignore known notifications, never replies or requests for interaction.
-fn idle_notification(event: &Value, thread: &str) -> bool {
+fn idle_notification(event: &Value, thread: &str, interrupted: Option<&InterruptedTools>) -> bool {
     if event.get("id").is_some() {
         return false;
     }
@@ -953,6 +1024,24 @@ fn idle_notification(event: &Value, thread: &str) -> bool {
                 || (params["threadId"] == thread && params["status"]["type"] == "idle")
         }
         Some("thread/closed") => other(&params["threadId"]),
+        // The daemon can finish tearing down calls after confirming the
+        // interruption. Accept only the cancelled turn's tool events.
+        Some("item/completed") => {
+            params["threadId"] == thread
+                && interrupted.is_some_and(|tool| params["turnId"] == tool.turn)
+                && matches!(
+                    params["item"]["type"].as_str(),
+                    Some("dynamicToolCall" | "functionCallOutput")
+                )
+        }
+        Some("serverRequest/resolved") => {
+            other(&params["threadId"])
+                || (params["threadId"] == thread
+                    && interrupted.is_some_and(|tools| {
+                        params.get("turnId").is_none_or(|id| id == &tools.turn)
+                            && tools.requests.contains(&params["requestId"])
+                    }))
+        }
         // Older daemons may not honor notification opt-outs.
         Some("thread/started") => other(&params["thread"]["id"]),
         Some("thread/name/updated") => params["threadId"].is_string(),
@@ -1152,6 +1241,18 @@ impl Thread {
     pub(super) fn park(mut self) -> ParkedThread {
         let (reclaim, mut requested) = oneshot::channel();
         let reader = tokio::spawn(async move {
+            // The stop is confirmed, but we cannot identify every late
+            // resolution. Use the normal stale-socket recovery path.
+            if self
+                .interrupted
+                .as_ref()
+                .is_some_and(|tools| tools.overflowed)
+            {
+                return Err(ParkError {
+                    thread_id: Some(self.id),
+                    ..ParkError::reason("interrupt_backlog")
+                });
+            }
             let mut parked_frames = 0usize;
             loop {
                 tokio::task::consume_budget().await;
@@ -1232,7 +1333,7 @@ impl Thread {
                     .await
                     .map_err(|_| ("socket_not_idle", "invalid_json"))?;
                 let label = event_frame_label(&event);
-                if idle_notification(&event, &self.id) {
+                if idle_notification(&event, &self.id, self.interrupted.as_ref()) {
                     Ok(label)
                 } else {
                     Err(("socket_not_idle", label))
@@ -1423,6 +1524,7 @@ impl Thread {
             usage_gap: false,
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
             reusable: false,
+            interrupted: None,
         })
     }
 
@@ -1508,6 +1610,10 @@ impl Thread {
                 "{}Codex thread route update failed", get_log_prefix());
         }
         update.context("Codex thread route update failed")?;
+        // A tool can be published before its usage arrives. Interruption
+        // confirms that it stopped, not that the last bill was complete.
+        // Keep the cumulative delta, but don't charge two models to one.
+        self.usage_gap |= self.interrupted.is_some() && self.model != route.model;
         self.model.clone_from(&route.model);
         info!(stage = ?stage, thread = %self.id, model = %self.model,
             effort, "{}Codex thread route updated", get_log_prefix());
@@ -1604,20 +1710,44 @@ impl Thread {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub(super) async fn run(self, prompt: String, attempt: Attempt) -> Reply {
-        self.run_until(prompt, attempt, STOP.subscribe()).await
+        self.run_until_with_tools(prompt, attempt, STOP.subscribe(), true)
+            .await
     }
 
+    pub(super) async fn run_with_tools(
+        self,
+        prompt: String,
+        attempt: Attempt,
+        allow_tools: bool,
+    ) -> Reply {
+        self.run_until_with_tools(prompt, attempt, STOP.subscribe(), allow_tools)
+            .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn run_until(
+        self,
+        prompt: String,
+        attempt: Attempt,
+        stop: watch::Receiver<bool>,
+    ) -> Reply {
+        self.run_until_with_tools(prompt, attempt, stop, true).await
+    }
+
+    async fn run_until_with_tools(
         mut self,
         prompt: String,
         mut attempt: Attempt,
         mut stop: watch::Receiver<bool>,
+        allow_tools: bool,
     ) -> Reply {
         // Only detach the actual submission. If the caller goes away while
         // encoding a large prompt, the encoder has no socket to write to.
         ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
         self.reusable = false;
+        self.interrupted = None;
         if !attempt.continued {
             attempt.cache_parent = Some(self.cache_parent);
         }
@@ -1651,11 +1781,34 @@ impl Thread {
             let mut slot = Slot {
                 dispatch: Some(dispatch),
                 failure: None,
+                handoff: None,
             };
             let result = CONVERSATION
-                .scope(stage, self.turn(id, encoded, &mut slot, &mut stop))
+                .scope(
+                    stage,
+                    self.turn(id, encoded, &mut slot, &mut stop, allow_tools),
+                )
                 .await;
-            if let Some(Dispatch {
+            if let Some(handoff) = slot.handoff {
+                let tools::Handoff {
+                    reply,
+                    attempt,
+                    _admission,
+                } = *handoff;
+                // Publish the old turn's charges before waking synthesis.
+                drop(attempt);
+                drop(_admission);
+                let ready = if *stop.borrow() {
+                    Err(anyhow::anyhow!("Codex is shutting down"))
+                } else if self.reusable {
+                    Ok(self.park())
+                } else {
+                    Err(result.err().unwrap_or_else(|| {
+                        anyhow::anyhow!("Codex final turn interruption not confirmed")
+                    }))
+                };
+                let _ = reply.send(ready);
+            } else if let Some(Dispatch {
                 mut attempt,
                 reply: Some(reply),
                 admission,
@@ -1671,15 +1824,17 @@ impl Thread {
                 let retain = self.reusable && stage.is_some();
                 let idle = retain.then(|| Continuation::Idle(self.park()));
                 let _ = reply.send((Ok((idle, result)), None));
-            } else if let (Some((failure, usage)), Err(error)) = (slot.failure, result) {
+            } else if let (Some((pending, usage)), Err(error)) = (slot.failure, result) {
+                let model = self.model.clone();
                 let observed_effort = self.effort.clone();
                 let retain = self.reusable && stage.is_some();
                 let idle = retain.then(|| Continuation::Idle(self.park()));
                 // Only publish the final error after any interrupt. An
                 // unconfirmed stop must not retain a retryable class.
-                let _ = failure.send(tools::Failure {
+                let _ = pending.failed.send(tools::Failure {
                     error,
                     usage,
+                    model,
                     observed_effort,
                     idle,
                     shutting_down: *stop.borrow(),
@@ -1695,6 +1850,7 @@ impl Thread {
         encoded: String,
         slot: &mut Slot,
         stop: &mut watch::Receiver<bool>,
+        allow_tools: bool,
     ) -> Result<AiResponse> {
         let attempt = &mut slot
             .dispatch
@@ -1715,9 +1871,10 @@ impl Thread {
             request_id,
             attempt,
             early: HashMap::new(),
+            disabled_calls: (!allow_tools).then_some(0),
             failure: None,
             finished: HashSet::new(),
-            settings_changes: Vec::new(),
+            settings_changes: SettingsUpdates::default(),
         };
         let reply = timeout(
             SETUP,
@@ -1732,9 +1889,7 @@ impl Thread {
             settings_changes,
             ..
         } = startup;
-        for change in settings_changes {
-            self.apply_settings_change(change, Some(attempt));
-        }
+        settings_changes.apply(self, Some(attempt));
         let reply = reply.context("Codex turn acknowledgement timed out; acceptance unknown")?;
         let reply = match reply {
             Ok(reply) => reply,
@@ -1755,25 +1910,82 @@ impl Thread {
         attempt.turn_id = Some(id.to_owned());
         let mut turn = early
             .remove(id)
-            .unwrap_or_else(|| Turn::new(id, request_id, attempt));
+            .unwrap_or_else(|| Turn::new(id, request_id, attempt, allow_tools));
         if early.values().any(Turn::has_calls) {
             failure.get_or_insert_with(|| anyhow::anyhow!("unexpected Codex tool request"));
         }
         drop(early);
         if let Some(message) = failure {
+            let stopped =
+                turn.completed() || finished.contains(id) || self.stop_turn(id, &mut turn).await;
             turn.failed_usage(self).apply(attempt);
-            if !turn.completed() && !finished.contains(id) && !self.interrupt(id).await {
+            if !stopped {
                 bail!("{message:#}; Codex turn termination unknown; cannot safely retry");
             }
             return Err(message);
         }
-        let response = self.steps(&mut turn, slot, stop).await;
-        if !turn.completed() && !self.interrupt(id).await {
+        let mut response = self.steps(&mut turn, slot, stop).await;
+        if let Some(handoff) = &mut slot.handoff
+            && self.interrupted.is_some()
+        {
+            let stopped = !turn.completed() && self.stop_turn(id, &mut turn).await;
+            turn.account_queued().await;
+            self.account_interruption(handoff, &turn, turn.failed_usage(self));
+            if let Some(error) = turn.cleanup_error().await? {
+                return Err(error.into());
+            }
+            ensure!(stopped, "Codex final turn interruption not confirmed");
+            self.reusable = true;
+            return response;
+        }
+        let completed = turn.completed();
+        let stopped = completed || self.stop_turn(id, &mut turn).await;
+        // A terminal step may already have advanced the billing baseline.
+        // Otherwise include queued calls and usage received during cleanup,
+        // even if a late handoff is the only remaining owner of the charge.
+        if !completed {
+            if let Some((_, usage)) = &mut slot.failure {
+                *usage = turn.failed_usage(self);
+                // A late handoff can still be queued below. Report the
+                // terminal error to either caller, but never promote a
+                // fatal protocol error to a retryable one.
+                if let Some(error) = turn.cleanup_error().await?
+                    && (error.class == AiErrorClass::Fatal
+                        || response
+                            .as_ref()
+                            .is_err_and(|e| crate::ai::classify_ai_error(e) != AiErrorClass::Fatal))
+                {
+                    response = Err(error.into());
+                }
+            } else if let Some(dispatch) = &mut slot.dispatch {
+                turn.failed_usage(self).apply(&mut dispatch.attempt);
+            }
+        }
+        // Close the resume channel only after cleanup. A caller that times
+        // out during the interrupt can still leave its accounting and
+        // admission with the actor. Do not await again before delivery.
+        if let Some((mut pending, usage)) = slot.failure.take() {
+            pending.resume.close();
+            match pending.resume.try_recv() {
+                Ok(tools::ToolResume::Reply(mut next, _)) => {
+                    next.attempt.observed_effort.clone_from(&self.effort);
+                    usage.apply(&mut next.attempt);
+                    slot.dispatch = Some(*next);
+                }
+                Ok(tools::ToolResume::Interrupt(mut handoff)) => {
+                    self.account_interruption(&mut handoff, &turn, usage);
+                    slot.handoff = Some(handoff);
+                }
+                Err(_) => slot.failure = Some((pending, usage)),
+            }
+        }
+        if !stopped {
             // Discard both the retry class and the remote message: session
             // feedback handlers can retry even fatal errors by matching text.
             bail!("Codex turn termination unknown; cannot safely retry");
         }
         if turn.completed()
+            && slot.handoff.is_none()
             && has_next_route
             && response
                 .as_ref()
@@ -1785,6 +1997,23 @@ impl Thread {
         response
     }
 
+    fn account_interruption(
+        &mut self,
+        handoff: &mut tools::Handoff,
+        turn: &Turn,
+        usage: turn::Usage,
+    ) {
+        if usage.tokens().is_some_and(Tokens::has_progress) {
+            self.usage = turn.latest_total();
+            let attempt = &mut handoff.attempt;
+            attempt.model.clone_from(&self.model);
+            attempt.observed_effort.clone_from(&self.effort);
+            attempt.thread_id = Some(self.id.clone());
+            attempt.turn_id = Some(turn.id.clone());
+            usage.apply(attempt);
+        }
+    }
+
     async fn steps(
         &mut self,
         turn: &mut Turn,
@@ -1792,6 +2021,7 @@ impl Thread {
         stop: &mut watch::Receiver<bool>,
     ) -> Result<AiResponse> {
         let mut result: Option<(Value, String)> = None;
+        let mut rejected_tools = 0usize;
         loop {
             tokio::task::consume_budget().await;
             let dispatch = slot.dispatch.as_mut().context("missing Codex dispatch")?;
@@ -1815,16 +2045,29 @@ impl Thread {
                     self.collect(turn, &mut dispatch.attempt).await
                 }) => step,
             };
-            // Cancellation can strand a usage update in a trace write.
-            // On failure only a terminal step inside collect() could have
-            // advanced the baseline; it already accounted for the turn.
-            if step.is_err() && !(collecting && turn.completed()) {
+            // A terminal frame can arrive before collect even starts.
+            // Nonterminal failures are accounted after the interrupt.
+            if step.is_err() && !collecting && turn.completed() {
                 turn.failed_usage(self).apply(&mut dispatch.attempt);
             }
             match step? {
                 Step::Answer(answer) => return Ok(answer),
-                Step::Tool(call) => {
+                Step::Tool(call, _) if !turn.allow_tools => {
+                    rejected_tools += 1;
+                    ensure!(
+                        rejected_tools <= MAX_DISABLED_TOOL_REJECTIONS,
+                        DISABLED_TOOL_LIMIT
+                    );
+                    result = Some((call.into_rpc(), DISABLED_TOOL_REPLY.to_owned()));
+                }
+                Step::Tool(call, billed) => {
                     let mut pending = call.publish(slot, stop)?;
+                    // A cancelled publication still belongs to this dispatch.
+                    // Only advance the baseline once the caller owns the call.
+                    if billed.is_some() {
+                        self.usage = billed;
+                        self.usage_gap = false;
+                    }
                     let resumed = tokio::select! {
                         biased;
                         _ = stop.changed() => Err(anyhow::anyhow!("Codex is shutting down")),
@@ -1835,31 +2078,23 @@ impl Thread {
                         result = self.wait_for_tool(turn, &mut pending.resume) => result,
                     };
                     match resumed {
-                        Ok((mut next, text)) => {
+                        Ok(tools::ToolResume::Reply(mut next, text)) => {
                             next.attempt.observed_effort.clone_from(&self.effort);
-                            slot.dispatch = Some(next);
+                            slot.dispatch = Some(*next);
                             result = Some((pending.rpc, text));
                         }
+                        Ok(tools::ToolResume::Interrupt(handoff)) => {
+                            self.interrupted = Some(turn.interrupted_tools(pending.rpc));
+                            slot.handoff = Some(handoff);
+                            return Err(anyhow::anyhow!("Codex turn interrupted for follow-up"));
+                        }
                         Err(error) => {
-                            // A resume can race an error while handling a
-                            // frame or shutdown. Keep its admission and
-                            // reply until turn/interrupt has finished.
-                            pending.resume.close();
+                            turn.account_queued().await;
                             let usage = turn.failed_usage(self);
                             if turn.completed() && error.is::<super::RouteRejection>() {
-                                let tokens = usage.tokens();
-                                self.usage_gap = tokens.is_none();
-                                if tokens.is_some() {
-                                    self.usage = turn.latest_total();
-                                }
+                                self.record_terminal_usage(turn, usage.tokens());
                             }
-                            if let Ok((mut next, _)) = pending.resume.try_recv() {
-                                next.attempt.observed_effort.clone_from(&self.effort);
-                                usage.apply(&mut next.attempt);
-                                slot.dispatch = Some(next);
-                            } else {
-                                slot.failure = Some((pending.failed, usage));
-                            }
+                            slot.failure = Some((pending, usage));
                             return Err(error);
                         }
                     }
@@ -1868,48 +2103,96 @@ impl Thread {
         }
     }
 
-    async fn interrupt(&mut self, id: &str) -> bool {
+    async fn stop_turn(&mut self, id: &str, turn: &mut Turn) -> bool {
+        let deadline = tokio::time::Instant::now() + CLEANUP;
         let params = json!({"threadId":self.id, "turnId":id});
-        let mut terminated = false;
+        let reuse = self.interrupted.is_some();
+        let mut interrupted = None;
+        let mut settings = SettingsUpdates::default();
+        let mut invalid = false;
+        let mut drain = |event: Value| {
+            if let Some(tools) = &mut self.interrupted {
+                settings.record(&event, &self.id);
+                // Still drain through both confirmations on a mismatch,
+                // but never reuse a thread whose settings changed.
+                invalid |= turn
+                    .drain_event(event, &self.id, &self.model, &self.tools, tools)
+                    .is_err();
+                return turn.has_terminal_error();
+            }
+            turn.drain_discarded(event, &self.id);
+            turn.has_terminal_error()
+        };
         let call = self.client.call("turn/interrupt", params, |event| {
             // Drain in-flight parallel calls without replying. Codex cancels
             // them when the turn ends; an RPC error would inject a failed
             // tool result into the turn we are stopping.
             if let Some((event, _)) = event {
-                terminated |= terminal_for(&event, &self.id, id);
+                if terminal_for(&event, &self.id, id) {
+                    interrupted.get_or_insert(event["params"]["turn"]["status"] == "interrupted");
+                }
+                // A confirmed failure precludes reuse. Do not let a missing
+                // RPC reply hide its diagnostic behind the caller's timer.
+                ensure!(!drain(event), "Codex turn failed during interruption");
             }
             Ok(())
         });
-        let reason = match timeout(CLEANUP, call).await {
-            Ok(Ok(_)) => return true,
-            _ if terminated => return true,
-            Ok(Err(_)) => "failed",
-            Err(_) => "timed out",
-        };
-        warn!(thread = ?utf8_prefix(&self.id, 100), turn = ?utf8_prefix(id, 100),
-            "{}Codex turn/interrupt {reason}; inference may still be running",get_log_prefix());
-        false
+        let result = timeout_at(deadline, call).await;
+        if !matches!(result, Ok(Ok(_))) {
+            if interrupted.is_some() {
+                return !reuse;
+            }
+            let reason = if result.is_err() {
+                "timed out"
+            } else {
+                "failed"
+            };
+            warn!(thread = ?utf8_prefix(&self.id, 100), turn = ?utf8_prefix(id, 100),
+                "{}Codex turn/interrupt {reason}; inference may still be running",get_log_prefix());
+            return false;
+        }
+        if !reuse {
+            return true;
+        }
+        // The acknowledgement can precede turn/completed or follow it.
+        // Only reuse after both, with one deadline for the whole exchange.
+        while interrupted.is_none() {
+            let Ok(Ok(event)) = timeout_at(deadline, self.client.receive()).await else {
+                return false;
+            };
+            if let Some((event, _)) = event {
+                if terminal_for(&event, &self.id, id) {
+                    interrupted = Some(event["params"]["turn"]["status"] == "interrupted");
+                }
+                if drain(event) {
+                    return false;
+                }
+            }
+        }
+        settings.apply(self, None);
+        !invalid && interrupted == Some(true)
+    }
+
+    // Bill any known progress once, but only a fresh, monotonic final
+    // total establishes a reliable boundary for the following turn.
+    fn record_terminal_usage(&mut self, turn: &Turn, billed: Option<Tokens>) {
+        self.usage_gap = billed.is_none() || !turn.has_final_usage();
+        if billed.is_some() {
+            self.usage = turn.latest_total();
+        }
     }
 
     async fn collect(&mut self, turn: &mut Turn, attempt: &mut Attempt) -> Result<Step> {
-        let usage = loop {
+        loop {
             let usage = turn.account(attempt, self);
             if let Some(call) = turn.next_call()? {
-                // Never advance the baseline past a still-pending call.
-                if attempt.tokens.is_some() {
-                    self.usage = usage;
-                    self.usage_gap = false;
-                }
-                return Ok(Step::Tool(call));
+                return Ok(Step::Tool(call, attempt.tokens.and(usage)));
             }
             match turn.terminal() {
-                Some(turn::Terminal::Completed) => break usage,
+                Some(turn::Terminal::Completed) => break,
                 Some(turn::Terminal::Failed { error, explicit }) => {
                     let tokens = attempt.tokens;
-                    self.usage_gap = tokens.is_none();
-                    if tokens.is_some() {
-                        self.usage = usage;
-                    }
+                    self.record_terminal_usage(turn, tokens);
                     // A notification can supply a missing diagnostic, but
                     // only the terminal error confirms the reason for failure.
                     return Err(tokio::task::spawn_blocking(move || {
@@ -1961,7 +2244,7 @@ impl Thread {
                 Ok(result) => result?,
                 Err(_) => turn.on_timeout(deadline).await?,
             }
-        };
+        }
         let answer = turn
             .answer()?
             .filter(|s| !s.trim().is_empty())
@@ -1996,23 +2279,9 @@ impl Thread {
         } else {
             parse()
         };
-        if parsed
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.is::<super::RouteRejection>())
-        {
-            self.usage_gap = tokens.is_none();
-            if tokens.is_some() {
-                self.usage = usage;
-            }
-        }
+        self.record_terminal_usage(turn, tokens);
         let reply = parsed?;
-        // Only a fresh, monotonic total is a valid baseline for another turn.
-        self.reusable = tokens.is_some();
-        if self.reusable {
-            self.usage = usage;
-            self.usage_gap = false;
-        }
+        self.reusable = !self.usage_gap;
         Ok(Step::Answer(reply))
     }
 }
@@ -2048,6 +2317,43 @@ pub(super) fn relevant_notification(event: &Value) -> bool {
 #[cfg(test)]
 mod remote_error_tests {
     use super::*;
+
+    #[test]
+    fn interrupt_bookkeeping_is_bounded_independently_of_tool_budget() {
+        let mut tools = InterruptedTools {
+            turn: "one".into(),
+            requests: HashSet::new(),
+            overflowed: false,
+        };
+        for id in 0..InterruptedTools::MAX_IDS {
+            tools.remember(json!(id));
+        }
+        assert!(!tools.overflowed);
+        tools.remember(json!("extra"));
+        assert!(tools.overflowed);
+        assert_eq!(tools.requests.len(), InterruptedTools::MAX_IDS);
+    }
+
+    #[test]
+    fn only_resolutions_for_known_interrupted_requests_are_idle() {
+        let tools = InterruptedTools {
+            turn: "one".into(),
+            requests: HashSet::from([json!(3), json!("sibling")]),
+            overflowed: false,
+        };
+        for (turn, request, idle) in [
+            ("one", json!(3), true),
+            ("one", json!("sibling"), true),
+            ("two", json!("sibling"), false),
+            ("one", json!("3"), false),
+            ("one", json!("unrelated"), false),
+        ] {
+            let event = json!({"method":"serverRequest/resolved","params":{
+                "threadId":"a","turnId":turn,"requestId":request
+            }});
+            assert_eq!(idle_notification(&event, "a", Some(&tools)), idle);
+        }
+    }
 
     #[test]
     fn unresumable_refusal_overrides_transient_codes() {
