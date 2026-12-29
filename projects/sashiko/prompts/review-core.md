@@ -161,6 +161,15 @@ Evaluate every change for fundamental engineering soundness:
   against the repository source. Do not give code the benefit of the doubt: if a
   check is removed or weakened, verify the caller with tools rather than
   assuming safety.
+- **New enum / result / outcome case completeness:** When a patch adds a variant
+  to an `enum` or a new `Result`/`Option`/error/outcome case and handles it at
+  one `match` site, use `git_grep` to find every other `match`, `if let`,
+  combinator chain, or caller that consumes that type, and flag any site that
+  silently falls through to a wildcard `_ =>` arm, an `if let`/`else` that
+  ignores the new case, or a path that does not handle it. Escalate when the
+  fall-through silently repeats expensive work (a re-fetch, a full history
+  walk, a re-scan) or falls back to a wrong or stale value instead of handling
+  the new case.
 - **Never vibe-guess or report build, compilation, or linter bugs.** Whether
   Rust code compiles, type-checks, borrow-checks, and passes lints is verified
   deterministically (`cargo check`, `cargo test`, `cargo clippy`, `cargo fmt`).
