@@ -633,10 +633,10 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
             });
         }
 
-        let system_prompt = if let Some(sys) = &self.system_prompt {
-            sys.render_for_model(state, env.base_dir).await?
+        let (system_prompt, prefix) = if let Some(sys) = &self.system_prompt {
+            sys.render_with_prefix(state, env.base_dir).await?
         } else {
-            String::new()
+            (String::new(), None)
         };
 
         let mut user_prompt = self
@@ -692,6 +692,7 @@ impl<S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> ExecutableS
             };
 
             let runner = SessionRunner::new(env.provider.as_ref())
+                .with_system_prefix(prefix)
                 .with_max_turns(self.policy.max_turns)
                 .with_max_validation_attempts(self.policy.max_validation_attempts)
                 .with_turn_callback(move |turn, max_turns| {

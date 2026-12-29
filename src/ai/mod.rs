@@ -1703,6 +1703,20 @@ pub(crate) fn ipc_writer() -> Arc<AtomicWriter> {
         .clone()
 }
 
+/// Tokio task locals stop at the worker boundary. Send the rendered
+/// guide boundary alongside the request, not in the cached payload.
+fn request_envelope(tx_id: u64, request: &AiRequest) -> serde_json::Value {
+    let mut envelope = serde_json::json!({
+        "type": "ai_request",
+        "tx_id": tx_id,
+        "payload": request
+    });
+    if let Ok(Some(end)) = session::SYSTEM_PREFIX.try_with(|end| *end) {
+        envelope["system_prefix"] = end.into();
+    }
+    envelope
+}
+
 /// The message a worker sends to ask the daemon to forget a request.
 pub(crate) fn forget_envelope(request: &AiRequest) -> serde_json::Value {
     serde_json::json!({ "type": "ai_forget", "payload": request })
@@ -1955,7 +1969,7 @@ mod tests {
     #[test]
     fn test_ai_request_contract() -> Result<()> {
         let request = AiRequest {
-            system: None,
+            system: Some("guide patch".into()),
             messages: vec![AiMessage {
                 role: AiRole::User,
                 content: Some("Hello".to_string()),
@@ -1972,11 +1986,12 @@ mod tests {
             conversation_id: None,
         };
 
-        // This matches the format used in StdioGeminiClient and expected by the Worker
-        let msg = json!({
-            "type": "ai_request",
-            "payload": request
-        });
+        let msg = request_envelope(7, &request);
+        assert!(msg.get("system_prefix").is_none());
+        let scoped = session::SYSTEM_PREFIX.sync_scope(Some(5), || request_envelope(7, &request));
+        assert_eq!(scoped["system_prefix"], 5);
+        assert_eq!(scoped["payload"], msg["payload"]);
+        assert_eq!(scoped["tx_id"], 7);
 
         let serialized = serde_json::to_string(&msg)?;
         let deserialized: serde_json::Value = serde_json::from_str(&serialized)?;

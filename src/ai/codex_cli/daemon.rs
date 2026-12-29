@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use super::{
     Attempt, CodexCliProvider, CodexRoute, ModelSnapshot,
-    protocol::{self, Continuation, Thread},
+    protocol::{self, Continuation, Thread, ThreadMode},
     usage::Prefix,
 };
 use crate::ai::{
@@ -594,13 +594,19 @@ impl Daemon {
         connector: &Connector,
         route: &CodexRoute,
         tools: &[AiTool],
+        share: bool,
     ) -> Result<(Arc<Self>, Thread)> {
-        let opened = Thread::start(&self.path, route, tools).await;
+        let mode = if share {
+            ThreadMode::Shared
+        } else {
+            ThreadMode::Standalone
+        };
+        let opened = Thread::start(&self.path, route, tools, mode).await;
         // Only a failed Unix connect is safe to replay.
         let thread = match opened {
             Err(err) if err.is::<protocol::StaleSocket>() => {
                 self = connector.rediscover(&self).await?;
-                Thread::start(&self.path, route, tools).await?
+                Thread::start(&self.path, route, tools, mode).await?
             }
             other => other?,
         };
@@ -680,11 +686,24 @@ impl Daemon {
                     bail!("Codex fallback cannot open a new thread")
                 }
                 None => protocol::CONVERSATION
-                    .scope(stage, Box::pin(self.open_thread(connector, route, tools)))
+                    .scope(
+                        stage,
+                        Box::pin(self.open_thread(
+                            connector,
+                            route,
+                            tools,
+                            attempt.warm_group.is_some(),
+                        )),
+                    )
                     .await
                     .inspect_err(|_| attempt.outcome = "setup_error")?,
             };
             let mut thread = thread;
+            if attempt.warm_group.is_some() && !thread.shared() {
+                // A standalone or isolated turn cannot warm the group.
+                attempt.warm_group = None;
+                super::warm_gate::finish_primary(route, false);
+            }
             thread
                 .select_route(
                     route,

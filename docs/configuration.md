@@ -211,6 +211,11 @@ Use a Codex CLI with local app-server daemon support. Sashiko reads
 the daemon's model catalog via `model/list` and requests the selected
 access program via `cyberAccessProgram` on each `turn/start`.
 
+Sashiko prefers isolated tools for standalone requests and automatically
+shares repeated prompt prefixes through ephemeral forks. Thread
+selection is independent of daemon startup permission. See
+[Codex CLI](llm-providers.md#codex-cli).
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `auto_start` | bool | `true` | Start the local Codex daemon with Codex defaults if stopped. Set to `false` to require a running daemon. When settings come from the invoking checkout, target repository or reused worktree, or Git cannot resolve a required repository root, local AI commands require a running daemon unless you set `SASHIKO__AI__CODEX_CLI__AUTO_START=true` in the environment. |

@@ -178,7 +178,6 @@ impl std::fmt::Display for StaleSocket {
 pub(super) struct Client {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
-    experimental: bool,
     home: Option<PathBuf>,
 }
 
@@ -390,7 +389,7 @@ fn check_settings(
 impl Client {
     pub(super) async fn catalog_connection(path: &Path) -> Result<Self> {
         subprocess(async {
-            timeout(SETUP, Self::connect(path, true))
+            timeout(SETUP, Self::connect(path))
                 .await
                 .map_err(|_| transient("timed out connecting to Codex for model/list"))?
         })
@@ -469,7 +468,7 @@ impl Client {
         bail!("too many Codex model/list pages")
     }
 
-    async fn connect(path: &Path, experimental: bool) -> Result<Self> {
+    async fn connect(path: &Path) -> Result<Self> {
         let stream = daemon_wait("daemon_connect")
             .run(UnixStream::connect(path))
             .await
@@ -499,7 +498,6 @@ impl Client {
         let mut client = Self {
             socket,
             next_id: 1,
-            experimental,
             home: None,
         };
         let info = json!({"name": "sashiko", "version": env!("CARGO_PKG_VERSION")});
@@ -510,7 +508,7 @@ impl Client {
             .call(
                 "initialize",
                 json!({"clientInfo": info, "capabilities": {
-                    "experimentalApi": experimental,
+                    "experimentalApi": true,
                     "optOutNotificationMethods": [
                         "thread/started", "thread/name/updated",
                         "account/rateLimits/updated", "skills/changed", "remoteControl/status/changed"
@@ -533,6 +531,16 @@ impl Client {
         params: Value,
         route: &CodexRoute,
     ) -> Result<Value> {
+        self.setup_watching(method, params, route, None).await
+    }
+
+    async fn setup_watching(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        route: &CodexRoute,
+        child: Option<&str>,
+    ) -> Result<Value> {
         // A fork names its parent in the request. As with thread/start,
         // the new thread ID isn't known until the reply arrives.
         let thread = match method {
@@ -547,11 +555,20 @@ impl Client {
             .call(method, params, |notification| {
                 if let Some((event, _)) = &notification {
                     let id = &event["params"]["threadId"];
+                    // The post-fork read names the parent but shares the
+                    // child's socket. Do not use a stale fork reply to
+                    // initialize the child if its settings have changed.
+                    let for_child = child.is_some_and(|child| id.is_null() || id == child);
                     if id.is_null()
+                        || for_child
                         || id.as_str() == thread.as_deref()
                         || (thread.is_none() && event["method"] != "thread/settings/updated")
                     {
                         check_settings(event, route.pass_cyber_tier, model, effort)?;
+                        ensure!(
+                            !for_child || event["method"] != "thread/settings/updated",
+                            "Codex child settings changed during parent verification"
+                        );
                     }
                 }
                 ignore_notification(notification)
@@ -658,7 +675,14 @@ impl Client {
         notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
     ) -> Result<Value> {
         let (id, request) = self.request(method, params);
-        self.exchange(method, id, request.to_string(), notify).await
+        // Tool schemas and per-server overrides can be large. Keep the
+        // small control messages on the async path.
+        let encoded = if matches!(method, "thread/start" | "thread/fork") {
+            tokio::task::spawn_blocking(move || request.to_string()).await?
+        } else {
+            request.to_string()
+        };
+        self.exchange(method, id, encoded, notify).await
     }
 
     async fn exchange(
@@ -1310,6 +1334,12 @@ impl ParkedThread {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadMode {
+    Standalone,
+    Shared,
+}
+
 impl Thread {
     pub(super) fn park(mut self) -> ParkedThread {
         let (reclaim, mut requested) = oneshot::channel();
@@ -1367,10 +1397,6 @@ impl Thread {
             let mut trace = lock_unpoisoned(trace);
             trace.reclaimed_ms = Some(trace.started.elapsed().as_millis());
             trace.thread_id = Some(self.id.clone());
-        }
-        // Catalog discovery can recover after this socket was initialized.
-        if route.pass_cyber_tier && !self.client.experimental {
-            return Err("capabilities_changed");
         }
         // Settings updates require a concrete effort. Only a new user
         // turn can start fresh to recover an unreported account default
@@ -1481,8 +1507,13 @@ impl Thread {
         }
     }
 
-    pub(super) async fn start(path: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Self> {
-        subprocess(Self::open(path, route, tools)).await
+    pub(super) async fn start(
+        path: &Path,
+        route: &CodexRoute,
+        tools: &[AiTool],
+        mode: ThreadMode,
+    ) -> Result<Self> {
+        subprocess(Self::open(path, route, tools, mode)).await
     }
 
     fn start_params(cwd: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Value> {
@@ -1492,108 +1523,42 @@ impl Thread {
                 "Call the supplied functions directly. Never write tool requests in your answer.\n",
             );
         }
-        // Sashiko executes the tools it supplies. A coding agent's shell,
-        // skill catalog and collaboration tools only add unrelated context.
-        // A model's default agent tools can override the legacy feature
-        // flag, so disable agents themselves for this thread too.
-        let mut config = json!({
-            "project_doc_max_bytes": 0,
-            "agents.enabled": false,
-            "features.apps": false,
-            "features.plugins": false,
-            "features.shell_tool": false,
-            "features.multi_agent": false,
-            "features.multi_agent_v2": false,
-            "features.view_image": false,
-            "features.image_generation": false,
-            "features.goals": false,
-            "tools.update_plan.enabled": false,
-            "tools.experimental_request_user_input.enabled": false,
-            "thread_unload_delay_secs": 0,
-            "skills.include_instructions": false,
-            "include_apps_instructions": false,
-            "include_collaboration_mode_instructions": false,
-            "include_environment_context": false,
-            "web_search": "disabled"
-        });
+        let mut config = json!({"thread_unload_delay_secs": 0});
         if let Some(effort) = &route.effort {
             config["model_reasoning_effort"] = json!(effort);
         }
-        let mut params = json!({
+        // Isolation requires a fresh ephemeral thread, both instruction
+        // fields and an explicit empty environment list, even without tools.
+        Ok(json!({
             "model": route.model,
             "serviceName": "sashiko",
             "baseInstructions": instructions,
+            "developerInstructions": "",
+            "environments": [],
+            "isolatedDynamicTools": true,
+            "dynamicTools": tools::declarations(tools)?,
             "cwd": cwd.to_str().context("Codex requires a UTF-8 working directory")?,
             "ephemeral": true,
             "approvalPolicy": "never",
             "sandbox": "read-only",
             "config": config,
-        });
-        if !tools.is_empty() {
-            params["dynamicTools"] = tools::declarations(tools)?;
-        }
-        Ok(params)
+        }))
     }
 
-    async fn configured(
+    async fn open(
         path: &Path,
         route: &CodexRoute,
-        cwd: &Path,
         tools: &[AiTool],
-    ) -> Result<(Client, Value)> {
-        let mut params = Self::start_params(cwd, route, tools)?;
-        // A later fallback can request a cyber program on this same socket.
-        let mut client = Client::connect(
-            path,
-            route.enable_experimental_api || route.pass_cyber_tier || !tools.is_empty(),
-        )
-        .await?;
-        // Settings merge by key. An empty mcp_servers table would
-        // inherit every tool catalog. Only carry the server names
-        // into thread-local overrides, never their configuration.
-        let settings = client
-            .setup(
-                "config/read",
-                json!({
-                    "includeLayers": false, "cwd": params["cwd"]
-                }),
-                route,
-            )
-            .await
-            .context("cannot verify Codex MCP servers via config/read")?;
-        let servers = settings["config"]["mcp_servers"]
-            .as_object()
-            .context("missing or invalid Codex MCP server table")?;
-        for (name, server) in servers {
-            let server = server.as_object().context("invalid Codex MCP server")?;
-            match server.get("enabled") {
-                Some(Value::Bool(false)) => continue,
-                Some(Value::Bool(true)) | None => {}
-                Some(_) => bail!("invalid Codex MCP server enabled setting"),
-            }
-            // Codex accepts dots in server names but splits override paths
-            // on them. Never inherit a catalog we cannot explicitly disable.
-            ensure!(
-                !name.is_empty()
-                    && name.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'@' | b'/')
-                    }),
-                "cannot disable an enabled Codex MCP server with a thread-local override"
-            );
-            params["config"][format!("mcp_servers.{name}.enabled")] = json!(false);
-        }
-        Ok((client, params))
-    }
-
-    async fn open(path: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Self> {
+        mode: ThreadMode,
+    ) -> Result<Self> {
         let directory = WorkingDir::create().await?;
         let (client, reply, cache_parent) = timeout(
             SETUP,
-            Self::open_conversation(path, route, &directory.path, tools),
+            Self::open_conversation(path, route, &directory.path, tools, mode),
         )
         .await
         .map_err(|_| transient("timed out starting a Codex thread"))??;
-        let effort = reasoning_effort(&reply["reasoningEffort"])?.map(str::to_owned);
+        let effort = reply["reasoningEffort"].as_str().map(str::to_owned);
         Ok(Self {
             client,
             _directory: directory,
@@ -1713,13 +1678,22 @@ impl Thread {
         Ok(())
     }
 
+    pub(super) fn shared(&self) -> bool {
+        matches!(
+            self.cache_parent,
+            CacheParent::Created | CacheParent::Reused
+        )
+    }
+
     async fn open_conversation(
         path: &Path,
         route: &CodexRoute,
         cwd: &Path,
         tools: &[AiTool],
+        mode: ThreadMode,
     ) -> Result<(Client, Value, CacheParent)> {
-        let (mut client, mut params) = Self::configured(path, route, cwd, tools).await?;
+        let params = Self::start_params(cwd, route, tools)?;
+        let mut client = Client::connect(path).await?;
         let warn_unshared = |cause: &str| {
             let reason = redact_secret(cause);
             warn!(
@@ -1728,14 +1702,16 @@ impl Thread {
                 get_log_prefix()
             );
         };
-        if client.home.is_some() {
-            let fork = parent::fork(&mut client, path, route, params);
+        if mode == ThreadMode::Shared && client.home.is_some() {
+            let fork = parent::fork(&mut client, path, route, params.clone());
             match timeout(SETUP / 2, fork).await {
                 Ok(Ok((reply, usage))) => return Ok((client, reply, usage)),
                 Ok(Err(e)) if e.is::<ProgramRejected>() => return Err(e),
                 Ok(Err(e))
-                    if e.downcast_ref::<RemoteAiError>()
-                        .is_some_and(|e| matches!(e.class, AiErrorClass::RateLimit { .. })) =>
+                    if e.downcast_ref::<RemoteAiError>().is_some_and(|e| {
+                        e.terminal_non_completion
+                            || matches!(e.class, AiErrorClass::RateLimit { .. })
+                    }) =>
                 {
                     return Err(e);
                 }
@@ -1745,13 +1721,36 @@ impl Thread {
             // A failed fork may leave pending replies or an unusable
             // connection. No review input has been submitted yet.
             drop(client);
-            (client, params) = Self::configured(path, route, cwd, tools).await?;
-        } else {
+            client = Client::connect(path).await?;
+        } else if mode == ThreadMode::Shared {
             warn_unshared("daemon did not provide an absolute codexHome");
         }
         let reply = client.setup("thread/start", params.clone(), route).await?;
-        Self::validate(&reply, &params)?;
-        Ok((client, reply, CacheParent::Standalone))
+        let id = Self::validate(&reply, &params)?;
+        if reply["isolatedDynamicTools"] == true {
+            return Ok((client, reply, CacheParent::Isolated));
+        }
+        // Older daemons silently ignore unknown fields. Only a missing
+        // field on an otherwise valid reply qualifies, never an explicit
+        // denial, malformed flag or setup error. Discard the probe before
+        // sending any review text, including injected history.
+        ensure!(
+            reply.get("isolatedDynamicTools").is_none(),
+            "Codex did not confirm isolatedDynamicTools; upgrade Codex and restart the daemon"
+        );
+        drop(client);
+        warn!(
+            "{}codex-cli: daemon omitted isolatedDynamicTools; using a fresh ephemeral thread with restricted tools",
+            get_log_prefix()
+        );
+        let mut client = Client::connect(path).await?;
+        let params = parent::ordinary_params(&mut client, route, params).await?;
+        let standalone = client.setup("thread/start", params.clone(), route).await?;
+        ensure!(
+            Self::validate(&standalone, &params)? != id,
+            "Codex reused the unconfirmed thread"
+        );
+        Ok((client, standalone, CacheParent::Standalone))
     }
 
     fn validate<'a>(reply: &'a Value, params: &Value) -> Result<&'a str> {
@@ -1776,9 +1775,11 @@ impl Thread {
             reply["model"] == params["model"] && reply["cwd"] == params["cwd"],
             "Codex daemon changed the model or working directory"
         );
+        // Validate the daemon default even on an unused isolation probe.
+        let actual = reasoning_effort(&reply["reasoningEffort"])?;
         if let Some(effort) = params["config"]["model_reasoning_effort"].as_str() {
             ensure!(
-                reply["reasoningEffort"] == effort,
+                actual == Some(effort),
                 "Codex daemon did not use the configured reasoning effort"
             );
         }

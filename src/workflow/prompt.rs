@@ -135,6 +135,16 @@ impl<S> PromptTemplate<S> {
 
     /// Renders the expanded prompt for sending to the LLM (expanding file contents).
     pub async fn render_for_model(&self, state: &S, base_dir: &Path) -> Result<String> {
+        Ok(self.render_with_prefix(state, base_dir).await?.0)
+    }
+
+    /// Also return the byte offset after the last inline include. Use the
+    /// template structure, never directive-like text inside a variable.
+    pub(super) async fn render_with_prefix(
+        &self,
+        state: &S,
+        base_dir: &Path,
+    ) -> Result<(String, Option<usize>)> {
         let mut segments = vec![Segment::Template(self.raw_template.clone())];
         let mut trailing = String::new();
 
@@ -238,22 +248,33 @@ impl<S> PromptTemplate<S> {
             trailing.push_str(&dynamic);
         }
 
-        self.assemble(segments, trailing, state)
+        self.assemble(segments, trailing, state).0
     }
 
     /// Substitutes variables into the template pieces only, then joins. An
     /// included file is inserted as it is, and a variable's value is never
     /// scanned for directives.
-    fn assemble(&self, segments: Vec<Segment>, trailing: String, state: &S) -> String {
+    fn assemble(
+        &self,
+        segments: Vec<Segment>,
+        trailing: String,
+        state: &S,
+    ) -> (String, Option<usize>) {
         let mut out = String::new();
+        let mut prefix = None;
         for segment in segments {
             match segment {
                 Segment::Template(text) => out.push_str(&self.substitute_vars(&text, state)),
-                Segment::Included(block) => out.push_str(&block),
+                Segment::Included(block) => {
+                    out.push_str(&block);
+                    // Even an empty guide slot ends the instructions
+                    // preceding the patch-specific context.
+                    prefix = Some(out.len());
+                }
             }
         }
         out.push_str(&trailing);
-        out
+        (out, prefix)
     }
 
     /// Replaces each `{{key}}` in `text` with its variable's value in a single
@@ -348,6 +369,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_guide_slot_preserves_the_instruction_boundary() {
+        let dir = tempdir().unwrap();
+        let template = PromptTemplate::<()>::new("Review λ\n@includesPatch: {{diff}}")
+            .with_var("diff", |_| "@includes".into());
+        let (rendered, end) = template.render_with_prefix(&(), dir.path()).await.unwrap();
+        assert_eq!(rendered, "Review λ\nPatch: @includes");
+        assert_eq!(end, Some("Review λ\n".len()));
+    }
+
+    #[tokio::test]
     async fn test_a_directive_for_a_missing_file_is_still_consumed() {
         // The pre-screen prompt names subsystem.md, which the pre-screen tolerated
         // being absent. An unexpanded directive would reach the model as text.
@@ -391,11 +422,12 @@ mod tests {
             .with_var("diff", |s| s.diff.clone())
             .include_file("locking.md");
 
-        let rendered = template
-            .render_for_model(&state, temp_dir.path())
+        let (rendered, prefix) = template
+            .render_with_prefix(&state, temp_dir.path())
             .await
             .unwrap();
 
+        assert_eq!(prefix, None);
         assert!(
             rendered.contains("+// @include(\"locking.md\")") && rendered.contains("+@includes"),
             "a directive in the diff stays text:\n{rendered}"
@@ -433,11 +465,14 @@ mod tests {
         .include_file("locking.md")
         .include_files_from_state(|s| s.extra_guides.clone());
 
-        let rendered = template
-            .render_for_model(&state, temp_dir.path())
+        let (rendered, prefix) = template
+            .render_with_prefix(&state, temp_dir.path())
             .await
             .unwrap();
 
+        let (instructions, context) = rendered.split_at(prefix.unwrap());
+        assert!(instructions.ends_with("Security rules\n"));
+        assert_eq!(context, "\n</guides>\n\nPatch: foo");
         let guides_end = rendered.find("</guides>").expect("closing tag survives");
         assert!(
             rendered.find("Locking rules").unwrap() < guides_end,

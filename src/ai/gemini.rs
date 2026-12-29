@@ -1036,11 +1036,7 @@ impl StdioGeminiClient {
     }
 
     fn envelope(&self, tx_id: u64, request: &AiRequest) -> Result<Value> {
-        let mut envelope = json!({
-            "type": "ai_request",
-            "tx_id": tx_id,
-            "payload": request
-        });
+        let mut envelope = super::request_envelope(tx_id, request);
         if self.agent_tools && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
             envelope["agent_tools"] = super::agent_tools::ENDPOINT
                 .try_with(|endpoint| serde_json::to_value(endpoint))??;

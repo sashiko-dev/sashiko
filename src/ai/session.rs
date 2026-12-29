@@ -21,6 +21,12 @@ use super::{
     AiUsage, ReasoningEffort, ToolCall, classify_ai_error,
 };
 
+tokio::task_local! {
+    /// Scheduling hint for this generation only. Workers forward it as
+    /// IPC metadata, never as model input or part of the cache key.
+    pub(crate) static SYSTEM_PREFIX: Option<usize>;
+}
+
 /// The unified result of executing an [`LlmSession`].
 pub struct SessionResult<T> {
     /// The validated output of the session.
@@ -197,6 +203,7 @@ pub(crate) fn malformed_tool_call_feedback(has_tools: bool) -> String {
 /// Orchestrates the execution of an [`LlmSession`].
 pub struct SessionRunner<'a> {
     provider: &'a dyn AiProvider,
+    system_prefix: Option<usize>,
     max_turns: usize,
     max_validation_attempts: usize,
     max_transient_retries: usize,
@@ -209,12 +216,19 @@ impl<'a> SessionRunner<'a> {
     pub fn new(provider: &'a dyn AiProvider) -> Self {
         Self {
             provider,
+            system_prefix: None,
             max_turns: 15,
             max_validation_attempts: 3,
             max_transient_retries: 5,
             max_provider_error_retries: 3,
             on_turn: None,
         }
+    }
+
+    /// Mark the end of shared instructions in the rendered system prompt.
+    pub(crate) fn with_system_prefix(mut self, end: Option<usize>) -> Self {
+        self.system_prefix = end;
+        self
     }
 
     /// Configures the maximum validation retries.
@@ -368,7 +382,8 @@ impl<'a> SessionRunner<'a> {
 
             // Kept so that a rejected answer can be forgotten below.
             let sent = request.clone();
-            let generation = self.provider.generate_content(request);
+            let generation =
+                SYSTEM_PREFIX.scope(self.system_prefix, self.provider.generate_content(request));
             let result = if let Some(bridge) = bridge.as_mut() {
                 let first = history.len();
                 let mut disabled = 0;
