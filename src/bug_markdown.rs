@@ -1041,8 +1041,6 @@ fn build_suggested_trailers(
         trailer_block.push_str(
             "\n# Signed-off-by: Real Name <email>  # added by human submitter after review",
         );
-    } else if project == ProjectId::Cpython {
-        // CPython has no DCO: contributors sign the PSF CLA, not a trailer.
     } else {
         trailer_block.push_str("\nSigned-off-by: Your Name <your.email@example.com>");
     }
@@ -1056,7 +1054,9 @@ fn push_trailer_notes(
     reported_by: &str,
     bug_url: &str,
 ) {
-    push_fixes_bullet(out, fixes);
+    if project != ProjectId::Cpython {
+        push_fixes_bullet(out, fixes);
+    }
     if project == ProjectId::Linux {
         out.push_str(&format!(
             "   - **`Reported-by:`, `Closes:`, & `Cc: stable@vger.kernel.org`**: You\n     \
@@ -1260,6 +1260,7 @@ mod tests {
         });
         assert!(!md.contains("Signed-off-by: Your Name"));
         assert!(!md.contains("git commit -s"));
+        assert!(!md.contains("Fixes:"));
         assert!(md.contains("gh-12345"));
     }
 
