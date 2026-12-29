@@ -1148,7 +1148,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(subject, "Subject Line");
-                assert_eq!(author, "Test User <test@example.com>");
+                assert_eq!(author, "\"Test User\" <test@example.com>");
                 assert!(message.contains("Body Line"));
                 assert!(diff.contains("diff --git"));
                 assert_eq!(article_id, head);

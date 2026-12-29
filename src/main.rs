@@ -6095,10 +6095,15 @@ fn resolve_list_delay_hours(
     let mut matched_subsystem_policies = Vec::new();
 
     for (_, email) in subsystems {
-        let email_bare = sashiko::email_policy::extract_bare_email(email);
+        let Some(email_mailbox) = sashiko::patch::extract_canonical_mailbox(email) else {
+            continue;
+        };
+        let email_bare = email_mailbox.to_ascii_lowercase();
         for (list_key, sp) in &policy.lists {
-            let list_bare = sashiko::email_policy::extract_bare_email(list_key);
-            if email_bare == list_bare || email.to_ascii_lowercase().contains(&list_bare) {
+            let list_bare = sashiko::patch::extract_canonical_mailbox(list_key)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| sashiko::email_policy::extract_bare_email(list_key));
+            if email_bare == list_bare {
                 matched_subsystem_policies.push(sp);
             }
         }
@@ -6264,7 +6269,10 @@ fn identify_subsystems(
         .into_iter()
         .chain(sashiko::patch::split_address_list(cc))
     {
-        let lower_email = email.to_lowercase();
+        let Some(mailbox) = sashiko::patch::extract_canonical_mailbox(&email) else {
+            continue;
+        };
+        let lower_email = mailbox.to_ascii_lowercase();
         let mut matched = false;
 
         for (re, name) in &compiled_rules {
@@ -6276,15 +6284,14 @@ fn identify_subsystems(
 
         // Fallback for known mailing lists if no mapping is provided
         if !matched {
-            let bare_email = sashiko::email_policy::extract_bare_email(&lower_email);
-            if bare_email == "linux-kernel@vger.kernel.org" {
-                subsystems.push(("LKML".to_string(), bare_email));
-            } else if bare_email == "netdev@vger.kernel.org" {
-                subsystems.push(("netdev".to_string(), bare_email));
-            } else if sashiko::email_router::is_known_mailing_list_bare(&bare_email)
-                && let Some((name, _)) = bare_email.split_once('@')
+            if lower_email == "linux-kernel@vger.kernel.org" {
+                subsystems.push(("LKML".to_string(), lower_email));
+            } else if lower_email == "netdev@vger.kernel.org" {
+                subsystems.push(("netdev".to_string(), lower_email));
+            } else if sashiko::email_router::is_known_mailing_list_bare(&lower_email)
+                && let Some((name, _)) = lower_email.split_once('@')
             {
-                subsystems.push((name.to_string(), bare_email));
+                subsystems.push((name.to_string(), lower_email));
             }
         }
     }
@@ -8745,6 +8752,14 @@ mod tests {
         assert!(
             subsystems.contains(&("Custom".to_string(), "custom-list@example.com".to_string()))
         );
+
+        // Display-name spoofing must not match custom rules or known mailing lists.
+        let spoofed = identify_subsystems(
+            "\"<custom-list@example.com>\" <evil@example.org>",
+            "\"<bpf@vger.kernel.org>\" <evil2@example.org>, bpf@vger.kernel.org <evil3@example.org>",
+            &custom_mapping,
+        );
+        assert!(spoofed.is_empty(), "got {spoofed:?}");
     }
 
     #[cfg(feature = "server")]
@@ -8908,6 +8923,21 @@ mod tests {
             ("bpf".to_string(), "bpf@vger.kernel.org".to_string()),
         ];
         assert_eq!(resolve("[PATCH v2] foo", &both), 0);
+
+        // Spoofed display names and substring lookalikes must not trigger a list's 0h override.
+        let spoofed = vec![
+            ("netdev".to_string(), "netdev@vger.kernel.org".to_string()),
+            (
+                "evil".to_string(),
+                "\"<bpf@vger.kernel.org>\" <evil@example.org>".to_string(),
+            ),
+            (
+                "lookalike".to_string(),
+                "not-bpf@vger.kernel.org".to_string(),
+            ),
+            ("from git".to_string(), "git-import".to_string()),
+        ];
+        assert_eq!(resolve("[PATCH v2] foo", &spoofed), 48);
 
         // Subject prefix selects the targeted list when it sets respin_pacing_hours.
         assert_eq!(resolve("[PATCH net-next v2] foo", &both), 48);
