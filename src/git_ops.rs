@@ -2950,7 +2950,7 @@ pub async fn extract_patch_metadata(repo_path: &Path, commit: &str) -> Result<Pa
     let author = if author_name.is_empty() || author_name.to_lowercase() == "unknown" {
         author_email.to_string()
     } else {
-        format!("{} <{}>", author_name, author_email)
+        crate::patch::format_mailbox(author_name, author_email)
     };
 
     let timestamp = std::time::SystemTime::now()

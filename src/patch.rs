@@ -276,7 +276,7 @@ fn strip_format_patch_headers(text: &str) -> &str {
     text
 }
 
-fn is_ping_subject(subject: &str) -> bool {
+pub fn is_ping_subject(subject: &str) -> bool {
     let lower = subject.trim().to_ascii_lowercase();
     if lower.starts_with("ping:") || lower.starts_with("ping ") || lower.starts_with("ping^") {
         return true;
@@ -288,7 +288,7 @@ fn is_ping_subject(subject: &str) -> bool {
 /// email (`[GIT pull]`, `[GIT PULL]`, `[git-pull]`) rather than a patch or RFC.
 /// Bare `[PULL M/N]` tags without `GIT` are intentionally not matched so
 /// submaintainer pull series in projects such as QEMU continue to ingest.
-fn is_git_pull_subject(subject: &str) -> bool {
+pub fn is_git_pull_subject(subject: &str) -> bool {
     if is_rfc_subject(subject) {
         return false;
     }
@@ -434,7 +434,7 @@ pub fn parse_email(raw_email: &[u8]) -> Result<(PatchsetMetadata, Option<Patch>)
         raw_subject
     };
 
-    let mut author = message
+    let (mut author, from_address) = message
         .from()
         .and_then(|addr| addr.first())
         .map(|a| {
@@ -445,13 +445,19 @@ pub fn parse_email(raw_email: &[u8]) -> Result<(PatchsetMetadata, Option<Patch>)
             } else {
                 address
             };
-            if name.is_empty() || name.to_lowercase() == "unknown" {
+            let formatted = if name.is_empty() || name.to_lowercase() == "unknown" {
                 addr.to_string()
             } else {
                 format_mailbox(name, addr)
-            }
+            };
+            (formatted, addr.to_string())
         })
-        .unwrap_or_else(|| "unknown@localhost".to_string());
+        .unwrap_or_else(|| {
+            (
+                "unknown@localhost".to_string(),
+                "unknown@localhost".to_string(),
+            )
+        });
 
     if let Some(first_addr) = message.header("X-Original-From").and_then(|h| match h {
         mail_parser::HeaderValue::Address(x_orig_addr) => x_orig_addr.first(),
@@ -459,9 +465,9 @@ pub fn parse_email(raw_email: &[u8]) -> Result<(PatchsetMetadata, Option<Patch>)
     }) {
         let name = &clean_display_name(first_addr.name().unwrap_or_default());
         let address = first_addr.address().unwrap_or("").trim();
-        let author_email = extract_email(&author);
+        let author_email = from_address.as_str();
         if !address.is_empty() && address.contains('@') {
-            if is_b4_alias(&author_email, address) {
+            if is_b4_alias(author_email, address) {
                 author = if name.is_empty() || name.to_lowercase() == "unknown" {
                     address.to_string()
                 } else {
@@ -1004,7 +1010,7 @@ pub fn clean_display_name(name: &str) -> String {
         .to_string()
 }
 
-fn format_mailbox(name: &str, address: &str) -> String {
+pub fn format_mailbox(name: &str, address: &str) -> String {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{}\" <{}>", escaped, address)
 }
@@ -1062,11 +1068,18 @@ pub fn extract_email(author: &str) -> String {
     author.trim().to_string()
 }
 
-/// Extracts a single mailbox address from either a bare `local@domain` or a
-/// `"Display Name" <local@domain>` string, ignoring angle brackets inside
+/// Extracts a single `local@domain` mailbox address from either a bare address
+/// or a `"Display Name" <local@domain>` string, ignoring angle brackets inside
 /// RFC 5322 quoted display names so crafted display names cannot spoof the
 /// trailing mailbox address.
-fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
+///
+/// Tolerates unquoted `,`, `;`, and embedded unbalanced `"` in the display
+/// name of a single-mailbox string ending with `>` (such as legacy unquoted
+/// `Last, First <user@example.com>` rows), while rejecting unclosed leading
+/// quoted strings, any unquoted `<`, `>`, or `@` before the single trailing
+/// `<addr>`, multi-address lists, and addresses without a single `@` separating
+/// non-empty local and domain parts.
+pub fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1089,14 +1102,25 @@ fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
                     }
                     unquoted_open = Some(idx);
                 }
-                '>' | ',' | ';' if !in_quotes => return None,
+                '>' if !in_quotes => return None,
+                '@' if !in_quotes && unquoted_open.is_none() => return None,
                 _ => {}
             }
         }
-        if in_quotes {
-            return None;
-        }
-        let open = unquoted_open?;
+        let open = if in_quotes {
+            let last_open = without_close.rfind('<')?;
+            let prefix = &without_close[..last_open];
+            let display = prefix.trim();
+            if display.starts_with('"')
+                || !prefix.ends_with(char::is_whitespace)
+                || display.chars().any(|c| matches!(c, '<' | '>' | '@'))
+            {
+                return None;
+            }
+            last_open
+        } else {
+            unquoted_open?
+        };
         without_close[open + 1..].trim()
     } else {
         trimmed
@@ -1106,6 +1130,10 @@ fn extract_canonical_mailbox(raw: &str) -> Option<&str> {
             c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | ',' | ';')
         })
     {
+        return None;
+    }
+    let (local, domain) = addr.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return None;
     }
     Some(addr)
@@ -1134,19 +1162,40 @@ fn is_b4_relay_domain(base: &str, domain: &str) -> bool {
     base == "devnull" && matches!(domain, "kernel.org" | "linux.dev")
 }
 
+/// Returns whether two author strings refer to the same sender.
+///
+/// Compares canonical trailing mailboxes case-insensitively (including b4
+/// relay aliases) when both parse as mailboxes. When neither side yields a
+/// mailbox, matches only identical non-empty plain display names free of
+/// address delimiters and control characters so malformed or multi-address
+/// headers never match while display-name-only callers keep working.
 pub fn authors_match(a: &str, b: &str) -> bool {
-    let email_a = extract_email(a);
-    let email_b = extract_email(b);
-
-    if email_a == email_b {
-        return true;
+    match (extract_canonical_mailbox(a), extract_canonical_mailbox(b)) {
+        (Some(email_a), Some(email_b)) => {
+            email_a.eq_ignore_ascii_case(email_b)
+                || is_b4_alias(email_a, email_b)
+                || is_b4_alias(email_b, email_a)
+        }
+        (None, None) => {
+            let trimmed_a = a.trim();
+            let trimmed_b = b.trim();
+            !trimmed_a.is_empty()
+                && !trimmed_a
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '<' | '>' | '@' | '"' | ',' | ';'))
+                && trimmed_a == trimmed_b
+        }
+        _ => false,
     }
-
-    is_b4_alias(&email_a, &email_b) || is_b4_alias(&email_b, &email_a)
 }
 
 fn is_b4_alias(alias: &str, real: &str) -> bool {
-    let alias_lower = alias.to_lowercase();
+    if extract_canonical_mailbox(alias) != Some(alias)
+        || extract_canonical_mailbox(real) != Some(real)
+    {
+        return false;
+    }
+    let alias_lower = alias.to_ascii_lowercase();
     if !alias_lower.starts_with("devnull+") {
         return false;
     }
@@ -1164,7 +1213,7 @@ fn is_b4_alias(alias: &str, real: &str) -> bool {
         return false;
     }
 
-    let real_lower = real.to_lowercase();
+    let real_lower = real.to_ascii_lowercase();
     encoded_part == real_lower.replace('@', ".")
 }
 
@@ -1569,6 +1618,44 @@ mod tests {
             "devnull+author.example.com@spam.org",
             "author@example.com"
         ));
+        assert!(!authors_match(
+            "\"<author@example.com>\" <evil@example.org>",
+            "Author <author@example.com>"
+        ));
+        assert!(authors_match(
+            "\"<decoy@example.org>\" <author@example.com>",
+            "Author <author@example.com>"
+        ));
+        assert!(authors_match(
+            "Author <AUTHOR@EXAMPLE.COM>",
+            "author@example.com"
+        ));
+        assert!(authors_match("Author A", "Author A"));
+        assert!(!authors_match("Author A", "Author B"));
+        assert!(!authors_match("Author A", "Author A <author@example.com>"));
+        assert!(!authors_match(
+            "<a@example.com> <b@example.com>",
+            "<a@example.com> <b@example.com>"
+        ));
+        assert!(!authors_match("   ", "   "));
+        assert!(!authors_match(
+            "Fake <alice.example.com>",
+            "devnull+alice.example.com@kernel.org"
+        ));
+        assert!(!authors_match("Fake <bar>", "Baz <bar>"));
+        assert!(!authors_match("Alice <@>", "Bob <@>"));
+        assert!(authors_match(
+            "Last, First <user@example.com>",
+            "\"Last, First\" <user@example.com>"
+        ));
+        assert!(!is_b4_alias(
+            "devnull+alice.example.com@kernel.org",
+            "alice.example.com"
+        ));
+        assert!(!is_b4_alias(
+            "devnull+alice.example.com@kernel.org",
+            "Alice <alice@example.com>"
+        ));
     }
 
     #[test]
@@ -1682,6 +1769,19 @@ Body";
         assert_eq!(
             meta_mismatch.author,
             "\"Real Author via B4 Relay\" <devnull+author.example.com@kernel.org>"
+        );
+    }
+
+    #[test]
+    fn test_b4_relay_display_name_spoof_rejected() {
+        let raw_spoof = b"Message-ID: <b4-spoof-test>\r\n\
+                          From: \"<devnull+maint.kernel.org@kernel.org>\" <attacker@evil.example>\r\n\
+                          X-Original-From: Maintainer <maint@kernel.org>\r\n\
+                          Subject: [PATCH] spoof attempt\r\n\r\nBody";
+        let (meta, _) = parse_email(raw_spoof).unwrap();
+        assert_eq!(
+            extract_canonical_mailbox(&meta.author),
+            Some("attacker@evil.example")
         );
     }
 
@@ -2694,5 +2794,43 @@ diff --git a/f.c b/f.c\r\n";
             None
         );
         assert_eq!(canonicalize_email("foo > bar <alice@example.com>"), None);
+    }
+
+    #[test]
+    fn test_extract_canonical_mailbox_preserves_tag_and_rejects_spoofs() {
+        assert_eq!(
+            extract_canonical_mailbox("Maint <Maint+work@Kernel.ORG>"),
+            Some("Maint+work@Kernel.ORG")
+        );
+        assert_eq!(
+            extract_canonical_mailbox("\"<torvalds@linux-foundation.org>\" <attacker@evil.com>"),
+            Some("attacker@evil.com")
+        );
+        assert_eq!(
+            extract_canonical_mailbox("\"escaped \\\"<quote>\\\"\" <user@example.org>"),
+            Some("user@example.org")
+        );
+        assert_eq!(extract_canonical_mailbox("user@example.org (Name)"), None);
+        assert_eq!(
+            extract_canonical_mailbox("<a@example.org> <b@example.org>"),
+            None
+        );
+        assert_eq!(extract_canonical_mailbox("\"<unclosed@example.org>"), None);
+        assert_eq!(extract_canonical_mailbox("   "), None);
+        assert_eq!(extract_canonical_mailbox("Last, First <u@d>"), Some("u@d"));
+        assert_eq!(extract_canonical_mailbox("Last; First <u@d>"), Some("u@d"));
+        assert_eq!(extract_canonical_mailbox("Alice \"Al <u@d>"), Some("u@d"));
+        assert_eq!(extract_canonical_mailbox("\"<v@k>\" <e@x>"), Some("e@x"));
+        assert_eq!(extract_canonical_mailbox("a@a, b@b"), None);
+        assert_eq!(extract_canonical_mailbox("A <a@a>, B <b@b>"), None);
+        assert_eq!(extract_canonical_mailbox("u@d <e@x>"), None);
+        assert_eq!(extract_canonical_mailbox("<v@k> <e@x>"), None);
+        assert_eq!(extract_canonical_mailbox("alice.example.com"), None);
+        assert_eq!(extract_canonical_mailbox("submitted"), None);
+        assert_eq!(extract_canonical_mailbox("git-import"), None);
+        assert_eq!(extract_canonical_mailbox("@"), None);
+        assert_eq!(extract_canonical_mailbox("@domain"), None);
+        assert_eq!(extract_canonical_mailbox("user@"), None);
+        assert_eq!(extract_canonical_mailbox("a@b@c"), None);
     }
 }

@@ -2391,11 +2391,13 @@ enum PredecessorChoice {
 /// alone never matches.
 #[cfg(feature = "server")]
 fn same_author_email(a: &str, b: &str) -> bool {
-    let email_a = crate::patch::extract_email(a);
-    let email_b = crate::patch::extract_email(b);
-    email_a.contains('@')
-        && email_b.contains('@')
-        && (email_a.eq_ignore_ascii_case(&email_b) || crate::patch::authors_match(a, b))
+    let Some(email_a) = crate::patch::extract_canonical_mailbox(a) else {
+        return false;
+    };
+    let Some(email_b) = crate::patch::extract_canonical_mailbox(b) else {
+        return false;
+    };
+    email_a.contains('@') && email_b.contains('@') && crate::patch::authors_match(email_a, email_b)
 }
 
 #[cfg(feature = "server")]
@@ -9725,26 +9727,44 @@ impl Database {
         total_parts: u32,
         version: Option<u32>,
     ) -> Result<bool> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT subject, author FROM messages WHERE message_id = ?",
-                libsql::params![candidate_msg_id],
-            )
-            .await?;
-
-        let Ok(Some(row)) = rows.next().await else {
-            return Ok(false);
+        let (subject, candidate_author, owned) = {
+            let mut rows = self
+                .read_conn()
+                .query(
+                    "SELECT m.subject, m.author,
+                            EXISTS (
+                                SELECT 1 FROM patchsets ps
+                                 WHERE ps.cover_letter_message_id = m.message_id
+                                   AND COALESCE(ps.subject_index, 0) = 0
+                            )
+                       FROM messages m
+                      WHERE m.message_id = ?",
+                    libsql::params![candidate_msg_id],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => (
+                    row.get::<Option<String>>(0)?.unwrap_or_default(),
+                    row.get::<Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<i64>(2)? != 0,
+                ),
+                None => return Ok(false),
+            }
         };
-
-        let subject: String = row.get(0).unwrap_or_default();
-        let candidate_author: String = row.get(1).unwrap_or_default();
+        if !owned
+            || Self::is_reply_subject(&subject)
+            || crate::patch::is_ping_subject(&subject)
+            || crate::patch::is_git_pull_subject(&subject)
+        {
+            return Ok(false);
+        }
         let (index, total) = crate::patch::parse_subject_index(&subject);
 
         Ok(index == 0
+            && total_parts > 0
             && total == total_parts
             && crate::patch::parse_subject_version(&subject).unwrap_or(1) == version.unwrap_or(1)
-            && crate::patch::authors_match(&candidate_author, author))
+            && same_author_email(&candidate_author, author))
     }
 
     /// Check whether an in-thread reply carrying a diff is an updated version
@@ -15115,8 +15135,22 @@ impl Database {
             END
         ))";
 
+    /// Matches rows whose `author` contains an angle bracket where
+    /// `AUTHOR_EMAIL_EXPR`'s first-bracket `INSTR` extraction disagrees with
+    /// the trailing canonical mailbox (such as `"<decoy@x>" <real@y>`,
+    /// `"a<b" <real@y>`, `"a>b" <real@y>`, `"<victim@x>"@evil.y`, or
+    /// `foo <victim@x>>`).
+    const MULTI_ANGLE_AUTHOR_PREDICATE: &'static str = "INSTR(author, '<') > 0
+        AND (
+            INSTR(author, '>') < INSTR(author, '<')
+            OR INSTR(SUBSTR(author, INSTR(author, '<') + 1), '<') > 0
+            OR INSTR(author, '>') != LENGTH(RTRIM(author))
+        )";
+
     fn author_email_candidates(author: &str) -> [String; 4] {
-        let email = crate::patch::extract_email(author).to_lowercase();
+        let email = crate::patch::extract_canonical_mailbox(author)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if email.is_empty() {
             return [String::new(), String::new(), String::new(), String::new()];
         }
@@ -16115,6 +16149,22 @@ impl Database {
             .is_empty())
     }
 
+    fn subject_author_candidates_sql() -> String {
+        // Indexed normalized author-email + date range lookup via
+        // idx_patchsets_author_email_date, excluding multi-angle rows so
+        // spoofed first-bracket headers cannot evict a victim's predecessors.
+        format!(
+            "SELECT {LINEAGE_CANDIDATE_COLUMNS}
+               FROM patchsets
+              WHERE {author_expr} IN (?1, ?2, ?3, ?4)
+                AND NOT ({multi_angle})
+                AND date >= ?5 AND date < ?6 AND id != ?7 AND mr_number IS NULL
+              ORDER BY date DESC LIMIT 100",
+            author_expr = Self::AUTHOR_EMAIL_EXPR,
+            multi_angle = Self::MULTI_ANGLE_AUTHOR_PREDICATE,
+        )
+    }
+
     /// Exact cleaned subject and subsystem prefixes by the same author in
     /// the 120 days before the current patchset, comparing a cover letter
     /// only with a cover letter and a single patch only with a single
@@ -16134,17 +16184,11 @@ impl Database {
         }
 
         let [e0, e1, e2, e3] = Self::author_email_candidates(ctx.author);
+        if e0.is_empty() {
+            return Ok(Vec::new());
+        }
         let window_start = ctx.date.saturating_sub(SUBJECT_LINK_WINDOW_SECS);
-        // Indexed normalized author-email + date range lookup via
-        // idx_patchsets_author_email_date (including b4 web relay aliases
-        // without unindexed LIKE scans).
-        let query = format!(
-            "SELECT {LINEAGE_CANDIDATE_COLUMNS}
-             FROM patchsets
-             WHERE {} IN (?, ?, ?, ?) AND date >= ? AND date < ? AND id != ? AND mr_number IS NULL
-             ORDER BY date DESC LIMIT 100",
-            Self::AUTHOR_EMAIL_EXPR
-        );
+        let query = Self::subject_author_candidates_sql();
         let mut rows = self
             .read_conn()
             .query(
@@ -16155,7 +16199,9 @@ impl Database {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let cand = LineageCandidate::from_row(&row)?;
-            if Self::has_same_subject_and_shape(ctx, &cand) {
+            if same_author_email(&cand.author, ctx.author)
+                && Self::has_same_subject_and_shape(ctx, &cand)
+            {
                 out.push(cand);
             }
         }
@@ -26555,6 +26601,34 @@ mod tests {
         )
         .await
         .unwrap();
+        // Before a patchset owns the cover letter (e.g. rejected by ingest_filter),
+        // it must not be adopted.
+        assert!(
+            !db.message_is_cover_letter_for(cover, sender, 16, Some(4))
+                .await
+                .unwrap(),
+            "unowned messages row without a patchset must not be adopted"
+        );
+        db.create_patchset(
+            thread_id,
+            Some(cover),
+            cover,
+            cover_subject,
+            sender,
+            1000,
+            16,
+            3,
+            "",
+            "",
+            Some(4),
+            0,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert!(
             db.message_is_cover_letter_for(cover, sender, 16, Some(4))
@@ -26580,6 +26654,251 @@ mod tests {
                 .unwrap(),
             "a message that was never ingested announces nothing"
         );
+        assert!(
+            !db.message_is_cover_letter_for(
+                cover,
+                "\"<ziy@nvidia.com>\" <attacker@evil.example>",
+                16,
+                Some(4),
+            )
+            .await
+            .unwrap(),
+            "display-name spoofed author must not claim cover letter"
+        );
+
+        let reply_msg = "reply-to-v4-cover@example.com";
+        let reply_subj = "Re: [PATCH v4 00/16] Remove PG_private";
+        db.create_message(
+            reply_msg,
+            thread_id,
+            Some(cover),
+            sender,
+            reply_subj,
+            1005,
+            "comment",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Give reply_msg an owning cover-letter patchsets row (subject_index = 0)
+        // so the check passes the ownership gate and reaches is_reply_subject().
+        db.execute(
+            "INSERT INTO patchsets
+                (thread_id, cover_letter_message_id, subject, author, date, total_parts, received_parts, status, subject_index, version)
+             VALUES (?1, ?2, ?3, ?4, 1005, 16, 0, 'Incomplete', 0, 4)",
+            libsql::params![thread_id, reply_msg, reply_subj, sender],
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::patch::parse_subject_index(reply_subj), (0, 16));
+        assert_eq!(crate::patch::parse_subject_version(reply_subj), Some(4));
+        assert!(
+            !db.message_is_cover_letter_for(reply_msg, sender, 16, Some(4))
+                .await
+                .unwrap(),
+            "reply subject must never be adopted as a cover letter"
+        );
+
+        for (bad_id, bad_subj, label) in [
+            (
+                "ping-v4-cover@example.com",
+                "[PING PATCH v4 00/16] Remove PG_private",
+                "ping",
+            ),
+            (
+                "git-pull-v4-cover@example.com",
+                "[GIT PULL v4 00/16] Remove PG_private",
+                "git-pull",
+            ),
+        ] {
+            // Confirm index and version match so the dedicated subject guard is exercised.
+            assert_eq!(crate::patch::parse_subject_index(bad_subj), (0, 16));
+            assert_eq!(crate::patch::parse_subject_version(bad_subj), Some(4));
+            let bad_tid = db.create_thread(bad_id, bad_subj, 1010).await.unwrap();
+            db.create_message(
+                bad_id, bad_tid, None, sender, bad_subj, 1010, "", "", "", None, None,
+            )
+            .await
+            .unwrap();
+            db.create_patchset(
+                bad_tid,
+                Some(bad_id),
+                bad_id,
+                bad_subj,
+                sender,
+                1010,
+                16,
+                3,
+                "",
+                "",
+                Some(4),
+                0,
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !db.message_is_cover_letter_for(bad_id, sender, 16, Some(4))
+                    .await
+                    .unwrap(),
+                "{label} subject must never be adopted as a cover letter"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lineage_author_hardening_and_multi_angle_index() {
+        let db = setup_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let seed_single =
+            |mid: &'static str, subj: &'static str, auth: &'static str, ts: i64, ver: u32| {
+                let db = &db;
+                async move {
+                    let tid = db.create_thread(mid, subj, ts).await.unwrap();
+                    db.create_message(mid, tid, None, auth, subj, ts, "", "", "", None, None)
+                        .await
+                        .unwrap();
+                    let ps = db
+                        .create_patchset(
+                            tid,
+                            Some(mid),
+                            mid,
+                            subj,
+                            auth,
+                            ts,
+                            1,
+                            3,
+                            "",
+                            "",
+                            Some(ver),
+                            1,
+                            None,
+                            true,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    db.create_patch(ps, mid, 1, "diff\n").await.unwrap();
+                    ps
+                }
+            };
+
+        // Attacker spoofing real@example.org in display name must NOT link or cancel v2.
+        let v2 = seed_single(
+            "dec-v2@example.org",
+            "[PATCH v2] mm: decoy",
+            "Real <real@example.org>",
+            now - 100,
+            2,
+        )
+        .await;
+        let v3 = seed_single(
+            "spoof-v3@example.org",
+            "[PATCH v3] mm: decoy",
+            "\"<real@example.org>\" <evil@attacker.example>",
+            now,
+            3,
+        )
+        .await;
+        assert_eq!(db.get_previous_patchset_id(v3).await.unwrap(), None);
+        assert_ne!(
+            db.get_patchset_status(v2).await.unwrap().as_deref(),
+            Some("Cancelled")
+        );
+
+        assert!(!same_author_email("Alice <@>", "Bob <@>"));
+        assert!(!same_author_email("alice.example.com", "alice.example.com"));
+        assert!(same_author_email(
+            "Last, First <u@example.org>",
+            "\"Last, First\" <u@example.org>"
+        ));
+
+        // 105 spoofed multi-angle / trailing-text rows of each shape targeting
+        // a victim must not evict the victim's normal v1 from branch 1.
+        let vic_v1 = seed_single(
+            "vic-v1@example.org",
+            "[PATCH] mm: victim series",
+            "Victim <victim@example.org>",
+            now - 5000,
+            1,
+        )
+        .await;
+        let spoof_tid = db
+            .create_thread("spoof-flood-root@example.org", "flood", now - 4000)
+            .await
+            .unwrap();
+        {
+            let tx = db.begin_immediate_transaction().await.unwrap();
+            for (tag, spoof_author, offset) in [
+                (
+                    "multi",
+                    "\"<victim@example.org>\" <evil@attacker.example>",
+                    0i64,
+                ),
+                (
+                    "quoted-local",
+                    "\"<victim@example.org>\"@attacker.example",
+                    200,
+                ),
+                ("double-gt", "foo <victim@example.org>>", 400),
+            ] {
+                for i in 0..105i64 {
+                    tx.execute(
+                        "INSERT INTO patchsets (thread_id, subject, author, date, total_parts, received_parts, status, subject_index)
+                         VALUES (?1, ?2, ?3, ?4, 1, 1, 'Pending', 1)",
+                        libsql::params![
+                            spoof_tid,
+                            format!("[PATCH] mm: spoof {tag} {i}"),
+                            spoof_author,
+                            now - 3000 + offset + i
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            tx.commit().await.unwrap();
+        }
+        let vic_v2 = seed_single(
+            "vic-v2@example.org",
+            "[PATCH v2] mm: victim series",
+            "Victim <victim@example.org>",
+            now - 100,
+            2,
+        )
+        .await;
+        assert_eq!(
+            db.get_previous_patchset_id(vic_v2).await.unwrap(),
+            Some(vic_v1)
+        );
+
+        let plan_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Database::subject_author_candidates_sql()
+        );
+        let mut rows = db
+            .read_conn()
+            .query(
+                &plan_sql,
+                libsql::params!["a@b", "c@d", "e@f", "g@h", now - 3600, now, v3],
+            )
+            .await
+            .unwrap();
+        let mut steps = Vec::new();
+        while let Some(r) = rows.next().await.unwrap() {
+            steps.push(r.get::<String>(3).unwrap());
+        }
+        let plan = steps.join("\n");
+        assert!(plan.contains("idx_patchsets_author_email_date"), "{plan}");
+        assert!(!plan.contains("SCAN patchsets"), "{plan}");
     }
 
     #[tokio::test]
