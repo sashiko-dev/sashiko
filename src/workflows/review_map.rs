@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::project::{ProjectId, ReviewProfile};
 use crate::workflow::StageRunRecord;
 use crate::workflows::binutils_gdb_patch_review;
+use crate::workflows::cpython_patch_review;
 use crate::workflows::e2fsprogs_patch_review;
 use crate::workflows::gcc_patch_review;
 use crate::workflows::gnome_patch_review;
@@ -293,6 +294,7 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
                 binutils_gdb_patch_review::ANALYSIS_STAGES
             }
             ReviewProfile::Project(ProjectId::Openjdk) => openjdk_patch_review::ANALYSIS_STAGES,
+            ReviewProfile::Project(ProjectId::Cpython) => cpython_patch_review::ANALYSIS_STAGES,
         };
         for def in all_defs {
             if project == ReviewProfile::Project(ProjectId::Linux)
@@ -338,6 +340,9 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
         ReviewProfile::Project(ProjectId::Openjdk) => {
             openjdk_patch_review::analysis_stage_by_name(stage_name)
         }
+        ReviewProfile::Project(ProjectId::Cpython) => {
+            cpython_patch_review::analysis_stage_by_name(stage_name)
+        }
     };
     if let Some(def) = analysis_def {
         for g in def.guides {
@@ -365,7 +370,8 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
             | ReviewProfile::Project(ProjectId::E2fsprogs)
             | ReviewProfile::Project(ProjectId::Llvm)
             | ReviewProfile::Project(ProjectId::BinutilsGdb)
-            | ReviewProfile::Project(ProjectId::Openjdk) => {
+            | ReviewProfile::Project(ProjectId::Openjdk)
+            | ReviewProfile::Project(ProjectId::Cpython) => {
                 push_unique(&mut guides, "inline-template.md");
             }
             ReviewProfile::Project(ProjectId::Sashiko) => {
@@ -443,7 +449,8 @@ fn build_prompts_manifest(
         | ReviewProfile::Project(ProjectId::E2fsprogs)
         | ReviewProfile::Project(ProjectId::Llvm)
         | ReviewProfile::Project(ProjectId::BinutilsGdb)
-        | ReviewProfile::Project(ProjectId::Openjdk) => vec![
+        | ReviewProfile::Project(ProjectId::Openjdk)
+        | ReviewProfile::Project(ProjectId::Cpython) => vec![
             "review-core.md".to_string(),
             "false-positive-guide.md".to_string(),
             "severity.md".to_string(),

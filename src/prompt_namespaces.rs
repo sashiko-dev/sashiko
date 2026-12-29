@@ -36,4 +36,5 @@ pub const PROJECT_PROMPT_NAMESPACES: &[(&str, &str)] = &[
     ("llvm", "llvm"),
     ("binutils-gdb", "binutils-gdb"),
     ("openjdk", "openjdk"),
+    ("cpython", "cpython"),
 ];

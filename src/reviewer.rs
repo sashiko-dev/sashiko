@@ -4443,6 +4443,9 @@ impl Reviewer {
                                             crate::project::ProjectId::Openjdk => {
                                                 "sashiko:openjdk_patch_review"
                                             }
+                                            crate::project::ProjectId::Cpython => {
+                                                "sashiko:cpython_patch_review"
+                                            }
                                         };
                                         let discovery_db = ctx.db.with_bug_actor(
                                             ctx.settings.project.attribution(),

@@ -1285,6 +1285,10 @@ mod tests {
         let openjdk_config = EmailPolicyConfig::load("projects/openjdk/mailing_lists.toml")
             .expect("projects/openjdk/mailing_lists.toml failed to parse");
         assert!(openjdk_config.tracked_nntp_groups().is_empty());
+
+        let cpython_config = EmailPolicyConfig::load("projects/cpython/mailing_lists.toml")
+            .expect("projects/cpython/mailing_lists.toml failed to parse");
+        assert!(cpython_config.tracked_nntp_groups().is_empty());
     }
 
     /// Other projects' patches on lists the linux project shares are

@@ -2262,6 +2262,7 @@ fn is_any_stage_exclusive_guide(name: &str) -> bool {
         crate::workflows::llvm_patch_review::ANALYSIS_STAGES,
         crate::workflows::binutils_gdb_patch_review::ANALYSIS_STAGES,
         crate::workflows::openjdk_patch_review::ANALYSIS_STAGES,
+        crate::workflows::cpython_patch_review::ANALYSIS_STAGES,
     ]
     .into_iter()
     .flat_map(|stages| stages.iter())

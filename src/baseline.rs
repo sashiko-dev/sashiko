@@ -1232,6 +1232,7 @@ fn ordered_mainline_remotes(
     if !remotes.iter().any(|(_, name)| name.as_str() == "origin")
         && let Some((url, name)) = fetch_remotes.iter().find(|(_, name)| name == "origin")
         && (project != Some(ProjectId::Openjdk) || ProjectId::Openjdk.matches_upstream_url(url))
+        && (project != Some(ProjectId::Cpython) || ProjectId::Cpython.matches_upstream_url(url))
     {
         remotes.push((url, name));
     }
@@ -1267,6 +1268,7 @@ fn is_non_linux_project_url(url: &str) -> bool {
         || lower.contains("llvm-project")
         || lower.contains("binutils-gdb")
         || lower.contains("openjdk")
+        || lower.contains("python/cpython")
         || lower.contains("sashiko")
 }
 
@@ -1997,6 +1999,35 @@ mod tests {
             "origin".to_string(),
         )];
         assert!(ordered_mainline_remotes(&only_update_origin, Some(ProjectId::Openjdk)).is_empty());
+    }
+
+    #[test]
+    fn test_ordered_mainline_remotes_ignores_unrecognized_cpython_origin() {
+        let remotes = vec![
+            (
+                "https://github.com/someuser/cpython.git".to_string(),
+                "origin".to_string(),
+            ),
+            (
+                "https://github.com/python/cpython.git".to_string(),
+                "upstream".to_string(),
+            ),
+        ];
+        let ordered = ordered_mainline_remotes(&remotes, Some(ProjectId::Cpython));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["upstream"]
+        );
+
+        // With only an unrecognized fork origin, no CPython mainline remote exists.
+        let only_fork_origin = vec![(
+            "https://github.com/someuser/cpython.git".to_string(),
+            "origin".to_string(),
+        )];
+        assert!(ordered_mainline_remotes(&only_fork_origin, Some(ProjectId::Cpython)).is_empty());
     }
 
     #[tokio::test]

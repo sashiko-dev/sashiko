@@ -1356,6 +1356,7 @@ mod tests {
                 ProjectId::Llvm,
                 ProjectId::BinutilsGdb,
                 ProjectId::Openjdk,
+                ProjectId::Cpython,
             ] {
                 assert!(crate::workflows::is_counted_stage(project, name));
             }

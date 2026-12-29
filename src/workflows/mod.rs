@@ -25,6 +25,7 @@ fn pretty_prompt_json(mut value: serde_json::Value) -> serde_json::Result<String
 pub mod binutils_gdb_patch_review;
 pub mod code_notes;
 pub mod connected_verification;
+pub mod cpython_patch_review;
 pub mod design_assessment;
 pub mod e2fsprogs_patch_review;
 pub mod gcc_patch_review;
@@ -68,6 +69,9 @@ pub fn stage_short_label(profile: impl Into<ReviewProfile>, stage: &str) -> Opti
         }
         ReviewProfile::Project(ProjectId::Openjdk) => {
             openjdk_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Cpython) => {
+            cpython_patch_review::stage_short_label(stage)
         }
     }
 }
@@ -116,6 +120,10 @@ pub fn default_stage_count(profile: impl Into<ReviewProfile>) -> usize {
         ReviewProfile::Project(ProjectId::Openjdk) => {
             openjdk_patch_review::ANALYSIS_STAGES.len()
                 + openjdk_patch_review::CONSOLIDATION_STAGES.len()
+        }
+        ReviewProfile::Project(ProjectId::Cpython) => {
+            cpython_patch_review::ANALYSIS_STAGES.len()
+                + cpython_patch_review::CONSOLIDATION_STAGES.len()
         }
     }
 }
@@ -188,6 +196,11 @@ pub fn planned_stages_from(
         ReviewProfile::Project(ProjectId::Openjdk) => (
             openjdk_patch_review::analysis_stage_by_name,
             openjdk_patch_review::CONSOLIDATION_STAGES,
+            true,
+        ),
+        ReviewProfile::Project(ProjectId::Cpython) => (
+            cpython_patch_review::analysis_stage_by_name,
+            cpython_patch_review::CONSOLIDATION_STAGES,
             true,
         ),
     };

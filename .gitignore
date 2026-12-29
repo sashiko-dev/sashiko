@@ -16,6 +16,7 @@ third_party/e2fsprogs/
 third_party/llvm/
 third_party/binutils-gdb/
 third_party/openjdk/
+third_party/cpython/
 benchmarks/runs/
 review_trees/
 sashiko.log

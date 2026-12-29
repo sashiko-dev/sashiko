@@ -1270,13 +1270,13 @@ pub fn extract_enclosing_block(
 
 const PREFETCH_GREP_PATHSPECS: &[&str] = &[
     "*.c", "*.h", "*.rs", "*.cc", "*.cpp", "*.cxx", "*.C", "*.hh", "*.hpp", "*.tcc", "*.inc",
-    "*.def", "*.pd", "*.f90", "*.F90", "*.java", "*.md",
+    "*.def", "*.pd", "*.f90", "*.F90", "*.java", "*.py", "*.md",
 ];
 
 fn has_prefetchable_source_extension(file: &str) -> bool {
     const SOURCE_EXTS: &[&str] = &[
         ".c", ".h", ".rs", ".cc", ".cpp", ".cxx", ".C", ".hh", ".hpp", ".tcc", ".inc", ".def",
-        ".pd", ".f90", ".F90", ".java",
+        ".pd", ".f90", ".F90", ".java", ".py",
     ];
     if SOURCE_EXTS.iter().any(|ext| file.ends_with(ext)) {
         return true;
@@ -1395,7 +1395,7 @@ fn is_c_or_cpp_impl_file(file: &str) -> bool {
 }
 
 fn is_non_c_dsl_or_table_file(file: &str) -> bool {
-    const DSL_EXTS: &[&str] = &[".inc", ".def", ".pd", ".f90", ".F90", ".java"];
+    const DSL_EXTS: &[&str] = &[".inc", ".def", ".pd", ".f90", ".F90", ".java", ".py"];
     DSL_EXTS.iter().any(|ext| file.ends_with(ext))
         || (file.starts_with("gcc/") && file.ends_with(".md"))
 }
@@ -2122,6 +2122,7 @@ struct MyStruct {
         assert!(is_prefetchable_source_file(
             "src/java.base/share/classes/java/lang/String.java"
         ));
+        assert!(is_prefetchable_source_file("Lib/asyncio/base_events.py"));
         assert!(is_prefetchable_source_file("gcc/match.pd"));
         assert!(is_prefetchable_source_file("gcc/config/i386/i386.md"));
         assert!(is_prefetchable_source_file("gcc/fortran/resolve.f90"));
@@ -2136,10 +2137,12 @@ struct MyStruct {
         assert!(PREFETCH_GREP_PATHSPECS.contains(&"*.f90"));
         assert!(PREFETCH_GREP_PATHSPECS.contains(&"*.F90"));
         assert!(PREFETCH_GREP_PATHSPECS.contains(&"*.java"));
+        assert!(PREFETCH_GREP_PATHSPECS.contains(&"*.py"));
         assert!(PREFETCH_GREP_PATHSPECS.contains(&"*.md"));
         assert!(is_non_c_dsl_or_table_file(
             "src/java.base/share/classes/java/lang/String.java"
         ));
+        assert!(is_non_c_dsl_or_table_file("Lib/asyncio/base_events.py"));
         assert!(is_non_c_dsl_or_table_file("gcc/match.pd"));
         assert!(is_non_c_dsl_or_table_file("gcc/config/i386/i386.md"));
         assert!(is_non_c_dsl_or_table_file("gcc/fortran/resolve.f90"));

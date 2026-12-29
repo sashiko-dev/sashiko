@@ -293,6 +293,8 @@ pub fn target_project_for_bug(settings: &Settings, bugid: &str) -> ProjectId {
         ProjectId::BinutilsGdb
     } else if lower.starts_with("openjdk-") {
         ProjectId::Openjdk
+    } else if lower.starts_with("cpython-") {
+        ProjectId::Cpython
     } else {
         settings.project.kind.unwrap_or_default()
     }
@@ -1009,6 +1011,11 @@ fn build_suggested_trailers(
     reported_by: &str,
     bug_url: &str,
 ) -> String {
+    if project == ProjectId::Cpython {
+        return "# CPython fixes go in a GitHub pull request that references the gh- issue
+# number in its title (e.g. gh-12345: ...); no trailers are added."
+            .to_string();
+    }
     let mut trailer_block = String::new();
     match fixes {
         FixesSuggestion::Exact { line, .. } => {
@@ -1034,6 +1041,8 @@ fn build_suggested_trailers(
         trailer_block.push_str(
             "\n# Signed-off-by: Real Name <email>  # added by human submitter after review",
         );
+    } else if project == ProjectId::Cpython {
+        // CPython has no DCO: contributors sign the PSF CLA, not a trailer.
     } else {
         trailer_block.push_str("\nSigned-off-by: Your Name <your.email@example.com>");
     }
@@ -1067,6 +1076,12 @@ fn push_trailer_notes(
              AI, or bot `Signed-off-by:`, `Co-authored-by:`, or `Assisted-by:` trailers\n     \
              unless explicitly requested by the user.\n",
         ));
+    } else if project == ProjectId::Cpython {
+        out.push_str(
+            "   - **Issue reference**: Reference the CPython issue in the commit\n     \
+             message (for example `gh-12345: ...`); CPython uses the PSF contributor\n     \
+             agreement rather than `Signed-off-by:` or other trailers.\n",
+        );
     } else {
         out.push_str(&format!(
             "   - **`Reported-by:` & `Closes:`**: You **must** include `Reported-by: {reported_by}`\n     \
@@ -1226,6 +1241,26 @@ mod tests {
             tokens_cached: None,
             logs: None,
         }
+    }
+
+    #[test]
+    fn cpython_bug_uses_cla_and_skips_dco_trailers() {
+        let bug = sample_bug("cpython-7f9a2c4b");
+        let mut settings = Settings::new().unwrap();
+        settings.project.kind = None;
+        let project = target_project_for_bug(&settings, " cpython-7f9a2c4b ");
+        assert_eq!(project, ProjectId::Cpython);
+        let md = render_bug_markdown(&BugMarkdownContext {
+            bug: &bug,
+            base_url: "https://example.org",
+            reported_by: "Sashiko <sashiko@example.org>",
+            project,
+            canonical_duplicate: None,
+            activity: &[],
+        });
+        assert!(!md.contains("Signed-off-by: Your Name"));
+        assert!(!md.contains("git commit -s"));
+        assert!(md.contains("gh-12345"));
     }
 
     #[test]
@@ -1640,6 +1675,7 @@ mod tests {
             ProjectId::Llvm,
             ProjectId::BinutilsGdb,
             ProjectId::Openjdk,
+            ProjectId::Cpython,
         ] {
             let mut bug = sample_bug(&format!("{}-00112233", project.as_str()));
             bug.enrichments.push(enrichment(
