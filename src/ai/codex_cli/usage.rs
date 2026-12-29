@@ -637,16 +637,22 @@ impl Attempt {
             && tracing::enabled!(target: "sashiko::ai::codex_messages", tracing::Level::TRACE)
     }
 
-    pub async fn encode_start(&self, request: Value) -> Result<String, JoinError> {
+    pub async fn encode_input(&self, request: Value) -> Result<String, JoinError> {
         let trace = self
             .messages_enabled()
             .then(|| (self.conversation, self.model.clone()));
         trace_blocking(move || {
             if let Some((conversation, model)) = trace {
                 let params = &request["params"];
+                let method = &request["method"];
+                let text = if method == "thread/inject_items" {
+                    &params["items"][0]["content"][0]["text"]
+                } else {
+                    &params["input"][0]["text"]
+                };
                 tracing::trace!(target: "sashiko::ai::codex_messages", "codex_message {}", json!({
                     "conversation": conversation, "thread": params["threadId"], "request_id": request["id"],
-                    "model": model, "seq": 0, "event": "turn/start", "text": params["input"][0]["text"],
+                    "model": model, "seq": 0, "event": method, "text": text,
                 }));
             }
             request.to_string()

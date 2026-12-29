@@ -117,6 +117,15 @@ fn setup_with(options: Value) -> (Server, CodexCliProvider) {
 
 struct Peer(WebSocketStream<UnixStream>);
 
+// Project prompts may contain the patch itself. They belong in user
+// input only after the daemon has confirmed the thread settings.
+fn assert_no_review_input(setup: &Value) {
+    assert!(setup["params"].get("developerInstructions").is_none());
+    let wire = setup.to_string();
+    assert!(!wire.contains("original-system"));
+    assert!(!wire.contains("initial-question"));
+}
+
 impl Server {
     async fn catalog(&self, page: Value) {
         let mut peer = self.connect_api(true).await;
@@ -187,7 +196,7 @@ impl Peer {
         self.read_raw(method).await
     }
 
-    async fn read_raw(&mut self, method: &str) -> Value {
+    async fn read_any(&mut self) -> Value {
         let frame = loop {
             let frame = self.0.next().await.unwrap().unwrap();
             if !frame.is_ping() {
@@ -196,7 +205,11 @@ impl Peer {
             // Flush tungstenite's automatic pong as a managed daemon would.
             self.0.flush().await.unwrap();
         };
-        let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn read_raw(&mut self, method: &str) -> Value {
+        let msg = self.read_any().await;
         assert_eq!(msg["method"], method);
         msg
     }
@@ -261,8 +274,7 @@ impl Peer {
         assert_eq!(p["config"]["thread_unload_delay_secs"], 0);
         assert_eq!(p["config"]["skills.include_instructions"], false);
         let role = p["baseInstructions"].as_str().unwrap();
-        assert!(!role.contains("original-system"));
-        assert!(!role.contains("initial-question"));
+        assert_no_review_input(&req);
         assert_eq!(p["config"]["web_search"], "disabled");
         let mut reply = json!({
             "thread":{"id":id,"ephemeral":true}, "cwd":p["cwd"], "model":model,
@@ -375,7 +387,7 @@ fn call(id: Value, call_id: &str) -> Value {
     }})
 }
 
-async fn tool_call(peer: &mut Peer) {
+async fn tool_call(peer: &mut Peer) -> Value {
     let turn = peer.read("turn/start").await;
     assert_eq!(turn["params"]["threadId"], "a");
     let prompt = turn["params"]["input"][0]["text"].as_str().unwrap();
@@ -394,6 +406,7 @@ async fn tool_call(peer: &mut Peer) {
     // Request IDs are local to the sender, not the connection.
     peer.send(call(turn["id"].clone(), "c1")).await;
     peer.ack(&turn, "one").await;
+    turn["id"].clone()
 }
 
 async fn malformed_answer(peer: &mut Peer) {
@@ -1189,7 +1202,7 @@ async fn slow_message_writer_preserves_tool_failure_at_cleanup_deadline() {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.trace_stream = false;
         attempt.trace_messages = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -1420,7 +1433,7 @@ async fn slow_stream_writer_keeps_tool_wait_interruptible() {
         timeout(elapsed + Duration::from_secs(8), async {
             let (thread, mut peer, mut attempt, route) = stream_thread().await;
             attempt.trace_messages = matches!(exit, Exit::FirstError);
-            let (reply, ()) = tokio::join!(
+            let (reply, tool_id) = tokio::join!(
                 thread.run_until("original-system".into(), attempt, stop.subscribe()),
                 tool_call(&mut peer)
             );
@@ -1453,7 +1466,7 @@ async fn slow_stream_writer_keeps_tool_wait_interruptible() {
             };
             if matches!(exit, Exit::Resume) {
                 stream.release.send(()).unwrap();
-                assert_eq!(peer.tool_reply().await["id"], 4);
+                assert_eq!(peer.tool_reply().await["id"], tool_id);
                 peer.answer("a", "one", "é").await;
                 peer.done("a", "one").await;
                 let answer = resumed.unwrap().await.unwrap().1.unwrap();
@@ -6324,7 +6337,7 @@ async fn buffered_cyber_refusal_during_tool_wait_beats_tool_result() {
     timeout(Duration::from_secs(5), async {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.has_next_route = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -6379,7 +6392,7 @@ async fn buffered_burst_before_cyber_refusal_during_tool_wait_beats_tool_result(
     timeout(Duration::from_secs(5), async {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.has_next_route = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -6509,7 +6522,7 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
             Thread::start(&daemon.path, &route, &TEST_TOOLS),
             server.thread("a")
         );
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.unwrap().run_until(
                 "original-system".into(),
                 Attempt::new(&route, &request()),
@@ -6695,26 +6708,34 @@ async fn check_json_retry(tools: bool) {
 
 #[tokio::test]
 async fn no_tool_instructions_for_a_plain_request() {
-    let (server, provider) = setup();
-    let mut req = request();
-    req.tools = None;
-    let expected = crate::ai::cli_common::build_prompt(&req);
-    let serve = async {
-        let mut peer = server.connect_api(false).await;
-        let role = peer.start("a", |_| {}).await;
-        assert!(!role.contains("RESPONSE FORMAT"));
-        let turn = peer.read("turn/start").await;
-        assert_eq!(turn["params"]["input"][0]["text"], expected);
-        peer.ack(&turn, "one").await;
-        peer.answer("a", "one", "done").await;
-        peer.done("a", "one").await;
-    };
-    let (answer, ()) = timeout(Duration::from_secs(5), async {
-        tokio::join!(provider.generate_content(req), serve)
-    })
-    .await
-    .unwrap();
-    assert_eq!(answer.unwrap().content.as_deref(), Some("done"));
+    for (system, text) in [
+        (Some("original-system"), "initial-question".to_owned()),
+        (None, "a".repeat(900_000)),
+        (Some(""), "🦀".repeat(300_000)),
+    ] {
+        let (server, provider) = setup();
+        let mut req = request();
+        req.system = system.map(str::to_owned);
+        req.messages[0].content = Some(text);
+        req.tools = None;
+        let expected = crate::ai::cli_common::build_prompt(&req);
+        let serve = async {
+            let mut peer = server.connect_api(false).await;
+            let role = peer.start("a", |_| {}).await;
+            assert!(!role.contains("RESPONSE FORMAT"));
+            let turn = peer.read("turn/start").await;
+            assert_eq!(turn["params"]["input"][0]["text"], expected);
+            peer.ack(&turn, "one").await;
+            peer.answer("a", "one", "done").await;
+            peer.done("a", "one").await;
+        };
+        let (answer, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(provider.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap().content.as_deref(), Some("done"));
+    }
 }
 
 #[tokio::test]
@@ -7868,14 +7889,17 @@ async fn idle_probe_accepts_unsolicited_pong_backlog() {
             .await
             .unwrap();
         let mut thread = thread.unwrap();
-        let (result, ()) = tokio::join!(thread.check_idle(None), async {
-            let ping = peer.0.next().await.unwrap().unwrap();
-            let Message::Ping(data) = ping else {
-                panic!("expected ping");
-            };
-            peer.0.send(Message::Pong(data)).await.unwrap();
-        });
-        assert_eq!(result, Ok(()));
+        let (result, ()) = tokio::join!(
+            thread.check_idle(protocol::IdleCheck::Parked(None)),
+            async {
+                let ping = peer.0.next().await.unwrap().unwrap();
+                let Message::Ping(data) = ping else {
+                    panic!("expected ping");
+                };
+                peer.0.send(Message::Pong(data)).await.unwrap();
+            }
+        );
+        result.unwrap();
     })
     .await
     .unwrap();
@@ -8037,4 +8061,441 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["wait_id"], Value::Null);
     assert_eq!(records[0]["input"], 140);
+}
+
+#[tokio::test]
+async fn oversized_prompt_injects_prefix_chunks_before_turn_start() {
+    let (log, _guard, _other) = capture_log_with("debug,sashiko::ai::wait=debug");
+    let (server, provider) = setup();
+    let stage = Uuid::new_v4();
+    let block = format!("{}\n", "x".repeat(4000));
+    let mut req = request();
+    req.conversation_id = Some(stage);
+    req.tools = None;
+    req.messages = vec![
+        crate::ai::AiMessage {
+            role: AiRole::User,
+            content: Some(block.repeat(120)),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        crate::ai::AiMessage {
+            role: AiRole::Assistant,
+            content: Some("checked first batch".into()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        crate::ai::AiMessage {
+            role: AiRole::User,
+            content: Some(format!("{}final-question", block.repeat(290))),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ];
+    let (expected_turns, _) = build_thread_prompt(&req);
+    assert!(
+        expected_turns.chars().count() > 1_048_576,
+        "test prompt must exceed Codex's turn/start character limit"
+    );
+
+    let serve = async {
+        let mut peer = server.connect_api(false).await;
+        peer.start("oversized", |_| {}).await;
+        let mut seen = String::new();
+        let mut injected = 0usize;
+        let turn = loop {
+            let msg = peer.read_any().await;
+            match msg["method"].as_str() {
+                Some("thread/inject_items") => {
+                    injected += 1;
+                    assert_eq!(msg["params"]["threadId"], "oversized");
+                    let items = msg["params"]["items"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0]["type"], "message");
+                    assert_eq!(items[0]["role"], "user");
+                    assert_eq!(items[0]["content"][0]["type"], "input_text");
+                    let chunk = items[0]["content"][0]["text"].as_str().unwrap();
+                    assert!(!chunk.is_empty() && chunk.len() <= 512 * 1024);
+                    seen.push_str(chunk);
+                    peer.reply(&msg, json!({})).await;
+                }
+                Some("turn/start") => break msg,
+                other => panic!("unexpected method {other:?}"),
+            }
+        };
+        assert!(injected >= 2);
+        assert_eq!(turn["params"]["model"], "test");
+        assert_eq!(turn["params"]["effort"], "medium");
+        assert_eq!(turn["params"]["input"][0]["type"], "text");
+        let tail = turn["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(!tail.is_empty() && tail.chars().count() <= 1_048_576);
+        seen.push_str(tail);
+        assert_eq!(seen, expected_turns);
+        peer.ack(&turn, "t1").await;
+        peer.answer("oversized", "t1", "completed-oversized").await;
+        peer.event(
+            "oversized",
+            "t1",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":200,"outputTokens":10}}}),
+        )
+        .await;
+        peer.done("oversized", "t1").await;
+    };
+
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(provider.generate_content(req), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result.unwrap().content.as_deref(),
+        Some("completed-oversized")
+    );
+    assert!(!waits(&log, "thread/inject_items").is_empty());
+}
+
+#[tokio::test]
+async fn long_synthesis_accepts_only_its_interrupted_tools_during_injection() {
+    for matching in [true, false] {
+        let (server, provider) = setup();
+        timeout(Duration::from_secs(10), async {
+            let (mut req, (mut peer, rpc)) = tokio::join!(final_request(&provider), async {
+                let mut peer = server.thread("a").await;
+                let rpc = tool_call(&mut peer).await;
+                (peer, rpc)
+            });
+            req.messages[2].content = Some("x".repeat(1_100_000));
+            let serve = async {
+                let cancel = peer.read("turn/interrupt").await;
+                peer.reply(&cancel, json!({})).await;
+                peer.event(
+                    "a",
+                    "one",
+                    "turn/completed",
+                    json!({"turn":{"id":"one","status":"interrupted"}}),
+                )
+                .await;
+                let inject = peer.read("thread/inject_items").await;
+                peer.event(
+                    "a",
+                    "one",
+                    "serverRequest/resolved",
+                    json!({"requestId":rpc}),
+                )
+                .await;
+                peer.reply(&inject, json!({})).await;
+                peer.event(
+                    "a",
+                    if matching { "one" } else { "other" },
+                    "item/completed",
+                    json!({"item":{"type":"dynamicToolCall"}}),
+                )
+                .await;
+                if matching {
+                    let turn = peer.read("turn/start").await;
+                    peer.ack(&turn, "two").await;
+                    peer.answer("a", "two", "ok").await;
+                    peer.done("a", "two").await;
+                } else {
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    assert!(matches!(
+                        peer.0.next().await,
+                        None | Some(Err(_) | Ok(Message::Close(_)))
+                    ));
+                }
+            };
+            let (result, ()) = tokio::join!(provider.generate_content(req), serve);
+            if matching {
+                assert_eq!(result.unwrap().content.as_deref(), Some("ok"));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("not idle"));
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_injection_probe_runs_on_the_sender_and_observes_cancellation() {
+    for cancel in [false, true] {
+        timeout(Duration::from_secs(5), async {
+            let (thread, mut peer, attempt, _) = stream_thread().await;
+            let mut caller = Box::pin(thread.run("x".repeat(1_100_000), attempt));
+            tokio::select! {
+                _ = &mut caller => panic!("request finished before final probe"),
+                _ = async {
+                    let chunk = peer.read("thread/inject_items").await;
+                    peer.reply(&chunk, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                } => {}
+            }
+            // Stop polling the caller. Only the sender can now see closure
+            // or cancellation and discard the thread without sending input.
+            if cancel {
+                drop(caller);
+                peer.expect_close_after_terminal().await;
+            } else {
+                peer.send(json!({"method":"thread/closed","params":{"threadId":"a"}}))
+                    .await;
+                peer.expect_close_after_terminal().await;
+                let err = caller.await.err().unwrap();
+                assert!(err.to_string().contains("not idle"), "{err:#}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn prefix_injection_accepts_delayed_confirmation_of_selected_settings() {
+    timeout(Duration::from_secs(5), async {
+        let (mut thread, mut peer, _, mut route) = stream_thread().await;
+        route.effort = Some("high".into());
+        let select = thread.select_route(&route, None, true, protocol::shutdown_signal());
+        let (selected, ()) = tokio::join!(select, async {
+            let update = peer.read("thread/settings/update").await;
+            peer.reply(&update, json!({})).await;
+        });
+        selected.unwrap();
+        // The notification is independent of the settings RPC reply.
+        let event = json!({"method":"thread/settings/updated","params":{
+            "threadId":"a","threadSettings":{"model":"test","effort":"high"}
+        }});
+        peer.send(event.clone()).await;
+        let attempt = Attempt::new(&route, &request());
+        let (reply, ()) = tokio::join!(thread.run("x".repeat(1_100_000), attempt), async {
+            let chunk = peer.read("thread/inject_items").await;
+            peer.send(event.clone()).await;
+            peer.reply(&chunk, json!({})).await;
+            peer.send(event).await;
+            let start = peer.read("turn/start").await;
+            assert_eq!(start["params"]["effort"], "high");
+            peer.ack(&start, "next").await;
+            peer.answer("a", "next", "ok").await;
+            peer.done("a", "next").await;
+        });
+        reply.unwrap().1.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_prefix_injection_discards_the_partial_thread() {
+    use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
+
+    for (after_append, expected) in [
+        (false, "thread/inject_items timed out"),
+        (true, "prompt injection validation timed out"),
+    ] {
+        let (server, provider) = setup();
+        let provider = Arc::new(provider);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let limited = ConcurrencyLimitedProvider::new(provider.clone(), permits.clone());
+        let mut req = request();
+        let stage = req.conversation_id.unwrap();
+        req.messages[0].content = Some("x".repeat(1_100_000));
+        let serve = async {
+            let mut peer = server.thread("partial").await;
+            let append = peer.read("thread/inject_items").await;
+            if after_append {
+                peer.reply(&append, json!({})).await;
+                assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+            }
+            // Keep the socket open without flushing an automatic pong.
+            assert_eq!(permits.available_permits(), 0);
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            peer
+        };
+        let (result, mut peer) = timeout(Duration::from_secs(40), async {
+            tokio::join!(limited.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        tokio::time::resume();
+        let err = result.unwrap_err();
+        assert!(matches!(
+            classify_ai_error(&err),
+            AiErrorClass::Transient { .. }
+        ));
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert_eq!(permits.available_permits(), 1);
+        assert!(
+            provider
+                .connector
+                .resolve()
+                .await
+                .unwrap()
+                .take(stage)
+                .is_none()
+        );
+        let next = timeout(Duration::from_secs(2), peer.0.next())
+            .await
+            .unwrap();
+        assert!(matches!(next, None | Some(Err(_) | Ok(Message::Close(_)))));
+    }
+}
+
+#[tokio::test]
+async fn failed_prefix_injection_drops_thread_without_starting_turn() {
+    for failure in [
+        "unsupported",
+        "partial",
+        "stale",
+        "effort",
+        "after-first",
+        "after-last",
+        "after-effort",
+        "after-missing-effort",
+        "after-pong",
+        "closed",
+        "active",
+        "disconnect",
+    ] {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider) = setup();
+        let mut req = request();
+        let stage = req.conversation_id.unwrap();
+        req.tools = None;
+        req.messages[0].content = Some("y".repeat(1_700_000));
+
+        let serve = async {
+            let mut peer = server.connect_api(false).await;
+            peer.start("broken-inject", |_| {}).await;
+            if !matches!(failure, "unsupported" | "after-first") {
+                let first = peer.read("thread/inject_items").await;
+                peer.reply(&first, json!({})).await;
+            }
+            let inject = peer.read("thread/inject_items").await;
+            match failure {
+                "disconnect" => {
+                    peer.reply(&inject, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    return;
+                }
+                "closed" | "active" => {
+                    let method = if failure == "closed" {
+                        "thread/closed"
+                    } else {
+                        "thread/status/changed"
+                    };
+                    peer.send(json!({"method":method,"params":{
+                        "threadId":"broken-inject","status":{"type":"active"}
+                    }}))
+                    .await;
+                }
+                "after-pong" => {
+                    peer.reply(&inject, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    peer.0.flush().await.unwrap(); // Send the automatic pong first.
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":{"model":"other"}
+                    }}))
+                    .await;
+                }
+                "after-first" | "after-last" | "after-effort" | "after-missing-effort" => {
+                    peer.reply(&inject, json!({})).await;
+                    let settings = match failure {
+                        "after-effort" => json!({"model":"test","effort":"low"}),
+                        "after-missing-effort" => json!({"model":"test"}),
+                        _ => json!({"model":"other","effort":"medium"}),
+                    };
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":settings
+                    }}))
+                    .await;
+                    // No subsequent chunk or turn/start may pass the probe.
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                }
+                "stale" => {
+                    // Seeing the expected effort later cannot disambiguate
+                    // an earlier update that omitted it.
+                    for settings in [json!({"model":"test"}), json!({"effort":"medium"})] {
+                        peer.send(json!({"method":"thread/settings/updated","params":{
+                            "threadId":"broken-inject","threadSettings":settings
+                        }}))
+                        .await;
+                    }
+                    peer.reply(&inject, json!({})).await;
+                }
+                "effort" => {
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":{"effort":"low"}
+                    }}))
+                    .await
+                }
+                _ => {
+                    peer.send(json!({
+                        "id": inject["id"],
+                        "error": {"code": -32601, "message": "Method not found"}
+                    }))
+                    .await
+                }
+            }
+            assert!(matches!(
+                peer.0.next().await,
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(provider.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        if failure == "disconnect" {
+            assert!(
+                matches!(classify_ai_error(&error), AiErrorClass::Transient { .. }),
+                "{error:#}"
+            );
+        } else if matches!(failure, "closed" | "active") {
+            assert!(matches!(classify_ai_error(&error), AiErrorClass::Fatal));
+            assert!(
+                error
+                    .to_string()
+                    .contains("not idle during prompt injection"),
+                "{error:#}"
+            );
+        } else if failure == "stale" {
+            assert!(
+                error
+                    .to_string()
+                    .contains("settings changed during prompt injection"),
+                "{error:#}"
+            );
+        } else if failure == "effort" {
+            assert!(format!("{error:#}").contains("reasoning effort"));
+        } else if failure.starts_with("after-") {
+            assert!(
+                error
+                    .to_string()
+                    .contains("not idle after prompt injection"),
+                "{error:#}"
+            );
+        }
+        assert!(
+            provider
+                .connector
+                .resolve()
+                .await
+                .unwrap()
+                .take(stage)
+                .is_none()
+        );
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["outcome"], "setup_error");
+        assert_eq!(records[0]["thread"], "broken-inject");
+    }
 }

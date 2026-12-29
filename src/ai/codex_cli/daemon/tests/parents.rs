@@ -64,7 +64,7 @@ impl Peer {
             }])
         );
         assert_eq!(p["config"]["mcp_servers.test_mcp.enabled"], false);
-        assert!(!start.to_string().contains("initial-question"));
+        assert_no_review_input(&start);
         let id = Uuid::new_v4().to_string();
         self.reply(&start, reply(&start, &id)).await;
         let name = self.read_raw("thread/name/set").await;
@@ -102,6 +102,7 @@ impl Peer {
 
     async fn fork(&mut self, root: &Value, id: &str) {
         let fork = self.read_raw("thread/fork").await;
+        assert_no_review_input(&fork);
         let p = &fork["params"];
         assert_eq!(p["threadId"], root["id"]);
         assert_eq!(p["ephemeral"], true);
@@ -119,6 +120,7 @@ impl Peer {
     async fn finish_child(&mut self, id: &str) {
         let turn = self.read_raw("turn/start").await;
         assert_eq!(turn["params"]["threadId"], id);
+        assert!(turn.to_string().contains("original-system"));
         assert!(turn.to_string().contains("initial-question"));
         self.ack(&turn, "one").await;
         self.answer(id, "one", "final").await;

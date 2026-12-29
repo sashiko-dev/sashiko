@@ -23,7 +23,7 @@ pub(super) use parent::CacheParent;
 use turn::Turn;
 
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -54,9 +54,49 @@ const SETUP: Duration = Duration::from_secs(30);
 const CLEANUP: Duration = Duration::from_secs(2);
 const CLEANUP_SLACK: Duration = Duration::from_secs(1);
 const BLOCKING_JSON: usize = 64 * 1024;
+// Codex validates turn/start in Unicode scalar values. The injection
+// chunk size is a byte budget, not a limit on ordinary prompts.
+const MAX_TURN_INPUT_CHARS: usize = 1 << 20;
+const INJECT_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_DISABLED_TOOL_REJECTIONS: usize = 8;
 const DISABLED_TOOL_LIMIT: &str = "Codex repeatedly called tools after tools were disabled";
 const DISABLED_TOOL_REPLY: &str = r#"{"error":"Tools are disabled on this turn. Do not call any tools; provide your final response directly."}"#;
+
+fn split_turn_input(prompt: &str) -> (Vec<&str>, &str) {
+    split_turn_input_with_limits(prompt, MAX_TURN_INPUT_CHARS, INJECT_CHUNK_BYTES)
+}
+
+fn split_turn_input_with_limits(
+    prompt: &str,
+    max_turn_chars: usize,
+    chunk_bytes: usize,
+) -> (Vec<&str>, &str) {
+    debug_assert!(chunk_bytes >= 4 && chunk_bytes <= max_turn_chars);
+    if prompt.len() <= max_turn_chars {
+        return (Vec::new(), prompt);
+    }
+    let mut chunks = Vec::new();
+    let mut rest = prompt;
+    let mut remaining = prompt.chars().count();
+    while remaining > max_turn_chars {
+        let end = rest.floor_char_boundary(chunk_bytes);
+        let prefix = &rest[..end];
+        let min_split = prefix.ceil_char_boundary(end / 2);
+        let split = prefix[min_split..]
+            .rfind("\n\n")
+            .map(|pos| min_split + pos + 2)
+            .or_else(|| {
+                prefix[min_split..]
+                    .rfind('\n')
+                    .map(|pos| min_split + pos + 1)
+            })
+            .unwrap_or(end);
+        remaining -= rest[..split].chars().count();
+        chunks.push(&rest[..split]);
+        rest = &rest[split..];
+    }
+    (chunks, rest)
+}
 
 fn progress_timeout(deadline: Option<Instant>) -> Duration {
     deadline
@@ -1089,6 +1129,39 @@ fn event_frame_label(event: &Value) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum IdleCheck<'a> {
+    Parked(Option<&'a Mutex<SocketTrace>>),
+    Injection,
+}
+
+// Parked threads need stable trace labels. Before turn/start, retain the
+// actual transport error as well so backoff can classify a disconnect.
+#[derive(Debug)]
+pub(super) enum IdleError {
+    Closed,
+    Socket(anyhow::Error),
+    NotIdle,
+}
+
+impl IdleError {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Closed => "socket_closed",
+            Self::Socket(_) => "socket_error",
+            Self::NotIdle => "socket_not_idle",
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Closed => transient("Codex daemon disconnected during prompt injection"),
+            Self::Socket(error) => error,
+            Self::NotIdle => anyhow::anyhow!("Codex not idle after prompt injection"),
+        }
+    }
+}
+
 struct ParkError {
     reason: &'static str,
     thread_id: Option<String>,
@@ -1266,9 +1339,9 @@ impl Thread {
                     }
                     frame = self.client.socket.next() => {
                         parked_frames += 1;
-                        if let Err((reason, label)) = self.idle_frame(frame).await {
+                        if let Err((error, label)) = self.idle_frame(frame, IdleCheck::Parked(None)).await {
                             return Err(ParkError {
-                                reason,
+                                reason: error.label(),
                                 thread_id: Some(self.id),
                                 other_frames: parked_frames,
                                 last_frame: Some(label),
@@ -1316,14 +1389,28 @@ impl Thread {
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => Err("socket_timeout"),
-            result = self.check_idle(trace.as_deref()) => result,
+            result = self.check_idle(IdleCheck::Parked(trace.as_deref())) => result.map_err(|e| e.label()),
         }
+    }
+
+    // The notification confirming a route change can follow its RPC
+    // acknowledgement. Accept it only while appending to that route,
+    // never as evidence that a parked thread is still idle.
+    fn confirms_route(&self, event: &Value) -> bool {
+        event.get("id").is_none()
+            && event["params"]["threadId"] == self.id
+            && matches!(
+                observed_settings_change(event, &self.id),
+                Some(SettingsChange::Effort(effort)) if self.effort.as_deref() == Some(&effort)
+            )
+            && check_model(&event["params"], &self.model).is_ok()
     }
 
     async fn idle_frame(
         &self,
         frame: Option<Result<Message, WsError>>,
-    ) -> Result<&'static str, (&'static str, &'static str)> {
+        check: IdleCheck<'_>,
+    ) -> Result<&'static str, (IdleError, &'static str)> {
         let raw = raw_frame_label(&frame);
         match frame {
             // Tungstenite queues the pong and flushes it on the next poll.
@@ -1331,26 +1418,29 @@ impl Thread {
             Some(Ok(Message::Text(text))) => {
                 let event = Client::decode(text)
                     .await
-                    .map_err(|_| ("socket_not_idle", "invalid_json"))?;
+                    .map_err(|_| (IdleError::NotIdle, "invalid_json"))?;
                 let label = event_frame_label(&event);
-                if idle_notification(&event, &self.id, self.interrupted.as_ref()) {
+                if idle_notification(&event, &self.id, self.interrupted.as_ref())
+                    || (matches!(check, IdleCheck::Injection) && self.confirms_route(&event))
+                {
                     Ok(label)
                 } else {
-                    Err(("socket_not_idle", label))
+                    Err((IdleError::NotIdle, label))
                 }
             }
-            None | Some(Ok(Message::Close(_))) => Err(("socket_closed", raw)),
-            Some(Err(_)) => Err(("socket_error", raw)),
-            _ => Err(("socket_not_idle", raw)),
+            None | Some(Ok(Message::Close(_))) => Err((IdleError::Closed, raw)),
+            Some(Err(e)) => Err((IdleError::Socket(socket_error("receive", e)), raw)),
+            _ => Err((IdleError::NotIdle, raw)),
         }
     }
 
     /// The decoder may still hold a partial frame at handoff. Require
     /// a round trip before sending a delta.
-    pub(super) async fn check_idle(
-        &mut self,
-        trace: Option<&Mutex<SocketTrace>>,
-    ) -> Result<(), &'static str> {
+    pub(super) async fn check_idle(&mut self, check: IdleCheck<'_>) -> Result<(), IdleError> {
+        let trace = match check {
+            IdleCheck::Parked(trace) => trace,
+            IdleCheck::Injection => None,
+        };
         let nonce = uuid::Uuid::new_v4();
         if let Some(trace) = trace {
             lock_unpoisoned(trace).phase("ping_send");
@@ -1359,7 +1449,7 @@ impl Thread {
             .socket
             .send(Message::Ping(nonce.as_bytes().to_vec().into()))
             .await
-            .map_err(|_| "socket_error")?;
+            .map_err(|e| IdleError::Socket(socket_error("ping", e)))?;
         if let Some(trace) = trace {
             let mut trace = lock_unpoisoned(trace);
             trace.ping_sent_ms = Some(trace.started.elapsed().as_millis());
@@ -1380,10 +1470,10 @@ impl Thread {
             if let Some(trace) = trace {
                 lock_unpoisoned(trace).record_frame(raw_frame_label(&frame));
             }
-            let result = self.idle_frame(frame).await;
+            let result = self.idle_frame(frame, check).await;
             if let Some(trace) = trace {
-                let label = match result {
-                    Ok(label) | Err((_, label)) => label,
+                let label = match &result {
+                    Ok(label) | Err((_, label)) => *label,
                 };
                 lock_unpoisoned(trace).last_frame = Some(label);
             }
@@ -1736,6 +1826,99 @@ impl Thread {
         self.run_until_with_tools(prompt, attempt, stop, true).await
     }
 
+    // Probe after each append, on the task about to write the next
+    // request. Include frames that followed the pong in the same read.
+    async fn check_injection(&mut self, after_append: bool) -> Result<()> {
+        timeout(SETUP, async {
+            if after_append {
+                self.check_idle(IdleCheck::Injection)
+                    .await
+                    .map_err(IdleError::into_error)?;
+            }
+            while let Some(frame) =
+                tokio::task::unconstrained(self.client.socket.next()).now_or_never()
+            {
+                self.idle_frame(frame, IdleCheck::Injection)
+                    .await
+                    .map_err(|(e, _)| e.into_error())?;
+                tokio::task::consume_budget().await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| transient("Codex prompt injection validation timed out"))?
+    }
+
+    async fn inject_chunk(
+        &mut self,
+        chunk: String,
+        after_append: bool,
+        attempt: &mut Attempt,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut params = json!({
+            "threadId": self.id,
+            "items": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                }],
+            }],
+        });
+        params["items"][0]["content"][0]["text"] = Value::String(chunk);
+        let (id, request) = self.client.request("thread/inject_items", params);
+        let encoded = tokio::select! {
+            biased;
+            _ = stop.changed() => bail!("Codex is shutting down"),
+            result = attempt.encode_input(request) => result?,
+        };
+        let mut settings = SettingsUpdates::default();
+        let call = run_subprocess(stop.clone(), async {
+            self.check_injection(after_append).await?;
+            timeout(
+                SETUP,
+                self.client.exchange(
+                    "thread/inject_items",
+                    id,
+                    encoded,
+                    |event: Option<(Value, usize)>| {
+                        if let Some((event, _)) = &event {
+                            turn::addressed(
+                                event,
+                                &self.id,
+                                attempt.program.is_some(),
+                                &self.model,
+                                attempt.requested_effort.as_deref(),
+                            )?;
+                            ensure!(
+                                event["method"] == "thread/settings/updated"
+                                    || idle_notification(
+                                        event,
+                                        &self.id,
+                                        self.interrupted.as_ref()
+                                    ),
+                                "Codex not idle during prompt injection"
+                            );
+                            settings.record(event, &self.id);
+                        }
+                        ignore_notification(event)
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| transient("Codex thread/inject_items timed out"))?
+        });
+        let result = CONVERSATION.scope(attempt.conversation, call).await;
+        settings.apply(self, Some(attempt));
+        result?;
+        ensure!(
+            !self.settings_stale,
+            "Codex thread settings changed during prompt injection"
+        );
+        Ok(())
+    }
+
     async fn run_until_with_tools(
         mut self,
         prompt: String,
@@ -1744,31 +1927,104 @@ impl Thread {
         allow_tools: bool,
     ) -> Reply {
         // Only detach the actual submission. If the caller goes away while
-        // encoding a large prompt, the encoder has no socket to write to.
+        // encoding or injecting a large prompt, the encoder has no socket to
+        // write to and no model turn has started yet.
         ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
         self.reusable = false;
-        self.interrupted = None;
         if !attempt.continued {
             attempt.cache_parent = Some(self.cache_parent);
         }
+        attempt.thread_id = Some(self.id.clone());
+        attempt.observed_effort.clone_from(&self.effort);
+        // Only the explicit requirement constrains daemon updates. Snapshot
+        // it once before sending input, independently of observed settings.
+        if self.effort_required {
+            attempt.requested_effort.clone_from(&self.effort);
+        }
+        let (final_prompt, injected) = if prompt.len() <= MAX_TURN_INPUT_CHARS {
+            (prompt, false)
+        } else {
+            // Counting Unicode scalars and finding boundaries scans the
+            // entire transcript. Pass offsets back, not a second copy.
+            let (prompt, lengths) = tokio::select! {
+                biased;
+                _ = stop.changed() => bail!("Codex is shutting down"),
+                result = tokio::task::spawn_blocking(move || {
+                    let (chunks, _) = split_turn_input(&prompt);
+                    let lengths = chunks.into_iter().map(str::len).collect::<Vec<_>>();
+                    (prompt, lengths)
+                }) => result?,
+            };
+            let mut start = 0;
+            for len in lengths {
+                let end = start + len;
+                if let Err(err) = self
+                    .inject_chunk(
+                        prompt[start..end].to_owned(),
+                        start != 0,
+                        &mut attempt,
+                        &mut stop,
+                    )
+                    .await
+                {
+                    if !*stop.borrow() {
+                        attempt.outcome = "setup_error";
+                    }
+                    return Err(err);
+                }
+                start = end;
+            }
+            if start == 0 {
+                (prompt, false)
+            } else {
+                (prompt[start..].to_owned(), true)
+            }
+        };
         let mut params = json!({"threadId":self.id, "input":[{"type":"text"}]});
+        if injected {
+            // A pong is not a settings lock. Pin the requested route on
+            // the actual model turn, even if settings change at submission.
+            params["model"] = json!(self.model);
+            if let Some(effort) = &attempt.requested_effort {
+                params["effort"] = json!(effort);
+            }
+        }
         // The saved Daybreak setting applies only to persistent threads.
         // Each turn requests its route's program; the server authorizes it.
         if let Some(program) = attempt.program {
             params["cyberAccessProgram"] = json!(program);
         }
-        params["input"][0]["text"] = Value::String(prompt);
+        params["input"][0]["text"] = Value::String(final_prompt);
         let (id, request) = self.client.request("turn/start", params);
         let encoded = tokio::select! {
             biased;
             _ = stop.changed() => bail!("Codex is shutting down"),
-            result = attempt.encode_start(request) => result?,
+            result = attempt.encode_input(request) => result?,
         };
-        attempt.thread_id = Some(self.id.clone());
-        let (dispatch, rx) = Dispatch::new(attempt);
+        let (mut dispatch, rx) = Dispatch::new(attempt);
         // Hold the shutdown subscription through interrupt acknowledgement.
         // Even a dropped caller needs the turn/start reply to name its turn.
         tokio::spawn(LOG_CONTEXT.scope(get_log_prefix(), async move {
+            // Do not yield to another task between the last validation
+            // and submission. Interrupted call IDs remain valid until then.
+            if injected && let Some(reply) = dispatch.reply.as_mut() {
+                let result = tokio::select! {
+                    biased;
+                    _ = reply.closed() => return,
+                    result = run_subprocess(stop.clone(), self.check_injection(true)) => result,
+                };
+                if let Err(error) = result {
+                    if !*stop.borrow() {
+                        dispatch.attempt.outcome = "setup_error";
+                    }
+                    drop(dispatch.attempt);
+                    drop(dispatch.admission);
+                    if let Some(reply) = dispatch.reply {
+                        let _ = reply.send((Err(error), None));
+                    }
+                    return;
+                }
+            }
             if dispatch
                 .reply
                 .as_ref()
@@ -1777,6 +2033,7 @@ impl Thread {
             {
                 return;
             }
+            self.interrupted = None;
             let stage = dispatch.attempt.conversation;
             let mut slot = Slot {
                 dispatch: Some(dispatch),
@@ -1858,11 +2115,6 @@ impl Thread {
             .context("missing Codex dispatch")?
             .attempt;
         let has_next_route = attempt.has_next_route;
-        attempt.observed_effort.clone_from(&self.effort);
-        // The primary's account default alone is only informational.
-        if self.effort_required {
-            attempt.requested_effort.clone_from(&self.effort);
-        }
         // The daemon can send notifications before the turn ID is known.
         let mut startup = Startup {
             thread: &self.id,
@@ -2399,5 +2651,43 @@ mod remote_error_tests {
                 assert!(matches!(class, AiErrorClass::Fatal));
             }
         }
+    }
+
+    #[test]
+    fn split_turn_input_preserves_boundaries_and_utf8() {
+        let small = "a".repeat(24);
+        let (chunks, tail) = split_turn_input_with_limits(&small, 24, 16);
+        assert!(chunks.is_empty());
+        assert_eq!(tail, small);
+
+        let mut exact = "🦀".repeat(MAX_TURN_INPUT_CHARS);
+        assert!(split_turn_input(&exact).0.is_empty());
+        exact.push('x');
+        let (chunks, tail) = split_turn_input(&exact);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len() + tail.len(), exact.len());
+        assert!(tail.chars().count() <= MAX_TURN_INPUT_CHARS);
+
+        // Prefers paragraph (\n\n) boundaries in the second half of each chunk.
+        let blocks =
+            "<user>\nalpha\n</user>\n\n<assistant>\nbeta\n</assistant>\n\n<user>\ngamma\n</user>\n";
+        let (chunks, tail) = split_turn_input_with_limits(blocks, 36, 28);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 28));
+        assert!(chunks[0].ends_with("\n\n"));
+        assert!(!tail.is_empty() && tail.len() <= 36);
+        let mut reassembled = chunks.concat();
+        reassembled.push_str(tail);
+        assert_eq!(reassembled, blocks);
+
+        // Falls back cleanly on unbroken multi-byte UTF-8 without panicking.
+        let emoji = "🦀".repeat(25); // 100 bytes
+        let (chunks, tail) = split_turn_input_with_limits(&emoji, 24, 14);
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 14));
+        assert!(!tail.is_empty() && tail.chars().count() <= 24);
+        let mut reassembled = chunks.concat();
+        reassembled.push_str(tail);
+        assert_eq!(reassembled, emoji);
     }
 }

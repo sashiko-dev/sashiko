@@ -652,6 +652,13 @@ the full prompt. A retry after malformed JSON can reuse an idle thread
 only with a fresh token total after the last tool call.
 Even with `--resume`, earlier text-protocol responses are not reused.
 
+Sashiko sends the review prompt as user input after checking the thread
+settings. Inputs up to 1,048,576 Unicode characters use a single
+`turn/start`. For longer inputs, `thread/inject_items` appends leading
+chunks without starting model turns. If an append fails or the settings
+become uncertain, Sashiko discards the thread without submitting the
+remainder.
+
 Independent stages fork separate ephemeral threads from an empty,
 named Codex session. Reusing the same parent across runs gives matching
 prompts the same cache routing key. Codex controls cache hits and
