@@ -118,6 +118,11 @@ auditable.
       self-explanatory config, deployment, mailing-list, or email-policy
       additions do not need extra rationale), or missing unit test coverage for
       new behavior.
+    - Commit-structure problems: a feature commit that bundles unrelated
+      behavior changes (for example mixing a Sashiko self-review prompt rule
+      with an unrelated code change) and should be split into separate,
+      self-sufficient commits. This is a Medium request-splitting finding, not
+      a Low hygiene note.
 
 ## Low
 
