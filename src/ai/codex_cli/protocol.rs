@@ -38,6 +38,7 @@ use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error as WsError, Message, error::ProtocolError, protocol::WebSocketConfig},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
 use super::{Attempt, CodexRoute, CyberTier, ModelSnapshot, Tokens, lock_unpoisoned};
@@ -179,6 +180,44 @@ pub(super) struct Client {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
     home: Option<PathBuf>,
+    // A confirmed interrupt can still have usage in flight on this socket.
+    interrupted_usage: Option<Box<InterruptedUsage>>,
+}
+
+struct InterruptedUsage {
+    attempt: Attempt,
+    billed: Option<Tokens>,
+    latest: Option<Tokens>,
+}
+
+impl InterruptedUsage {
+    fn observe(&mut self, event: &Value) -> bool {
+        let p = &event["params"];
+        if event["method"] != "thread/tokenUsage/updated"
+            || event.get("id").is_some()
+            || p["threadId"].as_str() != self.attempt.thread_id.as_deref()
+            || p["turnId"].as_str() != self.attempt.turn_id.as_deref()
+            || p.get("turn").is_some()
+        {
+            return false;
+        }
+        if turn::update_usage(
+            &mut self.latest,
+            &mut self.attempt.last_call,
+            &p["tokenUsage"],
+        )
+        .is_none()
+        {
+            return false;
+        }
+        // Keep one charge for all late snapshots, relative to what was
+        // published when the interrupt completed, not to the last update.
+        self.attempt.tokens = self
+            .latest
+            .and_then(|total| total.since(self.billed))
+            .filter(|n| n.has_progress());
+        true
+    }
 }
 
 fn transient(message: impl Into<String>) -> anyhow::Error {
@@ -499,6 +538,7 @@ impl Client {
             socket,
             next_id: 1,
             home: None,
+            interrupted_usage: None,
         };
         let info = json!({"name": "sashiko", "version": env!("CARGO_PKG_VERSION")});
         // Thread starts are broadcast to every client and can include a
@@ -756,8 +796,16 @@ impl Client {
                 ensure!(msg["result"].is_object(), "invalid Codex {method} response");
                 return Ok(msg["result"].take());
             }
-            notify.handle(Some((msg, bytes))).await?;
+            if !self.observe_interrupted_usage(&msg) {
+                notify.handle(Some((msg, bytes))).await?;
+            }
         }
+    }
+
+    fn observe_interrupted_usage(&mut self, event: &Value) -> bool {
+        self.interrupted_usage
+            .as_mut()
+            .is_some_and(|usage| usage.observe(event))
     }
 }
 
@@ -1218,16 +1266,6 @@ struct Reclaim {
     trace: Option<Arc<Mutex<SocketTrace>>>,
 }
 
-// A dropped JoinHandle detaches the task. After reclaim, dropping the
-// sender no longer stops the reader, which may still be waiting for a pong.
-struct AbortReader(tokio::task::AbortHandle);
-
-impl Drop for AbortReader {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub(super) struct SocketTrace {
     conversation: Option<uuid::Uuid>,
     thread_id: Option<String>,
@@ -1299,7 +1337,8 @@ impl ParkedThread {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let trace = tracing::enabled!(target: "sashiko::ai::wait", tracing::Level::DEBUG)
             .then(|| Arc::new(Mutex::new(SocketTrace::new(conversation))));
-        let _abort = AbortReader(self.reader.abort_handle());
+        // Once reclaimed, dropping the sender no longer stops the reader.
+        let mut reader = AbortOnDropHandle::new(self.reader);
         // A reader that has already stopped carries the reason for replay.
         let _ = self.reclaim.send(Reclaim {
             route: route.clone(),
@@ -1308,10 +1347,14 @@ impl ParkedThread {
             trace: trace.clone(),
         });
         let work = async {
-            timeout_at(deadline, self.reader)
-                .await
-                .map_err(|_| ParkError::reason("socket_timeout"))?
-                .unwrap_or_else(|_| Err(ParkError::reason("socket_error")))
+            if let Ok(result) = timeout_at(deadline, &mut reader).await {
+                return result.unwrap_or_else(|_| Err(ParkError::reason("socket_error")));
+            }
+            // Settle late charges before a replay can finish. The reader
+            // may have returned the thread as we aborted it.
+            reader.abort();
+            drop(reader.await);
+            Err(ParkError::reason("socket_timeout"))
         };
         let Some(trace) = trace else {
             return work.await.map_err(|err| err.reason);
@@ -1433,7 +1476,7 @@ impl Thread {
     }
 
     async fn idle_frame(
-        &self,
+        &mut self,
         frame: Option<Result<Message, WsError>>,
         check: IdleCheck<'_>,
     ) -> Result<&'static str, (IdleError, &'static str)> {
@@ -1446,7 +1489,8 @@ impl Thread {
                     .await
                     .map_err(|_| (IdleError::NotIdle, "invalid_json"))?;
                 let label = event_frame_label(&event);
-                if idle_notification(&event, &self.id, self.interrupted.as_ref())
+                if self.client.observe_interrupted_usage(&event)
+                    || idle_notification(&event, &self.id, self.interrupted.as_ref())
                     || (matches!(check, IdleCheck::Injection) && self.confirms_route(&event))
                 {
                     Ok(label)
@@ -1920,6 +1964,40 @@ impl Thread {
         Ok(())
     }
 
+    async fn check_submission(
+        &mut self,
+        injected: bool,
+        stop: &mut watch::Receiver<bool>,
+        dispatch: &mut Dispatch,
+    ) -> Result<()> {
+        let reply = dispatch.reply.as_mut().context("missing Codex reply")?;
+        if injected {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => bail!("Codex turn cancelled"),
+                result = run_subprocess(stop.clone(), self.check_injection(true)) => result?,
+            }
+        }
+        ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
+        ensure!(!reply.is_closed(), "Codex turn cancelled");
+        Ok(())
+    }
+
+    // Consume the thread before releasing admission or notifying the
+    // caller. Only a successful handoff may retain the late usage tracker.
+    fn into_handoff(
+        self,
+        stop: &watch::Receiver<bool>,
+        result: Result<AiResponse>,
+    ) -> Result<ParkedThread> {
+        ensure!(!*stop.borrow(), "Codex is shutting down");
+        if !self.reusable {
+            result?;
+            bail!("Codex final turn interruption not confirmed");
+        }
+        Ok(self.park())
+    }
+
     async fn run_until_with_tools(
         mut self,
         prompt: String,
@@ -2008,30 +2086,21 @@ impl Thread {
         tokio::spawn(LOG_CONTEXT.scope(get_log_prefix(), async move {
             // Do not yield to another task between the last validation
             // and submission. Interrupted call IDs remain valid until then.
-            if injected && let Some(reply) = dispatch.reply.as_mut() {
-                let result = tokio::select! {
-                    biased;
-                    _ = reply.closed() => return,
-                    result = run_subprocess(stop.clone(), self.check_injection(true)) => result,
-                };
-                if let Err(error) = result {
-                    if !*stop.borrow() {
-                        dispatch.attempt.outcome = "setup_error";
-                    }
-                    drop(dispatch.attempt);
-                    drop(dispatch.admission);
-                    if let Some(reply) = dispatch.reply {
-                        let _ = reply.send((Err(error), None));
-                    }
-                    return;
-                }
-            }
-            if dispatch
-                .reply
-                .as_ref()
-                .is_none_or(oneshot::Sender::is_closed)
-                || *stop.borrow_and_update()
+            if let Err(error) = self
+                .check_submission(injected, &mut stop, &mut dispatch)
+                .await
             {
+                // No turn/start acknowledgement will settle the interrupted
+                // turn. Publish its usage before releasing the new dispatch.
+                drop(self.client.interrupted_usage.take());
+                if !*stop.borrow() && dispatch.reply.as_ref().is_some_and(|r| !r.is_closed()) {
+                    dispatch.attempt.outcome = "setup_error";
+                }
+                drop(dispatch.attempt);
+                drop(dispatch.admission);
+                if let Some(reply) = dispatch.reply {
+                    let _ = reply.send((Err(error), None));
+                }
                 return;
             }
             self.interrupted = None;
@@ -2055,16 +2124,8 @@ impl Thread {
                 } = *handoff;
                 // Publish the old turn's charges before waking synthesis.
                 drop(attempt);
+                let ready = self.into_handoff(&stop, result);
                 drop(_admission);
-                let ready = if *stop.borrow() {
-                    Err(anyhow::anyhow!("Codex is shutting down"))
-                } else if self.reusable {
-                    Ok(self.park())
-                } else {
-                    Err(result.err().unwrap_or_else(|| {
-                        anyhow::anyhow!("Codex final turn interruption not confirmed")
-                    }))
-                };
                 let _ = reply.send(ready);
             } else if let Some(Dispatch {
                 mut attempt,
@@ -2135,6 +2196,18 @@ impl Thread {
                 .exchange("turn/start", request_id, encoded, &mut startup),
         )
         .await;
+        // Account for the previous turn before billing any notifications
+        // buffered for the new one, including on a rejected turn/start.
+        if let Some(usage) = self.client.interrupted_usage.take() {
+            self.usage = usage.latest;
+            // Late progress closes the interrupted turn's gap, but not
+            // a new one opened by switching models for synthesis.
+            if usage.attempt.tokens.is_some_and(Tokens::has_progress)
+                && self.model == usage.attempt.model
+            {
+                self.usage_gap = false;
+            }
+        }
         let Startup {
             mut early,
             mut failure,
@@ -2188,6 +2261,15 @@ impl Thread {
                 return Err(error.into());
             }
             ensure!(stopped, "Codex final turn interruption not confirmed");
+            let mut attempt = handoff.attempt.interruption();
+            self.identify_interruption(&mut attempt, &turn);
+            attempt.program = handoff.attempt.program;
+            attempt.unattributed = self.usage_gap;
+            self.client.interrupted_usage = Some(Box::new(InterruptedUsage {
+                attempt,
+                billed: self.usage,
+                latest: self.usage,
+            }));
             self.reusable = true;
             return response;
         }
@@ -2250,6 +2332,13 @@ impl Thread {
         response
     }
 
+    fn identify_interruption(&self, attempt: &mut Attempt, turn: &Turn) {
+        attempt.model.clone_from(&self.model);
+        attempt.observed_effort.clone_from(&self.effort);
+        attempt.thread_id = Some(self.id.clone());
+        attempt.turn_id = Some(turn.id.clone());
+    }
+
     fn account_interruption(
         &mut self,
         handoff: &mut tools::Handoff,
@@ -2258,12 +2347,9 @@ impl Thread {
     ) {
         if usage.tokens().is_some_and(Tokens::has_progress) {
             self.usage = turn.latest_total();
-            let attempt = &mut handoff.attempt;
-            attempt.model.clone_from(&self.model);
-            attempt.observed_effort.clone_from(&self.effort);
-            attempt.thread_id = Some(self.id.clone());
-            attempt.turn_id = Some(turn.id.clone());
-            usage.apply(attempt);
+            self.usage_gap = false;
+            self.identify_interruption(&mut handoff.attempt, turn);
+            usage.apply(&mut handoff.attempt);
         }
     }
 
@@ -2571,6 +2657,34 @@ pub(super) fn relevant_notification(event: &Value) -> bool {
 mod remote_error_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn parked_socket_timeout_settles_usage_before_replay() {
+        let route = crate::ai::codex_cli::tests::route(None);
+        let usage = crate::ai::codex_cli::usage::RequestUsage::new();
+        let mut late = Attempt::new(&route, &Default::default()).interruption();
+        usage.track(&mut late);
+        late.tokens = Tokens::parse(&json!({"inputTokens":40,"outputTokens":5}));
+
+        // Hold an unreported charge until the caller cancels the reader.
+        // The reader's own probe deadline must not win the race here.
+        let (reclaim, requested) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let _late = late;
+            requested.await.unwrap();
+            std::future::pending().await
+        });
+        let parked = ParkedThread { reclaim, reader };
+        assert_eq!(
+            parked.resume(&route, true, None).await.err(),
+            Some("socket_timeout")
+        );
+
+        // A replay can finish immediately, without yielding to the reader.
+        let mut response = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(usage.finish(&mut response).len(), 1);
+        assert_eq!(response.usage.unwrap().total_tokens, 45);
+    }
+
     #[test]
     fn interrupt_bookkeeping_is_bounded_independently_of_tool_budget() {
         let mut tools = InterruptedTools {
@@ -2585,6 +2699,45 @@ mod remote_error_tests {
         tools.remember(json!("extra"));
         assert!(tools.overflowed);
         assert_eq!(tools.requests.len(), InterruptedTools::MAX_IDS);
+    }
+
+    #[test]
+    fn interrupted_usage_accepts_only_matching_monotonic_notifications() {
+        let route = crate::ai::codex_cli::tests::route(None);
+        let mut attempt = Attempt::new(&route, &Default::default()).interruption();
+        attempt.thread_id = Some("a".into());
+        attempt.turn_id = Some("one".into());
+        let billed = Tokens::parse(&json!({"inputTokens":100,"outputTokens":10}));
+        let mut usage = InterruptedUsage {
+            attempt,
+            billed,
+            latest: billed,
+        };
+        let event = json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"a", "turnId":"one",
+            "tokenUsage":{"total":{"inputTokens":140,"outputTokens":15}}
+        }});
+        for (path, value) in [
+            ("/method", json!("turn/started")),
+            ("/params/threadId", json!("b")),
+            ("/params/turnId", json!("two")),
+            ("/params/tokenUsage/total/inputTokens", json!(99)),
+            ("/params/tokenUsage/total/outputTokens", Value::Null),
+        ] {
+            let mut bad = event.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!usage.observe(&bad), "{path}");
+        }
+        let mut request = event.clone();
+        request["id"] = json!(1);
+        assert!(!usage.observe(&request));
+        assert!(usage.attempt.tokens.is_none());
+        assert!(usage.observe(&event));
+        let mut later = event.clone();
+        later["params"]["tokenUsage"]["total"]["outputTokens"] = json!(20);
+        assert!(usage.observe(&later));
+        assert!(!usage.observe(&event));
+        assert_eq!(usage.attempt.tokens.unwrap().usage().total_tokens, 50);
     }
 
     #[test]

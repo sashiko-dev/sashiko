@@ -105,24 +105,34 @@ impl Usage {
     }
 }
 
+// A repeated total can fill in missing details but cannot certify a new
+// billing boundary. Reject malformed or regressing totals without losing
+// the last coherent snapshot, including after an interrupt.
+pub(super) fn update_usage(
+    latest: &mut Option<Tokens>,
+    last: &mut Option<Tokens>,
+    usage: &Value,
+) -> Option<Tokens> {
+    let total = Tokens::parse(&usage["total"])?;
+    let delta = total.since(*latest)?;
+    if delta.has_progress() {
+        *latest = Some(total);
+        *last = Tokens::parse(&usage["last"]);
+    } else if let Some(previous) = latest {
+        previous.fill_missing(total);
+        if let Some(detail) = Tokens::parse(&usage["last"]) {
+            last.get_or_insert(detail).fill_missing(detail);
+        }
+    }
+    Some(delta)
+}
+
 impl Meter {
     fn update(&mut self, usage: &Value) {
-        if let Some(total) = Tokens::parse(&usage["total"])
-            && let Some(delta) = total.since(self.total)
-        {
-            if delta.has_progress() {
-                self.total = Some(total);
-                self.last = Tokens::parse(&usage["last"]);
-                self.fresh = true;
-            } else if let Some(previous) = &mut self.total {
-                // A repeated total cannot certify a new billing boundary.
-                previous.fill_missing(total);
-                if let Some(last) = Tokens::parse(&usage["last"]) {
-                    self.last.get_or_insert(last).fill_missing(last);
-                }
-            }
-        } else {
-            self.fresh = false;
+        match update_usage(&mut self.total, &mut self.last, usage) {
+            Some(delta) if delta.has_progress() => self.fresh = true,
+            Some(_) => {}
+            None => self.fresh = false,
         }
     }
 
