@@ -47,6 +47,7 @@ pub enum ProjectId {
     #[serde(rename = "binutils-gdb")]
     BinutilsGdb,
     Openjdk,
+    Cpython,
 }
 
 const NETWORK_URL_SCHEMES: [&str; 4] = ["https", "http", "git", "ssh"];
@@ -160,6 +161,7 @@ impl ProjectId {
             ProjectId::Llvm => "llvm",
             ProjectId::BinutilsGdb => "binutils-gdb",
             ProjectId::Openjdk => "openjdk",
+            ProjectId::Cpython => "cpython",
         }
     }
 
@@ -175,6 +177,7 @@ impl ProjectId {
             ProjectId::Llvm => "LLVM",
             ProjectId::BinutilsGdb => "binutils-gdb",
             ProjectId::Openjdk => "OpenJDK",
+            ProjectId::Cpython => "CPython",
         }
     }
 
@@ -187,7 +190,7 @@ impl ProjectId {
             | ProjectId::E2fsprogs
             | ProjectId::BinutilsGdb
             | ProjectId::Openjdk => "master",
-            ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm => "main",
+            ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm | ProjectId::Cpython => "main",
         }
     }
 
@@ -229,6 +232,15 @@ impl ProjectId {
                     _ => false,
                 }
             }
+            ProjectId::Cpython => {
+                let Some((host, path)) = network_repo_parts(&url) else {
+                    return false;
+                };
+                match host.as_str() {
+                    "github.com" => path == "python/cpython",
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -252,6 +264,7 @@ impl ProjectId {
             ProjectId::Llvm => "llvm",
             ProjectId::BinutilsGdb => "binutils-gdb",
             ProjectId::Openjdk => "openjdk",
+            ProjectId::Cpython => "cpython",
         }
     }
 
@@ -269,7 +282,8 @@ impl ProjectId {
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
             | ProjectId::BinutilsGdb
-            | ProjectId::Openjdk => false,
+            | ProjectId::Openjdk
+            | ProjectId::Cpython => false,
         }
     }
 
@@ -291,7 +305,8 @@ impl ProjectId {
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
             | ProjectId::BinutilsGdb
-            | ProjectId::Openjdk => crate::authority::TrustedBots(&[]),
+            | ProjectId::Openjdk
+            | ProjectId::Cpython => crate::authority::TrustedBots(&[]),
         }
     }
 
@@ -308,6 +323,7 @@ impl ProjectId {
             ProjectId::Llvm => "projects/llvm/mailing_lists.toml",
             ProjectId::BinutilsGdb => "projects/binutils-gdb/mailing_lists.toml",
             ProjectId::Openjdk => "projects/openjdk/mailing_lists.toml",
+            ProjectId::Cpython => "projects/cpython/mailing_lists.toml",
         }
     }
 
@@ -324,6 +340,7 @@ impl ProjectId {
             ProjectId::Llvm => "projects/llvm/bugs_access.toml",
             ProjectId::BinutilsGdb => "projects/binutils-gdb/bugs_access.toml",
             ProjectId::Openjdk => "projects/openjdk/bugs_access.toml",
+            ProjectId::Cpython => "projects/cpython/bugs_access.toml",
         }
     }
 
@@ -371,6 +388,10 @@ impl ProjectId {
                 url: "https://github.com/openjdk/jdk.git",
                 seed: Seed::None,
             },
+            ProjectId::Cpython => Upstream {
+                url: "https://github.com/python/cpython.git",
+                seed: Seed::None,
+            },
         }
     }
 }
@@ -415,7 +436,10 @@ impl ReviewProfile {
     pub(crate) fn normalizes_commit_trailers(self) -> bool {
         !matches!(
             self,
-            Self::Project(ProjectId::Gcc) | Self::Gnome | Self::Project(ProjectId::Openjdk)
+            Self::Project(ProjectId::Gcc)
+                | Self::Gnome
+                | Self::Project(ProjectId::Openjdk)
+                | Self::Project(ProjectId::Cpython)
         )
     }
 
@@ -479,6 +503,7 @@ impl FromStr for ProjectId {
             "llvm" => Ok(ProjectId::Llvm),
             "binutils-gdb" => Ok(ProjectId::BinutilsGdb),
             "openjdk" => Ok(ProjectId::Openjdk),
+            "cpython" => Ok(ProjectId::Cpython),
             _ => Err(UnknownProject(s.to_string())),
         }
     }
@@ -522,6 +547,7 @@ impl ProjectId {
         ProjectId::Llvm,
         ProjectId::BinutilsGdb,
         ProjectId::Openjdk,
+        ProjectId::Cpython,
     ];
 }
 
@@ -575,10 +601,11 @@ mod tests {
                 | ProjectId::E2fsprogs
                 | ProjectId::Llvm
                 | ProjectId::BinutilsGdb
-                | ProjectId::Openjdk => {}
+                | ProjectId::Openjdk
+                | ProjectId::Cpython => {}
             }
         }
-        assert_eq!(ProjectId::ALL.len(), 9);
+        assert_eq!(ProjectId::ALL.len(), 10);
     }
 
     #[test]
@@ -600,6 +627,7 @@ mod tests {
         assert_eq!(ProjectId::Llvm.display_name(), "LLVM");
         assert_eq!(ProjectId::BinutilsGdb.display_name(), "binutils-gdb");
         assert_eq!(ProjectId::Openjdk.display_name(), "OpenJDK");
+        assert_eq!(ProjectId::Cpython.display_name(), "CPython");
     }
 
     #[test]
@@ -655,6 +683,32 @@ mod tests {
             !ProjectId::Openjdk
                 .matches_upstream_url(r"https://bad\user@github.com/openjdk/jdk.git")
         );
+    }
+
+    #[test]
+    fn test_cpython_matches_only_trunk_upstream_urls() {
+        assert!(ProjectId::Cpython.matches_upstream_url("https://github.com/python/cpython.git"));
+        assert!(ProjectId::Cpython.matches_upstream_url("git@github.com:python/cpython.git"));
+        assert!(ProjectId::Cpython.matches_upstream_url("https://github.com/python/cpython"));
+        assert!(
+            ProjectId::Cpython.matches_upstream_url("https://github.com:443/python/cpython.git")
+        );
+        assert!(ProjectId::Cpython.matches_upstream_url("ssh://git@github.com/python/cpython.git"));
+        assert!(
+            !ProjectId::Cpython.matches_upstream_url("https://github.com/python/cpython/pull/123")
+        );
+        assert!(
+            !ProjectId::Cpython.matches_upstream_url("https://github.com/python/cpython/extra")
+        );
+        assert!(!ProjectId::Cpython.matches_upstream_url("https://github.com/python/mypy.git"));
+        assert!(
+            !ProjectId::Cpython.matches_upstream_url("https://attacker.example/python/cpython.git")
+        );
+        assert!(
+            !ProjectId::Cpython
+                .matches_upstream_url("https://example.com/github.com/python/cpython.git")
+        );
+        assert!(!ProjectId::Cpython.matches_upstream_url("file://github.com/python/cpython.git"));
     }
 
     #[test]
@@ -728,6 +782,8 @@ mod tests {
         assert_eq!(holder.kind, ProjectId::BinutilsGdb);
         let holder: Holder = toml::from_str("kind = \"openjdk\"").unwrap();
         assert_eq!(holder.kind, ProjectId::Openjdk);
+        let holder: Holder = toml::from_str("kind = \"cpython\"").unwrap();
+        assert_eq!(holder.kind, ProjectId::Cpython);
         assert!(toml::from_str::<Holder>("kind = \"freebsd\"").is_err());
     }
 }

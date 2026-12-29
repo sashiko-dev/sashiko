@@ -990,6 +990,18 @@ fn release_tag_display_label(project: crate::project::ProjectId, tag: &str) -> O
                     .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
             ok.then(|| tag.to_string())
         }
+        // CPython tags releases as `v<major>.<minor>.<micro>` (for example
+        // `v3.12.0`); pre-releases carry `a`/`b`/`rc` suffixes (`v3.13.0a1`)
+        // and are not final releases.
+        ProjectId::Cpython => {
+            let rest = tag.strip_prefix('v')?;
+            let parts: Vec<&str> = rest.split('.').collect();
+            let ok = parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            ok.then(|| tag.to_string())
+        }
     }
 }
 
@@ -12756,6 +12768,19 @@ F:	net/
             release_tag_display_label(ProjectId::Openjdk, "jdk-21"),
             None
         );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Cpython, "v3.12.0").as_deref(),
+            Some("v3.12.0")
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Cpython, "v3.13.0a1"),
+            None
+        );
+        assert_eq!(
+            release_tag_display_label(ProjectId::Cpython, "v3.14.0rc1"),
+            None
+        );
+        assert_eq!(release_tag_display_label(ProjectId::Cpython, "v3.12"), None);
 
         let meta_resp: serde_json::Value = client
             .get(format!("http://{addr}/api/v1/metadata"))

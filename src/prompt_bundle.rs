@@ -169,6 +169,15 @@ pub fn openjdk_severity_guide() -> &'static str {
         .expect("openjdk/severity.md must exist in prompt bundle")
 }
 
+/// Returns the compiled-in content of `cpython/severity.md`.
+pub fn cpython_severity_guide() -> &'static str {
+    PROMPT_BUNDLE_FILES
+        .iter()
+        .find(|(path, _)| *path == "cpython/severity.md")
+        .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .expect("cpython/severity.md must exist in prompt bundle")
+}
+
 /// Returns the compiled-in severity guide for `project`.
 pub fn severity_guide(project: ProjectId) -> &'static str {
     match project {
@@ -181,6 +190,7 @@ pub fn severity_guide(project: ProjectId) -> &'static str {
         ProjectId::Llvm => llvm_severity_guide(),
         ProjectId::BinutilsGdb => binutils_gdb_severity_guide(),
         ProjectId::Openjdk => openjdk_severity_guide(),
+        ProjectId::Cpython => cpython_severity_guide(),
     }
 }
 
@@ -591,6 +601,30 @@ mod tests {
             assert!(
                 PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
                 "missing binutils-gdb framing file in bundle: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cpython_prompt_bundle_integrity() {
+        let guide = cpython_severity_guide();
+        assert!(guide.contains("# Severity Levels"));
+        assert!(guide.contains("CPython"));
+        assert_eq!(severity_guide(ProjectId::Cpython), cpython_severity_guide());
+
+        let required_framing = [
+            "cpython/review-core.md",
+            "cpython/severity.md",
+            "cpython/false-positive-guide.md",
+            "cpython/inline-template.md",
+            "cpython/maintainers/general.md",
+            "cpython/maintainers/capi-runtime.md",
+            "cpython/maintainers/stdlib-python.md",
+        ];
+        for path in required_framing {
+            assert!(
+                PROMPT_BUNDLE_FILES.iter().any(|(p, _)| *p == path),
+                "missing cpython framing file in bundle: {path}"
             );
         }
     }
