@@ -964,11 +964,65 @@ fn idle_notification(event: &Value, thread: &str) -> bool {
     }
 }
 
+fn raw_frame_label(frame: &Option<Result<Message, WsError>>) -> &'static str {
+    match frame {
+        Some(Ok(Message::Ping(_))) => "ping",
+        Some(Ok(Message::Pong(_))) => "pong",
+        Some(Ok(Message::Text(_))) => "text",
+        Some(Ok(Message::Binary(_))) => "binary",
+        Some(Ok(Message::Close(_))) => "close",
+        Some(Err(_)) => "socket_error",
+        None => "eof",
+        _ => "other",
+    }
+}
+
+fn event_frame_label(event: &Value) -> &'static str {
+    if event.get("id").is_some() {
+        return "rpc";
+    }
+    match event["method"].as_str() {
+        Some("thread/status/changed") => "thread/status/changed",
+        Some("thread/closed") => "thread/closed",
+        Some("thread/started") => "thread/started",
+        Some("thread/name/updated") => "thread/name/updated",
+        Some("thread/settings/updated") => "thread/settings/updated",
+        Some("item/started") => "item/started",
+        Some("item/completed") => "item/completed",
+        Some("turn/started") => "turn/started",
+        Some("turn/completed") => "turn/completed",
+        Some("serverRequest/resolved") => "serverRequest/resolved",
+        Some("error") => "error",
+        Some("account/rateLimits/updated") => "account/rateLimits/updated",
+        Some("skills/changed") => "skills/changed",
+        Some("remoteControl/status/changed") => "remoteControl/status/changed",
+        _ => "text",
+    }
+}
+
+struct ParkError {
+    reason: &'static str,
+    thread_id: Option<String>,
+    other_frames: usize,
+    last_frame: Option<&'static str>,
+}
+
+impl ParkError {
+    fn reason(reason: &'static str) -> Self {
+        Self {
+            reason,
+            thread_id: None,
+            other_frames: 0,
+            last_frame: None,
+        }
+    }
+}
+
 /// Only the reader owns the thread while parked. Dropping the sender on
 /// expiry, eviction or a history mismatch releases the socket, too.
 pub(super) struct ParkedThread {
     reclaim: oneshot::Sender<Reclaim>,
-    reader: tokio::task::JoinHandle<Result<Thread, &'static str>>,
+    reader: tokio::task::JoinHandle<Result<Thread, ParkError>>,
 }
 
 struct Reclaim {
@@ -1023,18 +1077,9 @@ impl SocketTrace {
         self.phase_at = Instant::now();
     }
 
-    fn frame(&mut self, frame: &Option<Result<Message, WsError>>) {
+    fn record_frame(&mut self, label: &'static str) {
         self.other_frames += 1;
-        self.last_frame = Some(match frame {
-            Some(Ok(Message::Ping(_))) => "ping",
-            Some(Ok(Message::Pong(_))) => "pong",
-            Some(Ok(Message::Text(_))) => "text",
-            Some(Ok(Message::Binary(_))) => "binary",
-            Some(Ok(Message::Close(_))) => "close",
-            Some(Err(_)) => "socket_error",
-            None => "eof",
-            _ => "other",
-        });
+        self.last_frame = Some(label);
     }
 
     fn report(&self, outcome: &'static str, timing: wait_trace::PollTiming) {
@@ -1079,16 +1124,27 @@ impl ParkedThread {
         let work = async {
             timeout_at(deadline, self.reader)
                 .await
-                .map_err(|_| "socket_timeout")?
-                .unwrap_or(Err("socket_error"))
+                .map_err(|_| ParkError::reason("socket_timeout"))?
+                .unwrap_or_else(|_| Err(ParkError::reason("socket_error")))
         };
         let Some(trace) = trace else {
-            return work.await;
+            return work.await.map_err(|err| err.reason);
         };
         let (result, timing) = wait_trace::poll_timed(work).await;
-        let outcome = result.as_ref().err().copied().unwrap_or("ok");
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(err) => {
+                let mut trace = lock_unpoisoned(&trace);
+                if trace.reclaimed_ms.is_none() && err.thread_id.is_some() {
+                    trace.thread_id.clone_from(&err.thread_id);
+                    trace.other_frames = err.other_frames;
+                    trace.last_frame = err.last_frame;
+                }
+                err.reason
+            }
+        };
         lock_unpoisoned(&trace).report(outcome, timing);
-        result
+        result.map_err(|err| err.reason)
     }
 }
 
@@ -1096,16 +1152,28 @@ impl Thread {
     pub(super) fn park(mut self) -> ParkedThread {
         let (reclaim, mut requested) = oneshot::channel();
         let reader = tokio::spawn(async move {
+            let mut parked_frames = 0usize;
             loop {
                 tokio::task::consume_budget().await;
                 tokio::select! {
                     // Broadcasts must not delay eviction or a new turn.
                     biased;
                     result = &mut requested => {
-                        self.probe(result.map_err(|_| "expired")?).await?;
+                        let req = result.map_err(|_| ParkError::reason("expired"))?;
+                        self.probe(req).await.map_err(ParkError::reason)?;
                         return Ok(self);
                     }
-                    frame = self.client.socket.next() => self.idle_frame(frame).await?,
+                    frame = self.client.socket.next() => {
+                        parked_frames += 1;
+                        if let Err((reason, label)) = self.idle_frame(frame).await {
+                            return Err(ParkError {
+                                reason,
+                                thread_id: Some(self.id),
+                                other_frames: parked_frames,
+                                last_frame: Some(label),
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -1154,21 +1222,25 @@ impl Thread {
     async fn idle_frame(
         &self,
         frame: Option<Result<Message, WsError>>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<&'static str, (&'static str, &'static str)> {
+        let raw = raw_frame_label(&frame);
         match frame {
             // Tungstenite queues the pong and flushes it on the next poll.
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(raw),
             Some(Ok(Message::Text(text))) => {
-                let event = Client::decode(text).await.map_err(|_| "socket_not_idle")?;
+                let event = Client::decode(text)
+                    .await
+                    .map_err(|_| ("socket_not_idle", "invalid_json"))?;
+                let label = event_frame_label(&event);
                 if idle_notification(&event, &self.id) {
-                    Ok(())
+                    Ok(label)
                 } else {
-                    Err("socket_not_idle")
+                    Err(("socket_not_idle", label))
                 }
             }
-            None | Some(Ok(Message::Close(_))) => Err("socket_closed"),
-            Some(Err(_)) => Err("socket_error"),
-            _ => Err("socket_not_idle"),
+            None | Some(Ok(Message::Close(_))) => Err(("socket_closed", raw)),
+            Some(Err(_)) => Err(("socket_error", raw)),
+            _ => Err(("socket_not_idle", raw)),
         }
     }
 
@@ -1205,9 +1277,16 @@ impl Thread {
                 return Ok(());
             }
             if let Some(trace) = trace {
-                lock_unpoisoned(trace).frame(&frame);
+                lock_unpoisoned(trace).record_frame(raw_frame_label(&frame));
             }
-            self.idle_frame(frame).await?;
+            let result = self.idle_frame(frame).await;
+            if let Some(trace) = trace {
+                let label = match result {
+                    Ok(label) | Err((_, label)) => label,
+                };
+                lock_unpoisoned(trace).last_frame = Some(label);
+            }
+            result.map_err(|(reason, _)| reason)?;
         }
     }
 

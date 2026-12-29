@@ -6383,8 +6383,11 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
         "half-close",
         "notLoaded",
         "active",
+        "systemError",
         "closed",
         "settings",
+        "agent-item",
+        "other-turn-tool-item",
         "request",
         "missing-id",
         "unknown",
@@ -6400,6 +6403,12 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
                 _ => peer.send(match close {
                     "closed" => json!({"method":"thread/closed","params":{"threadId":"a"}}),
                     "settings" => json!({"method":"thread/settings/updated","params":{"threadId":"a"}}),
+                    "agent-item" => json!({"method":"item/completed","params":{
+                        "threadId":"a","turnId":"one","item":{"type":"agentMessage","id":"m1"}
+                    }}),
+                    "other-turn-tool-item" => json!({"method":"item/completed","params":{
+                        "threadId":"a","turnId":"other","item":{"type":"dynamicToolCall","id":"c1"}
+                    }}),
                     "request" => json!({"id": 5, "method":"thread/closed","params":{"threadId":"b"}}),
                     "missing-id" => json!({"method":"thread/status/changed","params":{"status":{"type":"idle"}}}),
                     "unknown" => json!({"method":"unknown","params":{"threadId":"b"}}),
@@ -6419,6 +6428,48 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn parked_socket_handoff_traces_pre_reclaim_not_idle_frame() {
+    let (log, _guard, _other) = capture_log_with("warn,sashiko::ai::wait=debug");
+    let conversation = Uuid::new_v4();
+    timeout(Duration::from_secs(5), async {
+        let (server, provider) = setup();
+        let daemon = provider.connector.resolve().await.unwrap();
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            server.thread("a")
+        );
+        let parked = thread.unwrap().park();
+        peer.send(json!({
+            "method": "item/completed",
+            "params": {"threadId": "a", "turnId": "other", "item": {"type": "dynamicToolCall"}}
+        }))
+        .await;
+        assert!(matches!(
+            peer.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        let result = parked.resume(&route, true, Some(conversation)).await;
+        assert_eq!(result.err(), Some("socket_not_idle"));
+    })
+    .await
+    .unwrap();
+    let events: Vec<Value> = fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("socket_handoff "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["conversation"], json!(conversation));
+    assert_eq!(events[0]["thread"], "a");
+    assert_eq!(events[0]["outcome"], "socket_not_idle");
+    assert_eq!(events[0]["phase"], "reader_reclaim");
+    assert_eq!(events[0]["other_frames"], 1);
+    assert_eq!(events[0]["last_frame"], "item/completed");
 }
 
 #[tokio::test]
