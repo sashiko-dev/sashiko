@@ -12,8 +12,9 @@ just the new messages without starting another process.
 
 Keep `provider = "codex-cli"` and require the local Codex app-server
 daemon. The new base instructions and tool format are not part of
-the request that Sashiko hashes. Version the cache key so an upgrade
-cannot replay answers from `codex exec`, even with `--resume`.
+the request that Sashiko hashes. Use one cache identity for automatic
+thread selection, separate from `codex exec` and previous daemon
+transports, even with `--resume`.
 Probe `codex app-server daemon version` when the review needs model
 metadata or a thread. Resolve automatic tiers before cache lookup.
 With multiple routes, also resolve defaults for routes without an
@@ -76,17 +77,39 @@ Set the read-only sandbox, noninteractive approvals, model and optional
 effort on the thread.
 
 Give each thread a short review role in place of the coding agent's
-base instructions. Keep project prompts, patches and tool output in
-the conversation. Ask Codex to omit unrelated context such as skills
-and environment details and disable native shell, search, image, app,
-plugin and delegation tools on this thread. Sashiko runs its own tools.
-Before starting or forking a thread, read the effective configuration
-in that empty directory. Require an explicit MCP server table. Disable
-each enabled server by name in the thread overrides; treat a missing
-enabled flag as true. If the lookup fails, the table is malformed or
-an enabled name cannot be addressed as one path component, stop before
-creating a thread. Do not log, cache or forward the configuration.
-Repeat the check for each new thread, not on follow-ups or cache hits.
+base instructions. Project prompts can contain the target diff and
+prefetched source. Keep them in user input with the conversation and
+send neither until the ephemeral thread passes validation.
+
+Codex enforces a text input limit on `turn/start` defined by
+`codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS`, measured in
+Unicode scalar values. The daemon does not advertise this limit during
+initialization, so Sashiko mirrors the upstream constant. For longer
+inputs, append leading chunks as user messages with `thread/inject_items`,
+then start one turn with the remainder.
+
+Wait for each acknowledgement. After each append, have the task that
+will send the next request probe the thread after encoding that
+request. Validate settings notifications against the selected
+route even if they arrive after the acknowledgement. Discard the thread
+on failure or uncertain settings.
+
+Prefer the experimental `thread/start.isolatedDynamicTools` mode for
+standalone conversations, including those without tools. Start a fresh
+ephemeral thread with explicit base instructions, an empty developer
+instruction, no environments and only the stage's dynamic tools. This
+lets Codex exclude its own tools, MCP servers and ambient context
+without Sashiko reading the user's configuration or tracking individual
+feature flags.
+
+Check the shape of any reported reasoning effort even when none was
+requested. Use the isolated thread only if the daemon confirms
+`isolatedDynamicTools: true`. Older daemons may omit unknown fields.
+If that field is absent from an otherwise valid response, discard the
+unused thread and start a new ephemeral thread with the same tool and
+context restrictions as an ordinary fork. Check its settings before
+injecting history or starting a turn. A rejected request, explicit
+false or malformed acknowledgement is not a compatibility signal.
 
 ## Native stage tools
 
@@ -114,12 +137,26 @@ these boundaries. Never share an outstanding call between stages.
 
 Expire outstanding continuations after an idle timeout. On cancellation,
 eviction, expiry or a changed transcript, interrupt the waiting turn.
-Only a primary request may replay the full history on a fresh thread,
-including the tool-free final turn. A fallback requires its original
-live thread, including while returning a tool result. Restore the
-primary route for the next logical turn.
+When the tool-free final turn arrives while a tool call is waiting,
+bound the handoff from the time the caller requests interruption.
+Allow time for a pending error, the interrupt exchange and scheduling
+between them. Reject tool requests after the completion event.
+Require both the acknowledgement and the matching interrupted turn
+before sending only the pending result and final prompt on that thread.
+Reject reuse if the thread closes or another turn starts during the
+handoff. Report a confirmed terminal error without waiting for the
+interrupt reply. Keep the actor responsible for unreported usage
+through cleanup even if the caller stops waiting. Settle late charges
+before reporting a failure to start the next turn.
+Reject further tool calls without executing them. Keep any known
+charges, but require a fresh total after the last call for reuse and
+leave deltas spanning models unattributed. Only a primary request may
+replay the full history on a fresh thread. A fallback requires its
+original live thread, including while returning a tool result. Restore
+the primary route for the next logical turn.
 Malformed JSON can still receive validation feedback on an idle thread
-when its history and usage baseline match.
+when its history, tool definitions and usage baseline match. Removing
+tools on an ordinary idle follow-up requires a fresh thread.
 
 The daemon broadcasts lifecycle events for other threads to idle
 connections. Opt out of unused notifications. Like the Codex client,
@@ -210,34 +247,41 @@ before each stage's question. Only the stage that produced
 a tool call can continue that conversation. Independent stages run in
 parallel once a common cold prefix has been warmed.
 
-Codex uses the source thread ID for cache routing on ephemeral forks,
-even when the child reports its own session ID. Reuse the source ID
-across invocations by forking an empty, named root thread
-into a new ephemeral thread for each conversation. Naming the root makes
-it durable without sending a model turn. Include the tool declarations
-in the template identity and check the saved declarations before using
-an inherited tool set. Never submit review input to the root, resume it, or
-delete Codex sessions.
+Codex uses the session ID for subscription cache affinity. Independent
+isolated threads have unrelated IDs. Ephemeral forks of one persistent
+root share affinity, but cannot request isolated dynamic tools. Select
+between them based on observed reuse, regardless of the settings
+file's location or permission to start the daemon.
+Ordinary forks can include model-selected built-ins and host context
+even with agent features, shell, plugins and configured MCP servers
+disabled. Apply overrides per thread, never to the shared daemon.
 
-Keep a private local reference per daemon, Codex home, model and thread
-configuration. Exclude the temporary working directory and request data.
-Open and verify both cache subdirectories without following symlinks.
-Open the index relative to the verified directory handle on every retry.
-Serialize creation and replacement across processes, not model calls.
-Record the pending ID before naming the root. If publication fails,
-recheck that ID on the next request and wait at least five minutes
-before creating another session for the same configuration.
-Check the root's identity and empty history before use and check for
-changes during the fork. Compare the originator in the daemon response
-with the saved metadata. It identifies the daemon's first client, which
-need not be Sashiko. Replace missing or modified references. If
-sharing fails, warn and start an isolated ephemeral thread before sending
-any input. Check the same sandbox and model settings on both paths.
+After response-cache lookup, admit the first stage immediately. Choose
+a fork only after a different stage presents the same system text,
+ordered tools and route. A short or absent system prompt can still
+have large tool definitions. Keep requests with neither system text
+nor tools, untracked requests, transcript replays and unmatched requests
+on the standalone path. Do not wait for a possible match or migrate
+a live stage.
+Bound the number of recent prompt hashes used to detect matches. When
+the table is full, start new prompts standalone until entries expire.
+Existing matches and leaders can still finish normally.
+
+Reuse a persistent, empty template across runs for compatible daemon,
+route and tool settings. Persist only the ID in a private locked index.
+Never send a turn to the template. Check its identity and metadata-only
+rollout before and after each fork: excluding turns from the response
+does not exclude history from the model. Validate the child before
+sending review text. On ordinary setup failures discard the socket and
+start a standalone thread; respect rate limits and policy errors. Give
+up leadership without marking the prefix warm before running a standalone
+turn. Never retry a submitted turn as a setup failure.
 
 ## Cold-prefix admission
 
-The local review workflow's first-turn warm-up gate only covers stages
-inside one patch. A parallel series can start the same large static
+Only wait for a warm-up leader on requests selected for forks. The
+local workflow's first-turn gate covers stages inside one patch.
+A parallel series can start the same large static
 prefix on many patches before any one request has populated Codex's
 implicit prompt cache. Replace the per-patch gate with a single gate
 shared by the run-scoped Codex provider in both local and daemon reviews.
@@ -246,13 +290,19 @@ limiter, so waiting siblings do not consume model permits or pacing
 slots that unrelated requests could use.
 
 For the primary model, reasoning effort and cyber access program,
-group initial turns by their exact tool definitions and both the
-leading 8 KiB of system text and the full system prompt. Require at
-least 4 KiB of system text; a shorter prefix is too weak a basis for
-delaying work. Use these hashes for scheduling, never for response
-reuse. Do not retain prompt text or persist the gate across review
-runs. Hash the tools and system text in the order Codex receives them.
-Keep routes separate. A policy-triggered fallback
+group initial turns by their exact tool definitions and full system
+text. When a template places guides inline, the renderer also reports
+the byte offset after the last inline include, even when no guides were
+selected. Hash the actual text through that boundary to coordinate
+prompts with identical instructions but different patch context.
+Neither an appended file nor a directive in a diff sets a boundary.
+Without a boundary use the full key alone.
+
+Pass the stage's byte offset as optional worker IPC metadata and scope
+it to the matching generation in the daemon. Keep it out of model input
+and response cache keys. Do not retain prompt text or persist the gate
+across review runs. Hash the tools and system text in the order Codex
+receives them. Keep routes separate. A policy-triggered fallback
 continues within the same admitted logical call and remains subject to
 the normal dispatch limit. Release the leader as soon as the primary
 finishes. A fallback does not participate in primary admission.
@@ -261,13 +311,13 @@ tokens marks the primary prefix warm. A fallback success cannot warm a
 primary route it did not use. Time spent waiting for a leader is charged
 as an idle quota wait, not active model execution, for patch deadlines.
 
-The first leader warms both the shared instructions and its full
-system prompt. Once the instructions are warm, one leader per new
-patch or scan chunk can run in parallel. Other first turns with the
-same system prompt wait for that leader. Both waits share a single
-deadline. Follow-up turns, unrelated groups and locally cached answers
-are not delayed. A successful turn warms the group. A completed cyber
-refusal also warms it if Codex reports positive prompt-token usage;
+Elect one leader per cold full prompt. Only those leaders compete to
+warm shared instructions; siblings wait directly for their own leader.
+The first leader warms both keys. Once the instructions are warm, the
+other leaders can run in parallel. Keep one deadline across elections
+and route changes. Follow-up turns, unrelated groups and locally cached
+answers are not delayed. A successful turn warms the group. A completed
+cyber refusal also warms it if Codex reports positive prompt-token usage;
 otherwise a waiter becomes the next leader. Cancellation and failures
 release waiters without marking a group warm. Bound waiting so a stuck
 leader cannot stop the review indefinitely. Reconsider warmth after a
@@ -278,8 +328,8 @@ compare it with the daemon's cached-input counter. A shared prefix or
 a warm gate is not proof of a cache hit, and this mechanism does not
 promise an optimal concurrency setting or any particular token saving.
 
-A common routing key is not a cache write boundary. The current Codex
-app-server cannot mark an explicit provider cache breakpoint. Use its
+The current Codex app-server cannot mark an explicit provider cache
+breakpoint. Use its
 normal caching and measure cached input on each attempt. If Codex gains
 a supported breakpoint, the end of the common user input is the place
 to request it, without sharing stage history or changing message roles.
@@ -293,10 +343,14 @@ Release each idle thread promptly when its owning connection closes.
 
 Match responses by request ID and events by thread and turn. Take only
 the final assistant answer and report the change in cumulative usage,
-including cached input. If the final total is missing or regresses,
-return the answer without usage and retire the thread. Treat a missing
-answer, failed turn or unexpected
-server request as a failure, never as review text. Redact diagnostics
+including cached input. Preserve the highest coherent total across
+queued calls and retries. A repeated total may add missing cache or
+reasoning counts but does not establish new progress or a new charge.
+If the final total is missing, regresses or
+shows no progress since the last call or retry, retire the thread.
+Return the answer with any known unbilled usage. Treat a missing
+answer, failed turn or unexpected server request as a failure, never as
+review text. Redact diagnostics
 and preserve the primary route's retry classification even when the
 failed attempt reported usage. Account for each reported token once,
 including failed calls before a retry. Charge the review's token and
@@ -344,7 +398,9 @@ diagnostic timers when tracing is disabled.
 For a parked socket handoff, emit one payload-free summary on both
 success and failure. Record the elapsed time at reader reclaim, ping
 send and matching pong, the last phase, and the number of unrelated
-frames. Measure wake-to-next-poll and poll execution latency around the
+frames. If the reader exits before reclaim, preserve the thread ID,
+frame count and last frame type without exposing the frame contents.
+Measure wake-to-next-poll and poll execution latency around the
 existing one-second deadline. A timeout with no pong and prompt polling
 points toward the peer or decoder; a late poll points toward local task
 scheduling. Correlate by conversation ID and keep the original deadline
@@ -384,11 +440,15 @@ turn without waiting for replay to finish.
 ## Validation
 
 Exercise discovery and the protocol with fake local peers, including
-concurrent creation, cross-run forks, stale parents, standalone fallback,
+tool-free and tool-enabled starts, missing or false confirmation,
 changed history, cancellation, policy changes,
 malformed replies, and cumulative token counters. Check native calls
 before acknowledgement, call/result matching, parallel requests,
 rejected requests, cache replay and interruption during tool execution.
+Exercise an isolated first stage followed by a matching fork and an
+unmatched standalone request. Test failed fork setup, invalid templates
+and children, leadership release on standalone recovery, and cache
+separation across transport upgrades.
 Use synthetic data for a live tool smoke test. Process reuse alone does
 not establish token savings; compare actual usage on equivalent reviews
 before making a performance claim.
