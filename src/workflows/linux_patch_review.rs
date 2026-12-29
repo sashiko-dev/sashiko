@@ -731,6 +731,35 @@ pub(crate) fn has_valid_proof_location(item: &Value) -> bool {
     })
 }
 
+pub(crate) fn is_unsubstantiated_dismissal(item: &Value) -> bool {
+    item.get("unsubstantiated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub(crate) fn has_valid_unsubstantiated_location(item: &Value) -> bool {
+    let Some(locations) = item.get("locations").and_then(Value::as_array) else {
+        return false;
+    };
+    locations.iter().any(|loc| {
+        let has_file = loc
+            .get("file")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_snippet = loc
+            .get("code_snippet")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let valid_side = match loc.get("side") {
+            Some(Value::String(s)) => {
+                s.eq_ignore_ascii_case("PARENT") || s.eq_ignore_ascii_case("REVISION")
+            }
+            _ => false,
+        };
+        has_file && has_snippet && valid_side
+    })
+}
+
 pub(crate) fn validate_locations_side(
     locations: &[Value],
     container: &str,
@@ -1677,11 +1706,23 @@ pub fn validate_post_verification_batch_output(
     output: &PostVerificationOutput,
     expected_min_items: usize,
 ) -> Result<(), String> {
+    validate_post_verification_batch_output_inner(output, expected_min_items, false)
+}
+
+fn validate_post_verification_batch_output_inner(
+    output: &PostVerificationOutput,
+    expected_min_items: usize,
+    allow_unsubstantiated: bool,
+) -> Result<(), String> {
     if output.findings.is_empty() && output.dismissed_concerns.is_empty() {
-        return Err(
-            "post-verification must not return both empty 'findings' and empty 'dismissed_concerns'. Every inconclusive concern must be either validated in 'findings' or disproved in 'dismissed_concerns' with concrete code evidence in 'locations'."
-                .to_string(),
-        );
+        let class_d_hint = if allow_unsubstantiated {
+            " If the candidate has no concrete input/testcase and no traced path from the changed code (class D), set 'unsubstantiated': true in 'dismissed_concerns' and carry forward the target location instead of fabricating a disproving guard or a finding."
+        } else {
+            ""
+        };
+        return Err(format!(
+            "post-verification must not return both empty 'findings' and empty 'dismissed_concerns'. Every inconclusive concern must be either validated in 'findings' or disproved in 'dismissed_concerns' with concrete code evidence in 'locations'.{class_d_hint}"
+        ));
     }
     let required = expected_min_items.max(1);
     let total = output.findings.len() + output.dismissed_concerns.len();
@@ -1710,9 +1751,20 @@ pub fn validate_post_verification_batch_output(
         if let Some(locations) = dismissed.get("locations").and_then(Value::as_array) {
             validate_locations_side(locations, "dismissed_concerns", idx)?;
         }
-        if !has_valid_proof_location(dismissed) {
+        if allow_unsubstantiated && is_unsubstantiated_dismissal(dismissed) {
+            if !has_valid_unsubstantiated_location(dismissed) {
+                return Err(format!(
+                    "dismissed_concerns[{idx}] is marked 'unsubstantiated': true, so its 'locations' must carry forward the candidate's target location: include at least one entry with a non-empty 'file', a valid 'side' ('PARENT' or 'REVISION'), and a non-empty 'code_snippet' quoting the suspected diff line. 'function_or_symbol' may be omitted for a match.pd/.md/.def pattern or macro hunk without a function symbol, and no disproving guard is required."
+                ));
+            }
+        } else if !has_valid_proof_location(dismissed) {
+            let class_d_hint = if allow_unsubstantiated {
+                " If the candidate has no concrete input/testcase and no traced path from the changed code (class D), set 'unsubstantiated': true and carry forward the target location instead of inventing a disproving guard."
+            } else {
+                ""
+            };
             return Err(format!(
-                "dismissed_concerns[{idx}] must include a non-empty 'locations' array with at least one entry containing a valid 'side' ('PARENT' or 'REVISION') and non-empty 'code_snippet' proving why the inconclusive concern is not a bug."
+                "dismissed_concerns[{idx}] must include a non-empty 'locations' array with at least one entry containing a non-empty 'file', a non-empty 'function_or_symbol', a valid 'side' ('PARENT' or 'REVISION'), and a non-empty verbatim 'code_snippet' quoting the disproving guard, check, or caller/callee implementation.{class_d_hint}"
             ));
         }
     }
@@ -1722,6 +1774,21 @@ pub fn validate_post_verification_batch_output(
 pub fn validate_post_verification_batch_items(
     output: &PostVerificationOutput,
     batch: &[Value],
+) -> Result<(), String> {
+    validate_post_verification_batch_items_inner(output, batch, false)
+}
+
+pub fn validate_post_verification_batch_items_gcc(
+    output: &PostVerificationOutput,
+    batch: &[Value],
+) -> Result<(), String> {
+    validate_post_verification_batch_items_inner(output, batch, true)
+}
+
+fn validate_post_verification_batch_items_inner(
+    output: &PostVerificationOutput,
+    batch: &[Value],
+    allow_unsubstantiated: bool,
 ) -> Result<(), String> {
     let expected_ids: Vec<&str> = batch
         .iter()
@@ -1733,7 +1800,7 @@ pub fn validate_post_verification_batch_items(
     } else {
         1
     };
-    validate_post_verification_batch_output(output, min_items)?;
+    validate_post_verification_batch_output_inner(output, min_items, allow_unsubstantiated)?;
     if expected_ids.is_empty() {
         return Ok(());
     }
@@ -6066,6 +6133,24 @@ mod tests {
                 .contains("dismissed_concerns[0] must include a non-empty 'locations' array")
         );
 
+        // A class-D unsubstantiated dismissal is a GCC-only concept: the strict
+        // (non-GCC) validator rejects it because it does not carry a full proof
+        // location.
+        let unsubstantiated = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": [{
+                    "file": "gcc/match.pd",
+                    "code_snippet": "(simplify (plus @0 @0) (mult @0 integer_two_p))",
+                    "side": "REVISION"
+                }]
+            })],
+        };
+        assert!(validate_post_verification_output(&unsubstantiated, &state).is_err());
+
         // Valid finding is accepted.
         let valid = PostVerificationOutput {
             findings: vec![json!({
@@ -6107,6 +6192,121 @@ mod tests {
         let err_partial = validate_post_verification_batch_output(&valid, 2)
             .expect_err("partial batch output must be rejected");
         assert!(err_partial.contains("2 inconclusive concern(s)"));
+    }
+
+    #[test]
+    fn test_gcc_post_verification_accepts_unsubstantiated_dismissals() {
+        // The GCC post-verification validator accepts a class-D dismissal that
+        // carries forward a sparse target location (a file plus a diff line, but
+        // no function_or_symbol, common for match.pd/.md/.def/macro hunks).
+        let unsubstantiated = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": [{
+                    "file": "gcc/match.pd",
+                    "code_snippet": "(simplify (plus @0 @0) (mult @0 integer_two_p))",
+                    "side": "REVISION"
+                }]
+            })],
+        };
+        assert!(validate_post_verification_batch_items_gcc(&unsubstantiated, &[]).is_ok());
+
+        // An unsubstantiated dismissal must still carry its target location as a
+        // file plus a code_snippet; rejecting it must not demand a disproving
+        // guard.
+        let missing_file = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": [{
+                    "code_snippet": "(simplify (plus @0 @0) (mult @0 integer_two_p))",
+                    "side": "REVISION"
+                }]
+            })],
+        };
+        let err = validate_post_verification_batch_items_gcc(&missing_file, &[]).expect_err(
+            "unsubstantiated dismissal without a carried-forward file must be rejected",
+        );
+        assert!(err.contains("marked 'unsubstantiated': true"));
+
+        // The carried-forward location must also keep its code_snippet;
+        // dropping it must be rejected by the same unsubstantiated path.
+        let missing_snippet = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": [{
+                    "file": "gcc/match.pd",
+                    "side": "REVISION"
+                }]
+            })],
+        };
+        let err = validate_post_verification_batch_items_gcc(&missing_snippet, &[]).expect_err(
+            "unsubstantiated dismissal without a carried-forward code_snippet must be rejected",
+        );
+        assert!(err.contains("marked 'unsubstantiated': true"));
+
+        // A corrupted side is rejected before the unsubstantiated escape hatch.
+        let bad_side = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": [{
+                    "file": "gcc/match.pd",
+                    "code_snippet": "(simplify (plus @0 @0) (mult @0 integer_two_p))",
+                    "side": "LEFT"
+                }]
+            })],
+        };
+        let err = validate_post_verification_batch_items_gcc(&bad_side, &[])
+            .expect_err("unsubstantiated dismissal with a corrupted side must be rejected");
+        assert!(err.contains("'side' must be 'PARENT' or 'REVISION'"));
+
+        // An empty locations array carries nothing forward and must be rejected.
+        let empty_locations = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![json!({
+                "description": "Candidate wrong-code in match.pd pattern",
+                "reasoning": "No concrete trigger or traced path could be established after tool checks.",
+                "unsubstantiated": true,
+                "locations": []
+            })],
+        };
+        let err = validate_post_verification_batch_items_gcc(&empty_locations, &[])
+            .expect_err("unsubstantiated dismissal with an empty locations array must be rejected");
+        assert!(err.contains("marked 'unsubstantiated': true"));
+
+        // The strict validator used by every non-GCC project rejects the same
+        // unsubstantiated dismissal, so the escape hatch does not leak.
+        assert!(validate_post_verification_batch_items(&unsubstantiated, &[]).is_err());
+    }
+
+    #[test]
+    fn test_gcc_post_verification_empty_response_hints_unsubstantiated() {
+        // An empty response is rejected, but the GCC (allow_unsubstantiated)
+        // path must also mention the class-D escape hatch so the model is not
+        // nudged into fabricating a disproving guard or a finding on retry. The
+        // strict path must not mention it.
+        let empty = PostVerificationOutput {
+            findings: vec![],
+            dismissed_concerns: vec![],
+        };
+        let gcc_err = validate_post_verification_batch_items_gcc(&empty, &[])
+            .expect_err("empty GCC post-verification output must be rejected");
+        assert!(gcc_err.contains("unsubstantiated"));
+
+        let strict_err = validate_post_verification_batch_output(&empty, 1)
+            .expect_err("empty strict post-verification output must be rejected");
+        assert!(!strict_err.contains("unsubstantiated"));
     }
 
     #[test]
