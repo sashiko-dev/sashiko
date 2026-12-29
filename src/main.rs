@@ -1539,19 +1539,29 @@ async fn run_daemon(
     let db = Arc::new(Database::new(&settings.database).await?);
     db.migrate().await?;
     db.ensure_project_stamp(project).await?;
-    match db.fail_interrupted_fetching_patchsets().await {
-        Ok(count) if count > 0 => {
-            info!("Marked {} interrupted Fetching patchsets as Failed", count);
-        }
-        Ok(_) => {}
-        Err(e) => error!("Failed to clean up interrupted Fetching patchsets: {}", e),
-    }
 
     // Load and initialize authoritative immutable MAINTAINERS + bugs_access index.
     let index_repo_path = std::path::PathBuf::from(&settings.git.repository_path);
     let maintainers_index =
         sashiko::maintainers::MaintainersIndex::load_for_project(project, &index_repo_path);
     sashiko::maintainers::init_global_maintainers(maintainers_index);
+
+    // Scope DB worker and startup recovery to settings.review.auto_review so
+    // stranded complete rows wait in Awaiting Review when auto_review is off,
+    // and evaluate respin pacing before promoting them.
+    let worker_db = db.with_auto_review(settings.review.auto_review);
+    let email_policy_path = settings.review.email_policy_path.clone();
+    let mut policy =
+        sashiko::email_policy::EmailPolicyConfig::load_async(&email_policy_path).await?;
+    let startup_maintainers = sashiko::maintainers::get_global_maintainers();
+    recover_interrupted_patchsets(
+        &worker_db,
+        &policy,
+        &settings.subsystems.mapping,
+        &settings.server.acl,
+        startup_maintainers.as_deref(),
+    )
+    .await;
 
     // Attributes series ingested before attribution existed. Best effort: a
     // failure leaves those series readable by operators only, which is the
@@ -1804,6 +1814,7 @@ async fn run_daemon(
                     Event::ArticleFetched {
                         group,
                         article_id,
+                        source,
                         content,
                         raw,
                         baseline,
@@ -1839,7 +1850,7 @@ async fn run_daemon(
                                     .send(ParsedArticle {
                                         group,
                                         article_id,
-                                        source: MessageSource::Nntp,
+                                        source,
                                         metadata: Some(metadata),
                                         patch: patch_opt,
                                         baseline,
@@ -1884,17 +1895,14 @@ async fn run_daemon(
     });
 
     // DB Worker (Transactional Batching)
-    let worker_db = db.with_auto_review(settings.review.auto_review);
     if !settings.review.auto_review {
         info!(
             "Automatic reviews disabled (review.auto_review = false); completed patchsets wait in Awaiting Review until a manual rerun"
         );
     }
     let mapping = settings.subsystems.mapping.clone();
-    let email_policy_path = settings.review.email_policy_path.clone();
     let review_settings = settings.review.clone();
-    let mut policy =
-        sashiko::email_policy::EmailPolicyConfig::load_async(&email_policy_path).await?;
+    let acl_settings = settings.server.acl.clone();
     let db_worker_handle = tokio::spawn(async move {
         debug!("DB Worker started");
 
@@ -1963,6 +1971,7 @@ async fn run_daemon(
                     &policy,
                     &mapping,
                     &review_settings,
+                    &acl_settings,
                 )
                 .await
                 {
@@ -5109,6 +5118,7 @@ async fn fail_fetching_patchset_logged(worker_db: &Database, root_msg_id: &str, 
 }
 
 #[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 async fn process_parsed_article(
     worker_db: &Database,
     article: ParsedArticle,
@@ -5116,6 +5126,7 @@ async fn process_parsed_article(
     policy: &sashiko::email_policy::EmailPolicyConfig,
     subsystem_mapping: &[sashiko::settings::SubsystemMapping],
     review_settings: &sashiko::settings::ReviewSettings,
+    acl: &sashiko::settings::AclSettings,
 ) -> ProcessStatus {
     let ParsedArticle {
         group,
@@ -5175,7 +5186,7 @@ async fn process_parsed_article(
         patch_opt = None;
     }
 
-    if source == MessageSource::Nntp
+    if matches!(source, MessageSource::Nntp | MessageSource::GitArchive)
         && (metadata.is_patch_or_cover || patch_opt.is_some())
         && let Some(ingest_filter) = policy.ingest_filter_for_nntp_group(&group)
     {
@@ -5574,20 +5585,23 @@ async fn process_parsed_article(
         };
 
         let max_embargo_hours = calculate_embargo_hours(&subject, &subsystems, policy);
+        let pacing_eligible = is_respin_pacing_eligible(source, mr_url.as_deref(), mr_number);
+        let now_ts = chrono::Utc::now().timestamp();
+        let base_time = metadata.received_date.unwrap_or(now_ts);
 
         let embargo_until = if max_embargo_hours > 0 {
-            let base_time = metadata.received_date.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            });
             Some(base_time.saturating_add(i64::from(max_embargo_hours).saturating_mul(3600)))
         } else {
             None
         };
 
-        match worker_db
+        // Defer completion for all eligible NNTP patchsets so effective
+        // pacing_hours can be resolved from the stored subject and unioned
+        // subsystems before promoting the series.
+        let deferred_db = pacing_eligible.then(|| worker_db.with_deferred_completion(true));
+        let ingest_db = deferred_db.as_ref().unwrap_or(worker_db);
+
+        match ingest_db
             .create_patchset_with_default_priority_and_submitter(
                 thread_id,
                 cover_letter_id.as_deref(),
@@ -5614,13 +5628,20 @@ async fn process_parsed_article(
             .await
         {
             Ok(Some(patchset_id)) => {
-                if let Some(cid) = sashiko::patch::parse_b4_change_id(&metadata.body)
-                    && let Err(e) = worker_db
-                        .set_patchset_change_id_if_unset(patchset_id, &cid)
-                        .await
-                {
-                    warn!("Failed to set change_id on patchset {}: {}", patchset_id, e);
-                }
+                let change_id_ok =
+                    if let Some(cid) = sashiko::patch::parse_b4_change_id(&metadata.body) {
+                        if let Err(e) = worker_db
+                            .set_patchset_change_id_if_unset(patchset_id, &cid)
+                            .await
+                        {
+                            warn!("Failed to set change_id on patchset {}: {}", patchset_id, e);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
                 if mr_url.is_some() || mr_title.is_some() || mr_number.is_some() {
                     let slug = if let (Some(url), Some(num)) = (&mr_url, mr_number) {
                         sashiko::forge::extract_repo_name_from_mr_url(url)
@@ -5645,6 +5666,39 @@ async fn process_parsed_article(
                     }
                 }
 
+                for &sid in &subsystem_ids {
+                    if let Err(e) = worker_db.add_subsystem_to_patchset(patchset_id, sid).await {
+                        error!("Failed to link patchset to subsystem: {}", e);
+                    }
+                }
+
+                let (effective_pacing_hours, routing_ok) = if pacing_eligible {
+                    match worker_db.get_patchset_routing_metadata(patchset_id).await {
+                        Ok(Some(routing)) => {
+                            let (_, pac) = resolve_patchset_delay_policy(
+                                &routing.subject,
+                                routing.subsystems,
+                                &routing.to_recipients,
+                                &routing.cc_recipients,
+                                subsystem_mapping,
+                                &subsystems,
+                                policy,
+                            );
+                            (pac, true)
+                        }
+                        Ok(None) => (0, true),
+                        Err(e) => {
+                            warn!(
+                                "Failed to load routing metadata for patchset {}: {}",
+                                patchset_id, e
+                            );
+                            (0, false)
+                        }
+                    }
+                } else {
+                    (0, true)
+                };
+
                 #[allow(clippy::collapsible_if)]
                 if let Some(until) = embargo_until {
                     if let Err(e) = worker_db
@@ -5657,6 +5711,49 @@ async fn process_parsed_article(
                         );
                     }
                 }
+
+                // Evaluate respin pacing before create_patch_with_git_patch_id
+                // so any series already linked via cover letter, change-id,
+                // body link, or subject/author carries embargo_until before
+                // status flips to Pending. Reset pre_patch_prev_id to None on
+                // transient error so the post-patch pass retries it.
+                let (pre_patch_prev_id, pre_patch_pacing_ok) = if effective_pacing_hours > 0 {
+                    let prev_id = match worker_db.get_previous_patchset_id_fresh(patchset_id).await
+                    {
+                        Ok(prev) => prev,
+                        Err(e) => {
+                            warn!(
+                                "Failed to read previous_patchset_id for patchset {}: {}",
+                                patchset_id, e
+                            );
+                            None
+                        }
+                    };
+                    let maintainers = sashiko::maintainers::get_global_maintainers();
+                    match worker_db
+                        .apply_respin_pacing_at(
+                            patchset_id,
+                            effective_pacing_hours,
+                            base_time,
+                            now_ts,
+                            Some(metadata.message_id.as_str()),
+                            acl,
+                            maintainers.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(_) => (prev_id, true),
+                        Err(e) => {
+                            warn!(
+                                "Failed to apply respin pacing to patchset {}: {}",
+                                patchset_id, e
+                            );
+                            (None, false)
+                        }
+                    }
+                } else {
+                    (None, true)
+                };
 
                 let priority = review_settings.calculate_priority(&subject);
                 if let Err(e) = worker_db
@@ -5722,12 +5819,6 @@ async fn process_parsed_article(
                     }
                 }
 
-                for &sid in &subsystem_ids {
-                    if let Err(e) = worker_db.add_subsystem_to_patchset(patchset_id, sid).await {
-                        error!("Failed to link patchset to subsystem: {}", e);
-                    }
-                }
-
                 // Added rather than replaced: a series arrives one part at a
                 // time, and the attribution is the union of what every part
                 // touches. A failure here is logged and not fatal, because it
@@ -5748,8 +5839,15 @@ async fn process_parsed_article(
                     sashiko::metrics::inc_patchsets_ingested(1);
                 }
 
+                // Do not write the patch row or increment received_parts when
+                // persisting a b4 change-id failed for a paced (or unresolved)
+                // NNTP patchset, so NNTP retries without losing the change-id.
+                if pacing_eligible && !change_id_ok && (effective_pacing_hours > 0 || !routing_ok) {
+                    return ProcessStatus::Error;
+                }
+
                 if let Some(patch) = patch_opt {
-                    match worker_db
+                    match ingest_db
                         .create_patch_with_git_patch_id(
                             patchset_id,
                             &patch.message_id,
@@ -5760,6 +5858,54 @@ async fn process_parsed_article(
                         .await
                     {
                         Ok(patch_id) => {
+                            // Re-check pacing while completion is still
+                            // deferred whenever post-commit lineage
+                            // reconciliation newly linked this series (e.g.
+                            // patch 1 carrying a version link arrived last) or
+                            // the pre-patch pacing call failed.
+                            let post_pacing_ok = if effective_pacing_hours > 0 {
+                                match worker_db.get_previous_patchset_id_fresh(patchset_id).await {
+                                    Ok(post_prev)
+                                        if post_prev.is_some()
+                                            && post_prev != pre_patch_prev_id =>
+                                    {
+                                        let maintainers =
+                                            sashiko::maintainers::get_global_maintainers();
+                                        let post_now = chrono::Utc::now().timestamp();
+                                        match worker_db
+                                            .apply_respin_pacing_at(
+                                                patchset_id,
+                                                effective_pacing_hours,
+                                                base_time,
+                                                post_now,
+                                                Some(metadata.message_id.as_str()),
+                                                acl,
+                                                maintainers.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => true,
+                                            Err(e) => {
+                                                warn!(
+                                                    "Failed to apply post-patch respin pacing to patchset {}: {}",
+                                                    patchset_id, e
+                                                );
+                                                false
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => true,
+                                    Err(e) => {
+                                        warn!(
+                                            "Failed to re-read previous_patchset_id for patchset {}: {}",
+                                            patchset_id, e
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                true
+                            };
                             for &sid in &subsystem_ids {
                                 if let Err(e) =
                                     worker_db.add_subsystem_to_patch(patch_id, sid).await
@@ -5770,6 +5916,20 @@ async fn process_parsed_article(
                             if let Ok(true) = worker_db.record_patch_ingested_rollup(patch_id).await
                             {
                                 sashiko::metrics::inc_patches_ingested(1);
+                            }
+                            if pacing_eligible {
+                                if !routing_ok || !post_pacing_ok {
+                                    return ProcessStatus::Error;
+                                }
+                                if let Err(e) =
+                                    worker_db.finalize_patchset_completion(patchset_id).await
+                                {
+                                    error!(
+                                        "Failed to finalize completion for patchset {}: {}",
+                                        patchset_id, e
+                                    );
+                                    return ProcessStatus::Error;
+                                }
                             }
                         }
                         Err(e) => {
@@ -5783,6 +5943,17 @@ async fn process_parsed_article(
                             }
                             return ProcessStatus::Error;
                         }
+                    }
+                } else if pacing_eligible {
+                    if !routing_ok || !pre_patch_pacing_ok {
+                        return ProcessStatus::Error;
+                    }
+                    if let Err(e) = worker_db.finalize_patchset_completion(patchset_id).await {
+                        error!(
+                            "Failed to finalize completion for patchset {}: {}",
+                            patchset_id, e
+                        );
+                        return ProcessStatus::Error;
                     }
                 }
                 ProcessStatus::Ingested
@@ -5980,6 +6151,152 @@ fn calculate_embargo_hours(
 }
 
 #[cfg(feature = "server")]
+fn calculate_respin_pacing_hours(
+    subject: &str,
+    subsystems: &[(String, String)],
+    policy: &sashiko::email_policy::EmailPolicyConfig,
+) -> u32 {
+    resolve_list_delay_hours(
+        subject,
+        subsystems,
+        policy,
+        policy.defaults.respin_pacing_hours,
+        |sp| sp.respin_pacing_hours,
+    )
+}
+
+/// Respin pacing applies only to NNTP mailing-list submissions, leaving forge
+/// pull requests (including on dual-mode repositories), local git imports, and
+/// explicit API submissions unaffected.
+#[cfg(feature = "server")]
+fn is_respin_pacing_eligible(
+    source: MessageSource,
+    mr_url: Option<&str>,
+    mr_number: Option<i64>,
+) -> bool {
+    source == MessageSource::Nntp && mr_url.is_none() && mr_number.is_none()
+}
+
+#[cfg(feature = "server")]
+fn resolve_patchset_delay_policy(
+    subject: &str,
+    mut stored_subsystems: Vec<(String, String)>,
+    to_recipients: &str,
+    cc_recipients: &str,
+    subsystem_mapping: &[sashiko::settings::SubsystemMapping],
+    extra_subsystems: &[(String, String)],
+    policy: &sashiko::email_policy::EmailPolicyConfig,
+) -> (u32, u32) {
+    stored_subsystems.extend(identify_subsystems(
+        to_recipients,
+        cc_recipients,
+        subsystem_mapping,
+    ));
+    stored_subsystems.extend(extra_subsystems.iter().cloned());
+    stored_subsystems.sort();
+    stored_subsystems.dedup();
+    (
+        calculate_embargo_hours(subject, &stored_subsystems, policy),
+        calculate_respin_pacing_hours(subject, &stored_subsystems, policy),
+    )
+}
+
+#[cfg(feature = "server")]
+async fn recover_interrupted_patchsets(
+    worker_db: &Database,
+    policy: &sashiko::email_policy::EmailPolicyConfig,
+    subsystem_mapping: &[sashiko::settings::SubsystemMapping],
+    acl: &sashiko::settings::AclSettings,
+    maintainers: Option<&sashiko::maintainers::MaintainersIndex>,
+) {
+    let mut skip_ids = Vec::new();
+    match worker_db.get_stranded_complete_nntp_patchsets().await {
+        Ok(candidates) => {
+            let now_ts = chrono::Utc::now().timestamp();
+            for ps in candidates {
+                let (embargo_hours, pacing_hours) = resolve_patchset_delay_policy(
+                    &ps.subject,
+                    ps.subsystems,
+                    &ps.to_recipients,
+                    &ps.cc_recipients,
+                    subsystem_mapping,
+                    &[],
+                    policy,
+                );
+                if embargo_hours > 0 {
+                    let embargo_until = ps
+                        .date
+                        .saturating_add(i64::from(embargo_hours).saturating_mul(3600));
+                    if let Err(e) = worker_db
+                        .set_patchset_embargo_until_if_non_terminal(ps.id, embargo_until)
+                        .await
+                    {
+                        warn!(
+                            "Failed to apply startup static embargo to stranded patchset {}: {}",
+                            ps.id, e
+                        );
+                        skip_ids.push(ps.id);
+                        continue;
+                    }
+                }
+                if let Err(e) = worker_db.reconcile_version_lineage(ps.id).await {
+                    warn!(
+                        "Failed to reconcile lineage for stranded patchset {}: {}",
+                        ps.id, e
+                    );
+                    if pacing_hours > 0 {
+                        skip_ids.push(ps.id);
+                        continue;
+                    }
+                }
+                if pacing_hours > 0
+                    && let Err(e) = worker_db
+                        .apply_respin_pacing_at(
+                            ps.id,
+                            pacing_hours,
+                            ps.date,
+                            now_ts,
+                            None,
+                            acl,
+                            maintainers,
+                        )
+                        .await
+                {
+                    warn!(
+                        "Failed to apply startup respin pacing to stranded patchset {}: {}",
+                        ps.id, e
+                    );
+                    skip_ids.push(ps.id);
+                    continue;
+                }
+                if let Err(e) = worker_db.finalize_patchset_completion(ps.id).await {
+                    warn!("Failed to promote stranded patchset {}: {}", ps.id, e);
+                    skip_ids.push(ps.id);
+                }
+            }
+        }
+        Err(e) => {
+            error!(
+                "Failed to query stranded complete patchsets for startup pacing recovery: {}",
+                e
+            );
+            return;
+        }
+    }
+
+    match worker_db
+        .fail_interrupted_fetching_patchsets_excluding_promotion(&skip_ids)
+        .await
+    {
+        Ok(count) if count > 0 => {
+            info!("Marked {} interrupted Fetching patchsets as Failed", count);
+        }
+        Ok(_) => {}
+        Err(e) => error!("Failed to clean up interrupted Fetching patchsets: {}", e),
+    }
+}
+
+#[cfg(feature = "server")]
 fn resolve_root_msg_id(source: MessageSource, article_id: &str) -> String {
     match source {
         MessageSource::Nntp
@@ -6064,7 +6381,7 @@ impl RawMboxSubmission {
 #[cfg(feature = "server")]
 fn is_strict_author(source: MessageSource, total_parts: u32) -> bool {
     match source {
-        MessageSource::GitImport | MessageSource::GitArchive => false,
+        MessageSource::GitImport => false,
         MessageSource::GitFetch if total_parts > 1 => false,
         MessageSource::ApiInject if total_parts > 1 => false,
         MessageSource::ApiFetchThread if total_parts > 1 => false,
@@ -8423,7 +8740,8 @@ mod tests {
         assert!(is_strict_author(MessageSource::GitFetch, 1)); // Strict for singleton
 
         assert!(!is_strict_author(MessageSource::GitImport, 6));
-        assert!(!is_strict_author(MessageSource::GitArchive, 6));
+        assert!(is_strict_author(MessageSource::GitArchive, 1));
+        assert!(is_strict_author(MessageSource::GitArchive, 6));
 
         assert!(is_strict_author(MessageSource::ApiInject, 1)); // Strict for singleton
         assert!(!is_strict_author(MessageSource::ApiInject, 6)); // Lenient for series
@@ -8556,7 +8874,16 @@ mod tests {
                 receipt: None,
             };
             assert_eq!(
-                process_parsed_article(db, article, None, &policy, &[], &review_settings).await,
+                process_parsed_article(
+                    db,
+                    article,
+                    None,
+                    &policy,
+                    &[],
+                    &review_settings,
+                    &sashiko::settings::AclSettings::default(),
+                )
+                .await,
                 ProcessStatus::Ingested
             );
         }
@@ -8739,12 +9066,28 @@ mod tests {
         let settings = sashiko::settings::Settings::new().unwrap();
         let review_settings = settings.review;
 
-        let status1 =
-            process_parsed_article(&db, article1, None, &policy, &mapping, &review_settings).await;
+        let status1 = process_parsed_article(
+            &db,
+            article1,
+            None,
+            &policy,
+            &mapping,
+            &review_settings,
+            &sashiko::settings::AclSettings::default(),
+        )
+        .await;
         assert_eq!(status1, ProcessStatus::Ingested);
 
-        let status2 =
-            process_parsed_article(&db, article2, None, &policy, &mapping, &review_settings).await;
+        let status2 = process_parsed_article(
+            &db,
+            article2,
+            None,
+            &policy,
+            &mapping,
+            &review_settings,
+            &sashiko::settings::AclSettings::default(),
+        )
+        .await;
         assert_eq!(status2, ProcessStatus::Ingested);
 
         let pending = db.get_pending_patchsets(10).await.unwrap();
@@ -9170,8 +9513,16 @@ mod tests {
         };
 
         for article in [kernel_cover, kernel_patch, e2fs_patch] {
-            let status =
-                process_parsed_article(&db, article, None, &policy, &[], &review_settings).await;
+            let status = process_parsed_article(
+                &db,
+                article,
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &sashiko::settings::AclSettings::default(),
+            )
+            .await;
             assert_eq!(status, ProcessStatus::Ingested);
         }
 
@@ -9193,6 +9544,64 @@ mod tests {
         assert!(
             stored_msg.is_some(),
             "filtered NNTP messages remain stored in messages for thread continuity"
+        );
+
+        // MessageSource::GitArchive (--download bootstrap) must honor the same ingest_filter.
+        let archive_kernel = ParsedArticle {
+            group: "org.kernel.vger.linux-ext4".to_string(),
+            article_id: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            source: MessageSource::GitArchive,
+            metadata: Some(sashiko::patch::PatchsetMetadata {
+                message_id: "arch-kern@example.com".to_string(),
+                subject: "[PATCH] ext4: archive filtered".to_string(),
+                author: "Dev <dev@example.com>".to_string(),
+                date: 1005,
+                received_date: Some(1005),
+                in_reply_to: None,
+                references: vec![],
+                index: 1,
+                total: 1,
+                to: "linux-ext4@vger.kernel.org".to_string(),
+                cc: String::new(),
+                is_patch_or_cover: true,
+                version: None,
+                body: "commit msg".to_string(),
+            }),
+            patch: Some(sashiko::patch::Patch {
+                message_id: "arch-kern@example.com".to_string(),
+                body: "commit msg".to_string(),
+                diff: kernel_diff.to_string(),
+                part_index: 1,
+            }),
+            baseline: None,
+            failed_error: None,
+            skip_filters: None,
+            only_filters: None,
+            mr_url: None,
+            mr_title: None,
+            mr_number: None,
+            submitter_email: None,
+            receipt: None,
+        };
+        assert_eq!(
+            process_parsed_article(
+                &db,
+                archive_kernel,
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &sashiko::settings::AclSettings::default(),
+            )
+            .await,
+            ProcessStatus::Ingested
+        );
+        assert!(
+            db.get_patchset_summary_by_msgid("arch-kern@example.com", None, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "filtered GitArchive patch must not create a patchset"
         );
     }
 
@@ -9254,6 +9663,7 @@ diff --git a/mm/test.c b/mm/test.c
             &policy,
             &[],
             &review_settings,
+            &sashiko::settings::AclSettings::default(),
         )
         .await;
         assert_eq!(status, ProcessStatus::Ingested);
@@ -9266,6 +9676,997 @@ diff --git a/mm/test.c b/mm/test.c
                 .unwrap()
                 .as_deref(),
             Some("caller@example.com")
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_respin_pacing_ingest_scope_and_out_of_order_patch1() {
+        let db = sashiko::db::Database::new(&sashiko::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        })
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+
+        let policy = sashiko::email_policy::EmailPolicyConfig::default();
+        let review_settings = sashiko::settings::Settings::new().unwrap().review;
+        let acl = sashiko::settings::AclSettings::default();
+        let now = chrono::Utc::now().timestamp();
+        let author = "Contributor <contrib@example.org>".to_string();
+
+        let make_article = |source: MessageSource,
+                            msg_id: &str,
+                            subject: &str,
+                            index: u32,
+                            total: u32,
+                            body: &str,
+                            diff: &str,
+                            ts: i64,
+                            in_reply_to: Option<&str>,
+                            mr_url: Option<&str>,
+                            mr_number: Option<i64>| ParsedArticle {
+            group: if source == MessageSource::GitFetch {
+                "git-fetch".to_string()
+            } else if source == MessageSource::ApiInject {
+                "api-submit".to_string()
+            } else {
+                "org.kvack.linux-mm".to_string()
+            },
+            article_id: msg_id.to_string(),
+            source,
+            metadata: Some(sashiko::patch::PatchsetMetadata {
+                message_id: msg_id.to_string(),
+                subject: subject.to_string(),
+                author: author.clone(),
+                date: ts,
+                received_date: Some(ts),
+                in_reply_to: in_reply_to.map(str::to_string),
+                references: in_reply_to.into_iter().map(str::to_string).collect(),
+                index,
+                total,
+                to: "linux-mm@kvack.org".to_string(),
+                cc: String::new(),
+                is_patch_or_cover: true,
+                version: None,
+                body: body.to_string(),
+            }),
+            patch: (index > 0).then(|| sashiko::patch::Patch {
+                message_id: msg_id.to_string(),
+                body: body.to_string(),
+                diff: diff.to_string(),
+                part_index: index,
+            }),
+            baseline: None,
+            failed_error: None,
+            skip_filters: None,
+            only_filters: None,
+            mr_url: mr_url.map(str::to_string),
+            mr_title: mr_number.map(|_| "PR title".to_string()),
+            mr_number,
+            submitter_email: None,
+            receipt: None,
+        };
+
+        // NNTP v1 is unpaced.
+        let v1_msg = "ingest-v1@example.org";
+        let a_v1 = make_article(
+            MessageSource::Nntp,
+            v1_msg,
+            "[PATCH] mm: fast respin",
+            1,
+            1,
+            "v1 body",
+            "diff --git a/a b/a\n-1\n+2\n",
+            now - 600,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, a_v1, None, &policy, &[], &review_settings, &acl).await,
+            ProcessStatus::Ingested
+        );
+        let v1_id = db.find_patchset_id_by_msgid(v1_msg).await.unwrap().unwrap();
+        assert_eq!(db.get_patchset_embargo_until(v1_id).await.unwrap(), None);
+
+        // NNTP v2 (2-part series) where cover letter arrives first and patch 1 arrives last
+        // carrying the previous-version link inside its diff (with empty message body).
+        let v2_cov = make_article(
+            MessageSource::Nntp,
+            "ingest-v2-0@example.org",
+            "[PATCH v2 0/2] mm: renamed title",
+            0,
+            2,
+            "cover",
+            "",
+            now - 20,
+            None,
+            None,
+            None,
+        );
+        let v2_p2 = make_article(
+            MessageSource::Nntp,
+            "ingest-v2-2@example.org",
+            "[PATCH v2 2/2] mm: part two",
+            2,
+            2,
+            "p2",
+            "diff --git a/b b/b\n-1\n+2\n",
+            now - 10,
+            Some("ingest-v2-0@example.org"),
+            None,
+            None,
+        );
+        let v2_p1 = make_article(
+            MessageSource::Nntp,
+            "ingest-v2-1@example.org",
+            "[PATCH v2 1/2] mm: part one",
+            1,
+            2,
+            "",
+            "v1: https://lore.kernel.org/r/ingest-v1@example.org\ndiff --git a/a b/a\n-1\n+3\n",
+            now,
+            Some("ingest-v2-0@example.org"),
+            None,
+            None,
+        );
+        // Guard via SQLite trigger: v2 must never transition to Pending while
+        // embargo_until is still NULL (even though patch 1 arrives last with
+        // the previous-version link).
+        db.execute(
+            "CREATE TRIGGER assert_v2_not_pending_unpaced
+             BEFORE UPDATE ON patchsets
+             WHEN NEW.subject LIKE '%renamed title%'
+              AND NEW.status = 'Pending'
+              AND NEW.embargo_until IS NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'promoted to Pending before pacing');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+        for a in [v2_cov, v2_p2, v2_p1] {
+            assert_eq!(
+                process_parsed_article(&db, a, None, &policy, &[], &review_settings, &acl).await,
+                ProcessStatus::Ingested
+            );
+        }
+        db.execute("DROP TRIGGER assert_v2_not_pending_unpaced", ())
+            .await
+            .unwrap();
+        let v2_id = db
+            .find_patchset_id_by_msgid("ingest-v2-0@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_status(v2_id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            db.get_previous_patchset_id_fresh(v2_id).await.unwrap(),
+            Some(v1_id)
+        );
+        let v2_embargo = db.get_patchset_embargo_until(v2_id).await.unwrap();
+        assert!(
+            v2_embargo.is_some_and(|u| u >= now + 24 * 3600),
+            "expected post-patch pacing embargo, got {v2_embargo:?}"
+        );
+
+        // ApiInject and forge PR sources are excluded from respin pacing.
+        assert!(!is_respin_pacing_eligible(
+            MessageSource::ApiInject,
+            None,
+            None
+        ));
+        assert!(!is_respin_pacing_eligible(
+            MessageSource::ApiFetchThread,
+            None,
+            None
+        ));
+        assert!(!is_respin_pacing_eligible(
+            MessageSource::GitFetch,
+            Some("https://github.com/tytso/e2fsprogs/pull/99"),
+            Some(99)
+        ));
+        assert!(!is_respin_pacing_eligible(
+            MessageSource::Nntp,
+            Some("https://github.com/tytso/e2fsprogs/pull/99"),
+            None
+        ));
+        let api_v3 = make_article(
+            MessageSource::ApiInject,
+            "ingest-v3-api@example.org",
+            "[PATCH v3] mm: fast respin",
+            1,
+            1,
+            "api body",
+            "diff --git a/a b/a\n-1\n+4\n",
+            now + 5,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, api_v3, None, &policy, &[], &review_settings, &acl).await,
+            ProcessStatus::Ingested
+        );
+        let api_v3_id = db
+            .find_patchset_id_by_msgid("ingest-v3-api@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_embargo_until(api_v3_id).await.unwrap(),
+            None
+        );
+
+        // Transient DB error during pre-patch apply_respin_pacing_at (when
+        // received_parts == 0) resets pre_patch_prev_id so post-patch retries
+        // once the patch row is written (received_parts == 1).
+        db.execute(
+            "CREATE TRIGGER fail_pre_patch_pacing
+             BEFORE UPDATE ON patchsets
+             WHEN NEW.subject LIKE '%fast respin%'
+              AND NEW.received_parts = 0
+              AND NEW.embargo_until IS NOT NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected pre-patch pacing error');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+        let retry_v4 = make_article(
+            MessageSource::Nntp,
+            "ingest-v4-retry@example.org",
+            "[PATCH v4] mm: fast respin",
+            1,
+            1,
+            "v4 body",
+            "diff --git a/a b/a\n-1\n+5\n",
+            now + 10,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, retry_v4, None, &policy, &[], &review_settings, &acl).await,
+            ProcessStatus::Ingested
+        );
+        db.execute("DROP TRIGGER fail_pre_patch_pacing", ())
+            .await
+            .unwrap();
+        let retry_v4_id = db
+            .find_patchset_id_by_msgid("ingest-v4-retry@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_status(retry_v4_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Pending")
+        );
+        assert!(
+            db.get_patchset_embargo_until(retry_v4_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "post-patch retry must apply pacing after pre-patch DB error"
+        );
+
+        // If post-patch pacing also fails, process_parsed_article returns Error
+        // and leaves the patchset Incomplete rather than promoting it unpaced.
+        db.execute(
+            "CREATE TRIGGER fail_all_pacing_v5
+             BEFORE UPDATE ON patchsets
+             WHEN NEW.subject LIKE '%v5] mm: fast respin%'
+              AND NEW.embargo_until IS NOT NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected persistent pacing error');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+        let fail_v5 = make_article(
+            MessageSource::Nntp,
+            "ingest-v5-fail@example.org",
+            "[PATCH v5] mm: fast respin",
+            1,
+            1,
+            "v5 body",
+            "diff --git a/a b/a\n-1\n+6\n",
+            now + 15,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, fail_v5, None, &policy, &[], &review_settings, &acl).await,
+            ProcessStatus::Error
+        );
+        db.execute("DROP TRIGGER fail_all_pacing_v5", ())
+            .await
+            .unwrap();
+        let fail_v5_id = db
+            .find_patchset_id_by_msgid("ingest-v5-fail@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_status(fail_v5_id).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+
+        // When pacing_hours > 0, a set_patchset_change_id_if_unset failure on a
+        // part with part_index > 1 must return Error without promoting, and a
+        // retry after the transient failure clears must link and pace.
+        let cid = "20261229-mm-cid-retry-0001";
+        let cid_v1 = make_article(
+            MessageSource::Nntp,
+            "ingest-cid-v1@example.org",
+            "[PATCH] mm: original cid title",
+            1,
+            1,
+            &format!("v1 body\n\nchange-id: {cid}\n"),
+            "diff --git a/c b/c\n-1\n+2\n",
+            now - 300,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, cid_v1, None, &policy, &[], &review_settings, &acl).await,
+            ProcessStatus::Ingested
+        );
+        let cid_v1_id = db
+            .find_patchset_id_by_msgid("ingest-cid-v1@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        let cid_v2_p1 = make_article(
+            MessageSource::Nntp,
+            "ingest-cid-v2-1@example.org",
+            "[PATCH v2 1/2] mm: renamed cid part one",
+            1,
+            2,
+            "part one without change id",
+            "diff --git a/c b/c\n-1\n+3\n",
+            now + 20,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            process_parsed_article(&db, cid_v2_p1, None, &policy, &[], &review_settings, &acl)
+                .await,
+            ProcessStatus::Ingested
+        );
+        db.execute(
+            &format!(
+                "CREATE TRIGGER fail_cid_update
+                 BEFORE UPDATE ON patchsets
+                 WHEN NEW.change_id = '{cid}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected change_id update error');
+                 END"
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+        let make_cid_v2_p2 = || {
+            make_article(
+                MessageSource::Nntp,
+                "ingest-cid-v2-2@example.org",
+                "[PATCH v2 2/2] mm: renamed cid part two",
+                2,
+                2,
+                &format!("part two body\n\nchange-id: {cid}\n"),
+                "diff --git a/d b/d\n-1\n+3\n",
+                now + 21,
+                Some("ingest-cid-v2-1@example.org"),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            process_parsed_article(
+                &db,
+                make_cid_v2_p2(),
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &acl
+            )
+            .await,
+            ProcessStatus::Error
+        );
+        let cid_v2_id = db
+            .find_patchset_id_by_msgid("ingest-cid-v2-1@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        let received_parts = |ps_id: i64| {
+            let db = &db;
+            async move {
+                let mut r = db
+                    .conn
+                    .query(
+                        "SELECT received_parts FROM patchsets WHERE id = ?",
+                        libsql::params![ps_id],
+                    )
+                    .await
+                    .unwrap();
+                r.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        assert_eq!(received_parts(cid_v2_id).await, 1);
+        assert_eq!(
+            db.get_patchset_status(cid_v2_id).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+        assert_eq!(db.get_previous_patchset_id(cid_v2_id).await.unwrap(), None);
+        assert_eq!(
+            db.get_patchset_embargo_until(cid_v2_id).await.unwrap(),
+            None
+        );
+        db.execute("DROP TRIGGER fail_cid_update", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            process_parsed_article(
+                &db,
+                make_cid_v2_p2(),
+                None,
+                &policy,
+                &[],
+                &review_settings,
+                &acl
+            )
+            .await,
+            ProcessStatus::Ingested
+        );
+        assert_eq!(received_parts(cid_v2_id).await, 2);
+        assert_eq!(
+            db.get_previous_patchset_id(cid_v2_id).await.unwrap(),
+            Some(cid_v1_id)
+        );
+        assert!(
+            db.get_patchset_embargo_until(cid_v2_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "retry after change_id failure must link and pace"
+        );
+        assert_eq!(
+            db.get_patchset_status(cid_v2_id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+
+        // Effective pacing_hours uses the patchset's stored subject and unioned
+        // subsystems even when the completing patch's own headers resolve to 0.
+        let mut union_policy = sashiko::email_policy::EmailPolicyConfig::default();
+        union_policy.defaults.respin_pacing_hours = 0;
+        union_policy.lists.insert(
+            "netdev@vger.kernel.org".to_string(),
+            sashiko::email_policy::MailingListPolicy {
+                respin_pacing_hours: Some(24),
+                subject_prefixes: vec!["net-next".to_string()],
+                ..Default::default()
+            },
+        );
+        union_policy.lists.insert(
+            "bpf@vger.kernel.org".to_string(),
+            sashiko::email_policy::MailingListPolicy {
+                respin_pacing_hours: Some(0),
+                ..Default::default()
+            },
+        );
+        let with_to = |mut a: ParsedArticle, to: &str| {
+            a.metadata.as_mut().unwrap().to = to.to_string();
+            a
+        };
+
+        // Case A: cover letter targets netdev (24h); completing patch 1/2 (arriving
+        // last with the v1 link) omits netdev so its own headers resolve to 0h.
+        let ua_v1 = with_to(
+            make_article(
+                MessageSource::Nntp,
+                "ua-v1@example.org",
+                "[PATCH] net: union a",
+                1,
+                1,
+                "v1",
+                "diff --git a/ua b/ua\n-1\n+2\n",
+                now - 400,
+                None,
+                None,
+                None,
+            ),
+            "netdev@vger.kernel.org",
+        );
+        assert_eq!(
+            process_parsed_article(&db, ua_v1, None, &union_policy, &[], &review_settings, &acl)
+                .await,
+            ProcessStatus::Ingested
+        );
+        for art in [
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ua-v2-0@example.org",
+                    "[PATCH v2 0/2] net: renamed union a",
+                    0,
+                    2,
+                    "cov",
+                    "",
+                    now - 10,
+                    None,
+                    None,
+                    None,
+                ),
+                "netdev@vger.kernel.org",
+            ),
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ua-v2-2@example.org",
+                    "[PATCH v2 2/2] net: p2",
+                    2,
+                    2,
+                    "p2",
+                    "diff --git a/ua2 b/ua2\n-1\n+3\n",
+                    now - 9,
+                    Some("ua-v2-0@example.org"),
+                    None,
+                    None,
+                ),
+                "netdev@vger.kernel.org",
+            ),
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ua-v2-1@example.org",
+                    "[PATCH v2 1/2] net: p1",
+                    1,
+                    2,
+                    "v1: https://lore.kernel.org/r/ua-v1@example.org\n",
+                    "diff --git a/ua b/ua\n-1\n+3\n",
+                    now - 8,
+                    Some("ua-v2-0@example.org"),
+                    None,
+                    None,
+                ),
+                "unlisted@example.org",
+            ),
+        ] {
+            assert_eq!(
+                process_parsed_article(&db, art, None, &union_policy, &[], &review_settings, &acl)
+                    .await,
+                ProcessStatus::Ingested
+            );
+        }
+        let ua_v2_id = db
+            .find_patchset_id_by_msgid("ua-v2-0@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.get_patchset_embargo_until(ua_v2_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "completing patch omitting paced list must still pace via stored cover subsystems"
+        );
+        assert_eq!(
+            db.get_patchset_status(ua_v2_id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+
+        // Case B: cover letter carries [net-next] targeting netdev+bpf; completing
+        // patch 2/2 drops [net-next] and addresses only bpf (0h).
+        let ub_v1 = with_to(
+            make_article(
+                MessageSource::Nntp,
+                "ub-v1@example.org",
+                "[PATCH net-next] net: union b",
+                1,
+                1,
+                "v1",
+                "diff --git a/ub b/ub\n-1\n+2\n",
+                now - 400,
+                None,
+                None,
+                None,
+            ),
+            "netdev@vger.kernel.org, bpf@vger.kernel.org",
+        );
+        assert_eq!(
+            process_parsed_article(&db, ub_v1, None, &union_policy, &[], &review_settings, &acl)
+                .await,
+            ProcessStatus::Ingested
+        );
+        for art in [
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ub-v2-0@example.org",
+                    "[PATCH net-next v2 0/2] net: renamed union b",
+                    0,
+                    2,
+                    "cov",
+                    "",
+                    now - 10,
+                    None,
+                    None,
+                    None,
+                ),
+                "netdev@vger.kernel.org, bpf@vger.kernel.org",
+            ),
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ub-v2-2@example.org",
+                    "[PATCH v2 2/2] net: p2",
+                    2,
+                    2,
+                    "p2",
+                    "diff --git a/ub2 b/ub2\n-1\n+3\n",
+                    now - 9,
+                    Some("ub-v2-0@example.org"),
+                    None,
+                    None,
+                ),
+                "bpf@vger.kernel.org",
+            ),
+            with_to(
+                make_article(
+                    MessageSource::Nntp,
+                    "ub-v2-1@example.org",
+                    "[PATCH v2 1/2] net: p1",
+                    1,
+                    2,
+                    "v1: https://lore.kernel.org/r/ub-v1@example.org\n",
+                    "diff --git a/ub b/ub\n-1\n+3\n",
+                    now - 8,
+                    Some("ub-v2-0@example.org"),
+                    None,
+                    None,
+                ),
+                "bpf@vger.kernel.org",
+            ),
+        ] {
+            assert_eq!(
+                process_parsed_article(&db, art, None, &union_policy, &[], &review_settings, &acl)
+                    .await,
+                ProcessStatus::Ingested
+            );
+        }
+        let ub_v2_id = db
+            .find_patchset_id_by_msgid("ub-v2-0@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.get_patchset_embargo_until(ub_v2_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "completing patch dropping subject_prefixes on 0h cross-posted list must still pace"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_recover_interrupted_patchsets_pacing_and_auto_review() {
+        let db_settings = sashiko::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        };
+        let db = Database::new(&db_settings).await.unwrap();
+        db.migrate().await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let author = "Dev <dev@example.org>";
+        let acl = sashiko::settings::AclSettings::default();
+        let mut policy = sashiko::email_policy::EmailPolicyConfig::default();
+        policy.defaults.respin_pacing_hours = 24;
+        policy.lists.insert(
+            "fast@vger.kernel.org".to_string(),
+            sashiko::email_policy::MailingListPolicy {
+                respin_pacing_hours: Some(0),
+                ..Default::default()
+            },
+        );
+        let mapping = vec![
+            sashiko::settings::SubsystemMapping {
+                pattern: r"linux-mm@kvack\.org".to_string(),
+                name: "mm".to_string(),
+            },
+            sashiko::settings::SubsystemMapping {
+                pattern: r"fast@vger\.kernel\.org".to_string(),
+                name: "fast".to_string(),
+            },
+        ];
+        let deferred = db.with_deferred_completion(true);
+
+        // Helper to seed a complete stranded Incomplete patchset.
+        let seed_stranded = |mid: &'static str,
+                             subj: &'static str,
+                             to: &'static str,
+                             list: &'static str,
+                             ver: u32,
+                             ts: i64| {
+            let db = &db;
+            let deferred = &deferred;
+            async move {
+                let tid = db.create_thread(mid, subj, ts).await.unwrap();
+                db.create_message_with_references(
+                    mid,
+                    tid,
+                    None,
+                    author,
+                    subj,
+                    ts,
+                    "body",
+                    to,
+                    "",
+                    None,
+                    Some(list),
+                    None,
+                )
+                .await
+                .unwrap();
+                let ps = deferred
+                    .create_patchset(
+                        tid,
+                        Some(mid),
+                        mid,
+                        subj,
+                        author,
+                        ts,
+                        1,
+                        3,
+                        to,
+                        "",
+                        Some(ver),
+                        1,
+                        None,
+                        true,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                deferred
+                    .create_patch_with_git_patch_id(ps, mid, 1, "diff\n", None)
+                    .await
+                    .unwrap();
+                ps
+            }
+        };
+
+        // 1. auto_review = false promotes stranded row to Awaiting Review (not Pending).
+        let ar_ps = seed_stranded(
+            "rec-ar@example.org",
+            "[PATCH] mm: auto review off",
+            "linux-mm@kvack.org",
+            "org.kernel.vger.linux-mm",
+            1,
+            now - 10,
+        )
+        .await;
+        recover_interrupted_patchsets(&db.with_auto_review(false), &policy, &mapping, &acl, None)
+            .await;
+        assert_eq!(
+            db.get_patchset_status(ar_ps).await.unwrap().as_deref(),
+            Some("Awaiting Review")
+        );
+
+        // 2. auto_review = true: stranded NNTP v2 (with NULL previous_patchset_id
+        // simulating crash before lineage/pacing) is reconciled, paced, and promoted.
+        let _v1 = seed_stranded(
+            "rec-v1@example.org",
+            "[PATCH] mm: stranded respin",
+            "linux-mm@kvack.org",
+            "org.kernel.vger.linux-mm",
+            1,
+            now - 600,
+        )
+        .await;
+        db.finalize_patchset_completion(_v1).await.unwrap();
+        let v2 = seed_stranded(
+            "rec-v2@example.org",
+            "[PATCH v2] mm: stranded respin",
+            "linux-mm@kvack.org",
+            "org.kernel.vger.linux-mm",
+            2,
+            now - 20,
+        )
+        .await;
+        db.execute(
+            "UPDATE patchsets SET previous_patchset_id = NULL, embargo_until = NULL WHERE id = ?",
+            libsql::params![v2],
+        )
+        .await
+        .unwrap();
+
+        // 3. Stranded api-submit respin is promoted without pacing.
+        let api_v1 = seed_stranded(
+            "rec-api-v1@example.org",
+            "[PATCH] mm: stranded api",
+            "linux-mm@kvack.org",
+            "api-submit",
+            1,
+            now - 600,
+        )
+        .await;
+        db.finalize_patchset_completion(api_v1).await.unwrap();
+        let api_ps = seed_stranded(
+            "rec-api-v2@example.org",
+            "[PATCH v2] mm: stranded api",
+            "linux-mm@kvack.org",
+            "api-submit",
+            2,
+            now - 15,
+        )
+        .await;
+
+        // 4. Stranded NNTP respin on a list with respin_pacing_hours = 0 is not paced.
+        let _f1 = seed_stranded(
+            "rec-fast-v1@example.org",
+            "[PATCH] fast: zero pacing",
+            "fast@vger.kernel.org",
+            "org.kernel.vger.fast",
+            1,
+            now - 600,
+        )
+        .await;
+        db.finalize_patchset_completion(_f1).await.unwrap();
+        let f2 = seed_stranded(
+            "rec-fast-v2@example.org",
+            "[PATCH v2] fast: zero pacing",
+            "fast@vger.kernel.org",
+            "org.kernel.vger.fast",
+            2,
+            now - 10,
+        )
+        .await;
+
+        // 5. Stranded NNTP respin whose startup pacing errors stays Incomplete.
+        let err_v1 = seed_stranded(
+            "rec-err-v1@example.org",
+            "[PATCH] mm: stranded err",
+            "linux-mm@kvack.org",
+            "org.kernel.vger.linux-mm",
+            1,
+            now - 600,
+        )
+        .await;
+        db.finalize_patchset_completion(err_v1).await.unwrap();
+        let err_ps = seed_stranded(
+            "rec-err-v2@example.org",
+            "[PATCH v2] mm: stranded err",
+            "linux-mm@kvack.org",
+            "org.kernel.vger.linux-mm",
+            2,
+            now - 5,
+        )
+        .await;
+        db.execute(
+            "CREATE TRIGGER fail_startup_pacing_v4
+             BEFORE UPDATE ON patchsets
+             WHEN NEW.subject LIKE '%mm: stranded err%'
+              AND NEW.embargo_until IS NOT NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected startup pacing error');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+        recover_interrupted_patchsets(&db.with_auto_review(true), &policy, &mapping, &acl, None)
+            .await;
+        db.execute("DROP TRIGGER fail_startup_pacing_v4", ())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.get_patchset_status(v2).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert!(db.get_patchset_embargo_until(v2).await.unwrap().is_some());
+        assert_eq!(
+            db.get_patchset_status(api_ps).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(db.get_patchset_embargo_until(api_ps).await.unwrap(), None);
+        assert_eq!(
+            db.get_patchset_status(f2).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(db.get_patchset_embargo_until(f2).await.unwrap(), None);
+        assert_eq!(
+            db.get_patchset_status(err_ps).await.unwrap().as_deref(),
+            Some("Incomplete")
+        );
+
+        // 6. Stranded complete v1 on a list with static embargo_hours = 24 keeps
+        // its static embargo after recovery; a DB write error skips promotion.
+        policy.lists.insert(
+            "embargoed@vger.kernel.org".to_string(),
+            sashiko::email_policy::MailingListPolicy {
+                embargo_hours: Some(24),
+                respin_pacing_hours: Some(0),
+                ..Default::default()
+            },
+        );
+        let mut mapping_with_emb = mapping.clone();
+        mapping_with_emb.push(sashiko::settings::SubsystemMapping {
+            pattern: r"embargoed@vger\.kernel\.org".to_string(),
+            name: "embargoed".to_string(),
+        });
+        let emb_ok = seed_stranded(
+            "rec-emb-ok@example.org",
+            "[PATCH] emb: static ok",
+            "embargoed@vger.kernel.org",
+            "org.kernel.vger.embargoed",
+            1,
+            now - 60,
+        )
+        .await;
+        let emb_err = seed_stranded(
+            "rec-emb-err@example.org",
+            "[PATCH] emb: static err",
+            "embargoed@vger.kernel.org",
+            "org.kernel.vger.embargoed",
+            1,
+            now - 50,
+        )
+        .await;
+        db.execute(
+            "CREATE TRIGGER fail_startup_static_embargo
+             BEFORE UPDATE ON patchsets
+             WHEN NEW.subject = '[PATCH] emb: static err'
+              AND NEW.embargo_until IS NOT NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected static embargo error');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+        recover_interrupted_patchsets(
+            &db.with_auto_review(true),
+            &policy,
+            &mapping_with_emb,
+            &acl,
+            None,
+        )
+        .await;
+        db.execute("DROP TRIGGER fail_startup_static_embargo", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_patchset_status(emb_ok).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            db.get_patchset_embargo_until(emb_ok).await.unwrap(),
+            Some((now - 60) + 24 * 3600)
+        );
+        assert_eq!(
+            db.get_patchset_status(emb_err).await.unwrap().as_deref(),
+            Some("Incomplete")
         );
     }
 }

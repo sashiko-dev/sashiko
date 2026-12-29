@@ -139,6 +139,7 @@ pub enum Event {
     ArticleFetched {
         group: String,
         article_id: String,
+        source: MessageSource,
         content: Vec<String>,
         raw: Option<Vec<u8>>,
         baseline: Option<String>,
