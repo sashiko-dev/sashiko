@@ -1441,6 +1441,25 @@ diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
             block.contains("General"),
             "expected the general maintainer note to be selected: {block}"
         );
+
+        let test_files = vec!["llvm/test/CodeGen/X86/basic.ll".to_string()];
+        let test_diff = "\
+diff --git a/llvm/test/CodeGen/X86/basic.ll b/llvm/test/CodeGen/X86/basic.ll
+--- a/llvm/test/CodeGen/X86/basic.ll
++++ b/llvm/test/CodeGen/X86/basic.ll
+@@ -1,3 +1,4 @@
++; CHECK: basic
+";
+        let test_idents = crate::notes::maintainer_notes::diff_identifiers_all(test_diff);
+        let test_matched: Vec<_> = all_maint
+            .iter()
+            .filter(|n| n.applies(&test_files, &test_idents))
+            .collect();
+        let test_block = crate::notes::maintainer_notes::render_maintainer_notes(&test_matched);
+        assert!(
+            test_block.contains("LLVM/Clang Test Trees"),
+            "expected the LLVM/Clang test-tree maintainer note to be selected: {test_block}"
+        );
     }
 
     #[test]
