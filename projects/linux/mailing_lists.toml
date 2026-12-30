@@ -117,6 +117,7 @@ subject_prefixes = ["batadv", "batadv-next"]
 ["bpf@vger.kernel.org"]
 reply_to = ["author", "list"]
 embargo_hours = 0
+respin_pacing_hours = 0
 subject_prefixes = ["bpf", "bpf-next"]
 
 [["bpf@vger.kernel.org".baselines]]
