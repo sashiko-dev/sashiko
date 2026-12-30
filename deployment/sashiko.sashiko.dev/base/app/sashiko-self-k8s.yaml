@@ -130,6 +130,10 @@ spec:
             # is served at. Startup fails without this whenever SMTP is set.
             - name: SASHIKO__SERVER__PUBLIC_BASE_URL
               value: "https://sashiko.sashiko.dev"
+            # Opt-in Google Analytics ID; left unset in Settings.toml so
+            # self-hosted instances send no third-party analytics requests.
+            - name: SASHIKO__SERVER__ANALYTICS_ID
+              value: "G-MWD10CMTCP"
             - name: SASHIKO__SERVER__ACL__ADMINS
               value: "roman.gushchin@linux.dev"
             - name: SASHIKO__AI__MODEL
