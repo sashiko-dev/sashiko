@@ -736,12 +736,15 @@ context_window = 500000
 ```
 
 The Codex daemon's `model/list` may not yet advertise a newly released
-model, and it currently omits the context window. A `model_overrides` entry pins the
-window Sashiko advertises for the model through `ProviderCapabilities` and,
-optionally, a per-model `cyber_access_program` that wins over both the
-top-level tier and a fallback route's own tier for that model only. The
-window is advertised metadata for the primary model; the daemon enforces
-the real limit, so only the cyber tier changes what the daemon requests.
+model, and it currently omits the context window. A `model_overrides` entry may pin
+the window Sashiko advertises for the model through `ProviderCapabilities`
+and may pin a per-model `cyber_access_program` that applies only when the
+route's own tier is `auto`: an explicit top-level tier or fallback route
+tier (including its environment override) wins over the per-model tier.
+Each entry must set at least one of `context_window` or a non-`auto`
+`cyber_access_program`. The window is optional advertised metadata for the
+primary model; the daemon enforces the real limit, so only the cyber tier
+changes what the daemon requests.
 Set `SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES` to a JSON array to replace
 the whole list from the environment, and `[]` to clear it.
 

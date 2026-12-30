@@ -24,8 +24,8 @@ model = "gpt-6.1-sol"
 # effort = "high"
 #
 # Pin metadata for a model the local catalog has not refreshed to yet.
-# context_window is required; cyber_access_program is optional and wins
-# over the top-level tier for that model only.
+# Set context_window and/or a non-auto cyber_access_program; the cyber
+# tier applies only when the route's own tier is auto.
 # [[ai.codex_cli.model_overrides]]
 # model = "gpt-6.3-astra"
 # context_window = 500000
