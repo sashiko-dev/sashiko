@@ -21,7 +21,9 @@ not rationalized away and non-bugs are not reported.
    Never report these as findings.
 5. **Test inputs**: `clang/test/**`, `llvm/test/**` files intentionally
    contain invalid, weird or undefined constructs. Never report a defect
-   inside them; use them as documentation of the intended behaviour.
+   inside them; use them as documentation of the intended behaviour — except
+   hand-edited CodeGen CHECK lines; see the LLVM/Clang Test Trees maintainer
+   notes.
 6. **`llvm_unreachable` in a fully handled switch**: unless a new enum
    value or a new node kind makes it reachable, that is a design decision,
    not a bug.

@@ -565,6 +565,7 @@ mod tests {
             "llvm/maintainers/clang-frontend.md",
             "llvm/maintainers/llvm-ir.md",
             "llvm/maintainers/llvm-backend.md",
+            "llvm/maintainers/llvm-test.md",
         ];
         for path in required_framing {
             assert!(

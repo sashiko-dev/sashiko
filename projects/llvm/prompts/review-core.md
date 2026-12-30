@@ -58,7 +58,8 @@ checker.
 5. **Test inputs are not bugs**: files under `clang/test/**` and
    `llvm/test/**` deliberately contain invalid, weird or undefined code. Use
    them to understand the intended behaviour; never report a defect inside
-   them.
+   them — except hand-edited CodeGen CHECK lines; see the LLVM/Clang Test
+   Trees maintainer notes.
 6. **Do not invent APIs**: if the patch calls a helper you have not seen, read
    its implementation before complaining about its semantics.
 7. **One defect per finding**: do not fold an assertion failure and the
