@@ -985,6 +985,7 @@
         window.addEventListener('DOMContentLoaded', () => {
             const signInToken = new URLSearchParams(window.location.search).get('token');
             if (signInToken) {
+                disableAnalytics();
                 const cleanPath = window.location.pathname.startsWith('/auth/verify') ? '/' : window.location.pathname;
                 window.history.replaceState({}, document.title, cleanPath + window.location.hash);
                 fetchNewSessionToken(signInToken);
@@ -1091,7 +1092,11 @@
         }
 
         let hasNavigatedInternally = false;
-        function navigate(hash) { hasNavigatedInternally = true; window.location.hash = hash; }
+        function navigate(hash) {
+            hasNavigatedInternally = true;
+            disableAnalyticsIfSensitive(hash);
+            window.location.hash = hash;
+        }
         function goBack() {
             if (hasNavigatedInternally) window.history.back();
             else navigate('#/');
@@ -1144,25 +1149,74 @@
             }
         }
 
+        function isSensitiveAnalyticsRoute(hashOverride) {
+            const path = window.location.pathname || '';
+            const search = window.location.search || '';
+            const rawHash = typeof hashOverride === 'string' ? hashOverride : (window.location.hash || '');
+            if (/^\/(?:auth|bug|bugs|preexisting-bug)(?:\/|$)/i.test(path)) return true;
+            if (/token=/i.test(search) || /token=/i.test(rawHash)) return true;
+            const qIndex = rawHash.indexOf('?');
+            const hashPath = qIndex === -1 ? rawHash : rawHash.slice(0, qIndex);
+            const hashQuery = qIndex === -1 ? '' : rawHash.slice(qIndex);
+            if (/^#?\/?(?:auth|bug|bugs|preexisting-bug|log\/bug)(?:\/|$)/i.test(hashPath)) return true;
+            if (/(?:^|[?&])mode=bugs(?:&|$)/i.test(search) || /(?:^|[?&])mode=bugs(?:&|$)/i.test(hashQuery)) return true;
+            return false;
+        }
+
         let analyticsInitialized = false;
+        let analyticsDisabled = isSensitiveAnalyticsRoute();
+        let analyticsIdActive = null;
+
+        // Latch analytics off for the remainder of the page lifetime so async
+        // document.title updates or delayed gtag.js loading cannot leak a
+        // sensitive route after entering it.
+        function disableAnalytics() {
+            analyticsDisabled = true;
+            if (analyticsIdActive) {
+                window['ga-disable-' + analyticsIdActive] = true;
+            }
+        }
+
+        function disableAnalyticsIfSensitive(hashOverride) {
+            if (isSensitiveAnalyticsRoute(hashOverride)) {
+                disableAnalytics();
+            }
+        }
+
         function maybeInitAnalytics(analyticsId) {
-            if (analyticsInitialized || typeof analyticsId !== 'string') return;
-            const id = analyticsId.trim();
-            if (!/^G-[A-Z0-9]+$/i.test(id)) return;
-            // Never load third-party analytics on auth verification routes or
-            // while a token parameter is present in the URL.
-            if (window.location.pathname.startsWith('/auth/verify')
-                || window.location.search.includes('token=')
-                || window.location.hash.includes('token=')) {
+            if (analyticsInitialized || analyticsDisabled || typeof analyticsId !== 'string') return;
+            const id = analyticsId.trim().toUpperCase();
+            if (!/^G-[A-Z0-9]+$/.test(id)) return;
+            if (isSensitiveAnalyticsRoute() || window['ga-disable-' + id] === true) {
+                window['ga-disable-' + id] = true;
+                analyticsDisabled = true;
                 return;
             }
             analyticsInitialized = true;
+            analyticsIdActive = id;
+            const pageLocation = window.location.origin + '/';
+            const pageTitle = getHeaderTitle();
             window.dataLayer = window.dataLayer || [];
             window.gtag = function gtag() { window.dataLayer.push(arguments); };
             window.gtag('js', new Date());
-            window.gtag('config', id);
+            // Pin page_location and page_title to the bare origin and static
+            // header title so hash fragments, query strings, capability bug
+            // URLs, and dynamic titles are never sent. Keep GA4 Enhanced
+            // Measurement history-change events disabled in the GA4 console as
+            // defense-in-depth alongside latching window['ga-disable-' + id].
+            window.gtag('set', { page_location: pageLocation, page_title: pageTitle });
+            window.gtag('config', id, {
+                send_page_view: false,
+                page_location: pageLocation,
+                page_title: pageTitle,
+            });
+            window.gtag('event', 'page_view', {
+                page_location: pageLocation,
+                page_title: pageTitle,
+            });
             const s = document.createElement('script');
             s.async = true;
+            s.referrerPolicy = 'no-referrer';
             s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(id)}`;
             document.head.appendChild(s);
         }
@@ -1181,6 +1235,7 @@
         }
 
         async function router() {
+            disableAnalyticsIfSensitive();
             const route = parseHash();
             const oldView = state.view;
             state.view = route.view;
@@ -1224,6 +1279,10 @@
             }
         }
 
+        // Latch analytics off in the capture phase before any gtag.js listener
+        // or async route fetch can observe a newly entered sensitive route.
+        window.addEventListener('popstate', () => { disableAnalyticsIfSensitive(); }, true);
+        window.addEventListener('hashchange', () => { disableAnalyticsIfSensitive(); }, true);
         window.addEventListener('hashchange', () => { hasNavigatedInternally = true; router(); });
 
         // Values from mail headers, model output or MAINTAINERS are carried in
@@ -2388,6 +2447,7 @@
             state.currentPage = 1;
 
             if (mode === 'bugs') {
+                disableAnalytics();
                 if (!state.bugLifecycleStatus) {
                     state.bugLifecycleStatus = 'open';
                     const statSel = document.getElementById('bugStatusSelector');
