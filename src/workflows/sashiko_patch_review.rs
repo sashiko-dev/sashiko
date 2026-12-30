@@ -1034,6 +1034,7 @@ pub fn resolve_analysis_stages_with_options(
                 CONCERN_JSON_SCHEMA_EXAMPLE,
                 false,
                 true,
+                None,
                 validate_concerns_output,
                 format_concerns_feedback,
                 max_turns,

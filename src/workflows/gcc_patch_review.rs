@@ -38,9 +38,9 @@ use crate::workflows::linux_patch_review::{
     append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
     apply_planning_stage_output, apply_post_verification_stage_output,
     apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
-    build_combined_analysis_stage, build_stage_efforts_schema, collect_stage_prompts,
-    deduplication_stage_with_effort, extra_prompt_paths_for_items, extra_prompt_paths_for_state,
-    format_planning_feedback, format_post_verification_feedback,
+    build_combined_analysis_stage_with_commit_log, build_stage_efforts_schema,
+    collect_stage_prompts, deduplication_stage_with_effort, extra_prompt_paths_for_items,
+    extra_prompt_paths_for_state, format_planning_feedback, format_post_verification_feedback,
     format_verification_stage_feedback, has_valid_proof_location, resolve_combined_stage_effort,
     resolve_stage_effort, validate_locations_side, validate_planning_stage_efforts,
     validate_post_verification_batch_items, validate_verification_stage_output,
@@ -126,13 +126,12 @@ fn render_inter_version_diff_block(s: &GccPatchReviewState) -> String {
     let base = ctx
         .inter_version_diff_base_version
         .unwrap_or_else(|| ctx.current_version.saturating_sub(1));
-    // Narrow to the inter-version delta only when that delta's base version
-    // was actually reviewed by Sashiko; a lineage link alone is not enough.
-    if !ctx
-        .prior_findings
-        .iter()
-        .any(|f| f.reviewed_in_version == base)
-    {
+    // Narrow to the inter-version delta only when the direct ancestor (the
+    // delta's base) actually completed a Sashiko review. A lineage link alone
+    // is not enough, and prior_findings is not a reliable proxy: a clean
+    // review leaves it empty, while a squashed sibling can inject
+    // FileSymbolOverlap findings at the same version as the base.
+    if !ctx.direct_ancestor_reviewed {
         return String::new();
     }
     let diff = match ctx.inter_version_diff {
@@ -953,11 +952,13 @@ pub fn resolve_analysis_stages_with_options(
     if use_combined {
         if !selected_defs.is_empty() {
             let effort = resolve_combined_stage_effort(state);
-            stages.push(build_combined_analysis_stage(
+            stages.push(build_combined_analysis_stage_with_commit_log(
                 selected_defs,
                 gcc_system_prompt,
                 STAGE_JSON_SCHEMA_EXAMPLE,
                 false,
+                false,
+                Some(render_inter_version_diff_block),
                 validate_concerns_output,
                 format_concerns_feedback,
                 max_turns,
@@ -1723,6 +1724,7 @@ In check_def(), gimple_bb(def_stmt) returns NULL for default definitions.
         base: Option<u32>,
         reviewed_in: u32,
         diff: &str,
+        direct_ancestor_reviewed: bool,
     ) -> crate::prior_context::PriorVersionContext {
         let finding: crate::prior_context::PriorFindingItem =
             serde_json::from_value(serde_json::json!({
@@ -1743,6 +1745,7 @@ In check_def(), gimple_bb(def_stmt) returns NULL for default definitions.
             inter_version_diff_base_version: base,
             inter_version_diff: Some(diff.to_string()),
             prior_findings: vec![finding],
+            direct_ancestor_reviewed,
             ..Default::default()
         }
     }
@@ -1761,8 +1764,8 @@ In check_def(), gimple_bb(def_stmt) returns NULL for default definitions.
         };
         assert_eq!(render_inter_version_diff_block(&no_diff), "");
 
-        // A diff without a prior review is suppressed so the re-review scope
-        // never skips code nobody has actually reviewed.
+        // A diff without a direct-ancestor review is suppressed so the
+        // re-review scope never skips code nobody has actually reviewed.
         let unreviewed = GccPatchReviewState {
             prior_version_context: Some(crate::prior_context::PriorVersionContext {
                 current_version: 2,
@@ -1774,16 +1777,73 @@ In check_def(), gimple_bb(def_stmt) returns NULL for default definitions.
         };
         assert_eq!(render_inter_version_diff_block(&unreviewed), "");
 
+        // A clean base review with zero findings still narrows the scope: the
+        // gate must come from the explicit flag, not from prior_findings.
+        let clean_review = GccPatchReviewState {
+            prior_version_context: Some(crate::prior_context::PriorVersionContext {
+                current_version: 2,
+                inter_version_diff_base_version: Some(1),
+                inter_version_diff: Some("@@ -1 +1 @@\n-old\n+new\n".to_string()),
+                direct_ancestor_reviewed: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let clean_rendered = render_inter_version_diff_block(&clean_review);
+        assert!(clean_rendered.contains("=== Inter-Version Diff (v1 -> v2) ==="));
+        assert!(clean_rendered.contains("+new"));
+
+        // A FileSymbolOverlap finding from a squashed sibling at the base
+        // version must NOT enable narrowing when the direct ancestor itself
+        // was never reviewed.
+        let overlap_finding: crate::prior_context::PriorFindingItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "PF1",
+                "reviewed_in_version": 1,
+                "scope": "file_symbol_overlap",
+                "severity": "Medium",
+                "problem": "sibling finding",
+                "attribution": {
+                    "originally_raised_by": "Sashiko",
+                    "originally_raised_in_version": 1,
+                    "origin_kind": "sashiko_review"
+                }
+            }))
+            .unwrap();
+        let sibling_overlap = GccPatchReviewState {
+            prior_version_context: Some(crate::prior_context::PriorVersionContext {
+                current_version: 2,
+                inter_version_diff_base_version: Some(1),
+                inter_version_diff: Some("@@ -1 +1 @@\n-old\n+new\n".to_string()),
+                prior_findings: vec![overlap_finding],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(render_inter_version_diff_block(&sibling_overlap), "");
+
         // An unchanged repost carries the sentinel and must fall back to the
         // full Target Commit diff.
         let repost = GccPatchReviewState {
-            prior_version_context: Some(reviewed_ctx(2, Some(1), 1, "(patch diff unchanged)")),
+            prior_version_context: Some(reviewed_ctx(
+                2,
+                Some(1),
+                1,
+                "(patch diff unchanged)",
+                true,
+            )),
             ..Default::default()
         };
         assert_eq!(render_inter_version_diff_block(&repost), "");
 
         let with_diff = GccPatchReviewState {
-            prior_version_context: Some(reviewed_ctx(2, Some(1), 1, "@@ -1 +1 @@\n-old\n+new\n")),
+            prior_version_context: Some(reviewed_ctx(
+                2,
+                Some(1),
+                1,
+                "@@ -1 +1 @@\n-old\n+new\n",
+                true,
+            )),
             ..Default::default()
         };
         let rendered = render_inter_version_diff_block(&with_diff);
@@ -1793,17 +1853,147 @@ In check_def(), gimple_bb(def_stmt) returns NULL for default definitions.
         // The delta's base version must have been reviewed; a finding from an
         // earlier version does not enable the narrowed scope.
         let base_unreviewed = GccPatchReviewState {
-            prior_version_context: Some(reviewed_ctx(3, Some(2), 1, "@@ -1 +1 @@\n-old\n+new\n")),
+            prior_version_context: Some(reviewed_ctx(
+                3,
+                Some(2),
+                1,
+                "@@ -1 +1 @@\n-old\n+new\n",
+                false,
+            )),
             ..Default::default()
         };
         assert_eq!(render_inter_version_diff_block(&base_unreviewed), "");
 
         // Missing base version falls back to current_version - 1.
         let fallback = GccPatchReviewState {
-            prior_version_context: Some(reviewed_ctx(3, None, 2, "@@ -1 +1 @@\n-old\n+new\n")),
+            prior_version_context: Some(reviewed_ctx(
+                3,
+                None,
+                2,
+                "@@ -1 +1 @@\n-old\n+new\n",
+                true,
+            )),
             ..Default::default()
         };
         let rendered_fallback = render_inter_version_diff_block(&fallback);
         assert!(rendered_fallback.contains("=== Inter-Version Diff (v2 -> v3) ==="));
+    }
+
+    #[test]
+    fn test_combined_analysis_user_prompt_binds_inter_version_diff_block() {
+        let state = GccPatchReviewState {
+            prior_version_context: Some(reviewed_ctx(
+                2,
+                Some(1),
+                1,
+                "@@ -1 +1 @@\n-old\n+new\n",
+                true,
+            )),
+            ..Default::default()
+        };
+        let with_block = crate::workflows::linux_patch_review::build_combined_analysis_user_prompt(
+            &[],
+            "",
+            false,
+            false,
+            Some(render_inter_version_diff_block),
+        );
+        let rendered = with_block.0.render_for_log(&state);
+        assert!(rendered.contains("=== Inter-Version Diff (v1 -> v2) ==="));
+        assert!(!rendered.contains("{{inter_version_diff_block}}"));
+
+        let without_block =
+            crate::workflows::linux_patch_review::build_combined_analysis_user_prompt(
+                &[],
+                "",
+                false,
+                false,
+                None,
+            );
+        let without = without_block.0.render_for_log(&state);
+        assert!(!without.contains("=== Inter-Version Diff"));
+        assert!(!without.contains("{{inter_version_diff_block}}"));
+    }
+
+    #[tokio::test]
+    async fn test_cheap_mode_combined_stage_renders_inter_version_diff_block() {
+        struct CaptureProvider {
+            seen_user: std::sync::Arc<std::sync::Mutex<String>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::ai::AiProvider for CaptureProvider {
+            async fn generate_content(
+                &self,
+                req: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                let user = req
+                    .messages
+                    .iter()
+                    .rfind(|m| m.role == crate::ai::AiRole::User)
+                    .and_then(|m| m.content.clone())
+                    .unwrap_or_default();
+                *self.seen_user.lock().unwrap() = user;
+                Ok(crate::ai::AiResponse {
+                    content: Some(r#"{"concerns": [], "dismissed_concerns": []}"#.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "mock".to_string(),
+                    context_window_size: 100_000,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let prompts_dir = temp.path().join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join("review-core.md"), "").unwrap();
+
+        let mut state = GccPatchReviewState {
+            cheap_mode: true,
+            manual_stages: Some(vec!["goal".to_string()]),
+            prior_version_context: Some(reviewed_ctx(
+                2,
+                Some(1),
+                1,
+                "@@ -1 +1 @@\n-old\n+new\n",
+                true,
+            )),
+            ..Default::default()
+        };
+        state.worktree_path = Some(temp.path().to_path_buf());
+        state.target_commit_diff =
+            "diff --git a/gcc/tree.c b/gcc/tree.c\n@@ -1 +1 @@\n-old\n+new\n".to_string();
+
+        let stages = resolve_analysis_stages_with_options(&state, 1, 0.0);
+        assert_eq!(stages.len(), 1);
+        assert_eq!(
+            stages[0].name(),
+            crate::workflows::linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME
+        );
+
+        let seen_user = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let provider: std::sync::Arc<dyn crate::ai::AiProvider> =
+            std::sync::Arc::new(CaptureProvider {
+                seen_user: seen_user.clone(),
+            });
+        let tools = std::sync::Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf()));
+        let env = crate::workflow::WorkflowEnv {
+            provider,
+            tools,
+            base_dir: &prompts_dir,
+            context_tag: None,
+        };
+        stages[0].execute(&env, &mut state, None).await.unwrap();
+        let user_prompt = seen_user.lock().unwrap().clone();
+        assert!(user_prompt.contains("=== Inter-Version Diff (v1 -> v2) ==="));
+        assert!(!user_prompt.contains("{{inter_version_diff_block}}"));
     }
 }

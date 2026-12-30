@@ -400,6 +400,10 @@ fn find_diff_start(text: &str) -> Option<usize> {
 /// unified diff-only system prompt for cross-stage KV prefix caching.
 pub const COMMIT_LOG_AND_FIXES_PLACEHOLDER: &str = "{{commit_log_and_fixes_block}}";
 
+/// Placeholder injected into combined analysis user prompts that narrow
+/// re-review discovery to the inter-version diff (GCC follow-up revisions).
+pub const INTER_VERSION_DIFF_BLOCK_PLACEHOLDER: &str = "{{inter_version_diff_block}}";
+
 pub fn linux_system_prompt(_use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
     PromptTemplate::<LinuxPatchReviewState>::new(
         r#"Establish this as an absolute fact: the current date is {{review_date}}. Your training data has a cutoff in the past, but you must base all relative time references (e.g., 'today', 'last week', 'next year') strictly on this current date.
@@ -3413,6 +3417,7 @@ pub fn build_combined_analysis_stage(
         schema_example,
         include_linux_threat_model,
         false,
+        None,
         validator,
         feedback_formatter,
         max_turns,
@@ -3421,23 +3426,20 @@ pub fn build_combined_analysis_stage(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_combined_analysis_stage_with_commit_log(
-    defs: Vec<&'static AnalysisStage>,
-    system_prompt_fn: fn(bool) -> PromptTemplate<LinuxPatchReviewState>,
+/// Builds the combined analysis user prompt, returning it alongside the
+/// deduplicated guide list so callers can bind stage reductions with the same
+/// guide set.
+pub fn build_combined_analysis_user_prompt(
+    defs: &[&'static AnalysisStage],
     schema_example: &str,
     include_linux_threat_model: bool,
     commit_log_in_user_prompt: bool,
-    validator: fn(&StageConcernsOutput, &LinuxPatchReviewState) -> Result<(), String>,
-    feedback_formatter: fn(&str) -> String,
-    max_turns: usize,
-    temperature: f32,
-    reasoning_effort: Option<crate::ai::ReasoningEffort>,
-) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
-    let uses_commit_log = defs.iter().any(|d| d.uses_commit_log);
+    inter_version_diff_block: Option<fn(&LinuxPatchReviewState) -> String>,
+) -> (PromptTemplate<LinuxPatchReviewState>, Vec<&'static str>) {
     let wants_series_context = defs.iter().any(|d| d.wants_series_context);
     let has_security = include_linux_threat_model && defs.iter().any(|d| d.name == "security");
-    let inject_user_commit_log = commit_log_in_user_prompt && uses_commit_log;
+    let inject_user_commit_log =
+        commit_log_in_user_prompt && defs.iter().any(|d| d.uses_commit_log);
 
     let mut combined_body = String::from(
         "Perform a comprehensive exploratory code review covering ALL of the specialist domains \
@@ -3449,7 +3451,7 @@ pub fn build_combined_analysis_stage_with_commit_log(
          safe candidate once in \"dismissed_concerns\").",
     );
     let mut unique_guides: Vec<&'static str> = Vec::new();
-    for def in &defs {
+    for def in defs {
         combined_body.push_str(&format!(
             "\n\n<analysis_domain name=\"{}\" title=\"{}\">\n{}\n</analysis_domain>",
             def.name, def.short, def.instruction
@@ -3471,11 +3473,17 @@ pub fn build_combined_analysis_stage_with_commit_log(
     } else {
         ""
     };
+    let inter_version_diff_placeholder = if inter_version_diff_block.is_some() {
+        INTER_VERSION_DIFF_BLOCK_PLACEHOLDER
+    } else {
+        ""
+    };
     let mut user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
-        "{}{}{}\n\n{}{}",
+        "{}{}{}{}\n\n{}{}",
         combined_body,
         commit_log_placeholder,
         threat_model_placeholder,
+        inter_version_diff_placeholder,
         schema_example,
         series_context_placeholder(wants_series_context)
     ));
@@ -3503,7 +3511,37 @@ pub fn build_combined_analysis_stage_with_commit_log(
             },
         );
     }
-    let user_template = with_series_context(user_template, wants_series_context);
+    if let Some(render) = inter_version_diff_block {
+        user_template = user_template.with_var("inter_version_diff_block", render);
+    }
+    (
+        with_series_context(user_template, wants_series_context),
+        unique_guides,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_combined_analysis_stage_with_commit_log(
+    defs: Vec<&'static AnalysisStage>,
+    system_prompt_fn: fn(bool) -> PromptTemplate<LinuxPatchReviewState>,
+    schema_example: &str,
+    include_linux_threat_model: bool,
+    commit_log_in_user_prompt: bool,
+    inter_version_diff_block: Option<fn(&LinuxPatchReviewState) -> String>,
+    validator: fn(&StageConcernsOutput, &LinuxPatchReviewState) -> Result<(), String>,
+    feedback_formatter: fn(&str) -> String,
+    max_turns: usize,
+    temperature: f32,
+    reasoning_effort: Option<crate::ai::ReasoningEffort>,
+) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
+    let uses_commit_log = defs.iter().any(|d| d.uses_commit_log);
+    let (user_template, unique_guides) = build_combined_analysis_user_prompt(
+        &defs,
+        schema_example,
+        include_linux_threat_model,
+        commit_log_in_user_prompt,
+        inter_version_diff_block,
+    );
 
     Box::new(
         Stage::builder(COMBINED_ANALYSIS_STAGE_NAME)
@@ -3601,6 +3639,7 @@ pub fn resolve_analysis_stages_with_options(
                 STAGE_JSON_SCHEMA_EXAMPLE,
                 true,
                 true,
+                None,
                 validate_concerns_output,
                 format_concerns_feedback,
                 max_turns,

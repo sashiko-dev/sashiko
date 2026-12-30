@@ -221,6 +221,7 @@ pub fn shard_prior_version_context(ctx: &PriorVersionContext) -> Vec<PriorFeedba
             changelogs: ctx.changelogs.clone(),
             prior_findings,
             discussion_threads,
+            direct_ancestor_reviewed: ctx.direct_ancestor_reviewed,
             truncated: ctx.truncated,
         };
         shards.push(PriorFeedbackShard {
