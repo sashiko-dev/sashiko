@@ -1,6 +1,6 @@
 +++
 title = "LLVM Backend and Targets"
-paths = ["llvm/lib/CodeGen/", "llvm/lib/Target/", "llvm/include/llvm/CodeGen/"]
+paths = ["llvm/lib/CodeGen/", "llvm/lib/Target/", "llvm/include/llvm/CodeGen/", "llvm/include/llvm/Target/"]
 symbols = ["SelectionDAG", "MachineInstr", "TargetLowering"]
 +++
 # LLVM Backend: maintainer notes
@@ -18,6 +18,16 @@ and target backends.
   when a target hook (`isTypeLegal`, `hasOperation`, `allowsMemoryAccess`,
   `shouldExpand*`) has established it for every subtarget the code can run
   under.
+- When a patch changes a DAG legalization action, a TableGen selection
+  pattern (`any_fpround`, `any_fpextend`, `Pseudo*`), or a lowering
+  dispatch, check that the tests cover (a) a direct test of the node
+  kind it newly legalizes or selects (e.g. a direct `STRICT_FP_ROUND`/
+  `STRICT_FP_EXTEND`, not only one reached through an `int -> bf16`
+  chain), and (b) every subtarget configuration the change applies to,
+  e.g. RV32 and RV64 with and without D or Zfh/Zfhmin, every extension
+  named in the predicate, and `-disable-strictnode-mutation` where
+  strict nodes are asserted. Name the missing node kind or subtarget
+  configuration.
 - If a flag, target feature, or subtarget predicate gates an instruction
   variant, the same predicate must gate every place that selection, assembly
   printing, code emission, and optimization identity assume the variant.
