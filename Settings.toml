@@ -85,7 +85,7 @@ temperature = 1.0
 # SASHIKO__AI__CODEX_CLI__AUTO_START=true.
 # auto_start = true
 # Per-model metadata overrides for models the local Codex catalog has not
-# refreshed to yet. Each entry pins a context_window and may pin a
+# refreshed to yet. Each entry pins a context_window and/or a non-auto
 # cyber_access_program for that model only.
 # [[ai.codex_cli.model_overrides]]
 # model = "gpt-6.3-astra"

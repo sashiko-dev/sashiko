@@ -217,7 +217,7 @@ access program via `cyberAccessProgram` on each `turn/start`.
 | `effort` | string | -- | Reasoning effort: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Set on each thread. A run whose effort is substituted by an enterprise-managed requirements layer fails. |
 | `cyber_access_program` | string | `"auto"` | `"auto"` uses the highest tier the daemon advertises for the model in `availableAccessPrograms.cyber`. If the lookup fails or the model has no recognized tier, Sashiko warns and omits the field, leaving the account default in effect. Override with `"standard"`, `"daybreak_blue"`, or `"daybreak_red"` when needed; Codex still enforces access. |
 | `fallbacks` | array of tables | `[]` | Ordered alternatives for a recorded cybersecurity-policy refusal or a completed Codex turn with `sashiko_completed: false` on a live thread. Sashiko tries each configured route at most once, including models at the same cyber tier. The fallback applies only to that turn; later turns try the primary model again. Other failures, including HTTP 403 alone, do not switch models. |
-| `model_overrides` | array of tables | `[]` | Per-model metadata overrides for models the local Codex catalog has not yet refreshed to (or reports stale values for). Each entry requires `model` and a non-zero `context_window`, and may set `cyber_access_program` for that model only. The override wins over both the catalog and the built-in `200000` window fallback. Unknown fields are rejected. |
+| `model_overrides` | array of tables | `[]` | Per-model metadata overrides for models the local Codex catalog has not yet refreshed to (or reports stale values for). Each entry requires `model` and at least one of `context_window` or a non-`auto` `cyber_access_program`. When set, the window override wins over both the catalog and the built-in `200000` window fallback. The per-model cyber tier applies only when the route's own tier is `auto`. Unknown fields are rejected. |
 
 For example, keep Astra for ordinary stages and retry a rejected stage on a
 Blue-capable model at a higher reasoning effort:
@@ -291,14 +291,17 @@ environment.
 array, for example `[{"model":"gpt-6-sol","effort":"high"}]`. Set it to
 `[]` to clear the list.
 
-A `model_overrides` entry pins the context window advertised through
-`ProviderCapabilities` and, optionally, a per-model cyber tier that wins
-over both `cyber_access_program` and a fallback route's own tier for that
-model only. The window is advertised metadata for the primary model; the
-daemon enforces the real limit, so only the cyber tier changes what the
-daemon requests. Like fallbacks, the list is ignored from untrusted
-checkouts (including a daemon whose settings file resolves inside
-`git.repository_path`) unless set in the environment.
+A `model_overrides` entry may pin the context window advertised through
+`ProviderCapabilities` and may pin a per-model cyber tier that applies only
+when the route's own tier is `auto`: an explicit `cyber_access_program` (or
+fallback route tier), including its environment override, wins over the
+per-model tier. Each entry must set at least one of `context_window` or a
+non-`auto` `cyber_access_program`. The window is optional advertised
+metadata for the primary model; the daemon enforces the real limit, so only
+the cyber tier changes what the daemon requests. When set, the window wins
+over the catalog and the built-in `200000` fallback. Like fallbacks, the
+list is ignored from untrusted checkouts (including a daemon whose settings
+file resolves inside `git.repository_path`) unless set in the environment.
 `SASHIKO__AI__CODEX_CLI__MODEL_OVERRIDES` replaces the entire list with a
 JSON array, for example
 `[{"model":"gpt-6.3-astra","context_window":500000}]`. Set it to `[]` to

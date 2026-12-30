@@ -822,9 +822,12 @@ pub struct CodexCliSettings {
     #[serde(default, deserialize_with = "deserialize_codex_fallbacks")]
     pub fallbacks: Vec<CodexCliFallback>,
     /// Per-model metadata overrides for models the local Codex catalog has not
-    /// yet refreshed to (or reports stale values for). Each entry pins a
-    /// `context_window` and may pin a `cyber_access_program` for that model
-    /// only; the override wins over both the catalog and the built-in fallback.
+    /// yet refreshed to (or reports stale values for). Each entry may pin a
+    /// `context_window` and a `cyber_access_program` for that model only, and
+    /// must set at least one of the two (a `cyber_access_program` of `auto` is
+    /// treated as unset). The window override, when set, wins over both the
+    /// catalog and the built-in fallback; the cyber tier override applies only
+    /// when the route's own tier is `auto`.
     #[serde(default, deserialize_with = "deserialize_codex_model_overrides")]
     pub model_overrides: Vec<CodexCliModelOverride>,
 }
@@ -893,7 +896,8 @@ pub struct CodexCliFallback {
 #[serde(deny_unknown_fields)]
 pub struct CodexCliModelOverride {
     pub model: String,
-    pub context_window: usize,
+    #[serde(default)]
+    pub context_window: Option<usize>,
     #[serde(default)]
     pub cyber_access_program: Option<CodexCyberAccess>,
 }
@@ -1052,9 +1056,19 @@ impl AiSettings {
                         index
                     ));
                 }
-                if model_override.context_window == 0 {
+                if model_override.context_window == Some(0) {
                     return Err(format!(
                         "ai.codex_cli.model_overrides[{}].context_window must be non-zero",
+                        index
+                    ));
+                }
+                if model_override.context_window.is_none()
+                    && model_override
+                        .cyber_access_program
+                        .is_none_or(|tier| tier == CodexCyberAccess::Auto)
+                {
+                    return Err(format!(
+                        "ai.codex_cli.model_overrides[{}] must set context_window or a non-auto cyber_access_program",
                         index
                     ));
                 }
@@ -5155,9 +5169,9 @@ cyber_access_program = "standard"
         .unwrap();
         assert_eq!(cfg.model_overrides.len(), 2);
         assert_eq!(cfg.model_overrides[0].model, "gpt-6.3-astra");
-        assert_eq!(cfg.model_overrides[0].context_window, 500_000);
+        assert_eq!(cfg.model_overrides[0].context_window, Some(500_000));
         assert!(cfg.model_overrides[0].cyber_access_program.is_none());
-        assert_eq!(cfg.model_overrides[1].context_window, 272_000);
+        assert_eq!(cfg.model_overrides[1].context_window, Some(272_000));
         assert_eq!(
             cfg.model_overrides[1].cyber_access_program,
             Some(CodexCyberAccess::Standard)
@@ -5171,6 +5185,23 @@ typo = true
 "#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn codex_model_override_without_context_window_is_optional() {
+        let cfg: CodexCliSettings = toml::from_str(
+            r#"[[model_overrides]]
+model = "gpt-6.3-astra"
+cyber_access_program = "daybreak_blue"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.model_overrides.len(), 1);
+        assert_eq!(cfg.model_overrides[0].context_window, None);
+        assert_eq!(
+            cfg.model_overrides[0].cyber_access_program,
+            Some(CodexCyberAccess::DaybreakBlue)
         );
     }
 
@@ -5205,7 +5236,7 @@ context_window = 100000
         let config = load(r#"[{"model":"first","context_window":500000}]"#).unwrap();
         assert_eq!(config.model_overrides.len(), 1);
         assert_eq!(config.model_overrides[0].model, "first");
-        assert_eq!(config.model_overrides[0].context_window, 500_000);
+        assert_eq!(config.model_overrides[0].context_window, Some(500_000));
         assert!(config.model_overrides[0].cyber_access_program.is_none());
         assert!(load("[]").unwrap().model_overrides.is_empty());
         assert!(load(r#"[{"model":"test","context_window":1,"typo":true}]"#).is_err());
@@ -5290,6 +5321,63 @@ context_window = 0
                 .validate()
                 .unwrap_err()
                 .contains("ai.codex_cli.model_overrides[0].context_window must be non-zero")
+        );
+    }
+
+    #[test]
+    fn codex_model_override_validation_allows_a_cyber_only_entry() {
+        let settings: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+cyber_access_program = "daybreak_blue"
+"#,
+        )
+        .unwrap();
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn codex_model_override_validation_rejects_an_entry_with_neither_field() {
+        let settings: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+"#,
+        )
+        .unwrap();
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("must set context_window or a non-auto cyber_access_program")
+        );
+    }
+
+    #[test]
+    fn codex_model_override_validation_rejects_a_cyber_auto_only_entry() {
+        let settings: AiSettings = toml::from_str(
+            r#"provider = "codex-cli"
+model = "gpt-6.3-astra"
+
+[codex_cli]
+[[codex_cli.model_overrides]]
+model = "gpt-6.3-astra"
+cyber_access_program = "auto"
+"#,
+        )
+        .unwrap();
+        assert!(
+            settings
+                .validate()
+                .unwrap_err()
+                .contains("must set context_window or a non-auto cyber_access_program")
         );
     }
 
