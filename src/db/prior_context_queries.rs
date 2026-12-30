@@ -677,16 +677,27 @@ impl Database {
             let Some(chain) = lineage_by_vn_patch.get(&vp.id) else {
                 continue;
             };
+            let mut direct_ancestor_reviewed = false;
             for (chain_idx, &anc_patch_id) in chain.iter().enumerate() {
                 let Some(anc_patch) = patches_by_id.get(&anc_patch_id) else {
                     continue;
                 };
-                let Some(review_id) = self
-                    .find_latest_completed_review_id(anc_patch.patchset_id, anc_patch.id)
+                let Some((review_id, coverage)) = self
+                    .find_latest_completed_review(anc_patch.patchset_id, anc_patch.id)
                     .await?
                 else {
                     continue;
                 };
+                // The inter-version diff is computed against the direct
+                // ancestor (`chain.first()`). Only a full-coverage review of
+                // that specific ancestor authorizes narrowed discovery: a
+                // `--cheap` or `--stages` review inspected only a subset of
+                // the pipeline and must not count as a full review. Reading
+                // the review and its coverage from one row keeps the flag and
+                // the loaded findings consistent.
+                if chain_idx == 0 {
+                    direct_ancestor_reviewed = coverage.covers(&super::ReviewCoverage::default());
+                }
                 covered.patch_ids.extend(&chain[chain_idx..]);
                 let rev_ver = version_by_ps_id
                     .get(&anc_patch.patchset_id)
@@ -706,6 +717,7 @@ impl Database {
                     .await?;
                 if let Some(ctx) = contexts.get_mut(&vp.id) {
                     ctx.prior_findings.extend(items);
+                    ctx.direct_ancestor_reviewed = direct_ancestor_reviewed;
                 }
                 // Stop at the latest completed review even when `items` is empty:
                 // a clean `Reviewed` pass on v2 supersedes resolved v1 findings.
@@ -757,8 +769,8 @@ impl Database {
                     let Some(cand_patch) = patches_by_id.get(&cand_pid) else {
                         continue;
                     };
-                    let Some(review_id) = self
-                        .find_latest_completed_review_id(cand_patch.patchset_id, cand_patch.id)
+                    let Some((review_id, _)) = self
+                        .find_latest_completed_review(cand_patch.patchset_id, cand_patch.id)
                         .await?
                     else {
                         continue;
@@ -817,15 +829,19 @@ impl Database {
         Ok(covered)
     }
 
-    async fn find_latest_completed_review_id(
+    /// Returns the id and coverage of the latest completed review for a
+    /// patch, or `None` when the patch has no `Reviewed` row. Fetching both in
+    /// one query keeps the loaded findings and any coverage-based gating
+    /// consistent with a single review row.
+    async fn find_latest_completed_review(
         &self,
         patchset_id: i64,
         patch_id: i64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<(i64, super::ReviewCoverage)>> {
         let mut rows = self
             .read_conn()
             .query(
-                "SELECT id FROM reviews
+                "SELECT id, cheap, stages FROM reviews
                  WHERE patchset_id = ? AND patch_id = ? AND status = 'Reviewed'
                  ORDER BY id DESC
                  LIMIT 1",
@@ -833,7 +849,13 @@ impl Database {
             )
             .await?;
         match rows.next().await? {
-            Some(r) => Ok(Some(r.get(0)?)),
+            Some(r) => Ok(Some((
+                r.get(0)?,
+                super::ReviewCoverage {
+                    cheap: r.get::<i64>(1)? != 0,
+                    stages: super::get_optional_text(&r, 2)?,
+                },
+            ))),
             None => Ok(None),
         }
     }
@@ -2939,6 +2961,9 @@ mod tests {
         let ctx = map.get(&p_v3).expect("context for v3 patch");
         assert_eq!(ctx.current_version, 3);
         assert_eq!(ctx.ancestor_versions, vec![2, 1]);
+        // The direct ancestor (Cancelled v2) has no completed Sashiko review,
+        // so narrowed discovery stays off even though v1 findings are present.
+        assert!(!ctx.direct_ancestor_reviewed);
 
         // Sashiko finding falls back across Cancelled v2 to Completed v1!
         assert_eq!(ctx.prior_findings.len(), 1);
@@ -3008,6 +3033,42 @@ mod tests {
         assert!(
             map_after[&p_v3].prior_findings.is_empty(),
             "clean completed v2 review must stop fallback to resolved v1 Sashiko findings"
+        );
+        assert!(
+            map_after[&p_v3].direct_ancestor_reviewed,
+            "clean completed v2 review must mark the direct ancestor reviewed"
+        );
+
+        // A narrowed (cheap) direct-ancestor review must not count as a full
+        // review for inter-version narrowing.
+        db.set_review_coverage(clean_rev_v2, &crate::db::ReviewCoverage::new(true, None))
+            .await
+            .unwrap();
+        let map_cheap = db
+            .build_prior_version_contexts(ps_v3, None, Some(&maintainers))
+            .await
+            .unwrap();
+        assert!(
+            !map_cheap[&p_v3].direct_ancestor_reviewed,
+            "cheap direct-ancestor review must not count as a full review"
+        );
+
+        // A stages-subset review only inspected part of the pipeline and must
+        // likewise not count as a full review.
+        let stages_subset = vec!["security".to_string()];
+        db.set_review_coverage(
+            clean_rev_v2,
+            &crate::db::ReviewCoverage::new(false, Some(stages_subset.as_slice())),
+        )
+        .await
+        .unwrap();
+        let map_stages = db
+            .build_prior_version_contexts(ps_v3, None, Some(&maintainers))
+            .await
+            .unwrap();
+        assert!(
+            !map_stages[&p_v3].direct_ancestor_reviewed,
+            "stages-subset direct-ancestor review must not count as a full review"
         );
         assert_eq!(
             map_after[&p_v3].discussion_threads.len(),
@@ -3554,6 +3615,10 @@ mod tests {
             map[&p_v2_2].prior_findings[0].scope,
             PriorItemScope::FileSymbolOverlap
         );
+        // The FileSymbolOverlap finding was routed from a squashed sibling
+        // (v1 patch 3), not from the direct ancestor (v1 patch 2), so the
+        // direct-ancestor-reviewed flag must stay off.
+        assert!(!map[&p_v2_2].direct_ancestor_reviewed);
     }
 
     #[tokio::test]

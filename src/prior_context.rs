@@ -230,6 +230,14 @@ pub struct PriorVersionContext {
     pub prior_findings: Vec<PriorFindingItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discussion_threads: Vec<PriorDiscussionThread>,
+    /// `true` when the direct ancestor of `current_version` (the base of the
+    /// inter-version diff) has a completed full-coverage Sashiko review (not
+    /// `--cheap`, no `--stages` subset). Recorded independently of
+    /// `prior_findings`, which is empty after a clean review and can carry
+    /// `FileSymbolOverlap` items routed from a squashed sibling at the base
+    /// version.
+    #[serde(default)]
+    pub direct_ancestor_reviewed: bool,
     #[serde(default)]
     pub truncated: bool,
 }
