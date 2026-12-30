@@ -16,6 +16,32 @@ Most severe kernel performance regressions do **not** appear in commits intended
 Whenever the patch adds `synchronize_rcu()`, `synchronize_rcu_expedited()`, `synchronize_net()`, global RCU/slab barriers, `flush_workqueue()`, `rtnl_lock()`, shared mutexes/spinlocks, atomic refcounts, `vfs_fsync()`, sleeps/delays, or cross-CPU IPIs (`on_each_cpu*`, `tlb_remove_table_sync_one()`, per-entry TLB/cache shootdowns), inspect callers with `git_grep`:
 - **Hot runtime callers:** Check whether any caller executes per-packet (NAPI/softirq/XDP), per-page-fault, per-syscall, per-I/O completion, per-VM-exit, or per-event (audio/MIDI/input/timer). Adding a `spin_lock_irqsave` or atomic refcount cycle on an event/data path where lockless or RCU access is viable is a real regression — **never** dismiss it because the critical section is short, per-port/per-object, or because downstream callees take their own locks (`local_irq_save`/`restore` + atomic RMWs + producer/teardown serialization directly degrade hot paths).
 - **Per-entry shootdowns where batching exists:** Adding a synchronous broadcast IPI (`tlb_remove_table_sync_one()`, `smp_call_function*`) inside a page-table unmap/unshare helper called in an `exit`/`munmap` loop causes IPI storms across large mappings when `mmu_gather` (`tlb_gather_mmu`) batching could coalesce the shootdown.
+- **Broadcast IPI and isolated CPUs:**
+ `on_each_cpu()` IPIs all online CPUs;
+ `smp_call_function()` IPIs every online CPU except the caller.
+ The IPI therefore lands on isolated ones —
+ those that `nohz_full=` and `isolcpus=` isolate from general scheduling.
+ Real-time workloads running there tolerate only
+ short, known interrupts, not arbitrary caller-supplied work.
+ IPIs break CPU isolation,
+ induce latencies and interfere with real-time tasks.
+ Broadcast IPIs must be used only for system-level transitions —
+ reboot, global reconfiguration, debugging —
+ such as boot-time setup, core kernel per-cpu configuration like
+ `lapic_update_tsc_freq()` and `machine_shutdown()`.
+ Where the operation concerns a subset of CPUs,
+ call the targeted variants instead of the broadcast:
+ `on_each_cpu_cond()`,  `on_each_cpu_mask()`, `smp_call_function_many()`,
+ `on_each_cpu_cond_mask()`.
+ TLB flush APIs — `flush_tlb_all()`, `kernel_tlb_flush_all()`,
+ `kernel_tlb_flush_range()`, `tlb_remove_table_sync_one()` —
+ are inherently all-CPU: hardware keeps no record of which CPUs
+ cached an entry, so no mask is derivable,
+ and several have CPU-supported broadcast paths
+ (INVLPGB, TLBI) where the IPI is only a fallback.
+ Do not flag these calls themselves;
+ flag per-entry repetition where `mmu_gather` batching could
+ coalesce the shootdown (see the per-entry rule above).
 - **"Cold" paths multiplied by $N$ or global state:** A probe, unregister, or cache-destroy helper may look cold in isolation yet:
   1. Execute once per disk/LUN at boot or once per vport/netdev during namespace/OVS teardown (taking global `rtnl_lock()` unnecessarily or sleeping per instance stalls the whole system), OR
   2. Flush global state across **all** kernel slab caches / CPUs / subsystems (`for_each_online_cpu` + workqueue flush + `rcu_barrier()` across every cache) when tearing down a **single** cache or object. Container, cgroup, BPF, and module churn invoke `kmem_cache_destroy()` and `unregister` paths repeatedly — **never** dismiss $O(\text{all caches} \times \text{all CPUs})$ work on single-object teardown as "rare/cold".
