@@ -14321,12 +14321,7 @@ impl Database {
         }
     }
 
-    pub async fn get_patchset_details_by_slug(
-        &self,
-        slug: &str,
-        page: Option<u32>,
-        limit: Option<u32>,
-    ) -> Result<Option<serde_json::Value>> {
+    pub async fn find_patchset_id_by_slug(&self, slug: &str) -> Result<Option<i64>> {
         let mut rows = self
             .read_conn()
             .query(
@@ -14334,14 +14329,19 @@ impl Database {
                 libsql::params![slug],
             )
             .await?;
-        if let Ok(Some(row)) = rows.next().await {
-            let id: i64 = row.get(0)?;
-            drop(row);
-            drop(rows);
-            return self.get_patchset_details(id, page, limit).await;
-        }
+        Ok(rows.next().await?.map(|row| row.get(0)).transpose()?)
+    }
 
-        Ok(None)
+    pub async fn get_patchset_details_by_slug(
+        &self,
+        slug: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Option<serde_json::Value>> {
+        match self.find_patchset_id_by_slug(slug).await? {
+            Some(id) => self.get_patchset_details(id, page, limit).await,
+            None => Ok(None),
+        }
     }
 
     pub async fn get_patchset_summary_by_slug(
@@ -14350,21 +14350,10 @@ impl Database {
         page: Option<u32>,
         limit: Option<u32>,
     ) -> Result<Option<serde_json::Value>> {
-        let mut rows = self
-            .read_conn()
-            .query(
-                "SELECT id FROM patchsets WHERE slug = ?",
-                libsql::params![slug],
-            )
-            .await?;
-        if let Ok(Some(row)) = rows.next().await {
-            let id: i64 = row.get(0)?;
-            drop(row);
-            drop(rows);
-            return self.get_patchset_summary(id, page, limit).await;
+        match self.find_patchset_id_by_slug(slug).await? {
+            Some(id) => self.get_patchset_summary(id, page, limit).await,
+            None => Ok(None),
         }
-
-        Ok(None)
     }
 
     /// Fetches full details for a single review record by review ID, including
