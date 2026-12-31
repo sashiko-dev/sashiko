@@ -273,7 +273,9 @@ fn shared_http_client() -> Result<&'static Client> {
         return Ok(client);
     }
 
+    // lore.kernel.org rejects requests without a User-Agent with HTTP 403.
     let client = Client::builder()
+        .user_agent(crate::HTTP_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .build()
         .context("failed to build lore HTTP client")?;
@@ -370,6 +372,18 @@ mod tests {
         spawn_mbox_server_with_statuses(raw, vec![StatusCode::OK]).await
     }
 
+    fn user_agent_header(request: &str) -> Option<&str> {
+        request
+            .split("\r\n")
+            .take_while(|line| !line.is_empty())
+            .skip(1)
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("user-agent")
+                    .then_some(value.trim())
+            })
+    }
+
     #[test]
     fn reuses_http_client_across_lore_clients() -> Result<()> {
         let first = LoreMboxClient::with_base_url("http://127.0.0.1:1/")?;
@@ -393,6 +407,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("POST /?x=m&q=patchid%3A"));
         assert!(requests[0].contains(patch_id));
+        assert_eq!(
+            user_agent_header(&requests[0]),
+            Some(crate::HTTP_USER_AGENT)
+        );
         Ok(())
     }
 
@@ -408,6 +426,10 @@ mod tests {
         assert_eq!(raw, expected);
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET /message%2Fpart@example.com/t.mbox.gz "));
+        assert_eq!(
+            user_agent_header(&requests[0]),
+            Some(crate::HTTP_USER_AGENT)
+        );
         Ok(())
     }
 
@@ -471,6 +493,9 @@ mod tests {
 
         assert_eq!(raw, expected);
         assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(user_agent_header(request), Some(crate::HTTP_USER_AGENT));
+        }
         Ok(())
     }
 
