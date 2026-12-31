@@ -88,9 +88,10 @@ static FINDING_FIXES_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static FIXES_FINDING_PROBLEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Safety invariant: static regex literal is syntactically valid.
-    Regex::new(
-        r"(?i)(?:\bfixes:\s*|\bfixes\s+trailer\b|\b(?:missing|malformed|invalid|wrong|incorrect|inaccurate|unresolvable|bad|broken|add|suggest|suggested|stale)\s+fixes(?:\s*:|\s+(?:tag|trailer|sha|commit|line|reference)\b)|\bfixes\s+(?:tag|trailer|sha|commit)\s+(?:is|in|missing|malformed|invalid|wrong|incorrect|mismatch|unresolvable|points|cites|references|should)\b)",
-    )
+    Regex::new(concat!(
+        r#"(?i)(?:\bfixes:\s*|\bfixes\s+trailer\b|\b(?:missing|lacks?|lacking|without|no|malformed|invalid|wrong|incorrect|inaccurate|unresolvable|bad|broken|add|suggest|suggested|stale)\s+(?:an?\s+)?["'`]?fixes["'`]?(?:\s*:|\s+(?:tag|trailer|sha|commit|line|reference)\b)|"#,
+        r"\bfixes\s+(?:tag|trailer|sha|commit)\s+(?:is|in|missing|malformed|invalid|wrong|incorrect|mismatch|unresolvable|points|cites|references|should)\b)",
+    ))
     .expect("valid fixes finding problem regex")
 });
 
@@ -115,6 +116,32 @@ static SOB_FINDING_PROBLEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid signed-off-by finding problem regex")
 });
+
+static MISSING_FIXES_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Safety invariant: static regex literal is syntactically valid.
+    Regex::new(
+        r#"(?i)\b(?:missing|lacks?|lacking|without|no|absent|add(?:ing)?)\s+(?:an?\s+)?["'`]?fixes\b|\bfixes["'`]?\s*:?["'`]?\s*(?:tag|trailer)\s+(?:is\s+)?(?:missing|absent|required)\b"#,
+    )
+    .expect("valid missing fixes claim regex")
+});
+
+static TRAILER_DEFECT_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Safety invariant: static regex literal is syntactically valid.
+    Regex::new(
+        r"(?i)\b(?:subject|quot\w*|parenthes\w*|prefix|format\w*|malformed|series|wrapped|uppercase|abbreviat\w*|short|length|sha|hash|wrong|incorrect|mismatch\w*|unresolvable|invalid|unrelated|spurious|unnecessary|unneeded|cleanup|refactor\w*|feature|remove|drop|never|do\s+not|don't|should\s+not|shouldn't)\b",
+    )
+    .expect("valid trailer defect claim regex")
+});
+
+static BUG_TRACKER_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Safety invariant: static regex literal is syntactically valid.
+    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+        .expect("valid bug tracker reference regex")
+});
+
+/// Most hex tokens a missing-Fixes claim may name besides the author's own
+/// valid trailers before the guard stops resolving them and keeps the finding.
+const MAX_CLAIM_SHA_LOOKUPS: usize = 4;
 
 static HEX_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Safety invariant: static regex literal is syntactically valid.
@@ -212,6 +239,9 @@ pub struct FixesAnalysis {
     pub prompt_context: String,
     /// Lowercase SHA tokens extracted from existing `Fixes:` trailers in the target commit message.
     pub author_fixes_shas: Vec<String>,
+    /// Lowercase SHA tokens of the author's `Fixes:` trailers that resolved to
+    /// a commit outside the current series with no format or subject defect.
+    pub valid_author_fixes_shas: Vec<String>,
     /// Verbatim raw `Fixes:` trailer lines from the target commit message.
     pub author_fixes_raw: Vec<String>,
     /// Full 40-char lowercase SHAs of unmerged commits in the current patch series.
@@ -245,6 +275,14 @@ impl FixesAnalysis {
     pub fn is_author_fixes_sha(&self, sha_prefix: &str) -> bool {
         let lower = sha_prefix.trim().to_ascii_lowercase();
         self.author_fixes_shas
+            .iter()
+            .any(|a| a == &lower || a.starts_with(&lower) || lower.starts_with(a))
+    }
+
+    /// Returns true if `sha_prefix` matches one of the author's valid `Fixes:` trailers.
+    pub fn is_valid_author_fixes_sha(&self, sha_prefix: &str) -> bool {
+        let lower = sha_prefix.trim().to_ascii_lowercase();
+        self.valid_author_fixes_shas
             .iter()
             .any(|a| a == &lower || a.starts_with(&lower) || lower.starts_with(a))
     }
@@ -1234,6 +1272,9 @@ async fn evaluate_commit_ref_trailer(
         };
 
         if defects.is_empty() {
+            analysis
+                .valid_author_fixes_shas
+                .push(sha_token.to_ascii_lowercase());
             format!(
                 "- `{}`\n  Status: SYNTAX & SHA VALID (commit date: {commit_date}). Verify semantically against the excerpt below whether `{abbrev_sha}` actually introduced the bug being fixed.{diff_excerpt}",
                 trailer.raw
@@ -1762,6 +1803,54 @@ pub fn render_fixes_block(use_log: bool, analysis: &FixesAnalysis) -> String {
     )
 }
 
+const UNRESOLVABLE_FIXES_REASONING: &str = "Dismissed by deterministic Fixes guard: the suggested Fixes commit SHA could not be resolved in the repository or belongs to an unmerged patch in the current series.";
+
+const AUTHOR_HAS_FIXES_REASONING: &str = "Dismissed by deterministic Fixes guard: the finding claims a Fixes: trailer is missing, but the commit message already carries a Fixes: trailer for every commit the finding names.";
+
+/// Whether `finding` claims a `Fixes:` trailer is missing although the
+/// commit message already carries a valid trailer for every commit the
+/// finding names. Findings quote the SHA in prose or backticks rather than
+/// as `Fixes: <sha>`, so every hex token is checked. A token that resolves
+/// to a commit the author did not cite keeps the finding: one patch can fix
+/// bugs from two commits. A title about a defect in the existing trailer
+/// (its subject, format, or target) is not a claim that it is missing, and
+/// a bug-tracker `Fixes:` reference is a separate trailer the commit's SHA
+/// trailers do not answer. Each distinct token is resolved once, and a
+/// finding naming more than `MAX_CLAIM_SHA_LOOKUPS` other tokens is kept
+/// rather than spawning a git lookup for every hex-like word in it.
+fn claims_missing_author_trailer(
+    finding: &Value,
+    analysis: &FixesAnalysis,
+    worktree: Option<&Path>,
+) -> bool {
+    let problem = finding.get("problem").and_then(Value::as_str).unwrap_or("");
+    if analysis.valid_author_fixes_shas.is_empty()
+        || !MISSING_FIXES_CLAIM_RE.is_match(problem)
+        || TRAILER_DEFECT_CLAIM_RE.is_match(problem)
+    {
+        return false;
+    }
+    let explanation = finding
+        .get("severity_explanation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let combined = format!("{problem}\n{explanation}");
+    if BUG_TRACKER_REF_RE.is_match(&combined) {
+        return false;
+    }
+    let other_tokens: BTreeSet<String> = HEX_TOKEN_RE
+        .captures_iter(&combined)
+        .filter_map(|caps| caps.get(1))
+        .map(|m| m.as_str().to_ascii_lowercase())
+        .filter(|token| !analysis.is_valid_author_fixes_sha(token))
+        .collect();
+    other_tokens.len() <= MAX_CLAIM_SHA_LOOKUPS
+        && other_tokens.iter().all(|token| {
+            lookup_commit_for_sanitization(analysis, worktree, token)
+                .is_none_or(|c| analysis.is_valid_author_fixes_sha(&c.full_sha))
+        })
+}
+
 fn rejected_fixes_finding_to_dismissal_with_reason(finding: &Value, reasoning: &str) -> Value {
     let mut dismissed = json!({
         "type": "Fixes Trailer",
@@ -1879,7 +1968,6 @@ pub fn sanitize_fixes_findings_with_dismissals(
                 ));
                 continue;
             }
-
             let mut invalid_suggestion = false;
 
             for field in ["problem", "severity_explanation"] {
@@ -1908,7 +1996,14 @@ pub fn sanitize_fixes_findings_with_dismissals(
             if invalid_suggestion {
                 dismissed_concerns.push(rejected_fixes_finding_to_dismissal_with_reason(
                     &finding,
-                    "Dismissed by deterministic Fixes guard: the suggested Fixes commit SHA could not be resolved in the repository or belongs to an unmerged patch in the current series.",
+                    UNRESOLVABLE_FIXES_REASONING,
+                ));
+                continue;
+            }
+            if claims_missing_author_trailer(&finding, analysis, worktree) {
+                dismissed_concerns.push(rejected_fixes_finding_to_dismissal_with_reason(
+                    &finding,
+                    AUTHOR_HAS_FIXES_REASONING,
                 ));
                 continue;
             }
@@ -2203,6 +2298,7 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         let analysis = FixesAnalysis {
             prompt_context: String::new(),
             author_fixes_shas: Vec::new(),
+            valid_author_fixes_shas: Vec::new(),
             author_fixes_raw: Vec::new(),
             series_commit_shas: vec!["9999999999999999999999999999999999999999".to_string()],
             known_commits: vec![ResolvedFixesCommit {
@@ -2248,6 +2344,83 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         assert_eq!(
             findings[0]["severity_explanation"],
             "This fixes stack argument precision tracking. Should include Fixes: 3330ee8db989 (\"bpf: Support stack arguments for bpf functions\")."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn analyze_fixes_records_only_valid_author_trailers_for_the_guard() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        run_git_test(repo, &["init"]);
+        run_git_test(repo, &["config", "user.name", "Test User"]);
+        run_git_test(repo, &["config", "user.email", "test@example.com"]);
+
+        let commit = |contents: &str, msg: &str| {
+            std::fs::write(repo.join("drv.c"), contents).expect("write drv.c");
+            run_git_test(repo, &["add", "drv.c"]);
+            run_git_test(repo, &["commit", "-m", msg]);
+            run_git_test(repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string()
+        };
+        let cited = commit("int a;\n", "drv: add the cited helper");
+        let misquoted = commit("int a;\nint b;\n", "drv: add the misquoted helper");
+        let baseline = commit("int a;\nint b;\nint c;\n", "drv: unrelated tip");
+        let (cited_12, misquoted_12) = (&cited[..12], &misquoted[..12]);
+        let target = commit(
+            "int a;\nint b;\nint c = 1;\n",
+            &format!(
+                "drv: fix both helpers\n\n\
+                 Fixes: {cited_12} (\"drv: add the cited helper\")\n\
+                 Fixes: {misquoted_12} (\"drv: wrong subject\")\n\
+                 Signed-off-by: Test User <test@example.com>"
+            ),
+        );
+        let show = run_git_test(repo, &["show", &target]);
+        let diff_only = run_git_test(repo, &["show", "--format=", &target]);
+
+        let analysis = analyze_fixes_for_commit(
+            ProjectId::Linux,
+            repo,
+            &baseline,
+            &target,
+            None,
+            &show,
+            &diff_only,
+        )
+        .await;
+        assert_eq!(analysis.author_fixes_shas.len(), 2);
+        assert_eq!(analysis.valid_author_fixes_shas, vec![cited_12.to_string()]);
+
+        // The guard resolves the other SHA through the worktree: the cited
+        // commit is answered by its valid trailer, the misquoted one is not.
+        let mut findings = [cited_12, misquoted_12]
+            .iter()
+            .map(|sha| {
+                json!({
+                    "problem": "drv: Missing Fixes: trailer for the helper bug",
+                    "severity": "Low",
+                    "severity_explanation": format!("The bug came from {sha}."),
+                    "preexisting": false,
+                    "locations": [{"file": "drv.c"}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut dismissed = Vec::new();
+        sanitize_fixes_findings_with_dismissals(
+            &analysis,
+            Some(repo),
+            &mut findings,
+            &mut dismissed,
+        );
+        assert_eq!(dismissed.len(), 1, "{dismissed:?}");
+        assert_eq!(dismissed[0]["reasoning"], json!(AUTHOR_HAS_FIXES_REASONING));
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]["severity_explanation"]
+                .as_str()
+                .unwrap()
+                .contains(misquoted_12)
         );
     }
 
@@ -2346,6 +2519,7 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         let analysis = FixesAnalysis {
             prompt_context: String::new(),
             author_fixes_shas: Vec::new(),
+            valid_author_fixes_shas: Vec::new(),
             author_fixes_raw: Vec::new(),
             series_commit_shas: vec!["aaaaaaaaaaaa0000000000000000000000000000".to_string()],
             known_commits: Vec::new(),
@@ -2379,6 +2553,262 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         assert_eq!(dismissed[0]["source_ids"], json!(["C1"]));
         assert_eq!(dismissed[0]["raw_source_ids"], json!(["C1"]));
         assert_eq!(dismissed[0]["stages"], json!(["goal"]));
+    }
+
+    fn missing_fixes_finding(explanation: &str) -> Value {
+        json!({
+            "source_ids": ["C1"],
+            "problem": "target/riscv: Missing Fixes: trailer for Zacas bug fix",
+            "severity": "Low",
+            "severity_explanation": explanation,
+            "preexisting": false,
+            "locations": [{
+                "file": "target/riscv/tcg/translate.c",
+                "function_or_symbol": "gen_cmpxchg",
+                "line": 1185,
+                "code_snippet": "tcg_gen_atomic_cmpxchg_tl(dest, src1, cmp, src2, ctx->mem_idx, mop);",
+                "side": "REVISION",
+                "why_this_location_matters": "Bug fix site."
+            }]
+        })
+    }
+
+    fn analysis_with_author_trailer() -> FixesAnalysis {
+        FixesAnalysis {
+            author_fixes_shas: vec!["b52d49e97fc4".to_string()],
+            valid_author_fixes_shas: vec!["b52d49e97fc4".to_string()],
+            author_fixes_raw: vec![
+                "Fixes: b52d49e97fc4 (\"target/riscv: Add support for Zacas extension\")"
+                    .to_string(),
+            ],
+            known_commits: vec![
+                ResolvedFixesCommit {
+                    full_sha: "b52d49e97fc4aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    abbrev_sha: "b52d49e97fc4".to_string(),
+                    subject: "target/riscv: Add support for Zacas extension".to_string(),
+                    ..Default::default()
+                },
+                ResolvedFixesCommit {
+                    full_sha: "0123456789abbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    abbrev_sha: "0123456789ab".to_string(),
+                    subject: "target/riscv: Add amocas.q".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sanitize_dismisses_missing_fixes_claim_when_author_has_the_trailer() {
+        // The finding names the SHA without a "Fixes:" prefix, as reviews do.
+        let mut findings = vec![missing_fixes_finding(
+            "The introducing commit `b52d49e97fc4` clearly introduced the amocas \
+             support. A `Fixes:` trailer is required for bug-fix commits.",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(findings.is_empty());
+        assert_eq!(dismissed.len(), 1);
+        assert_eq!(dismissed[0]["source_ids"], json!(["C1"]));
+        assert!(
+            dismissed[0]["reasoning"]
+                .as_str()
+                .unwrap()
+                .contains("already carries")
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_missing_fixes_claim_for_another_commit() {
+        // A commit can fix bugs from two commits; naming one the author did
+        // not cite is not contradicted by the trailer that is there.
+        let mut findings = vec![missing_fixes_finding(
+            "The second defect was introduced by 0123456789ab (\"target/riscv: Add \
+             amocas.q\"), which the existing trailer does not cover.",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(dismissed.is_empty());
+    }
+
+    #[test]
+    fn sanitize_keeps_missing_fixes_claim_without_author_trailer() {
+        let analysis = FixesAnalysis {
+            author_fixes_shas: Vec::new(),
+            valid_author_fixes_shas: Vec::new(),
+            author_fixes_raw: Vec::new(),
+            ..analysis_with_author_trailer()
+        };
+        let mut findings = vec![missing_fixes_finding(
+            "The introducing commit b52d49e97fc4 should be cited.",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(&analysis, None, &mut findings, &mut dismissed);
+        assert_eq!(findings.len(), 1);
+        assert!(dismissed.is_empty());
+    }
+
+    #[test]
+    fn sanitize_dismisses_quoted_missing_fixes_claims() {
+        let mut findings = ["Missing \"Fixes:\" trailer", "Missing `Fixes:` trailer"]
+            .iter()
+            .map(|title| {
+                let mut f = missing_fixes_finding("The trailer cites b52d49e97fc4.");
+                f["problem"] = json!(title);
+                f
+            })
+            .collect::<Vec<_>>();
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(dismissed.len(), 2);
+    }
+
+    #[test]
+    fn sanitize_keeps_defects_in_an_existing_trailer() {
+        // These titles report a defect in the trailer the author wrote, not
+        // its absence, so the trailer's presence does not answer them.
+        let titles = [
+            "Fixes: trailer is missing quoted commit subject",
+            "Missing Fixes: subject",
+            "Patch adds Fixes: trailer pointing to same-series commit",
+            "Adding Fixes: trailer for unrelated commit",
+            "Do not add Fixes: trailer on refactoring commit",
+            "Fixes: trailer is missing commit SHA",
+        ];
+        let mut findings = titles
+            .iter()
+            .map(|title| {
+                let mut f = missing_fixes_finding("The trailer cites b52d49e97fc4.");
+                f["problem"] = json!(title);
+                f
+            })
+            .collect::<Vec<_>>();
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(dismissed.is_empty(), "{dismissed:?}");
+        assert_eq!(findings.len(), titles.len());
+    }
+
+    #[test]
+    fn sanitize_keeps_missing_bug_tracker_trailer() {
+        // A tracked bug needs its own Fixes: <project>-<uuid> trailer, which
+        // the commit's SHA trailer does not provide.
+        let mut finding = missing_fixes_finding(
+            "Add Fixes: sashiko-1a2b3c4d-1234-4abc-8def-0123456789ab next to the \
+             existing b52d49e97fc4 trailer.",
+        );
+        finding["problem"] = json!("Missing Fixes: trailer for the tracked bug");
+        let mut findings = vec![finding];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(dismissed.is_empty(), "{dismissed:?}");
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn sanitize_keeps_missing_fixes_claim_with_many_hex_words() {
+        // Register values and other hex-like words are not resolved one git
+        // lookup at a time; past the cap the finding is kept.
+        let mut findings = vec![missing_fixes_finding(
+            "b52d49e97fc4 is cited, but the magic values 0badf00d, 1badb002, \
+             cafef00d, deadbeef and feedface also change.",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(dismissed.is_empty(), "{dismissed:?}");
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn missing_fixes_titles_on_source_locations_reach_the_guard() {
+        for title in [
+            "Missing \"Fixes\" trailer",
+            "Missing a Fixes tag",
+            "Commit lacks Fixes tag",
+        ] {
+            let mut finding = missing_fixes_finding("The trailer cites b52d49e97fc4.");
+            finding["problem"] = json!(title);
+            assert!(is_fixes_trailer_finding(&finding), "{title}");
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_missing_fixes_claim_when_author_trailer_is_not_valid() {
+        // A Fix: prefix, a malformed line, or a same-series SHA puts a token
+        // in author_fixes_shas without giving the commit a valid trailer.
+        let analysis = FixesAnalysis {
+            valid_author_fixes_shas: Vec::new(),
+            ..analysis_with_author_trailer()
+        };
+        let mut findings = vec![missing_fixes_finding(
+            "The introducing commit b52d49e97fc4 should be cited.",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(&analysis, None, &mut findings, &mut dismissed);
+        assert_eq!(findings.len(), 1);
+        assert!(dismissed.is_empty());
+    }
+
+    #[test]
+    fn sanitize_reports_unresolvable_suggestion_despite_author_trailer() {
+        let mut findings = vec![missing_fixes_finding(
+            "Add Fixes: 0badc0de1234 (\"target/riscv: invented commit\").",
+        )];
+        let mut dismissed = Vec::new();
+
+        sanitize_fixes_findings_with_dismissals(
+            &analysis_with_author_trailer(),
+            None,
+            &mut findings,
+            &mut dismissed,
+        );
+        assert!(findings.is_empty());
+        assert_eq!(dismissed.len(), 1);
+        assert_eq!(
+            dismissed[0]["reasoning"],
+            json!(UNRESOLVABLE_FIXES_REASONING)
+        );
     }
 
     #[test]
@@ -2420,6 +2850,7 @@ diff --git a/drivers/net/foo.c b/drivers/net/foo.c
         let analysis = FixesAnalysis {
             prompt_context: String::new(),
             author_fixes_shas: vec!["3330ee8d".to_string()],
+            valid_author_fixes_shas: Vec::new(),
             author_fixes_raw: vec!["Fixes: 3330ee8d (\"wrong subject\")".to_string()],
             series_commit_shas: Vec::new(),
             known_commits: vec![ResolvedFixesCommit {
