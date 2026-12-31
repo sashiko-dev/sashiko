@@ -33,14 +33,14 @@ tokio::task_local! {
 pub(crate) struct PendingWrites(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl PendingWrites {
-    #[cfg(test)]
+    #[cfg(any(feature = "server", test))]
     pub(crate) async fn scope<F: Future>(&self, future: F) -> F::Output {
         ACTIVE_WRITES.scope(self.clone(), future).await
     }
 
     /// The caller bounds this wait. Dropping a timed-out wait detaches the
     /// writers; their owned locks remain held until the writes actually finish.
-    #[cfg(test)]
+    #[cfg(any(feature = "server", test))]
     pub(crate) async fn finish(&self) -> Result<()> {
         let tasks = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
         for task in tasks {

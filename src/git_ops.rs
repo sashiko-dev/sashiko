@@ -28,8 +28,8 @@ mod apply_error;
 use apply_error::GitAmError;
 pub use apply_error::PatchApplyFailure;
 mod remote_writes;
-#[cfg(test)]
-use remote_writes::PendingWrites;
+#[cfg(any(feature = "server", test))]
+pub(crate) use remote_writes::PendingWrites;
 use remote_writes::finish_write;
 
 pub const GIT_PROTOCOL_RESTRICTIONS: &[&str] = &[
