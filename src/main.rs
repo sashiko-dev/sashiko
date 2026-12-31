@@ -2327,10 +2327,12 @@ async fn run_daemon(
     let patchwork_handle = {
         let pw_policy_path = settings.review.email_policy_path.clone();
         let pw_max_retries = settings.review.max_retries;
+        let pw_dry_run = settings.smtp.as_ref().is_some_and(|s| s.dry_run);
         let patchwork_worker = Arc::new(sashiko::worker::patchwork::PatchworkWorker::new(
             db.clone(),
             pw_policy_path,
             pw_max_retries,
+            pw_dry_run,
         ));
         spawn_supervised_worker("PatchworkWorker", move || {
             let worker = Arc::clone(&patchwork_worker);

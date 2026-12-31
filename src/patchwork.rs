@@ -207,14 +207,17 @@ struct PatchworkCheckRequest {
 /// Why a Patchwork check attempt did not succeed.
 ///
 /// Distinguished from a plain string so the caller can tell a transient,
-/// self-resolving condition apart from an outright API failure without
-/// pattern-matching on message text.
+/// self-resolving condition apart from missing credentials or an API
+/// failure without pattern-matching on message text.
 #[derive(Debug)]
 pub enum PatchworkCheckError {
     /// Patchwork's own mailing list mirror has not indexed this message
     /// yet. Sashiko can complete a review and attempt the check before
     /// Patchwork's mirror catches up; retrying once it does succeeds.
     NotIndexedYet,
+    /// No non-empty Patchwork API token is configured for the target
+    /// request, so no unauthenticated HTTP call was issued.
+    MissingToken,
     /// The API rejected the request or the network call itself failed.
     Api(String),
 }
@@ -223,6 +226,7 @@ impl std::fmt::Display for PatchworkCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotIndexedYet => write!(f, "Patchwork has not indexed this message yet"),
+            Self::MissingToken => write!(f, "Patchwork API token is not configured"),
             Self::Api(msg) => write!(f, "{msg}"),
         }
     }
@@ -230,13 +234,20 @@ impl std::fmt::Display for PatchworkCheckError {
 
 impl std::error::Error for PatchworkCheckError {}
 
+fn non_empty_token(token: Option<&str>) -> Option<&str> {
+    token.map(str::trim).filter(|t| !t.is_empty())
+}
+
 /// Post a check result to the Patchwork REST API for a given patch.
 ///
 /// Looks up the patch by message-ID, then POSTs the check. When the
 /// message has several copies, the one filed under a list in `lists` is
 /// preferred, and the check is posted with that list's token. `token`
-/// covers the lookup and a copy that matches no list. Returns Ok on
-/// success or Err describing the failure so the caller can decide
+/// covers the lookup and a copy that matches no list. Both requests
+/// require a non-empty API token; returns
+/// `Err(PatchworkCheckError::MissingToken)` without issuing an
+/// unauthenticated GET or POST when no token is configured. Returns Ok
+/// on success or Err describing the failure so the caller can decide
 /// whether and how to retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn post_patchwork_check(
@@ -249,6 +260,20 @@ pub async fn post_patchwork_check(
     description: &str,
     target_url: &str,
 ) -> Result<(), PatchworkCheckError> {
+    let fallback_token = non_empty_token(token);
+    let lookup_token = fallback_token.or_else(|| {
+        lists
+            .iter()
+            .find_map(|l| non_empty_token(l.token.as_deref()))
+    });
+    let Some(lookup_token) = lookup_token else {
+        debug!(
+            "Skipping Patchwork check for msgid {}: no API token configured",
+            msgid
+        );
+        return Err(PatchworkCheckError::MissingToken);
+    };
+
     let api_url = api_url.trim_end_matches('/');
 
     // Strip angle brackets from the message-ID.
@@ -260,14 +285,14 @@ pub async fn post_patchwork_check(
         .map_err(|e| PatchworkCheckError::Api(format!("failed to build patchwork URL: {}", e)))?;
     debug!("Fetching Patchwork patch by msgid: {}", clean_msgid);
 
-    let mut get_req = client.get(patches_url);
-    if let Some(token) = token {
-        get_req = get_req.header(header::AUTHORIZATION, format!("Token {}", token));
-    }
-
-    let resp = get_req.send().await.map_err(|e| {
-        PatchworkCheckError::Api(format!("failed to fetch patchwork patch list: {}", e))
-    })?;
+    let resp = client
+        .get(patches_url)
+        .header(header::AUTHORIZATION, format!("Token {}", lookup_token))
+        .send()
+        .await
+        .map_err(|e| {
+            PatchworkCheckError::Api(format!("failed to fetch patchwork patch list: {}", e))
+        })?;
 
     if !resp.status().is_success() {
         let status_code = resp.status();
@@ -287,8 +312,8 @@ pub async fn post_patchwork_check(
         return Err(PatchworkCheckError::NotIndexedYet);
     }
 
-    let (patch_id, token) = match find_listed_copy(&patches, lists) {
-        Some((patch_id, list)) => (patch_id, list.token.as_deref()),
+    let (patch_id, post_token) = match find_listed_copy(&patches, lists) {
+        Some((patch_id, list)) => (patch_id, non_empty_token(list.token.as_deref())),
         None => {
             if patches.len() > 1 {
                 warn!(
@@ -298,8 +323,15 @@ pub async fn post_patchwork_check(
                     patches[0].id
                 );
             }
-            (patches[0].id, token)
+            (patches[0].id, fallback_token)
         }
+    };
+    let Some(post_token) = post_token else {
+        debug!(
+            "Skipping Patchwork check POST for msgid {}: no API token configured",
+            msgid
+        );
+        return Err(PatchworkCheckError::MissingToken);
     };
     let check_url = format!("{}/patches/{}/checks/", api_url, patch_id);
 
@@ -312,12 +344,10 @@ pub async fn post_patchwork_check(
 
     debug!("Posting check to Patchwork: {} {:?}", check_url, payload);
 
-    let mut post_req = client.post(&check_url).json(&payload);
-    if let Some(token) = token {
-        post_req = post_req.header(header::AUTHORIZATION, format!("Token {}", token));
-    }
-
-    let post_resp = post_req
+    let post_resp = client
+        .post(&check_url)
+        .json(&payload)
+        .header(header::AUTHORIZATION, format!("Token {}", post_token))
         .send()
         .await
         .map_err(|e| PatchworkCheckError::Api(format!("failed to post patchwork check: {}", e)))?;
@@ -529,6 +559,10 @@ mod tests {
             "Patchwork has not indexed this message yet"
         );
         assert_eq!(
+            PatchworkCheckError::MissingToken.to_string(),
+            "Patchwork API token is not configured"
+        );
+        assert_eq!(
             PatchworkCheckError::Api("boom".to_string()).to_string(),
             "boom"
         );
@@ -705,7 +739,7 @@ mod tests {
         let result = post_patchwork_check(
             &client,
             &api_url,
-            None,
+            Some("test-token"),
             &[],
             "<no-such-patch@kernel.org>",
             "success",
@@ -728,7 +762,7 @@ mod tests {
         let result = post_patchwork_check(
             &client,
             &api_url,
-            None,
+            Some("test-token"),
             &[],
             "<any@kernel.org>",
             "success",
@@ -741,5 +775,148 @@ mod tests {
             matches!(result, Err(PatchworkCheckError::Api(_))),
             "expected Api error, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_missing_or_empty_token_sends_no_http_requests() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+
+        // Reply on any unexpected connection so a regression fails fast
+        // instead of hanging the test.
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            }
+        });
+
+        let api_url = format!("http://{}", addr);
+        let client = Client::new();
+        let blank_lists = [
+            PatchworkList {
+                email: "mptcp@lists.linux.dev".to_string(),
+                token: None,
+            },
+            PatchworkList {
+                email: "netdev@vger.kernel.org".to_string(),
+                token: Some("   ".to_string()),
+            },
+        ];
+
+        for (token, lists) in [
+            (None, &[][..]),
+            (Some(""), &[][..]),
+            (Some(" \t\n "), &[][..]),
+            (None, &blank_lists[..]),
+            (Some(""), &blank_lists[..]),
+        ] {
+            let result = post_patchwork_check(
+                &client,
+                &api_url,
+                token,
+                lists,
+                "<no-token@kernel.org>",
+                "success",
+                "desc",
+                "https://example.com",
+            )
+            .await;
+            assert!(
+                matches!(result, Err(PatchworkCheckError::MissingToken)),
+                "expected MissingToken for token={token:?}, got {result:?}"
+            );
+        }
+
+        tokio::task::yield_now().await;
+        server.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_list_token_authenticates_lookup_and_post_without_fallback() {
+        let (api_url, server) = scripted_http_server(vec![
+            ("HTTP/1.1 200 OK", CROSS_POSTED),
+            ("HTTP/1.1 201 Created", "{}"),
+        ])
+        .await;
+        let lists = [
+            PatchworkList {
+                email: "linux-xfs@vger.kernel.org".to_string(),
+                token: None,
+            },
+            PatchworkList {
+                email: "linux-nfs@vger.kernel.org".to_string(),
+                token: Some(" nfs-token ".to_string()),
+            },
+        ];
+
+        let result = post_patchwork_check(
+            &Client::new(),
+            &api_url,
+            None,
+            &lists[1..],
+            "<cross@example.org>",
+            "success",
+            "desc",
+            "https://example.com",
+        )
+        .await;
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, "Token nfs-token");
+        assert_eq!(requests[1].0, "POST /patches/2/checks/ HTTP/1.1");
+        assert_eq!(requests[1].1, "Token nfs-token");
+
+        // When the matched copy's list lacks a token, the POST is skipped.
+        let (api_url, server) = scripted_http_server(vec![("HTTP/1.1 200 OK", CROSS_POSTED)]).await;
+        let result = post_patchwork_check(
+            &Client::new(),
+            &api_url,
+            Some("fallback"),
+            &lists,
+            "<cross@example.org>",
+            "success",
+            "desc",
+            "https://example.com",
+        )
+        .await;
+        assert!(matches!(result, Err(PatchworkCheckError::MissingToken)));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "Token fallback");
+
+        // When no copy matches a listed project and there is no fallback
+        // token, the POST is skipped rather than sent unauthenticated.
+        let unmatched = r#"[{"id": 7, "project": {"list_email": "bpf@vger.kernel.org"}}]"#;
+        let (api_url, server) = scripted_http_server(vec![("HTTP/1.1 200 OK", unmatched)]).await;
+        let result = post_patchwork_check(
+            &Client::new(),
+            &api_url,
+            None,
+            &lists[1..],
+            "<unmatched@example.org>",
+            "success",
+            "desc",
+            "https://example.com",
+        )
+        .await;
+        assert!(matches!(result, Err(PatchworkCheckError::MissingToken)));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "Token nfs-token");
     }
 }

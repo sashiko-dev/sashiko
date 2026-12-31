@@ -5810,9 +5810,15 @@ impl Reviewer {
     ) -> Result<()> {
         // API mode: insert into patchwork_outbox for retry-queued delivery
         if let Some(api_url) = &pw_policy.api_url {
+            let pw_status = if ctx.settings.smtp.as_ref().is_some_and(|s| s.dry_run) {
+                "Dry-Run"
+            } else {
+                "Pending"
+            };
             ctx.db
                 .insert_patchwork_outbox(
                     patchset_id,
+                    pw_status,
                     msg_id,
                     api_url,
                     &check_result.state,
@@ -14455,6 +14461,98 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert_eq!(db.get_patchset_embargo_until(ps_mute).await?, None);
         assert!(db.has_active_email_outbox_for_patch(p_mute).await?);
         assert_eq!(count_disc("emb-race-mute@example.org", false).await?, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_patchwork_check_honors_smtp_dry_run() -> Result<()> {
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".to_string();
+        settings.smtp = None;
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let (ps_dry, _) = reuse_test_series(&db, "pw-dry", CLEAN_DIFF, CLEAN_PATCH_ID).await?;
+        let (ps_live, _) = reuse_test_series(&db, "pw-live", CLEAN_DIFF, CLEAN_PATCH_ID).await?;
+        let (ps_none, _) = reuse_test_series(&db, "pw-none", CLEAN_DIFF, CLEAN_PATCH_ID).await?;
+
+        let pw_policy = crate::email_policy::PatchworkPolicy {
+            enabled: true,
+            api_url: Some("https://patchwork.kernel.org/api/1.3".to_string()),
+            ..Default::default()
+        };
+        let check = crate::patchwork::PatchworkCheckResult::inherited_clean();
+        let smtp = |dry_run| crate::settings::SmtpSettings {
+            transport: crate::settings::MailTransport::Smtp,
+            server: Some("127.0.0.1".to_string()),
+            port: Some(465),
+            username: None,
+            password: None,
+            sendmail_path: None,
+            sender_address: "sashiko@example.org".to_string(),
+            reply_to: None,
+            dry_run,
+        };
+
+        let mut dry_settings = settings.clone();
+        dry_settings.smtp = Some(smtp(true));
+        let dry_ctx = reuse_test_ctx(&dry_settings, &db);
+        Reviewer::queue_patchwork_check(
+            &dry_ctx,
+            ps_dry,
+            &pw_policy,
+            &check,
+            "<pw-dry@example.org>",
+            "[PATCH] dry",
+            "https://sashiko.dev/#/patchset/pw-dry@example.org?part=1",
+        )
+        .await?;
+        assert!(db.lock_pending_patchwork().await?.is_none());
+
+        let mut live_settings = settings.clone();
+        live_settings.smtp = Some(smtp(false));
+        let live_ctx = reuse_test_ctx(&live_settings, &db);
+        Reviewer::queue_patchwork_check(
+            &live_ctx,
+            ps_live,
+            &pw_policy,
+            &check,
+            "<pw-live@example.org>",
+            "[PATCH] live",
+            "https://sashiko.dev/#/patchset/pw-live@example.org?part=1",
+        )
+        .await?;
+
+        // Omitting [smtp] leaves Patchwork API-only deployments Pending.
+        let none_ctx = reuse_test_ctx(&settings, &db);
+        Reviewer::queue_patchwork_check(
+            &none_ctx,
+            ps_none,
+            &pw_policy,
+            &check,
+            "<pw-none@example.org>",
+            "[PATCH] none",
+            "https://sashiko.dev/#/patchset/pw-none@example.org?part=1",
+        )
+        .await?;
+
+        let status_of = |msg: &'static str| {
+            let db = Arc::clone(&db);
+            async move {
+                let mut rows = db
+                    .read_conn()
+                    .query(
+                        "SELECT status FROM patchwork_outbox WHERE patch_msg_id = ?",
+                        libsql::params![msg],
+                    )
+                    .await?;
+                Ok::<String, anyhow::Error>(rows.next().await?.unwrap().get(0)?)
+            }
+        };
+        assert_eq!(status_of("<pw-dry@example.org>").await?, "Dry-Run");
+        assert_eq!(status_of("<pw-live@example.org>").await?, "Pending");
+        assert_eq!(status_of("<pw-none@example.org>").await?, "Pending");
 
         Ok(())
     }
