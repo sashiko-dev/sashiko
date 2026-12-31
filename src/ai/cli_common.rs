@@ -24,12 +24,11 @@
 //! otherwise names whichever provider the code happens to live next to.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tracing::{debug, warn};
 
 use crate::ai::{AiMessage, AiRequest, AiResponse, AiRole, AiUsage, ToolCall};
@@ -308,129 +307,13 @@ impl std::fmt::Display for CliIoError {
     }
 }
 
-/// Spawn a CLI in a process group of its own, so a timeout can take down the
-/// whole tree.
-///
-/// `codex` and `copilot` install as node wrappers that run the real binary as
-/// a grandchild.  Killing the child alone leaves that grandchild attached to
-/// the same pipes and billing against the same subscription until it notices
-/// they are gone, which measured at over a minute past the kill.  A group of
-/// its own also keeps the CLI off this process's group, so a signal aimed at
-/// the daemon's terminal does not reach a review mid-flight.
-///
-/// `write_prompt_and_wait()` signals the group this establishes; a child
-/// spawned any other way must not be passed to it.
-pub fn spawn_cli(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.process_group(0).kill_on_drop(true).spawn()
-}
-
-/// Signal the whole group, having spawned its leader with `process_group(0)`
-/// so that the group holds the CLI and its descendants and nothing else.
-fn kill_group(pgid: i32) {
-    // Guard `pgid > 1` so `kill_process_group` (`kill(-pgid, SIGKILL)`) can
-    // never target the caller's group (`0`), all user processes (`1`), or a
-    // negated PID.
-    if pgid > 1
-        && let Some(pid) = rustix::process::Pid::from_raw(pgid)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-}
-
-struct LiveGroups {
-    pgids: Vec<i32>,
-    shutting_down: bool,
-}
-
-impl LiveGroups {
-    fn kill_all(&mut self) {
-        // A concurrent emergency exit must not see an empty list before
-        // normal shutdown has finished issuing the signals.
-        for pgid in self.pgids.drain(..) {
-            kill_group(pgid);
-        }
-    }
-}
-
-fn live_groups() -> std::sync::MutexGuard<'static, LiveGroups> {
-    static GROUPS: Mutex<LiveGroups> = Mutex::new(LiveGroups {
-        pgids: Vec::new(),
-        shutting_down: false,
-    });
-    GROUPS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Track a CLI or local_exec group, or kill it if shutdown already began.
-pub fn register_live_group(pgid: i32) {
-    if pgid > 1 {
-        let mut groups = live_groups();
-        if groups.shutting_down {
-            kill_group(pgid);
-        } else {
-            groups.pgids.push(pgid);
-        }
-    }
-}
-
-/// Remove a process group once its leader has been reaped.
-pub fn unregister_live_group(pgid: i32) {
-    live_groups().pgids.retain(|g| *g != pgid);
-}
-
-/// Kill the currently registered groups without preventing new work.
-pub fn kill_live_groups() {
-    live_groups().kill_all();
-}
-
-/// Stop all registered groups and immediately kill any later registrations.
-///
-/// Use only on process exit. Other workers can start children during
-/// terminal and session cleanup, and exit skips their guards' destructors.
-pub fn shutdown_live_groups() {
-    let mut groups = live_groups();
-    groups.shutting_down = true;
-    groups.kill_all();
-}
-
-/// Kills the group on drop unless the child was reaped first.
-///
-/// The group must not be signalled once its leader has been reaped, because
-/// the pid is then free for reuse, so `disarm` follows the wait and `kill`
-/// precedes it.
-pub(crate) struct GroupGuard(Option<i32>);
-
-impl GroupGuard {
-    pub(crate) fn new(pgid: Option<i32>) -> Self {
-        if let Some(pgid) = pgid {
-            register_live_group(pgid);
-        }
-        Self(pgid)
-    }
-
-    pub(crate) fn disarm(&mut self) -> Option<i32> {
-        let pgid = self.0.take()?;
-        unregister_live_group(pgid);
-        Some(pgid)
-    }
-
-    pub(crate) fn kill(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // An emergency exit must either signal this group itself or
-            // wait for our signal. Do not expose a gap between the two.
-            let mut groups = live_groups();
-            if groups.pgids.contains(&pgid) {
-                kill_group(pgid);
-                groups.pgids.retain(|g| *g != pgid);
-            }
-        }
-    }
-}
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
+pub(crate) use crate::process_group::GroupGuard;
+#[cfg(test)]
+use crate::process_group::{kill_group, live_group_ids};
+pub use crate::process_group::{
+    kill_live_groups, register_live_group, shutdown_live_groups, spawn as spawn_cli,
+    unregister_live_group,
+};
 
 /// End a child the drain has given up on, and reap it.
 ///
@@ -1252,7 +1135,7 @@ mod tests {
         // Shutdown is process-wide. Do not signal other tests' children.
         const CHILD: &str = "SASHIKO_TEST_GROUP_SHUTDOWN";
         if std::env::var_os(CHILD).is_none() {
-            let mut test = Command::new(std::env::current_exe().unwrap());
+            let mut test = tokio::process::Command::new(std::env::current_exe().unwrap());
             test.args([
                 "--exact",
                 "ai::cli_common::tests::shutdown_kills_existing_and_late_groups",
@@ -1267,35 +1150,71 @@ mod tests {
             return;
         }
 
-        async fn expect_killed(mut child: Child) {
+        async fn expect_signal(mut child: Child, signal: Signal) {
             let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
                 .await
                 .expect("shutdown left a process group running")
                 .unwrap();
-            assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+            assert_eq!(status.signal(), Some(signal.as_raw()));
+        }
+
+        async fn check_writer_escalation(sweep: Option<fn()>) {
+            use tokio::io::AsyncReadExt;
+
+            // The descendant inherits both the ignored signal and the pipe.
+            // Wait for the trap before registering, including on late startup.
+            let mut child = spawn_sh("trap '' TERM; sleep 30 & printf x; wait");
+            let mut ready = [0];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .await
+                .unwrap();
+            let mut guard = GroupGuard::shared_writer(child.id().map(|id| id as i32));
+            if let Some(sweep) = sweep {
+                sweep();
+            }
+            guard.kill();
+            let output = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
+                .await
+                .expect("a writer or its pipe holder survived escalation")
+                .unwrap();
+            assert_eq!(output.status.signal(), Some(Signal::KILL.as_raw()));
         }
 
         // A one-time sweep must still permit new work.
-        kill_live_groups();
+        check_writer_escalation(Some(kill_live_groups)).await;
         let current = spawn_sh("exec sleep 30");
         let pgid = current.id().unwrap() as i32;
         let mut guard = GroupGuard::new(Some(pgid));
-        assert!(live_groups().pgids.contains(&pgid));
-        shutdown_live_groups();
-        expect_killed(current).await;
+        assert!(live_group_ids().contains(&pgid));
+        let writer = spawn_sh("exec sleep 30");
+        let mut writer_guard = GroupGuard::shared_writer(writer.id().map(|id| id as i32));
+        check_writer_escalation(Some(shutdown_live_groups)).await;
+        expect_signal(writer, Signal::TERM).await;
+        writer_guard.disarm();
+        expect_signal(current, Signal::KILL).await;
         guard.disarm();
 
-        // Both registration paths can race the cleanup before exit.
+        // Any registration can race the cleanup before exit.
+        check_writer_escalation(None).await;
+        let writer = spawn_sh("exec sleep 30");
+        let mut writer_guard = GroupGuard::shared_writer(writer.id().map(|id| id as i32));
+        expect_signal(writer, Signal::TERM).await;
+        writer_guard.disarm();
+
         let late = spawn_sh("exec sleep 30");
         let mut late_guard = GroupGuard::new(late.id().map(|id| id as i32));
-        expect_killed(late).await;
+        expect_signal(late, Signal::KILL).await;
         late_guard.disarm();
 
         let tool = spawn_sh("exec sleep 30");
         let pgid = tool.id().unwrap() as i32;
         register_live_group(pgid);
-        assert!(live_groups().pgids.is_empty());
-        expect_killed(tool).await;
+        assert!(live_group_ids().is_empty());
+        expect_signal(tool, Signal::KILL).await;
         unregister_live_group(pgid);
     }
 
@@ -1441,7 +1360,7 @@ mod tests {
         write_prompt_and_wait("test-cli", child, String::new(), Duration::from_secs(10))
             .await
             .unwrap();
-        assert!(!live_groups().pgids.contains(&pgid));
+        assert!(!live_group_ids().contains(&pgid));
     }
 
     #[test]

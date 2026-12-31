@@ -946,13 +946,19 @@ impl FetchAgent {
         let mut dropped_graph = false;
 
         loop {
+            // Range endpoints can be tag names. Preserve auto-follow, but
+            // serialize tag updates with preparation's atomic refreshes.
+            let mut command = crate::git_cmd::in_dir_async(&self.repo_path);
+            command
+                .args(crate::git_ops::GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS)
+                .args(["fetch", "--no-write-fetch-head"])
+                .args(args);
             let output = timeout(
                 GIT_FETCH_TIMEOUT,
-                crate::git_cmd::in_dir_async(&self.repo_path)
-                    .args(crate::git_ops::GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS)
-                    .arg("fetch")
-                    .args(args)
-                    .output(),
+                crate::git_cmd::with_isolated_processes(async {
+                    let tags = crate::git_ops::TAG_FETCH_LOCK.lock().await;
+                    crate::git_ops::run_owned_git(command, tags, None).await
+                }),
             )
             .await
             .map_err(|_| anyhow!("git fetch timed out after {}s", GIT_FETCH_TIMEOUT.as_secs()))??;
@@ -1091,6 +1097,49 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let repo_path = PathBuf::from("/tmp");
         let (_agent, _sender) = FetchAgent::new(repo_path, tx, None);
+    }
+
+    #[tokio::test]
+    async fn commit_and_full_fetches_wait_for_other_tag_writers() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let bin = tempfile::tempdir()?;
+        crate::test_support::write_executable_script(
+            &bin.path().join("git"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> fetches\n",
+        );
+        let (tx, _) = mpsc::channel(1);
+        let (agent, _) = FetchAgent::new(repo.path().to_owned(), tx, None);
+        let tags = crate::git_ops::TAG_FETCH_LOCK.lock().await;
+        let endpoints = ["v1".to_owned()];
+        let requests = crate::git_cmd::TEST_GIT_PATH.scope(bin.path().to_owned(), async {
+            tokio::try_join!(
+                agent.fetch_commits("topic", &endpoints),
+                agent.fetch_all("topic")
+            )
+        });
+        tokio::pin!(requests);
+        assert!(
+            timeout(Duration::from_millis(100), &mut requests)
+                .await
+                .is_err()
+        );
+        let log = repo.path().join("fetches");
+        assert!(!log.exists());
+        drop(tags);
+        timeout(Duration::from_secs(30), requests).await??;
+        let calls = std::fs::read_to_string(log)?;
+        assert_eq!(calls.lines().count(), 2);
+        assert!(
+            calls
+                .lines()
+                .any(|line| line.ends_with("fetch --no-write-fetch-head topic v1"))
+        );
+        assert!(
+            calls
+                .lines()
+                .any(|line| line.ends_with("fetch --no-write-fetch-head topic"))
+        );
+        Ok(())
     }
 
     #[tokio::test]
