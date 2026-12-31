@@ -86,6 +86,13 @@ pub mod workflows;
 use std::fmt;
 use std::str::FromStr;
 
+/// Default HTTP User-Agent for outbound requests that do not set their own.
+pub(crate) const HTTP_USER_AGENT: &str = concat!(
+    "sashiko/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/sashiko-dev/sashiko)"
+);
+
 /// Represents the current status of a patchset review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewStatus {

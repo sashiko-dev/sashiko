@@ -42,13 +42,6 @@ use std::time::Duration;
 pub const OUTBOX_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total per-request timeout applied to every outbox delivery client.
 pub const OUTBOX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// User-Agent for outbox requests that do not set their own, as the
-/// GitHub ones do.
-const OUTBOX_USER_AGENT: &str = concat!(
-    "sashiko/",
-    env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/sashiko-dev/sashiko)"
-);
 
 /// Build the HTTP client used by the outbox delivery workers.
 ///
@@ -67,9 +60,9 @@ pub fn build_outbox_client(
 ) -> Result<reqwest::Client, reqwest::Error> {
     // patchwork.kernel.org answers a request with no User-Agent with an
     // HTML challenge page and a 200 status, which then fails to parse
-    // as JSON.
+    // as JSON. GitHub requests set their own User-Agent and override this.
     reqwest::Client::builder()
-        .user_agent(OUTBOX_USER_AGENT)
+        .user_agent(crate::HTTP_USER_AGENT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
