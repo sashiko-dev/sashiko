@@ -176,6 +176,15 @@
     "Fixed-by": "0f35040de59371ad542b915d7b91176c9910dadc"
   },
   {
+    "case_id": "perf_pos_21",
+    "Commit": "a3af84b0fa00ead01fcd0e28b5d773ff25990a0d",
+    "subsystem": "bpf",
+    "category": "positive_stealth_regression",
+    "expected_behavior": "detect_bug",
+    "problem_description": "BPF JIT memory reuse issues a synchronous IBPB flush via on_each_cpu() to every online CPU on every unprivileged cBPF allocation, delivering IPIs to isolated (nohz_full) CPUs running latency-sensitive workloads that never run BPF.",
+    "Fixed-by": "1f088c17abf40310b7c6fb81ed0f80e6fc36f7f2"
+  },
+  {
     "case_id": "perf_neu_01",
     "Commit": "594ca8ced1b380309f3a23e2a77d8846ec5fd025",
     "subsystem": "iio",
