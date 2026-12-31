@@ -161,6 +161,23 @@ Evaluate every change for fundamental engineering soundness:
   against the repository source. Do not give code the benefit of the doubt: if a
   check is removed or weakened, verify the caller with tools rather than
   assuming safety.
+- **New enum / result / outcome case completeness:** When a patch adds a variant
+  to an `enum` or a new `Result`/`Option`/error/outcome case and handles it at
+  one `match` site, use `git_grep` to find every other `match`, `if let`,
+  combinator chain, or caller that consumes that type, and flag any site that
+  silently falls through to a wildcard `_ =>` arm, an `if let`/`else` that
+  ignores the new case, or a path that does not handle it. Escalate when the
+  fall-through silently repeats expensive work (a re-fetch, a full history
+  walk, a re-scan) or falls back to a wrong or stale value instead of handling
+  the new case.
+- **Dead or duplicated public helper:** Report a `pub` helper with no production
+  callers (a helper in the public API surface, not merely compiler/clippy-flagged
+  dead code such as an unused private item): remove it, unless its callers are
+  completed later in the same series or it is a test/benchmark-only entry point.
+  Also report a helper that duplicates security-sensitive logic already
+  implemented elsewhere (an escaper, path validator, or auth check), even if
+  both copies are still in use: point both sites at one shared
+  escaper/validator/auth helper rather than leave two divergent copies.
 - **Never vibe-guess or report build, compilation, or linter bugs.** Whether
   Rust code compiles, type-checks, borrow-checks, and passes lints is verified
   deterministically (`cargo check`, `cargo test`, `cargo clippy`, `cargo fmt`).
