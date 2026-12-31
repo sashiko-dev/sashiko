@@ -1073,6 +1073,32 @@ fn parse_depth_reached(output: &str) -> Option<u64> {
         .and_then(|m| m.as_str().parse().ok())
 }
 
+/// Matches TLC's temporal-property violation banners (`TLC_TEMPORAL_PROPERTY_VIOLATED`,
+/// code 2116, and `TLC_PROPERTY_VIOLATED_INITIAL`, code 2108). Both exit with status 13
+/// (`VIOLATION_LIVENESS`), which also covers `TLC_ACTION_PROPERTY_EVALUATION_FAILED`
+/// (code 2113), so matching by exit code alone would misclassify evaluation errors.
+fn is_temporal_violation_line(line: &str) -> bool {
+    if line == "Error: Temporal properties were violated." {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("Error: Temporal property ") {
+        return rest
+            .strip_suffix(" was violated.")
+            .is_some_and(|name| !name.trim().is_empty());
+    }
+    if let Some(rest) = line.strip_prefix("Error: Temporal properties ") {
+        return rest
+            .strip_suffix(" were violated.")
+            .is_some_and(|names| !names.trim().is_empty());
+    }
+    if let Some(rest) = line.strip_prefix("Error: Property ") {
+        return rest
+            .strip_suffix(" is violated by the initial state:")
+            .is_some_and(|name| !name.trim().is_empty());
+    }
+    false
+}
+
 fn classify_tlc_status(
     timed_out: bool,
     stdout_capped: bool,
@@ -1103,7 +1129,7 @@ fn classify_tlc_status(
         if err_line.starts_with("Error: Action property") {
             return "action_property_violation";
         }
-        if err_line.starts_with("Error: Temporal properties were violated") {
+        if is_temporal_violation_line(err_line) {
             return "temporal_violation";
         }
         if err_line.starts_with("Error: Deadlock reached") {
@@ -1884,6 +1910,73 @@ CHECK_DEADLOCK FALSE
         assert!(!is_cacheable_result(&json!({"status": "timeout"})));
         assert!(!is_cacheable_result(&json!({"status": "tlc_error"})));
         assert!(!is_cacheable_result(&json!({"status": "pcal_error"})));
+    }
+
+    #[test]
+    fn classifies_tlc_exit_code_13_temporal_and_property_variants() {
+        // Real TLC v1.8.0 (rev 52a6ba2) output layout for a single violated
+        // temporal property (exit code 13, TLC_TEMPORAL_PROPERTY_VIOLATED).
+        let singular_log = "\
+TLC2 Version 2026.12.27.014309 (rev: 52a6ba2)
+Checking temporal properties for the complete state space with 4304 total distinct states at (2026-12-30 20:50:38)
+Error: Temporal property TeardownEventuallyFrees was violated.
+
+Error: The following behavior constitutes a counter-example:
+16373 states generated, 4304 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 32.
+";
+        let states = parse_tlc_states(singular_log);
+        let status = classify_tlc_status(false, false, Some(13), singular_log, states.as_ref());
+        assert_eq!(status, "temporal_violation");
+        assert!(is_cacheable_result(&json!({"status": status})));
+
+        for line in [
+            "Error: Temporal property EventuallyDone was violated.\r\n",
+            "Error: Temporal properties P1 and P2 were violated.\n",
+            "Error: Temporal properties P1, P2, and P3 were violated.\n",
+            "Error: Temporal properties were violated.\n",
+            "Error: Property P is violated by the initial state:\nx = 0\n",
+            "Error: Property line 5, col 7 to line 5, col 11 of module PropConj is violated by the initial state:\n",
+        ] {
+            let st = classify_tlc_status(false, false, Some(13), line, None);
+            assert_eq!(st, "temporal_violation", "for {line:?}");
+            assert!(is_cacheable_result(&json!({"status": st})), "for {line:?}");
+        }
+
+        assert_eq!(
+            classify_tlc_status(
+                false,
+                false,
+                Some(13),
+                "Error: Action property A is violated.",
+                None
+            ),
+            "action_property_violation"
+        );
+
+        // Exit code 13 also maps to TLC_ACTION_PROPERTY_EVALUATION_FAILED, and
+        // non-violation temporal messages must stay non-cacheable tlc_error.
+        for non_violation in [
+            "Error: Evaluating action property Act failed.",
+            "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+            "Error: Temporal property Foo could not be evaluated.",
+            "Error: Temporal property   was violated.",
+            "Error: Temporal properties   were violated.",
+            "Error: Property   is violated by the initial state:",
+            "Error: The following behavior constitutes a counter-example:",
+        ] {
+            let st = classify_tlc_status(false, false, Some(13), non_violation, None);
+            assert_eq!(st, "tlc_error", "for {non_violation:?}");
+            assert!(
+                !is_cacheable_result(&json!({"status": st})),
+                "for {non_violation:?}"
+            );
+        }
+
+        assert_eq!(
+            classify_tlc_status(false, true, Some(13), singular_log, states.as_ref()),
+            "tlc_error"
+        );
     }
 
     #[tokio::test]
