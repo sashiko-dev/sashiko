@@ -300,12 +300,12 @@ impl LlmTool<SashikoToolContext> for DesignGitGrepTool {
         ]);
         let out = capped_output(&mut cmd).await?;
         let text = String::from_utf8_lossy(&out.stdout);
-        if text.trim().is_empty() {
-            if out.status.code() == Some(1) || out.status.success() {
-                return Ok(json!({ "result": "no matches" }));
-            }
+        if !(out.is_usable() || out.status.code() == Some(1) && out.stderr.is_empty()) {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({ "error": utf8_prefix(err.trim(), 1_000) }));
+            bail!("git grep failed: {}", utf8_prefix(err.trim(), 1_000));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({ "result": "no matches" }));
         }
 
         let prefix = format!("{}:", self.0.baseline_sha);
@@ -588,12 +588,11 @@ impl LlmTool<SashikoToolContext> for DesignGitShowCommitTool {
             show_cmd.arg(p);
         }
         let out = capped_output(&mut show_cmd).await?;
-        let combined = if out.is_usable() {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        } else {
-            String::from_utf8_lossy(&out.stderr).into_owned()
-        };
-        Ok(json!({ "result": utf8_prefix(&combined, 30_000) }))
+        if !out.is_usable() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("git show failed: {}", utf8_prefix(err.trim(), 1_000));
+        }
+        Ok(json!({ "result": utf8_prefix(&String::from_utf8_lossy(&out.stdout), 30_000) }))
     }
 }
 
@@ -643,9 +642,11 @@ impl LlmTool<SashikoToolContext> for DesignMaintainerTreeLogTool {
 
         let mut rem_chk = git_cmd::in_dir_async(&self.0.repo_path);
         rem_chk.args(["for-each-ref", "--count=1", "refs/remotes"]);
-        let has_remotes = capped_output(&mut rem_chk)
-            .await
-            .is_ok_and(|o| !o.stdout.is_empty());
+        let remotes = capped_output(&mut rem_chk).await?;
+        if !remotes.is_usable() {
+            bail!("git for-each-ref failed");
+        }
+        let has_remotes = !remotes.stdout.is_empty();
 
         let mut cmd = git_cmd::in_dir_async(&self.0.repo_path);
         cmd.args([
@@ -979,6 +980,14 @@ mod tests {
         assert!(file_str.contains("return 1"));
         assert!(!file_str.contains("return 3"));
         assert!(!file_str.contains("secret_new_fn"));
+
+        let cached = blind_tb.cache.read().unwrap().len();
+        let invalid = blind_tb
+            .call("git_show_file", json!({"path": "../invalid"}))
+            .await
+            .unwrap();
+        assert!(invalid.get("error").is_some());
+        assert_eq!(blind_tb.cache.read().unwrap().len(), cached);
 
         // git_show_commit blocks P1 (even by short prefix!), blocks descendant P2, blocks after_sha,
         // and allows side-branch `before_sha`.

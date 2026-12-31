@@ -60,6 +60,13 @@ pub struct SashikoToolContext {
     pub(crate) cache: Arc<RwLock<std::collections::HashMap<String, Value>>>,
 }
 
+/// Some tools report errors in a successful JSON response. A retry
+/// must reach the tool in both the current stage and any later stage.
+pub(crate) fn reusable_result(name: &str, value: &Value) -> bool {
+    value.get("error").is_none()
+        && (name != tla::RUN_TLC_TOOL_NAME || tla::is_cacheable_result(value))
+}
+
 impl SashikoToolContext {
     /// Replaces occurrences of `HEAD` in a reference string with the virtualized head commit SHA.
     pub fn virtualize_ref(&self, r: &str) -> String {
@@ -564,15 +571,17 @@ impl ToolBox {
             )
             .await?;
 
-            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-            cache.insert(key, res.clone());
+            if reusable_result(&name_normalized, &res) {
+                let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                cache.insert(key, res.clone());
+            }
             return Ok(res);
         }
 
         // `git_grep` ranks matches by proximity to `active_patch_files` before
         // truncation, so include the canonical target file set in its cache key
         // to avoid cross-target contamination on shared scan caches.
-        let key = if name_normalized == "git_grep" {
+        let scope = if name_normalized == "git_grep" {
             let mut active_files = self
                 .context
                 .active_patch_files
@@ -581,19 +590,17 @@ impl ToolBox {
                 .clone();
             active_files.sort();
             active_files.dedup();
-            format!(
-                "{}[{}]:{}",
-                name_normalized,
-                serde_json::to_string(&active_files)?,
-                serde_json::to_string(&normalized_args)?
-            )
+            active_files
         } else {
-            format!(
-                "{}:{}",
-                name_normalized,
-                serde_json::to_string(&normalized_args)?
-            )
+            Vec::new()
         };
+        // Stages sharing the cache can resolve HEAD to different commits.
+        let key = serde_json::to_string(&(
+            &name_normalized,
+            self.get_virtual_head(),
+            scope,
+            normalized_args,
+        ))?;
         {
             let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(val) = cache.get(&key) {
@@ -606,9 +613,7 @@ impl ToolBox {
             .call(&name_normalized, args, &self.context)
             .await?;
 
-        let should_cache =
-            name_normalized != tla::RUN_TLC_TOOL_NAME || tla::is_cacheable_result(&res);
-        if should_cache {
+        if reusable_result(&name_normalized, &res) {
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
             cache.insert(key, res.clone());
         }

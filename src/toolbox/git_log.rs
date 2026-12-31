@@ -282,7 +282,7 @@ async fn execute_git_log(
     let output = capped_output(&mut cmd).await?;
     if !output.is_usable() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Ok(Value::String(format!("Error: git log failed: {}", stderr)));
+        return Err(anyhow!("git log failed: {}", stderr));
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();

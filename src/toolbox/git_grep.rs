@@ -158,10 +158,10 @@ impl LlmTool<SashikoToolContext> for GitGrepTool {
         let output = capped_output(&mut cmd).await?;
         if !output.is_usable() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if stderr.is_empty() {
+            if output.status.code() == Some(1) && stderr.is_empty() {
                 return Ok(Value::String("No matches found.".to_string()));
             }
-            return Ok(Value::String(format!("Error: git grep failed: {}", stderr)));
+            return Err(anyhow!("git grep failed: {}", stderr));
         }
 
         let content = String::from_utf8_lossy(&output.stdout).to_string();
