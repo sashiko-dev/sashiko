@@ -24,14 +24,21 @@ pub struct PatchworkWorker {
     db: Arc<Database>,
     email_policy_path: String,
     max_retries: u32,
+    dry_run: bool,
 }
 
 impl PatchworkWorker {
-    pub fn new(db: Arc<Database>, email_policy_path: String, max_retries: u32) -> Self {
+    pub fn new(
+        db: Arc<Database>,
+        email_policy_path: String,
+        max_retries: u32,
+        dry_run: bool,
+    ) -> Self {
         Self {
             db,
             email_policy_path,
             max_retries,
+            dry_run,
         }
     }
 
@@ -122,6 +129,22 @@ impl PatchworkWorker {
     }
 
     async fn deliver(&self, client: &reqwest::Client, entry: PatchworkOutboxRow) {
+        if self.dry_run {
+            info!(
+                "DRY RUN: Would have posted patchwork check ID {} ({}) for msgid {} to {}",
+                entry.id, entry.check_state, entry.patch_msg_id, entry.api_url
+            );
+            if let Err(e) = self.db.mark_patchwork_dry_run(entry.id).await {
+                error!("Failed to mark patchwork {} as dry-run: {}", entry.id, e);
+            } else {
+                crate::metrics::inc_outbox_event(
+                    crate::metrics::OutboxChannel::Patchwork,
+                    crate::metrics::OutboxOutcome::DryRun,
+                );
+            }
+            return;
+        }
+
         debug!(
             "Processing patchwork check ID {} for msgid {}",
             entry.id, entry.patch_msg_id
@@ -267,6 +290,7 @@ mod tests {
             .unwrap();
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "<pw@example.org>",
             api_url,
             "success",
@@ -336,6 +360,7 @@ mod tests {
             Arc::clone(&db),
             policy_path.to_str().unwrap().to_string(),
             3,
+            false,
         );
         let client = crate::worker::outbox_client().unwrap();
 
@@ -362,8 +387,12 @@ mod tests {
         let (api_url, hits, server) = spawn_counting_server().await;
 
         let (db, entry) = setup_db_with_pending_check(&api_url).await;
-        let worker =
-            PatchworkWorker::new(Arc::clone(&db), bad_policy.to_str().unwrap().to_string(), 3);
+        let worker = PatchworkWorker::new(
+            Arc::clone(&db),
+            bad_policy.to_str().unwrap().to_string(),
+            3,
+            false,
+        );
         let client = crate::worker::outbox_client().unwrap();
 
         worker.deliver(&client, entry.clone()).await;
@@ -440,6 +469,7 @@ mod tests {
             Arc::clone(&db),
             policy_path.to_str().unwrap().to_string(),
             3,
+            false,
         );
         let client = crate::worker::outbox_client().unwrap();
 
@@ -452,5 +482,39 @@ mod tests {
         assert_eq!(retry_count, 0);
         assert!(locked_at.is_none());
         assert!(error_log.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_worker_dry_run_marks_pending_without_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("mailing_lists.toml");
+        let (api_url, hits, server) = spawn_counting_server().await;
+        std::fs::write(
+            &policy_path,
+            format!(
+                "[\"mptcp@lists.linux.dev\".patchwork]\nenabled = true\napi_url = \"{api_url}\"\ntoken = \"pw-secret\"\n"
+            ),
+        )
+        .unwrap();
+
+        let (db, entry) = setup_db_with_pending_check(&api_url).await;
+        let worker = PatchworkWorker::new(
+            Arc::clone(&db),
+            policy_path.to_str().unwrap().to_string(),
+            3,
+            true,
+        );
+        let client = crate::worker::outbox_client().unwrap();
+
+        worker.deliver(&client, entry.clone()).await;
+        tokio::task::yield_now().await;
+        server.abort();
+
+        let (status, retry_count, locked_at, error_log) = read_outbox_row(&db, entry.id).await;
+        assert_eq!(status, "Dry-Run");
+        assert_eq!(retry_count, 0);
+        assert!(locked_at.is_none());
+        assert!(error_log.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

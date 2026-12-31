@@ -17863,6 +17863,52 @@ impl Database {
         Ok(())
     }
 
+    const RESET_REVIEW_FILTER: &str = "((status IN ('Failed', 'FailedToApply') AND interaction_id IS NULL) OR status IN ('In Review', 'Cancelled'))";
+
+    const ABORTED_PATCHWORK_OUTBOX_DELETE_SQL: &str = "DELETE FROM patchwork_outbox
+              WHERE +status IN ('Pending', 'Cancelled', 'Dry-Run')
+                AND patch_msg_id IN (
+                    SELECT p.message_id FROM patches p
+                    JOIN reviews r ON r.patch_id = p.id
+                    WHERE r.id = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM reviews r_ok
+                           WHERE r_ok.patch_id = p.id
+                             AND (r_ok.status = 'Reviewed'
+                                  OR (r_ok.status = 'Skipped'
+                                      AND r_ok.inherited_from_review_id IS NOT NULL))
+                      )
+                )";
+
+    fn reset_patchwork_outbox_delete_sql() -> String {
+        let review_filter = Self::RESET_REVIEW_FILTER;
+        format!(
+            "DELETE FROM patchwork_outbox
+              WHERE +status IN ('Pending', 'Cancelled', 'Dry-Run')
+                AND patch_msg_id IN (
+                    SELECT message_id FROM patches WHERE patchset_id = ?
+                )
+                AND patch_msg_id IN (
+                    SELECT p.message_id FROM patches p
+                    WHERE p.patchset_id = ?
+                      AND (
+                          p.id IN (
+                              SELECT patch_id FROM reviews
+                               WHERE patchset_id = ? AND patch_id IS NOT NULL AND {review_filter}
+                          )
+                          OR patchwork_outbox.status = 'Cancelled'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM reviews r_ok
+                           WHERE r_ok.patch_id = p.id
+                             AND (r_ok.status = 'Reviewed'
+                                  OR (r_ok.status = 'Skipped'
+                                      AND r_ok.inherited_from_review_id IS NOT NULL))
+                      )
+                )"
+        )
+    }
+
     async fn reset_patchset_review_state(&self, id: i64) -> Result<()> {
         self.execute(
             "UPDATE patchsets
@@ -17901,7 +17947,7 @@ impl Database {
         // deleting those review rows. Standalone ai_interactions rows have no
         // foreign key to reviews and remain in the ledger for cumulative token
         // accounting.
-        let review_filter = "((status IN ('Failed', 'FailedToApply') AND interaction_id IS NULL) OR status IN ('In Review', 'Cancelled'))";
+        let review_filter = Self::RESET_REVIEW_FILTER;
 
         self.execute(
             &format!(
@@ -17991,30 +18037,14 @@ impl Database {
         )
         .await?;
 
+        // Unary `+` on `status` suppresses `idx_patchwork_outbox_status` so
+        // SQLite drives the delete through `idx_patchwork_outbox_patch_msg_id`
+        // via the uncorrelated subquery even without ANALYZE statistics,
+        // instead of scanning every accumulated `Dry-Run` row under the
+        // `BEGIN IMMEDIATE` write lock.
         self.execute(
-            &format!(
-                "DELETE FROM patchwork_outbox
-                  WHERE status IN ('Pending', 'Cancelled')
-                    AND patch_msg_id IN (
-                        SELECT p.message_id FROM patches p
-                        WHERE p.patchset_id = ?
-                          AND (
-                              p.id IN (
-                                  SELECT patch_id FROM reviews
-                                   WHERE patchset_id = ? AND patch_id IS NOT NULL AND {review_filter}
-                              )
-                              OR patchwork_outbox.status = 'Cancelled'
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM reviews r_ok
-                               WHERE r_ok.patch_id = p.id
-                                 AND (r_ok.status = 'Reviewed'
-                                      OR (r_ok.status = 'Skipped'
-                                          AND r_ok.inherited_from_review_id IS NOT NULL))
-                          )
-                    )"
-            ),
-            libsql::params![id, id],
+            &Self::reset_patchwork_outbox_delete_sql(),
+            libsql::params![id, id, id],
         )
         .await?;
 
@@ -18204,21 +18234,11 @@ impl Database {
             libsql::params![review_id],
         )
         .await?;
+        // Suppress `idx_patchwork_outbox_status` so SQLite seeks by
+        // `patch_msg_id` via `idx_patchwork_outbox_patch_msg_id` even without
+        // ANALYZE statistics.
         self.execute(
-            "DELETE FROM patchwork_outbox
-              WHERE status IN ('Pending', 'Cancelled')
-                AND patch_msg_id IN (
-                    SELECT p.message_id FROM patches p
-                    JOIN reviews r ON r.patch_id = p.id
-                    WHERE r.id = ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM reviews r_ok
-                           WHERE r_ok.patch_id = p.id
-                             AND (r_ok.status = 'Reviewed'
-                                  OR (r_ok.status = 'Skipped'
-                                      AND r_ok.inherited_from_review_id IS NOT NULL))
-                      )
-                )",
+            Self::ABORTED_PATCHWORK_OUTBOX_DELETE_SQL,
             libsql::params![review_id],
         )
         .await?;
@@ -19824,6 +19844,7 @@ impl Database {
     pub async fn insert_patchwork_outbox(
         &self,
         patchset_id: i64,
+        status: &str,
         patch_msg_id: &str,
         api_url: &str,
         check_state: &str,
@@ -19880,24 +19901,33 @@ impl Database {
         };
 
         if let Some((existing_id, existing_status)) = existing {
-            if matches!(existing_status.as_str(), "Pending" | "Cancelled") {
+            if matches!(
+                existing_status.as_str(),
+                "Pending" | "Cancelled" | "Dry-Run"
+            ) {
                 tx.execute(
                     "UPDATE patchwork_outbox
-                        SET status = 'Pending', check_state = ?, description = ?, target_url = ?,
+                        SET status = ?, check_state = ?, description = ?, target_url = ?,
                             retry_count = 0, next_retry_at = NULL, locked_at = NULL, error_log = NULL
                       WHERE id = ?",
-                    libsql::params![check_state, description, target_url, existing_id],
+                    libsql::params![status, check_state, description, target_url, existing_id],
                 )
                 .await?;
                 tx.commit().await?;
+                if existing_status != status {
+                    Self::record_initial_outbox_outcome(
+                        crate::metrics::OutboxChannel::Patchwork,
+                        status,
+                    );
+                }
             }
             return Ok(());
         }
 
         let created_at = chrono::Utc::now().timestamp();
         tx.execute(
-            "INSERT INTO patchwork_outbox (patch_msg_id, api_url, check_state, description, target_url, context, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO patchwork_outbox (patch_msg_id, api_url, check_state, description, target_url, context, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             libsql::params![
                 patch_msg_id,
                 api_url,
@@ -19905,11 +19935,13 @@ impl Database {
                 description,
                 target_url,
                 context,
+                status,
                 created_at,
             ],
         )
         .await?;
         tx.commit().await?;
+        Self::record_initial_outbox_outcome(crate::metrics::OutboxChannel::Patchwork, status);
         Ok(())
     }
 
@@ -19996,6 +20028,15 @@ impl Database {
     pub async fn mark_patchwork_sent(&self, id: i64) -> Result<()> {
         self.execute(
             "UPDATE patchwork_outbox SET status = 'Sent', locked_at = NULL WHERE id = ?",
+            libsql::params![id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_patchwork_dry_run(&self, id: i64) -> Result<()> {
+        self.execute(
+            "UPDATE patchwork_outbox SET status = 'Dry-Run', locked_at = NULL WHERE id = ?",
             libsql::params![id],
         )
         .await?;
@@ -24618,6 +24659,7 @@ mod tests {
         db.set_review_inherited_from(inherited, source).await?;
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "<dup@example.org>",
             "https://patchwork.example.org/api",
             "success",
@@ -35460,6 +35502,7 @@ mod tests {
 
         db.insert_patchwork_outbox(
             ps_cancelled,
+            "Pending",
             "msg-outbox-cancelled",
             "https://pw.example/api/patches/1/checks/",
             "success",
@@ -35471,6 +35514,7 @@ mod tests {
         .unwrap();
         db.insert_patchwork_outbox(
             ps_pending,
+            "Pending",
             "msg-outbox-pending",
             "https://pw.example/api/patches/2/checks/",
             "success",
@@ -40316,6 +40360,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         .await?;
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -40443,6 +40488,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         .await?;
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -40566,6 +40612,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
 
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "success",
@@ -40576,6 +40623,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         .await?;
         db.insert_patchwork_outbox(
             ps_id,
+            "Pending",
             "in_review_cleanup@kernel.org",
             "https://patchwork.kernel.org/api/1.2",
             "warning",
@@ -46028,6 +46076,7 @@ F:\tmm/
         // then embargo, complete, and seed an embargoed forge row.
         db.insert_patchwork_outbox(
             v1,
+            "Pending",
             "pw-v1@example.org",
             "https://pw.example.org/api",
             "success",
@@ -46094,6 +46143,7 @@ F:\tmm/
         // insert_patchwork_outbox must NOT revive the Cancelled row when suppressed.
         db.insert_patchwork_outbox(
             v1,
+            "Pending",
             "pw-v1@example.org",
             "https://pw.example.org/api",
             "success",
@@ -46232,6 +46282,7 @@ F:\tmm/
         // same patch message_id; ps_live itself may enqueue it.
         db.insert_patchwork_outbox(
             v1,
+            "Pending",
             "pw-v1@example.org",
             "https://pw.example.org/api",
             "success",
@@ -46245,6 +46296,7 @@ F:\tmm/
 
         db.insert_patchwork_outbox(
             ps_live,
+            "Pending",
             "pw-v1@example.org",
             "https://pw.example.org/api",
             "success",
@@ -46296,6 +46348,7 @@ F:\tmm/
         .unwrap();
         db.insert_patchwork_outbox(
             v1,
+            "Pending",
             "pw-v1@example.org",
             "https://pw.example.org/api",
             "success",
@@ -48007,6 +48060,7 @@ F:\tmm/
         .unwrap();
         db.insert_patchwork_outbox(
             ps_live,
+            "Pending",
             "twin-pw@example.org",
             "https://pw.example.org/api",
             "success",
@@ -48741,6 +48795,7 @@ F:\tmm/
         scoped1
             .insert_patchwork_outbox(
                 ps,
+                "Pending",
                 msg,
                 "https://pw.example/api",
                 "success",
@@ -48908,6 +48963,7 @@ F:\tmm/
         );
         db.insert_patchwork_outbox(
             ps,
+            "Pending",
             msg,
             "https://pw.example/api",
             "success",
@@ -49007,6 +49063,7 @@ F:\tmm/
         scoped
             .insert_patchwork_outbox(
                 ps,
+                "Pending",
                 msg,
                 "https://pw.example/api",
                 "success",
@@ -49560,5 +49617,273 @@ F:\tmm/
         );
 
         assert!(!plan.contains("SCAN patchsets"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn test_patchwork_outbox_dry_run_cleanup_and_query_plan() {
+        let db = setup_db().await;
+        let assert_uses_msgid_index = |plan: &str| {
+            assert!(
+                plan.contains("idx_patchwork_outbox_patch_msg_id"),
+                "expected idx_patchwork_outbox_patch_msg_id seek, got:\n{plan}"
+            );
+            assert!(
+                !plan.contains("idx_patchwork_outbox_status"),
+                "must not scan idx_patchwork_outbox_status:\n{plan}"
+            );
+            assert!(
+                !plan.contains("SCAN patchwork_outbox"),
+                "must not scan patchwork_outbox:\n{plan}"
+            );
+        };
+        let reset_eqp = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Database::reset_patchwork_outbox_delete_sql()
+        );
+        let aborted_eqp = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Database::ABORTED_PATCHWORK_OUTBOX_DELETE_SQL
+        );
+
+        let check_plans = || async {
+            let mut reset_rows = db
+                .read_conn()
+                .query(&reset_eqp, libsql::params![1i64, 1i64, 1i64])
+                .await
+                .unwrap();
+            let mut reset_lines = Vec::new();
+            while let Some(r) = reset_rows.next().await.unwrap() {
+                reset_lines.push(r.get::<String>(3).unwrap());
+            }
+            assert_uses_msgid_index(&reset_lines.join("\n"));
+
+            let mut aborted_rows = db
+                .read_conn()
+                .query(&aborted_eqp, libsql::params![1i64])
+                .await
+                .unwrap();
+            let mut aborted_lines = Vec::new();
+            while let Some(r) = aborted_rows.next().await.unwrap() {
+                aborted_lines.push(r.get::<String>(3).unwrap());
+            }
+            assert_uses_msgid_index(&aborted_lines.join("\n"));
+        };
+
+        // Without ANALYZE statistics.
+        check_plans().await;
+
+        let t1 = db
+            .create_thread("<t1@example.org>", "s1", 1000)
+            .await
+            .unwrap();
+        let ps1 = db
+            .create_patchset(
+                t1,
+                None,
+                "<t1@example.org>",
+                "s1",
+                "A <a@example.org>",
+                1000,
+                5,
+                5,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let t2 = db
+            .create_thread("<t2@example.org>", "s2", 1000)
+            .await
+            .unwrap();
+        let ps2 = db
+            .create_patchset(
+                t2,
+                None,
+                "<t2@example.org>",
+                "s2",
+                "A <a@example.org>",
+                1000,
+                2,
+                2,
+                "",
+                "",
+                None,
+                1,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for (tid, msg) in [
+            (t1, "p1-failed"),
+            (t1, "p1-cancelled"),
+            (t1, "p1-reviewed"),
+            (t1, "p1-sent"),
+            (t1, "p1-abort"),
+            (t2, "p2-dry"),
+            (t2, "p2-cancelled"),
+        ] {
+            db.create_message(
+                msg,
+                tid,
+                None,
+                "A <a@example.org>",
+                msg,
+                1000,
+                "body",
+                "",
+                "",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let p1_failed = db.create_patch(ps1, "p1-failed", 1, "d").await.unwrap();
+        let _p1_cancelled = db.create_patch(ps1, "p1-cancelled", 2, "d").await.unwrap();
+        let p1_reviewed = db.create_patch(ps1, "p1-reviewed", 3, "d").await.unwrap();
+        let p1_sent = db.create_patch(ps1, "p1-sent", 4, "d").await.unwrap();
+        let p1_abort = db.create_patch(ps1, "p1-abort", 5, "d").await.unwrap();
+
+        let r_failed = db
+            .create_review(ps1, Some(p1_failed), "mock", "m", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r_failed, "Failed", "err", None, None, None, None)
+            .await
+            .unwrap();
+        let r_reviewed = db
+            .create_review(ps1, Some(p1_reviewed), "mock", "m", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r_reviewed, "Reviewed", "ok", None, None, None, None)
+            .await
+            .unwrap();
+        let r_sent = db
+            .create_review(ps1, Some(p1_sent), "mock", "m", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r_sent, "Failed", "err", None, None, None, None)
+            .await
+            .unwrap();
+        let r_abort = db
+            .create_review(ps1, Some(p1_abort), "mock", "m", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r_abort, "Pending", "wait", None, None, None, None)
+            .await
+            .unwrap();
+
+        let p2_dry = db.create_patch(ps2, "p2-dry", 1, "d").await.unwrap();
+        let _p2_cancelled = db.create_patch(ps2, "p2-cancelled", 2, "d").await.unwrap();
+        let r2_failed = db
+            .create_review(ps2, Some(p2_dry), "mock", "m", None, None)
+            .await
+            .unwrap();
+        db.complete_review(r2_failed, "Failed", "err", None, None, None, None)
+            .await
+            .unwrap();
+
+        for (ps, status, msg) in [
+            (ps1, "Dry-Run", "p1-failed"),
+            (ps1, "Cancelled", "p1-cancelled"),
+            (ps1, "Dry-Run", "p1-reviewed"),
+            (ps1, "Sent", "p1-sent"),
+            (ps1, "Dry-Run", "p1-abort"),
+            (ps2, "Dry-Run", "p2-dry"),
+            (ps2, "Cancelled", "p2-cancelled"),
+        ] {
+            db.insert_patchwork_outbox(
+                ps,
+                status,
+                msg,
+                "https://pw.example/api",
+                "success",
+                "ok",
+                "https://s.example/1",
+                "sashiko",
+            )
+            .await
+            .unwrap();
+        }
+
+        // With ANALYZE statistics on a multi-page table (on a tiny 7-row
+        // table SQLite intentionally prefers a single-page scan).
+        db.execute(
+            "WITH RECURSIVE cnt(x) AS (
+                 VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 500
+             )
+             INSERT INTO patchwork_outbox (
+                 patch_msg_id, api_url, check_state, description, target_url, context, status, created_at
+             )
+             SELECT 'filler-' || x, 'https://pw.example/api', 'success', 'ok',
+                    'https://s.example/' || x, 'sashiko', 'Dry-Run', 1000
+               FROM cnt",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute("ANALYZE", ()).await.unwrap();
+        check_plans().await;
+
+        db.reset_patchset_review_state(ps1).await.unwrap();
+        let remaining = || async {
+            let mut rows = db
+                .read_conn()
+                .query(
+                    "SELECT patch_msg_id FROM patchwork_outbox
+                      WHERE patch_msg_id NOT LIKE 'filler-%'
+                      ORDER BY patch_msg_id ASC",
+                    (),
+                )
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().await.unwrap() {
+                out.push(r.get::<String>(0).unwrap());
+            }
+            out
+        };
+        assert_eq!(
+            remaining().await,
+            vec![
+                "p1-abort",
+                "p1-reviewed",
+                "p1-sent",
+                "p2-cancelled",
+                "p2-dry"
+            ]
+        );
+
+        let filler_count: i64 = {
+            let mut rows = db
+                .read_conn()
+                .query(
+                    "SELECT COUNT(*) FROM patchwork_outbox WHERE patch_msg_id LIKE 'filler-%'",
+                    (),
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(filler_count, 500);
+
+        db.delete_aborted_review_children_in_tx(r_abort)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining().await,
+            vec!["p1-reviewed", "p1-sent", "p2-cancelled", "p2-dry"]
+        );
     }
 }

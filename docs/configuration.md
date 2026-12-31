@@ -122,7 +122,7 @@ links or bug assignment notices. Even when present, `dry_run` defaults to
 | `sendmail_path` | string | `/usr/sbin/sendmail` | Sendmail binary to invoke. |
 | `sender_address` | string | -- | From address for review emails. |
 | `reply_to` | string | -- | Reply-To address for review emails (optional). Email addressed to a person, such as a sign-in link, carries none. |
-| `dry_run` | bool | `true` | When true, emails are logged but not sent. |
+| `dry_run` | bool | `true` | When true, emails and Patchwork API checks are recorded as `Dry-Run` and logged without being sent. |
 
 The `smtp` transport connects over implicit TLS, so it cannot reach a
 submission service that offers only cleartext. The `sendmail`
@@ -761,7 +761,8 @@ enabled simultaneously for the same mailing list.
 **API mode** posts checks directly to the Patchwork REST API with
 retry-queuing (3 attempts, exponential backoff). Requires a non-empty
 maintainer API token; when no token is configured, checks fail locally
-without sending HTTP requests. Note: Patchwork tokens grant full
+without sending HTTP requests. When `smtp.dry_run` is `true`, checks are
+recorded as `Dry-Run` and not posted. Note: Patchwork tokens grant full
 project-maintainer permissions (state changes, delegation, etc.), not
 just check access.
 
