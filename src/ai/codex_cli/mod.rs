@@ -65,7 +65,6 @@ struct CodexRoute {
     model: String,
     effort: Option<String>,
     default_effort: Option<String>,
-    enable_experimental_api: bool,
     requested_tier: CodexCyberAccess,
     cyber_tier: CyberTier,
     pass_cyber_tier: bool,
@@ -154,7 +153,6 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl CodexCliProvider {
     pub fn new(model: String, settings: Option<&CodexCliSettings>) -> Self {
         let requested = settings.map(|s| s.cyber_access_program).unwrap_or_default();
-        let enable_experimental_api = settings.is_some_and(|s| !s.fallbacks.is_empty());
         let model_overrides = settings
             .map(|s| s.model_overrides.clone())
             .unwrap_or_default();
@@ -176,7 +174,6 @@ impl CodexCliProvider {
             model,
             effort: settings.and_then(|s| s.effort.clone()),
             default_effort: None,
-            enable_experimental_api,
             context_window: primary_window,
         }];
         if let Some(settings) = settings {
@@ -194,7 +191,6 @@ impl CodexCliProvider {
                     model: fallback.model.clone(),
                     effort: fallback.effort.clone(),
                     default_effort: None,
-                    enable_experimental_api,
                     context_window: resolved_context_window(
                         &fallback.model,
                         &HashMap::new(),
@@ -344,7 +340,7 @@ impl AiProvider for CodexCliProvider {
                         .and_then(|rejection| rejection.usage.as_ref())
                         .is_some_and(|usage| usage.prompt_tokens > 0),
                 };
-                warm_gate::finish_primary(route, &request, warmed);
+                warm_gate::finish_primary(route, warmed);
             }
             match result {
                 Ok(mut response) => {
@@ -439,6 +435,11 @@ impl AiProvider for CodexCliProvider {
         }
     }
 
+    fn handles_warm_turn_gate(&self) -> bool {
+        // Only pace matching forks, not standalone threads.
+        true
+    }
+
     fn wrap_before_dispatch(
         &self,
         inner: Arc<dyn AiProvider>,
@@ -481,8 +482,8 @@ impl AiProvider for CodexCliProvider {
     }
 
     fn cache_transport(&self) -> Option<&'static str> {
-        // Cached answers bypass the daemon's non-completion checks.
-        Some("daemon-native-tools-v7")
+        // Older daemon answers used a different tool and context boundary.
+        Some("daemon-hybrid-tools-v1")
     }
 
     fn response_model(&self, request: &AiRequest) -> String {
@@ -602,7 +603,6 @@ mod tests {
             model: "gpt-6.1-sol".to_string(),
             effort: effort.map(str::to_string),
             default_effort: None,
-            enable_experimental_api: false,
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
@@ -671,7 +671,6 @@ mod tests {
             model: "astra".into(),
             effort: None,
             default_effort: None,
-            enable_experimental_api: false,
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
@@ -717,7 +716,6 @@ mod tests {
             model: "same-tier".into(),
             effort: Some("high".into()),
             default_effort: None,
-            enable_experimental_api: false,
             requested_tier: CodexCyberAccess::Standard,
             cyber_tier: CyberTier::Standard,
             pass_cyber_tier: true,
@@ -727,7 +725,6 @@ mod tests {
             model: "blue".into(),
             effort: Some("max".into()),
             default_effort: None,
-            enable_experimental_api: false,
             requested_tier: CodexCyberAccess::DaybreakBlue,
             cyber_tier: CyberTier::DaybreakBlue,
             pass_cyber_tier: true,

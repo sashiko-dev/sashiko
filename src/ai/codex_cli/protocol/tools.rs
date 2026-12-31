@@ -47,12 +47,23 @@ pub(super) struct Calls {
 }
 
 pub(super) struct Call {
-    rpc: Value,
+    pub(super) rpc: Value,
     call: ToolCall,
 }
 
+impl Call {
+    pub(super) fn into_rpc(self) -> Value {
+        self.rpc
+    }
+}
+
 impl Calls {
-    pub(super) fn parse(&mut self, mut event: Value, names: &[String]) -> Result<Call> {
+    pub(super) fn parse(
+        &mut self,
+        mut event: Value,
+        names: &[String],
+        keep_arguments: bool,
+    ) -> Result<Call> {
         let rpc = event["id"].take();
         let params = &mut event["params"];
         let name = params["tool"].as_str().context("missing Codex tool name")?;
@@ -82,18 +93,35 @@ impl Calls {
         let call = ToolCall {
             id: id.to_owned(),
             function_name: name.to_owned(),
-            arguments: params["arguments"].take(),
+            // Disabled calls are validated and traced, but only need an
+            // RPC ID for their negative reply.
+            arguments: if keep_arguments {
+                params["arguments"].take()
+            } else {
+                Value::Null
+            },
             thought_signature: None,
         };
         Ok(Call { rpc, call })
     }
 }
 
-type ToolResult = (Dispatch, String);
+pub(super) enum ToolResume {
+    Reply(Box<Dispatch>, String),
+    Interrupt(Box<Handoff>),
+}
+
+// Like Dispatch, the actor owns the permit through cleanup even if the
+// caller's deadline expires before the interrupt acknowledgement.
+pub(super) struct Handoff {
+    pub reply: oneshot::Sender<Result<super::ParkedThread>>,
+    pub attempt: Attempt,
+    pub _admission: super::Admission,
+}
 
 pub(super) struct Pending {
     pub rpc: Value,
-    pub resume: oneshot::Receiver<ToolResult>,
+    pub resume: oneshot::Receiver<ToolResume>,
     pub failed: oneshot::Sender<Failure>,
 }
 
@@ -105,13 +133,14 @@ pub(in crate::ai::codex_cli) struct Waiting {
     turn_id: Option<String>,
     effort: Option<String>,
     program: Option<super::CyberTier>,
-    resume: oneshot::Sender<ToolResult>,
+    resume: oneshot::Sender<ToolResume>,
     failure: oneshot::Receiver<Failure>,
 }
 
 pub(super) struct Failure {
     pub error: anyhow::Error,
     pub usage: super::turn::Usage,
+    pub model: String,
     pub observed_effort: Option<String>,
     pub idle: Option<super::Continuation>,
     pub shutting_down: bool,
@@ -145,18 +174,23 @@ impl Call {
         let stopping = stop.borrow();
         ensure!(!*stopping, "Codex turn cancelled during shutdown");
         let reply = dispatch.reply.take().context("missing Codex reply")?;
-        dispatch.attempt.account();
         // The receiver may start running the tool before this task even
         // finishes logging the attempt. Transfer the permit with the reply
         // so it is released before tool execution, or retained for interrupt
         // if the caller cancelled before accepting the handoff.
         let result = Ok((Some(Continuation::Tool(waiting)), Ok(response)));
-        let sent = reply.send((result, dispatch.admission.take()));
+        let sent =
+            dispatch
+                .attempt
+                .account_if(|| match reply.send((result, dispatch.admission.take())) {
+                    Ok(()) => true,
+                    Err((_, admission)) => {
+                        dispatch.admission = admission;
+                        false
+                    }
+                });
         drop(stopping);
-        if let Err((_, admission)) = sent {
-            dispatch.admission = admission;
-            bail!("Codex turn cancelled");
-        }
+        ensure!(sent, "Codex turn cancelled");
 
         dispatch.attempt.outcome = "tool_call";
         slot.dispatch = None;
@@ -169,6 +203,13 @@ impl Call {
 }
 
 impl Waiting {
+    // A non-retrying error can already be awaiting its terminal event
+    // when synthesis queues. Allow both cleanup windows plus time to
+    // schedule the actor and classify the error between them.
+    const HANDOFF_TIMEOUT: std::time::Duration = super::CLEANUP
+        .saturating_mul(2)
+        .saturating_add(super::CLEANUP_SLACK);
+
     pub(in crate::ai::codex_cli) fn result<'a>(
         &self,
         messages: &'a [AiMessage],
@@ -185,6 +226,91 @@ impl Waiting {
         msg.content.as_deref()
     }
 
+    pub(in crate::ai::codex_cli) fn synthesis_followup<'a>(
+        &self,
+        messages: &'a [AiMessage],
+    ) -> Option<&'a [AiMessage]> {
+        let [first, rest @ ..] = messages else {
+            return None;
+        };
+        if rest.is_empty()
+            || self.result(std::slice::from_ref(first)).is_none()
+            || !rest.iter().all(|msg| {
+                msg.role == AiRole::User
+                    && msg.tool_calls.is_none()
+                    && msg.tool_call_id.is_none()
+                    && msg.thought.is_none()
+                    && msg.thought_signature.is_none()
+            })
+        {
+            return None;
+        }
+        Some(messages)
+    }
+
+    /// Do not replay a pending tool result when the old actor cannot
+    /// confirm that its turn ended. It may still be running.
+    pub(in crate::ai::codex_cli) async fn finish(
+        self,
+        attempt: &mut Attempt,
+    ) -> Result<super::ParkedThread> {
+        // Bound the wait for the actor itself, too. A stream of ready
+        // frames can otherwise keep the interrupt queued indefinitely.
+        // Dropping the failure receiver cancels a still-waiting actor.
+        timeout(Self::HANDOFF_TIMEOUT, self.finish_inner(attempt))
+            .await
+            .context("Codex final turn interruption not confirmed before deadline")
+            .and_then(|result| result)
+            .map_err(Self::handoff_error)
+            .inspect_err(|_| attempt.outcome = "error")
+    }
+
+    async fn finish_inner(self, attempt: &mut Attempt) -> Result<super::ParkedThread> {
+        let (tx, rx) = oneshot::channel();
+        let mut usage = attempt.interruption();
+        usage.program = self.program;
+        let handoff = Box::new(Handoff {
+            reply: tx,
+            attempt: usage,
+            _admission: crate::ai::concurrency_limited_provider::retain_admission(),
+        });
+        if self.resume.send(ToolResume::Interrupt(handoff)).is_ok()
+            && let Ok(result) = rx.await
+        {
+            return result;
+        }
+
+        // The actor can close its receiver before the interrupt or race
+        // it with a terminal frame. Account for either case exactly once.
+        attempt.thread_id = self.thread_id;
+        attempt.turn_id = self.turn_id;
+        let failure = self
+            .failure
+            .await
+            .context("Codex tool turn stopped; cannot safely retry")?;
+        // The new route never started. This is usage from the tool owner.
+        attempt.model = failure.model;
+        attempt.program = self.program;
+        attempt.observed_effort = failure.observed_effort;
+        failure.usage.apply(attempt);
+        Err(failure.error)
+    }
+
+    fn handoff_error(error: anyhow::Error) -> anyhow::Error {
+        // The pending result and synthesis question have not been submitted.
+        // Surface the original terminal rejection, not a misleading error
+        // about a missing thread on a subsequent attempt.
+        match error.downcast::<super::super::RouteRejection>() {
+            Ok(rejection) => super::RemoteAiError {
+                class: super::AiErrorClass::Fatal,
+                message: rejection.message,
+                terminal_non_completion: true,
+            }
+            .into(),
+            Err(error) => error,
+        }
+    }
+
     pub(in crate::ai::codex_cli) async fn resume(
         self,
         text: String,
@@ -196,7 +322,10 @@ impl Waiting {
         attempt.observed_effort = self.effort;
         attempt.program = self.program;
         let (dispatch, rx) = Dispatch::new(attempt);
-        if let Err((mut dispatch, _)) = self.resume.send((dispatch, text)) {
+        if let Err(ToolResume::Reply(mut dispatch, _)) = self
+            .resume
+            .send(ToolResume::Reply(Box::new(dispatch), text))
+        {
             // The daemon stopped accepting results while the tool ran.
             // Wait for the turn's final classification, including cleanup.
             match self.failure.await {
@@ -259,8 +388,8 @@ impl Thread {
     async fn tool_wait_step(
         &mut self,
         turn: &mut Turn,
-        resume: &mut oneshot::Receiver<ToolResult>,
-    ) -> Result<Option<ToolResult>> {
+        resume: &mut oneshot::Receiver<ToolResume>,
+    ) -> Result<Option<ToolResume>> {
         let payload = tokio::select! {
             biased;
             // wait_for_tool() already yielded on cooperative budget; poll
@@ -285,6 +414,7 @@ impl Thread {
             msg.get("id").is_none() || msg["method"] == "item/tool/call",
             "unexpected Codex reply during tool execution"
         );
+        turn.check_lifecycle(&msg, &self.id, false)?;
         let settings_change = super::observed_settings_change(&msg, &self.id);
         turn.receive(msg, &self.id, &self.model, &self.tools, None)
             .await?;
@@ -300,8 +430,8 @@ impl Thread {
     pub(super) async fn wait_for_tool(
         &mut self,
         turn: &mut Turn,
-        resume: &mut oneshot::Receiver<ToolResult>,
-    ) -> Result<ToolResult> {
+        resume: &mut oneshot::Receiver<ToolResume>,
+    ) -> Result<ToolResume> {
         loop {
             // Tungstenite can serve a burst without polling the socket. Yield
             // here rather than inside read_frame() so exhausting cooperative
@@ -365,14 +495,53 @@ impl Thread {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn final_handoff_deadline_includes_wait_for_actor_and_failure() {
+        for accepted in [true, false] {
+            let route = crate::ai::codex_cli::tests::route(Some("medium"));
+            let mut attempt = Attempt::new(&route, &Default::default());
+            let (resume, mut actor) = oneshot::channel();
+            let (tx, failure) = oneshot::channel();
+            if !accepted {
+                actor.close();
+            }
+            let waiting = Waiting {
+                call_id: "call".into(),
+                thread_id: None,
+                turn_id: None,
+                effort: None,
+                program: None,
+                resume,
+                failure,
+            };
+            let start = tokio::time::Instant::now();
+            let mut finish = Box::pin(waiting.finish(&mut attempt));
+            assert!(futures_util::poll!(&mut finish).is_pending());
+            tokio::time::advance(super::super::CLEANUP * 2).await;
+            assert!(futures_util::poll!(&mut finish).is_pending());
+            let error = finish.await.err().unwrap();
+            assert!(error.to_string().contains("not confirmed before deadline"));
+            assert_eq!(start.elapsed(), Waiting::HANDOFF_TIMEOUT);
+            assert!(tx.is_closed());
+            assert_eq!(attempt.outcome, "error");
+        }
+    }
+
     #[test]
     fn cancelled_tool_handoff_keeps_the_dispatch() {
+        use crate::ai::codex_cli::usage::{RequestUsage, Tokens};
+
         let route = crate::ai::codex_cli::tests::route(Some("medium"));
         for shutdown in [false, true] {
-            let (dispatch, mut reply) = Dispatch::new(Attempt::new(&route, &Default::default()));
+            let charges = RequestUsage::new();
+            let mut attempt = Attempt::new(&route, &Default::default());
+            charges.track(&mut attempt);
+            attempt.tokens = Tokens::parse(&json!({"inputTokens":100,"outputTokens":10}));
+            let (dispatch, mut reply) = Dispatch::new(attempt);
             let mut slot = Slot {
                 dispatch: Some(dispatch),
                 failure: None,
+                handoff: None,
             };
             let (sender, stop) = watch::channel(false);
             if shutdown {
@@ -395,9 +564,17 @@ mod tests {
                     .to_string()
                     .contains(if shutdown { "shutdown" } else { "cancelled" })
             );
-            assert_eq!(slot.dispatch.unwrap().attempt.outcome, "cancelled");
+            let mut dispatch = slot.dispatch.unwrap();
+            assert_eq!(dispatch.attempt.outcome, "cancelled");
             assert!(slot.failure.is_none());
             assert!(reply.try_recv().is_err());
+            // Cleanup can still see a newer cumulative total. Only that
+            // snapshot belongs to the cancelled request.
+            dispatch.attempt.tokens = Tokens::parse(&json!({"inputTokens":140,"outputTokens":15}));
+            drop(dispatch);
+            let mut response = serde_json::from_value(json!({})).unwrap();
+            assert_eq!(charges.finish(&mut response).len(), 1);
+            assert_eq!(response.usage.unwrap().total_tokens, 155);
         }
     }
 }

@@ -117,17 +117,22 @@ fn setup_with(options: Value) -> (Server, CodexCliProvider) {
 
 struct Peer(WebSocketStream<UnixStream>);
 
+// Project prompts may contain the patch itself. They belong in user
+// input only after the daemon has confirmed the thread settings.
+fn assert_no_review_input(setup: &Value) {
+    assert_eq!(setup["params"]["developerInstructions"], "");
+    let wire = setup.to_string();
+    assert!(!wire.contains("original-system"));
+    assert!(!wire.contains("initial-question"));
+}
+
 impl Server {
     async fn catalog(&self, page: Value) {
-        let mut peer = self.connect_api(true).await;
+        let mut peer = self.connect().await;
         let request = peer.read("model/list").await;
         assert_eq!(request["params"]["includeHidden"], true);
         assert!(request["params"]["cursor"].is_null());
         peer.reply(&request, page).await;
-    }
-
-    async fn connect(&self) -> Peer {
-        self.connect_api(true).await
     }
 
     async fn accept(&self) -> Peer {
@@ -141,13 +146,10 @@ impl Server {
         Peer(socket)
     }
 
-    async fn connect_api(&self, experimental: bool) -> Peer {
+    async fn connect(&self) -> Peer {
         let mut peer = self.accept().await;
         let init = peer.read("initialize").await;
-        assert_eq!(
-            init["params"]["capabilities"]["experimentalApi"],
-            experimental
-        );
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
         let ignored = init["params"]["capabilities"]["optOutNotificationMethods"]
             .as_array()
             .unwrap();
@@ -177,17 +179,7 @@ impl Peer {
         serde_json::from_str(frame.to_text().unwrap()).unwrap()
     }
 
-    async fn read(&mut self, method: &str) -> Value {
-        if method == "thread/start" {
-            let read = self.read_raw("config/read").await;
-            assert_eq!(read["params"]["includeLayers"], false);
-            self.reply(&read, json!({"config":{"mcp_servers":{}}}))
-                .await;
-        }
-        self.read_raw(method).await
-    }
-
-    async fn read_raw(&mut self, method: &str) -> Value {
+    async fn read_any(&mut self) -> Value {
         let frame = loop {
             let frame = self.0.next().await.unwrap().unwrap();
             if !frame.is_ping() {
@@ -196,7 +188,11 @@ impl Peer {
             // Flush tungstenite's automatic pong as a managed daemon would.
             self.0.flush().await.unwrap();
         };
-        let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn read(&mut self, method: &str) -> Value {
+        let msg = self.read_any().await;
         assert_eq!(msg["method"], method);
         msg
     }
@@ -207,6 +203,20 @@ impl Peer {
 
     async fn reply(&mut self, request: &Value, result: Value) {
         self.send(json!({"id":request["id"],"result":result})).await;
+    }
+
+    // The actor can accept the queued interrupt just before the terminal
+    // frame becomes readable. Only acknowledge cleanup, never a new turn.
+    async fn expect_close_after_terminal(&mut self) {
+        let mut frame = self.0.next().await;
+        if let Some(Ok(Message::Text(text))) = &frame {
+            let msg: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(msg["method"], "turn/interrupt");
+            assert_eq!(msg["params"]["turnId"], "one");
+            self.reply(&msg, json!({})).await;
+            frame = self.0.next().await;
+        }
+        assert!(matches!(frame, None | Some(Err(_) | Ok(Message::Close(_)))));
     }
 
     async fn start(&mut self, id: &str, change: impl FnOnce(&mut Value)) -> String {
@@ -232,25 +242,14 @@ impl Peer {
         assert_eq!(p["model"], model);
         assert_eq!(p["config"]["model_reasoning_effort"], json!(effort));
         assert!(p.get("daybreakEnabled").is_none());
-        assert_eq!(p["config"]["project_doc_max_bytes"], 0);
-        assert_eq!(p["config"]["features.apps"], false);
-        assert_eq!(p["config"]["features.plugins"], false);
-        assert_eq!(p["config"]["features.shell_tool"], false);
-        assert_eq!(p["config"]["agents.enabled"], false);
-        assert_eq!(p["config"]["features.multi_agent_v2"], false);
-        assert_eq!(p["config"]["features.goals"], false);
-        assert_eq!(p["config"]["tools.update_plan.enabled"], false);
-        assert_eq!(
-            p["config"]["tools.experimental_request_user_input.enabled"],
-            false
-        );
         assert_eq!(p["config"]["thread_unload_delay_secs"], 0);
-        assert_eq!(p["config"]["skills.include_instructions"], false);
+        assert_eq!(p["isolatedDynamicTools"], true);
+        assert_eq!(p["environments"], json!([]));
+        assert!(p["dynamicTools"].is_array());
         let role = p["baseInstructions"].as_str().unwrap();
-        assert!(!role.contains("original-system"));
-        assert!(!role.contains("initial-question"));
-        assert_eq!(p["config"]["web_search"], "disabled");
+        assert_no_review_input(&req);
         let mut reply = json!({
+            "isolatedDynamicTools":true,
             "thread":{"id":id,"ephemeral":true}, "cwd":p["cwd"], "model":model,
             "approvalPolicy":"never", "reasoningEffort":effort,
             "sandbox":{"type":"readOnly","networkAccess":false}
@@ -361,7 +360,7 @@ fn call(id: Value, call_id: &str) -> Value {
     }})
 }
 
-async fn tool_call(peer: &mut Peer) {
+async fn tool_call(peer: &mut Peer) -> Value {
     let turn = peer.read("turn/start").await;
     assert_eq!(turn["params"]["threadId"], "a");
     let prompt = turn["params"]["input"][0]["text"].as_str().unwrap();
@@ -380,6 +379,7 @@ async fn tool_call(peer: &mut Peer) {
     // Request IDs are local to the sender, not the connection.
     peer.send(call(turn["id"].clone(), "c1")).await;
     peer.ack(&turn, "one").await;
+    turn["id"].clone()
 }
 
 async fn malformed_answer(peer: &mut Peer) {
@@ -523,7 +523,29 @@ fn waits(log: &tempfile::NamedTempFile, operation: &str) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test(start_paused = true)]
+// A stage may yield to the blocking pool before it enters the gate. Poll
+// through those wakeups, leaving the future parked at its first real wait.
+async fn poll_until_wait(
+    log: &tempfile::NamedTempFile,
+    operation: &str,
+    mut stage: std::pin::Pin<&mut (impl Future + ?Sized)>,
+) -> Value {
+    let registered = std::future::poll_fn(|cx| {
+        assert!(
+            stage.as_mut().poll(cx).is_pending(),
+            "stage passed {operation}"
+        );
+        match waits(log, operation).into_iter().next() {
+            Some(record) => std::task::Poll::Ready(record),
+            None => std::task::Poll::Pending,
+        }
+    });
+    timeout(Duration::from_secs(5), registered)
+        .await
+        .unwrap_or_else(|_| panic!("stage never entered {operation}"))
+}
+
+#[tokio::test]
 async fn traces_prefix_and_permit_waits_before_any_model_call() {
     use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
     use tokio::sync::Semaphore;
@@ -535,12 +557,20 @@ async fn traces_prefix_and_permit_waits_before_any_model_call() {
     let (log, _guard, _other) = capture_log();
     let mut first = request();
     first.system = Some("private system".repeat(1024));
+    provider
+        .warm_gate
+        .prime(&provider.routes.lock().unwrap()[0], &first);
     let mut second = first.clone();
     second.conversation_id = Some(Uuid::new_v4());
+    let mut leader = gated.generate_content(first.clone());
+    poll_until_wait(&log, "concurrency", leader.as_mut()).await;
+    let mut follower = gated.generate_content(second.clone());
+    poll_until_wait(&log, "cold_prefix", follower.as_mut()).await;
+    tokio::time::pause();
     tokio::select! {
         biased;
-        _ = gated.generate_content(first.clone()) => panic!("leader acquired a permit"),
-        _ = gated.generate_content(second.clone()) => panic!("follower passed the gate"),
+        _ = leader => panic!("leader acquired a permit"),
+        _ = follower => panic!("follower passed the gate"),
         _ = tokio::time::sleep(Duration::from_secs(16)) => {}
     }
 
@@ -569,22 +599,24 @@ async fn traces_prefix_and_permit_waits_before_any_model_call() {
 async fn primary_warmth_survives_cancellation_during_fallback() {
     timeout(Duration::from_secs(5), async {
         let (log, _guard, _other) = capture_log();
-        let (server, provider, req) = gated_review();
+        let (server, provider, req) = gated_review(true);
         let leader = tokio::spawn(review_turn(provider.clone(), req.clone()));
-        let mut primary = server.thread("primary").await;
+        let mut primary = server.fork_client().await;
+        let root = primary.create_template(server._dir.path()).await;
+        primary.fork(&root, "primary").await;
         let start = primary.read("turn/start").await;
         primary.ack(&start, "one").await;
 
         // Poll a matching turn into the gate, then leave it parked until
         // the fallback has its socket so the order of accepts is fixed.
         let mut waiter = Box::pin(review_turn(provider.clone(), req.clone()));
-        tokio::select! {
-            biased;
-            _ = &mut waiter => panic!("sibling passed the cold gate"),
-            _ = tokio::time::sleep(Duration::from_millis(5)) => (),
-        }
-        let group = waits(&log, "cold_prefix")[0]["warm_group"].clone();
+        let start = poll_until_wait(&log, "cold_prefix", waiter.as_mut()).await;
+        let group = start["warm_group"].clone();
         assert!(group.is_string());
+        // Make the wait measurable at the trace's millisecond resolution.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::resume();
         primary
             .event(
                 "primary",
@@ -607,7 +639,9 @@ async fn primary_warmth_survives_cancellation_during_fallback() {
         primary.ack(&start, "two").await;
 
         let waiter = tokio::spawn(waiter);
-        let mut sibling = server.thread("sibling").await;
+        let mut sibling = server.fork_client().await;
+        sibling.inspect(&root).await;
+        sibling.fork(&root, "sibling").await;
         let start = sibling.read("turn/start").await;
         sibling.ack(&start, "three").await;
         leader.abort();
@@ -623,7 +657,9 @@ async fn primary_warmth_survives_cancellation_during_fallback() {
         // If the first waiter had been elected as a cold replacement,
         // this turn could not start before that waiter completes.
         let later = tokio::spawn(review_turn(provider, req));
-        let mut peer = server.thread("later").await;
+        let mut peer = server.fork_client().await;
+        peer.inspect(&root).await;
+        peer.fork(&root, "later").await;
         let start = peer.read("turn/start").await;
         peer.ack(&start, "four").await;
         peer.answer("later", "four", "later").await;
@@ -646,7 +682,7 @@ async fn primary_warmth_survives_cancellation_during_fallback() {
     .unwrap();
 }
 
-fn gated_review() -> (Server, Arc<dyn AiProvider>, AiRequest) {
+fn gated_review(prime: bool) -> (Server, Arc<dyn AiProvider>, AiRequest) {
     use crate::ai::backoff_provider::BackoffProvider;
     use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
     use crate::ai::quota::QuotaManager;
@@ -665,6 +701,11 @@ fn gated_review() -> (Server, Arc<dyn AiProvider>, AiRequest) {
     assert!(Arc::ptr_eq(&gated, &backoff));
     let mut req = request();
     req.system = Some("shared system".repeat(1024));
+    if prime {
+        provider
+            .warm_gate
+            .prime(&provider.routes.lock().unwrap()[0], &req);
+    }
     (server, gated, req)
 }
 
@@ -685,7 +726,7 @@ fn usage_records(log: &tempfile::NamedTempFile) -> Vec<Value> {
 #[tokio::test]
 async fn lost_fallback_does_not_reenter_backoff_or_restart_the_primary() {
     let (log, _guard, _other) = capture_log();
-    let (server, provider, req) = gated_review();
+    let (server, provider, req) = gated_review(false);
     let serve = async {
         let mut peer = server.thread("primary").await;
         let turn = peer.read("turn/start").await;
@@ -814,7 +855,7 @@ async fn stream_replays_only_the_acknowledged_turn_and_restarts_message_indices(
     timeout(Duration::from_secs(5), async {
         let daemon = provider.connector.resolve().await.unwrap();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let pending = tokio::spawn(thread.unwrap().run("prompt".into(), attempt));
@@ -1021,12 +1062,13 @@ async fn check_slow_retry(during_tool: bool) {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.trace_messages = true;
         let mut pending = tokio::spawn(thread.run("original-system".into(), attempt));
-        if during_tool {
-            tool_call(&mut peer).await;
+        let tool_id = if during_tool {
+            Some(tool_call(&mut peer).await)
         } else {
             let start = peer.read("turn/start").await;
             peer.ack(&start, "one").await;
-        }
+            None
+        };
         tool_usage(&mut peer).await;
         peer.event(
             "a",
@@ -1051,12 +1093,12 @@ async fn check_slow_retry(during_tool: bool) {
         let frame = peer.0.next().await.unwrap().unwrap();
         trace.release.send(()).unwrap();
         assert!(frame.is_pong(), "during_tool={during_tool}: {frame:?}");
-        if during_tool {
+        if let Some(tool_id) = tool_id {
             let (Some(Continuation::Tool(waiting)), _) = pending.await.unwrap().unwrap() else {
                 panic!("expected a tool request");
             };
             pending = tokio::spawn(waiting.resume("ok".into(), Attempt::new(&route, &request())));
-            assert_eq!(peer.tool_reply().await["id"], 4);
+            assert_eq!(peer.tool_reply().await["id"], tool_id);
         }
         peer.event(
             "a",
@@ -1070,7 +1112,10 @@ async fn check_slow_retry(during_tool: bool) {
         let (idle, answer) = pending.await.unwrap().unwrap();
         let answer = answer.unwrap();
         assert_eq!(answer.content.as_deref(), Some("recovered"));
-        assert!(answer.usage.is_none());
+        assert_eq!(
+            answer.usage.unwrap().total_tokens,
+            if during_tool { 45 } else { 155 }
+        );
         assert!(idle.is_none());
 
         let text = fs::read_to_string(log.path()).unwrap();
@@ -1172,7 +1217,7 @@ async fn slow_message_writer_preserves_tool_failure_at_cleanup_deadline() {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.trace_stream = false;
         attempt.trace_messages = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -1263,7 +1308,7 @@ async fn stream_thread() -> (Thread, Peer, Attempt, CodexRoute) {
     attempt.trace_messages = false;
     let daemon = provider.connector.resolve().await.unwrap();
     let (thread, peer) = tokio::join!(
-        Thread::start(&daemon.path, &route, &TEST_TOOLS),
+        Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
         server.thread("a")
     );
     (thread.unwrap(), peer, attempt, route)
@@ -1403,7 +1448,7 @@ async fn slow_stream_writer_keeps_tool_wait_interruptible() {
         timeout(elapsed + Duration::from_secs(8), async {
             let (thread, mut peer, mut attempt, route) = stream_thread().await;
             attempt.trace_messages = matches!(exit, Exit::FirstError);
-            let (reply, ()) = tokio::join!(
+            let (reply, tool_id) = tokio::join!(
                 thread.run_until("original-system".into(), attempt, stop.subscribe()),
                 tool_call(&mut peer)
             );
@@ -1436,7 +1481,7 @@ async fn slow_stream_writer_keeps_tool_wait_interruptible() {
             };
             if matches!(exit, Exit::Resume) {
                 stream.release.send(()).unwrap();
-                assert_eq!(peer.tool_reply().await["id"], 4);
+                assert_eq!(peer.tool_reply().await["id"], tool_id);
                 peer.answer("a", "one", "é").await;
                 peer.done("a", "one").await;
                 let answer = resumed.unwrap().await.unwrap().1.unwrap();
@@ -1502,7 +1547,7 @@ async fn stream_trace_is_live_scoped_and_requires_both_opt_ins() {
         timeout(Duration::from_secs(5), async {
             let daemon = provider.connector.resolve().await.unwrap();
             let (thread, mut peer) = tokio::join!(
-                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
                 server.thread("a")
             );
             let pending = tokio::spawn(thread.unwrap().run("private-prompt".into(), attempt));
@@ -1596,25 +1641,27 @@ async fn visible_messages_are_live_while_the_session_owns_a_tool() {
         timeout(Duration::from_secs(5), async {
             let daemon = provider.connector.resolve().await.unwrap();
             let (thread, mut peer) = tokio::join!(
-                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
                 server.thread("a")
             );
-            let (reply, ()) = tokio::join!(thread.unwrap().run(prompt.clone(), attempt), async {
-                peer.answer("a", "old", "private-stale").await;
-                for (kind, text) in [("reasoning", "private-start"), ("agentMessage", "start")] {
-                    peer.event(
-                        "a",
-                        "one",
-                        "item/started",
-                        json!({
-                            "item":{"type":kind,"text":text}
-                        }),
-                    )
-                    .await;
-                }
-                peer.answer("a", "one", &early).await;
-                tool_call(&mut peer).await;
-            });
+            let (reply, tool_id) =
+                tokio::join!(thread.unwrap().run(prompt.clone(), attempt), async {
+                    peer.answer("a", "old", "private-stale").await;
+                    for (kind, text) in [("reasoning", "private-start"), ("agentMessage", "start")]
+                    {
+                        peer.event(
+                            "a",
+                            "one",
+                            "item/started",
+                            json!({
+                                "item":{"type":kind,"text":text}
+                            }),
+                        )
+                        .await;
+                    }
+                    peer.answer("a", "one", &early).await;
+                    tool_call(&mut peer).await
+                });
             let (Some(Continuation::Tool(waiting)), response) = reply.unwrap() else {
                 panic!("expected a tool request");
             };
@@ -1687,7 +1734,7 @@ async fn visible_messages_are_live_while_the_session_owns_a_tool() {
             let (reply, ()) = tokio::join!(
                 waiting.resume(output.clone(), Attempt::new(&route, &req)),
                 async {
-                    assert_eq!(peer.tool_reply().await["id"], 4);
+                    assert_eq!(peer.tool_reply().await["id"], tool_id);
                     peer.done("a", "one").await;
                 }
             );
@@ -2045,13 +2092,13 @@ async fn failed_catalog_lookup_does_not_freeze_temporary_defaults() {
 }
 
 #[tokio::test]
-async fn catalog_recovery_renegotiates_capabilities_before_the_next_turn() {
+async fn catalog_recovery_keeps_the_isolated_tool_free_thread() {
     let (server, mut provider) = setup();
     let mut req = request();
     req.tools = None;
     timeout(Duration::from_secs(5), async {
-        let (answer, _old_peer) = tokio::join!(provider.generate_content(req.clone()), async {
-            let mut peer = server.connect_api(false).await;
+        let (answer, mut peer) = tokio::join!(provider.generate_content(req.clone()), async {
+            let mut peer = server.connect().await;
             peer.start("a", |_| {}).await;
             malformed_answer(&mut peer).await;
             peer
@@ -2062,7 +2109,15 @@ async fn catalog_recovery_renegotiates_capabilities_before_the_next_turn() {
         provider.prepared.take();
         let (answer, ()) = tokio::join!(provider.generate_content(req), async {
             server.catalog(json!({"data":[{"model":"test","availableAccessPrograms":{"cyber":["standard"]}}]})).await;
-            replay(&server).await;
+            let turn = peer.read("turn/start").await;
+            assert_eq!(turn["params"]["threadId"], "a");
+            assert_eq!(turn["params"]["cyberAccessProgram"], "standard");
+            let delta = turn["params"]["input"][0]["text"].as_str().unwrap();
+            assert!(delta.contains("please repair"));
+            assert!(!delta.contains("initial-question"));
+            peer.ack(&turn, "two").await;
+            peer.answer("a", "two", "final").await;
+            peer.done("a", "two").await;
         });
         assert_eq!(answer.unwrap().content.as_deref(), Some("final"));
     }).await.unwrap();
@@ -2863,15 +2918,17 @@ async fn same_model_routes_compare_effective_efforts_and_restore_the_primary() {
         let mut other = primary.clone();
         other.default_effort = Some("high".into());
         timeout(Duration::from_secs(5), async {
-            let (thread, mut peer) =
-                tokio::join!(Thread::start(&daemon.path, &primary, &TEST_TOOLS), async {
+            let (thread, mut peer) = tokio::join!(
+                Thread::start(&daemon.path, &primary, &TEST_TOOLS, ThreadMode::Standalone),
+                async {
                     let mut peer = server.connect().await;
                     peer.start_route("a", "test", None, |reply| {
                         reply["reasoningEffort"] = json!(observed);
                     })
                     .await;
                     peer
-                });
+                }
+            );
             let mut thread = thread.unwrap();
             let stop = tokio::sync::watch::Sender::new(false);
             let select = thread.select_route(&other, None, false, stop.subscribe());
@@ -2944,7 +3001,7 @@ async fn settings_update_handles_shutdown_timeout_and_substitutions() {
         let daemon = provider.connector.resolve().await.unwrap();
         let mut route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let mut thread = thread.unwrap();
@@ -3194,15 +3251,17 @@ async fn unconfigured_primary_tracks_settings_updates_for_fallback_and_reuse() {
     let (server, provider) = setup_with(json!({"auto_start": false}));
     let daemon = provider.connector.resolve().await.unwrap();
     let route = provider.routes.lock().unwrap()[0].clone();
-    let (thread, mut peer) =
-        tokio::join!(Thread::start(&daemon.path, &route, &TEST_TOOLS), async {
+    let (thread, mut peer) = tokio::join!(
+        Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
+        async {
             let mut peer = server.connect().await;
             peer.start_route("a", "test", None, |reply| {
                 reply["reasoningEffort"] = json!("medium");
             })
             .await;
             peer
-        });
+        }
+    );
     let thread = thread.unwrap();
     let mut attempt = Attempt::new(&route, &request());
     attempt.conversation = Some(uuid::Uuid::new_v4());
@@ -3246,15 +3305,17 @@ async fn unconfigured_primary_tracks_settings_updates_for_fallback_and_reuse() {
     let daemon = provider.connector.resolve().await.unwrap();
     let routes = provider.routes.lock().unwrap().clone();
     let (primary, fallback) = (&routes[0], &routes[1]);
-    let (thread, mut peer) =
-        tokio::join!(Thread::start(&daemon.path, primary, &TEST_TOOLS), async {
+    let (thread, mut peer) = tokio::join!(
+        Thread::start(&daemon.path, primary, &TEST_TOOLS, ThreadMode::Standalone),
+        async {
             let mut peer = server.connect().await;
             peer.start_route("a", "test", None, |reply| {
                 reply["reasoningEffort"] = json!("medium");
             })
             .await;
             peer
-        });
+        }
+    );
     let thread = thread.unwrap();
     let stage = uuid::Uuid::new_v4();
     let mut attempt = Attempt::new(primary, &request());
@@ -3651,7 +3712,7 @@ async fn expired_or_mismatched_failed_turn_is_terminal() {
     for (expired, late_prepare) in [(false, false), (true, false), (false, true)] {
         let (thread, _peer) = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                Thread::start(&daemon.path, &route, &TEST_TOOLS),
+                Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
                 server.thread("a")
             )
         })
@@ -3667,6 +3728,7 @@ async fn expired_or_mismatched_failed_turn_is_terminal() {
             stage: req.conversation_id.unwrap(),
             known: req.messages.len(),
             key: retry_hash(&req).unwrap(),
+            tools_key: None,
             kind: PendingKind::FailedTurn {
                 undelivered_tool: false,
             },
@@ -3955,9 +4017,9 @@ async fn continuation_sends_only_tool_results_and_charges_only_new_tokens() {
             let mut peer = server.connect().await;
             let role = peer.start("a", |_| {}).await;
             assert!(!role.contains("RESPONSE FORMAT"));
-            tool_call(&mut peer).await;
+            let tool_id = tool_call(&mut peer).await;
             let first = peer.tool_reply().await;
-            assert_eq!(first["id"], 4);
+            assert_eq!(first["id"], tool_id);
             assert_eq!(
                 first["result"],
                 json!({"success":true,"contentItems":[{"type":"inputText","text":"tool-response"}]})
@@ -4113,16 +4175,38 @@ async fn native_calls_use_the_session_runner_and_release_inference_permits() {
                 peer.send(call(json!("r4"), "c4")).await;
                 peer.expect_rejection(&json!({"id":19})).await;
                 peer.reply(&cancel, json!({})).await;
-                let mut last = server.connect_api(false).await;
-                last.start("b", |_| {}).await;
-                let req = last.read("turn/start").await;
-                let text = req["params"]["input"][0]["text"].as_str().unwrap();
-                for part in ["TURN BUDGET EXHAUSTED", "first output", "lookup failed"] {
-                    assert!(text.contains(part));
+                peer.event(
+                    "a",
+                    "one",
+                    "turn/completed",
+                    json!({"turn":{"id":"one","status":"interrupted"}}),
+                )
+                .await;
+                peer.event(
+                    "a",
+                    "one",
+                    "item/completed",
+                    json!({
+                        "item":{"type":"dynamicToolCall", "id":"c2","status":"failed"}
+                    }),
+                )
+                .await;
+                for id in ["r2", "r4"] {
+                    peer.send(json!({"method":"serverRequest/resolved",
+                        "params":{"threadId":"a","requestId":id}}))
+                        .await;
                 }
-                last.ack(&req, "two").await;
-                last.answer("b", "two", "final").await;
-                last.done("b", "two").await;
+                let req = peer.read("turn/start").await;
+                assert_eq!(req["params"]["threadId"], "a");
+                let text = req["params"]["input"][0]["text"].as_str().unwrap();
+                for part in ["TURN BUDGET EXHAUSTED", "lookup failed"] {
+                    assert!(text.contains(part), "{text}");
+                }
+                assert!(!text.contains("initial-question"), "{text}");
+                assert!(!text.contains("first output"), "{text}");
+                peer.ack(&req, "two").await;
+                peer.answer("a", "two", "final").await;
+                peer.done("a", "two").await;
             } else {
                 let second = peer.tool_reply().await;
                 assert_eq!(second["id"], "r2");
@@ -4143,6 +4227,1329 @@ async fn native_calls_use_the_session_runner_and_release_inference_permits() {
         assert_eq!(answer.unwrap().output, "final");
         assert_eq!(session.count, 2);
     }
+}
+
+async fn final_request(provider: &dyn AiProvider) -> AiRequest {
+    let mut req = follow_up(provider).await;
+    req.tools = None;
+    req.messages.push(
+        serde_json::from_value(json!({
+            "role":"user", "content":"TURN BUDGET EXHAUSTED: synthesize now."
+        }))
+        .unwrap(),
+    );
+    req
+}
+
+#[tokio::test]
+async fn cancelled_final_request_retains_admission_until_interrupt_finishes() {
+    use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
+
+    let (server, provider) = setup();
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let limited = ConcurrencyLimitedProvider::new(Arc::new(provider), permits.clone());
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(final_request(&limited), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        let cancel = tokio::select! {
+            cmd = peer.read("turn/interrupt") => cmd,
+            _ = limited.generate_content(req) => panic!("synthesis returned before interrupt"),
+        };
+        assert_eq!(permits.available_permits(), 0);
+        peer.reply(&cancel, json!({})).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"interrupted"}}),
+        )
+        .await;
+        drop(permits.acquire().await.unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_interrupt_accounts_once_even_if_the_caller_disappears() {
+    for cancelled in [true, false] {
+        let (server, provider) = setup();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        timeout(Duration::from_secs(5), async {
+            let (req, mut peer) = tokio::join!(final_request(&provider), async {
+                let mut peer = server.thread("a").await;
+                tool_call(&mut peer).await;
+                peer
+            });
+            let daemon = provider.connector.resolve().await.unwrap();
+            let pending = daemon.take(req.conversation_id.unwrap()).unwrap();
+            let Continuation::Tool(waiting) = pending.thread else {
+                panic!("missing pending tool")
+            };
+            let route = provider.routes.lock().unwrap()[0].clone();
+            let mut attempt = Attempt::new(&route, &req);
+            let usage = crate::ai::FAILED_USAGE
+                .scope(
+                    Arc::new(move |model, usage| tx.send((model, usage)).unwrap()),
+                    async { super::super::usage::RequestUsage::new() },
+                )
+                .await;
+            usage.track(&mut attempt);
+            drop(usage);
+            if !cancelled {
+                tool_usage(&mut peer).await;
+                peer.event(
+                    "a",
+                    "one",
+                    "turn/completed",
+                    json!({
+                        "turn":{"id":"one","status":"failed","error":{"code":429}}
+                    }),
+                )
+                .await;
+            }
+            // Poll once on this current-thread runtime so the interrupt is
+            // queued but the actor cannot have consumed it yet.
+            let mut finish = Box::pin(waiting.finish(&mut attempt));
+            assert!(futures_util::poll!(&mut finish).is_pending());
+            if cancelled {
+                drop(finish);
+                let stop = peer.read("turn/interrupt").await;
+                tool_usage(&mut peer).await;
+                peer.reply(&stop, json!({})).await;
+            } else {
+                let (result, ()) = tokio::join!(finish, peer.expect_close_after_terminal());
+                let error = result.err().unwrap();
+                assert!(
+                    matches!(classify_ai_error(&error), AiErrorClass::RateLimit { .. }),
+                    "{error:#}"
+                );
+            }
+            drop(attempt);
+            let (model, usage) = rx.recv().await.unwrap();
+            assert_eq!(model, "test");
+            assert_eq!(usage.total_tokens, 45);
+            assert!(rx.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn late_interrupt_owns_usage_even_if_cleanup_outlives_the_caller() {
+    let (server, provider) = setup();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(final_request(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        // An invalid RPC ends the tool wait before synthesis can queue.
+        peer.send(json!({"id":"unexpected","result":{}})).await;
+        let cancel = peer.read("turn/interrupt").await;
+        let daemon = provider.connector.resolve().await.unwrap();
+        let pending = daemon.take(req.conversation_id.unwrap()).unwrap();
+        let Continuation::Tool(waiting) = pending.thread else {
+            panic!("missing pending tool")
+        };
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let mut attempt = Attempt::new(&route, &req);
+        crate::ai::FAILED_USAGE
+            .scope(
+                Arc::new(move |model, usage| tx.send((model, usage)).unwrap()),
+                async { super::super::usage::RequestUsage::new().track(&mut attempt) },
+            )
+            .await;
+        let mut finish = Box::pin(waiting.finish(&mut attempt));
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        drop(finish);
+        drop(attempt);
+        tool_usage(&mut peer).await;
+        peer.event(
+            "a",
+            "other",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":900,"outputTokens":300}}}),
+        )
+        .await;
+        peer.reply(&cancel, json!({})).await;
+        let (model, usage) = rx.recv().await.unwrap();
+        assert_eq!(model, "test");
+        assert_eq!(usage.total_tokens, 45);
+        assert!(rx.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_accounts_for_queued_tools_without_new_counters() {
+    let (server, provider) = setup();
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let start = peer.read("turn/start").await;
+        peer.event(
+            "a",
+            "one",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":100,"outputTokens":10}}}),
+        )
+        .await;
+        peer.send(call(json!("r1"), "c1")).await;
+        tool_usage(&mut peer).await;
+        peer.send(call(json!("r2"), "c2")).await;
+        peer.ack(&start, "one").await;
+        let cancel = peer.read("turn/interrupt").await;
+        peer.reply(&cancel, json!({})).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"interrupted"}}),
+        )
+        .await;
+        let next = peer.read("turn/start").await;
+        peer.ack(&next, "two").await;
+        peer.answer("a", "two", "answer").await;
+        peer.done("a", "two").await;
+    };
+    let client = async {
+        let req = final_request(&provider).await;
+        let reply = provider.generate_content(req).await.unwrap();
+        assert_eq!(reply.usage.unwrap().total_tokens, 45);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interruption_keeps_usage_and_terminal_failure_in_both_orders() {
+    for (early, failed) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            if !early {
+                peer.reply(&cancel, json!({})).await;
+            }
+            let usage = json!({"tokenUsage":{"total":{"inputTokens":130,"outputTokens":14}}});
+            if !early || failed {
+                peer.event("a", "one", "thread/tokenUsage/updated", usage.clone())
+                    .await;
+            }
+            let end = if failed {
+                json!({"turn":{"id":"one","status":"failed","error":{
+                    "codexErrorInfo":"cyberPolicy","message":"synthetic terminal rejection"
+                }}})
+            } else {
+                json!({"turn":{"id":"one","status":"interrupted"}})
+            };
+            peer.event("a", "one", "turn/completed", end).await;
+            if early {
+                if !failed {
+                    // Completion alone does not close the accounting window.
+                    peer.event("a", "one", "thread/tokenUsage/updated", usage)
+                        .await;
+                }
+                peer.reply(&cancel, json!({})).await;
+            }
+            if !failed {
+                let next = peer.read("turn/start").await;
+                peer.ack(&next, "two").await;
+                peer.answer("a", "two", "answer without new counters").await;
+                peer.done("a", "two").await;
+            }
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let answer = provider.generate_content(req).await;
+            if failed {
+                let err = answer.unwrap_err();
+                assert!(super::super::is_incomplete_error(&err), "{err:#}");
+                assert!(
+                    err.to_string().contains("synthetic terminal rejection"),
+                    "{err:#}"
+                );
+            } else {
+                let reply = answer.unwrap();
+                assert_eq!(reply.usage.unwrap().total_tokens, 34);
+                assert_eq!(
+                    reply.content.as_deref(),
+                    Some("answer without new counters")
+                );
+            }
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+        let records = usage_records(&log);
+        let billed: u64 = records
+            .iter()
+            .map(|r| r["input"].as_u64().unwrap_or(0) + r["output"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(billed, 144);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_usage_after_both_confirmations_keeps_the_thread() {
+    for before_ack in [false, true] {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            if !before_ack {
+                tool_usage(&mut peer).await;
+            }
+            let next = peer.read("turn/start").await;
+            tool_usage(&mut peer).await;
+            tool_usage(&mut peer).await;
+            let text = next["params"]["input"][0]["text"].as_str().unwrap();
+            assert!(!text.contains("initial-question"));
+            peer.ack(&next, "two").await;
+            if before_ack {
+                peer.event(
+                    "a",
+                    "two",
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"total":{"inputTokens":150,"outputTokens":20}}}),
+                )
+                .await;
+            }
+            peer.answer("a", "two", "answer").await;
+            peer.done("a", "two").await;
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let answer = provider.generate_content(req).await.unwrap();
+            assert_eq!(
+                answer.usage.unwrap().total_tokens,
+                if before_ack { 60 } else { 45 }
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["input_kind"], "interrupt");
+        assert_eq!(records[1]["turn"], "one");
+        assert_eq!(records[1]["input"], 40);
+        assert_eq!(records[1]["output"], 5);
+        assert_eq!(records[1]["cached_input"], 20);
+        assert_eq!(records[2]["continued"], true);
+        if before_ack {
+            assert_eq!(records[2]["input"], 10);
+            assert_eq!(records[2]["output"], 5);
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_handoff_waits_for_pending_errors_and_cleanup() {
+    for (code, stop) in [
+        (429, "ack"),
+        (503, "ack"),
+        (429, "failed"),
+        (503, "unknown"),
+    ] {
+        let (server, provider) = setup();
+        timeout(Duration::from_secs(6), async {
+            let (req, mut peer) = tokio::join!(final_request(&provider), async {
+                let mut peer = server.thread("a").await;
+                tool_call(&mut peer).await;
+                peer
+            });
+            peer.send(json!({"method":"thread/status/changed","params":{
+                "threadId":"a","status":{"type":"active"}
+            }}))
+            .await;
+            peer.event(
+                "a",
+                "one",
+                "error",
+                json!({
+                    "willRetry":false,"error":{"code":code,"message":"pending diagnostic"}
+                }),
+            )
+            .await;
+            // The actor must be waiting for a terminal event before
+            // synthesis queues its interrupt.
+            peer.0.send(Message::Ping(vec![1].into())).await.unwrap();
+            assert!(matches!(peer.0.next().await, Some(Ok(Message::Pong(_)))));
+            let serve = async move {
+                let cancel = peer.read("turn/interrupt").await;
+                match stop {
+                    "failed" => {
+                        peer.event(
+                            "a",
+                            "one",
+                            "turn/completed",
+                            json!({
+                                "turn":{"id":"one","status":"failed",
+                                    "error":{"code":403,"message":"definitive error"}}
+                            }),
+                        )
+                        .await
+                    }
+                    "ack" => peer.reply(&cancel, json!({})).await,
+                    _ => return,
+                }
+                peer.expect_close_after_terminal().await;
+            };
+            let (reply, ()) = tokio::join!(provider.generate_content(req), serve);
+            let err = reply.unwrap_err();
+            let message = match stop {
+                "failed" => "definitive error",
+                "ack" => "pending diagnostic",
+                _ => "termination unknown",
+            };
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(
+                matches!(
+                    (stop, code, classify_ai_error(&err)),
+                    ("ack", 429, AiErrorClass::RateLimit { .. })
+                        | ("ack", 503, AiErrorClass::Transient { .. })
+                        | ("failed" | "unknown", _, AiErrorClass::Fatal)
+                ),
+                "{err:#}"
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_handoff_preserves_terminal_diagnostics_and_backoff() {
+    for ack in ["before", "after", "missing"] {
+        for (status, code, notice) in [
+            ("failed", 429, false),
+            ("failed", 503, false),
+            ("interrupted", 429, true),
+            ("interrupted", 403, true),
+            ("interrupted", 403, false),
+        ] {
+            let (server, provider) = setup();
+            timeout(Duration::from_secs(5), async {
+                let (req, mut peer) = tokio::join!(final_request(&provider), async {
+                    let mut peer = server.thread("a").await;
+                    tool_call(&mut peer).await;
+                    peer
+                });
+                let serve = async {
+                    let stop = peer.read("turn/interrupt").await;
+                    if ack == "before" {
+                        peer.reply(&stop, json!({})).await;
+                    }
+                    let mut error = json!({"code":code,"message":"terminal diagnostic"});
+                    if code == 403 {
+                        error["codexErrorInfo"] = json!("cyberPolicy");
+                    }
+                    let mut end = json!({"turn":{"id":"one","status":status}});
+                    if notice {
+                        peer.event(
+                            "a",
+                            "one",
+                            "error",
+                            json!({"error":error,"willRetry":false}),
+                        )
+                        .await;
+                    } else {
+                        end["turn"]["error"] = error;
+                    }
+                    peer.event("a", "one", "turn/completed", end).await;
+                    if ack == "after" {
+                        peer.reply(&stop, json!({})).await;
+                    }
+                    assert!(matches!(
+                        peer.0.next().await,
+                        None | Some(Err(_) | Ok(Message::Close(_)))
+                    ));
+                };
+                let (reply, ()) = tokio::join!(provider.generate_content(req), serve);
+                let err = reply.unwrap_err();
+                assert!(err.to_string().contains("terminal diagnostic"), "{err:#}");
+                assert_eq!(super::super::is_incomplete_error(&err), code == 403);
+                assert!(matches!(
+                    (code, classify_ai_error(&err)),
+                    (429, AiErrorClass::RateLimit { .. })
+                        | (503, AiErrorClass::Transient { .. })
+                        | (403, AiErrorClass::Fatal)
+                ));
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_during_final_interrupt_reports_shutdown() {
+    timeout(Duration::from_secs(5), async {
+        let (thread, mut peer, attempt, route) = stream_thread().await;
+        let stop = tokio::sync::watch::Sender::new(false);
+        let (reply, _) = tokio::join!(
+            thread.run_until("original-system".into(), attempt, stop.subscribe()),
+            tool_call(&mut peer)
+        );
+        let (Some(Continuation::Tool(waiting)), _) = reply.unwrap() else {
+            panic!("expected a tool request");
+        };
+        let mut next = Attempt::new(&route, &request());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::ai::FAILED_USAGE.sync_scope(
+            Arc::new(move |model, usage| tx.send((model, usage)).unwrap()),
+            || super::super::usage::RequestUsage::new().track(&mut next),
+        );
+        let (result, ()) = tokio::join!(waiting.finish(&mut next), async {
+            let cancel = peer.read("turn/interrupt").await;
+            stop.send(true).unwrap();
+            tool_usage(&mut peer).await;
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+        });
+        assert_eq!(result.err().unwrap().to_string(), "Codex is shutting down");
+        drop(next);
+        let (model, usage) = rx.try_recv().unwrap();
+        assert_eq!(model, "test");
+        assert_eq!(usage.total_tokens, 45);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn final_turn_requires_both_ack_and_matching_interruption() {
+    for status in ["failed", "completed", "other-turn", "no-ack", "no-event"] {
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            if status != "no-ack" {
+                peer.reply(&cancel, json!({})).await;
+            }
+            if status != "no-event" {
+                let id = if status == "other-turn" {
+                    "other"
+                } else {
+                    "one"
+                };
+                let state = match status {
+                    "failed" | "completed" => status,
+                    _ => "interrupted",
+                };
+                peer.event(
+                    "a",
+                    id,
+                    "turn/completed",
+                    json!({"turn":{"id":id, "status":state}}),
+                )
+                .await;
+            }
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let err = provider.generate_content(req).await.unwrap_err();
+            assert!(
+                err.to_string().contains("interruption not confirmed"),
+                "{status}: {err:#}"
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tool_wait_rejects_thread_replacement_before_the_interrupt() {
+    for change in [
+        json!({"method":"thread/closed","params":{"threadId":"a"}}),
+        json!({"method":"thread/started","params":{"thread":{"id":"a"}}}),
+        json!({"method":"thread/status/changed","params":{"threadId":"a","status":{"type":"notLoaded"}}}),
+        json!({"method":"thread/status/changed","params":{"threadId":"a","status":{"type":"systemError"}}}),
+        json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"other"}}}),
+    ] {
+        let (server, provider) = setup();
+        timeout(Duration::from_secs(5), async {
+            let (req, mut peer) = tokio::join!(final_request(&provider), async {
+                let mut peer = server.thread("a").await;
+                tool_call(&mut peer).await;
+                peer
+            });
+            peer.send(change).await;
+            // The waiting actor itself must stop; don't queue synthesis yet.
+            let stop = peer.read("turn/interrupt").await;
+            peer.reply(&stop, json!({})).await;
+            let err = provider.generate_content(req).await.unwrap_err();
+            assert!(err.to_string().contains("thread changed"), "{err:#}");
+            peer.expect_close_after_terminal().await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_turn_rejects_lifecycle_changes_between_confirmations() {
+    for ack_first in [true, false] {
+        let mut changes = vec![
+            json!({"method":"thread/closed","params":{"threadId":"a"}}),
+            json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"other"}}}),
+            json!({"method":"thread/status/changed","params":{"threadId":"a","status":{"type":"active"}}}),
+        ];
+        if !ack_first {
+            // Parallel calls are only valid until the turn completes.
+            changes.push(call(json!("late"), "c2"));
+        }
+        for change in changes {
+            let (server, provider) = setup();
+            timeout(Duration::from_secs(5), async {
+                let (req, mut peer) = tokio::join!(final_request(&provider), async {
+                    let mut peer = server.thread("a").await;
+                    tool_call(&mut peer).await;
+                    peer
+                });
+                let serve = async {
+                    let cancel = peer.read("turn/interrupt").await;
+                    for ack in [ack_first, !ack_first] {
+                        if ack {
+                            peer.reply(&cancel, json!({})).await;
+                        } else {
+                            peer.event(
+                                "a",
+                                "one",
+                                "turn/completed",
+                                json!({"turn":{"id":"one","status":"interrupted"}}),
+                            )
+                            .await;
+                        }
+                        if ack == ack_first {
+                            peer.send(change.clone()).await;
+                        }
+                    }
+                    peer.expect_close_after_terminal().await;
+                };
+                let (reply, ()) = tokio::join!(provider.generate_content(req), serve);
+                let err = reply.unwrap_err();
+                assert!(
+                    err.to_string().contains("interruption not confirmed"),
+                    "{err:#}"
+                );
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_turn_rejects_settings_substitutions_on_either_side_of_ack() {
+    for before_ack in [true, false] {
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            if !before_ack {
+                peer.reply(&cancel, json!({})).await;
+            }
+            peer.send(json!({"method":"thread/settings/updated","params":{
+                "threadId":"a", "threadSettings":{"model":"unexpected","effort":"medium"}
+            }}))
+            .await;
+            if before_ack {
+                peer.reply(&cancel, json!({})).await;
+            }
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            assert!(matches!(
+                peer.0.next().await,
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let err = provider.generate_content(req).await.unwrap_err();
+            assert!(
+                err.to_string().contains("interruption not confirmed"),
+                "{err:#}"
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_turn_reports_the_terminal_tool_error_without_replay() {
+    let (server, provider) = setup_with(json!({
+        "effort":"medium", "fallbacks":[{"model":"alternate","effort":"high"}]
+    }));
+    timeout(Duration::from_secs(5), async {
+        let (req, mut peer) = tokio::join!(final_request(&provider), async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            peer
+        });
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{
+                "id":"one","status":"failed",
+                "error":{"codexErrorInfo":"cyberPolicy","message":"refused before synthesis"}
+            }}),
+        )
+        .await;
+        let (reply, ()) = tokio::join!(
+            provider.generate_content(req),
+            peer.expect_close_after_terminal()
+        );
+        let error = reply.unwrap_err();
+        assert!(super::super::is_incomplete_error(&error), "{error:#}");
+        assert!(
+            error.to_string().contains("refused before synthesis"),
+            "{error:#}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_progress_closes_only_the_usage_gap_it_bills() {
+    use crate::ai::UNATTRIBUTED_USAGE as GAP;
+
+    async fn report(peer: &mut Peer, turn: &str, input: usize, output: usize) {
+        peer.event(
+            "a",
+            turn,
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":input,"outputTokens":output}}}),
+        )
+        .await;
+    }
+
+    // The first turn has no counters. The next publishes a tool before
+    // any usage arrives. Only the first increase spans the missing bill.
+    // Changing models for synthesis opens a separate gap.
+    for (model, during_stop, late, expected) in [
+        (
+            "test",
+            true,
+            true,
+            vec![(GAP, 110), ("test", 45), ("test", 15)],
+        ),
+        ("test", false, true, vec![(GAP, 155), ("test", 15)]),
+        ("test", false, false, vec![(GAP, 170)]),
+        (
+            "alternate",
+            true,
+            true,
+            vec![(GAP, 110), ("alternate", 45), (GAP, 15)],
+        ),
+    ] {
+        let (server, provider) = setup_with(json!({
+            "effort":"medium", "fallbacks":[{"model":model,"effort":"high"}]
+        }));
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            let first = peer.read("turn/start").await;
+            peer.recorded_failure(&first, "zero").await;
+            peer.switch_route("a", model, "high").await;
+            let tool = peer.read("turn/start").await;
+            peer.ack(&tool, "one").await;
+            peer.send(call(json!("r1"), "c1")).await;
+            let cancel = peer.read("turn/interrupt").await;
+            if during_stop {
+                report(&mut peer, "one", 100, 10).await;
+            }
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            peer.switch_route("a", "test", "medium").await;
+            let next = peer.read("turn/start").await;
+            if late {
+                report(&mut peer, "one", 140, 15).await;
+            } else {
+                report(&mut peer, "one", 0, 0).await;
+            }
+            peer.ack(&next, "two").await;
+            report(&mut peer, "two", 150, 20).await;
+            peer.answer("a", "two", "answer").await;
+            peer.done("a", "two").await;
+        };
+        let client = async {
+            let mut req = request();
+            let reply = provider.generate_content(req.clone()).await.unwrap();
+            assert!(reply.usage.is_none());
+            req.messages.push(reply.to_assistant_message());
+            req.tools = None;
+            req.messages.extend(
+                serde_json::from_value::<Vec<_>>(json!([
+                    {"role":"tool","tool_call_id":"c1","content":"output"},
+                    {"role":"user","content":"synthesize now"}
+                ]))
+                .unwrap(),
+            );
+            let answer = provider.generate_content(req.clone()).await.unwrap();
+            assert_eq!(answer.usage.unwrap().total_tokens, 170);
+            let provenance = provider.response_provenance(&req).unwrap();
+            let billed: Vec<_> = provenance
+                .usage_by_model
+                .iter()
+                .filter(|(_, usage)| usage.total_tokens > 0)
+                .map(|(model, usage)| (model.as_str(), usage.total_tokens))
+                .collect();
+            assert_eq!(billed, expected);
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_turn_keeps_cross_model_billing_unattributed_after_interruption() {
+    for late in [false, true] {
+        let (log, _guard, _other) = capture_log();
+        let (thread, mut peer, attempt, mut route) = stream_thread().await;
+        let (reply, ()) = tokio::join!(thread.run("original-system".into(), attempt), async {
+            if late {
+                tool_call(&mut peer).await;
+            } else {
+                // A tool request can arrive with no usage at all.
+                let turn = peer.read("turn/start").await;
+                peer.ack(&turn, "one").await;
+                peer.send(call(json!("r1"), "c1")).await;
+            }
+        });
+        let (Some(Continuation::Tool(waiting)), _) = reply.unwrap() else {
+            panic!("expected a tool request");
+        };
+        let serve = async {
+            let cancel = peer.read("turn/interrupt").await;
+            if late {
+                tool_usage(&mut peer).await;
+            }
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            peer.switch_route("a", "another", "medium").await;
+            let start = peer.read("turn/start").await;
+            peer.ack(&start, "two").await;
+            peer.event(
+                "a",
+                "two",
+                "thread/tokenUsage/updated",
+                json!({"tokenUsage":{"total":{"inputTokens":150,"outputTokens":20}}}),
+            )
+            .await;
+            peer.answer("a", "two", "answer").await;
+            peer.done("a", "two").await;
+        };
+        let client = async {
+            route.model = "another".into();
+            let mut next = Attempt::new(&route, &request());
+            let parked = waiting.finish(&mut next).await.unwrap();
+            let mut thread = parked
+                .resume(&route, true, next.conversation)
+                .await
+                .unwrap();
+            thread
+                .select_route(&route, next.conversation, true, protocol::shutdown_signal())
+                .await
+                .unwrap();
+            let (_, answer) = thread
+                .run_with_tools("question".into(), next, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                answer.unwrap().usage.unwrap().total_tokens,
+                if late { 15 } else { 170 }
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+        let records = usage_records(&log);
+        assert_eq!(records[0]["unattributed"], false);
+        if late {
+            // 110 at tool delivery, 45 more on the original model,
+            // then 15 across the model change. Never bill the 45 twice.
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[1]["input_kind"], "interrupt");
+            assert_eq!(records[1]["model"], records[0]["model"]);
+            assert_eq!(records[1]["input"], 40);
+            assert_eq!(records[1]["output"], 5);
+            assert_eq!(records[1]["unattributed"], false);
+        }
+        assert_eq!(records.last().unwrap()["unattributed"], true);
+    }
+}
+
+#[tokio::test]
+async fn final_turn_bills_inline_calls_but_requires_fresh_usage_for_reuse() {
+    for repeated in [None, Some((115, 12)), Some((130, 14))] {
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            let next = peer.read("turn/start").await;
+            peer.ack(&next, "two").await;
+            peer.event(
+                "a",
+                "two",
+                "thread/tokenUsage/updated",
+                json!({"tokenUsage":{"total":{"inputTokens":130,"outputTokens":14}}}),
+            )
+            .await;
+            let mut tool = call(json!("r2"), "c2");
+            tool["params"]["turnId"] = json!("two");
+            peer.send(tool).await;
+            assert_eq!(peer.tool_reply().await["result"]["success"], false);
+            if let Some((input, output)) = repeated {
+                peer.event(
+                    "a",
+                    "two",
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"total":{"inputTokens":input,"outputTokens":output}}}),
+                )
+                .await;
+            }
+            peer.answer("a", "two", "answer with no fresh total").await;
+            peer.done("a", "two").await;
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let stage = req.conversation_id.unwrap();
+            let reply = provider.generate_content(req).await.unwrap();
+            assert_eq!(reply.usage.unwrap().total_tokens, 34);
+            assert!(
+                provider
+                    .connector
+                    .resolve()
+                    .await
+                    .unwrap()
+                    .take(stage)
+                    .is_none()
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn zero_synthesis_total_cannot_establish_a_missing_usage_boundary() {
+    let (server, provider) = setup();
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        let start = peer.read("turn/start").await;
+        peer.ack(&start, "one").await;
+        peer.send(call(json!("r1"), "c1")).await;
+        let cancel = peer.read("turn/interrupt").await;
+        peer.reply(&cancel, json!({})).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"interrupted"}}),
+        )
+        .await;
+        let next = peer.read("turn/start").await;
+        peer.ack(&next, "two").await;
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":0,"outputTokens":0}}}),
+        )
+        .await;
+        peer.answer("a", "two", "answer").await;
+        peer.done("a", "two").await;
+    };
+    let client = async {
+        let mut req = request();
+        let stage = req.conversation_id.unwrap();
+        let answer = provider.generate_content(req.clone()).await.unwrap();
+        assert!(answer.usage.is_none());
+        req.messages.push(answer.to_assistant_message());
+        req.tools = None;
+        req.messages.extend(
+            serde_json::from_value::<Vec<_>>(json!([
+                {"role":"tool","tool_call_id":"c1","content":"output"},
+                {"role":"user","content":"synthesize now"}
+            ]))
+            .unwrap(),
+        );
+        let answer = provider.generate_content(req).await.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("answer"));
+        assert!(answer.usage.is_none());
+        assert!(
+            provider
+                .connector
+                .resolve()
+                .await
+                .unwrap()
+                .take(stage)
+                .is_none()
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn synthesis_requires_progress_and_keeps_the_peak_on_bad_updates() {
+    for (disabled_call, peak, last) in [
+        (false, false, json!({"inputTokens":100,"outputTokens":10})),
+        (true, false, json!({"inputTokens":100,"outputTokens":10})),
+        (true, true, json!({"inputTokens":135,"outputTokens":15})),
+        (true, true, json!({"inputTokens":"invalid"})),
+    ] {
+        let (server, provider) = setup();
+        let serve = async {
+            let mut peer = server.thread("a").await;
+            tool_call(&mut peer).await;
+            let cancel = peer.read("turn/interrupt").await;
+            peer.reply(&cancel, json!({})).await;
+            peer.event(
+                "a",
+                "one",
+                "turn/completed",
+                json!({"turn":{"id":"one","status":"interrupted"}}),
+            )
+            .await;
+            let next = peer.read("turn/start").await;
+            peer.ack(&next, "two").await;
+            if peak {
+                peer.event(
+                    "a",
+                    "two",
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"total":{"inputTokens":130,"outputTokens":14}}}),
+                )
+                .await;
+            }
+            if disabled_call {
+                let mut tool = call(json!("r2"), "c2");
+                tool["params"]["turnId"] = json!("two");
+                peer.send(tool).await;
+                assert_eq!(peer.tool_reply().await["result"]["success"], false);
+            }
+            if peak {
+                peer.event(
+                    "a",
+                    "two",
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"total":{"inputTokens":160,"outputTokens":20}}}),
+                )
+                .await;
+            }
+            peer.event(
+                "a",
+                "two",
+                "thread/tokenUsage/updated",
+                json!({"tokenUsage":{"total":last}}),
+            )
+            .await;
+            peer.answer("a", "two", "answer").await;
+            peer.done("a", "two").await;
+        };
+        let client = async {
+            let req = final_request(&provider).await;
+            let stage = req.conversation_id.unwrap();
+            let reply = provider.generate_content(req).await.unwrap();
+            assert_eq!(reply.usage.map(|u| u.total_tokens), peak.then_some(70));
+            assert!(
+                provider
+                    .connector
+                    .resolve()
+                    .await
+                    .unwrap()
+                    .take(stage)
+                    .is_none()
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_turn_synthesis_rejects_disabled_tools_inline_and_keeps_live_thread() {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup();
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        tool_call(&mut peer).await;
+        let cancel = peer.read("turn/interrupt").await;
+        peer.reply(&cancel, json!({})).await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"interrupted"}}),
+        )
+        .await;
+
+        let next = peer.read("turn/start").await;
+        assert_eq!(next["params"]["threadId"], "a");
+        let prompt = next["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("tool-response"), "{prompt}");
+        assert!(prompt.contains("TURN BUDGET EXHAUSTED"), "{prompt}");
+        assert!(!prompt.contains("initial-question"), "{prompt}");
+        peer.ack(&next, "two").await;
+        // Model ignores the synthesis prompt and tries two parallel tool calls.
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":130,"outputTokens":14}}}),
+        )
+        .await;
+        peer.send(json!({"method":"item/tool/call","id":"r2","params":{
+            "threadId":"a","turnId":"two","callId":"c2","namespace":null,
+            "tool":"git_show","arguments":{"object":"HEAD"}
+        }}))
+        .await;
+        peer.send(json!({"method":"item/tool/call","id":"r3","params":{
+            "threadId":"a","turnId":"two","callId":"c3","namespace":null,
+            "tool":"git_show","arguments":{"object":"HEAD"}
+        }}))
+        .await;
+        for expected_id in ["r2", "r3"] {
+            let reply = peer.tool_reply().await;
+            assert_eq!(reply["id"], expected_id);
+            assert_eq!(reply["result"]["success"], false);
+            assert!(
+                reply["result"]["contentItems"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Tools are disabled")
+            );
+        }
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":160,"outputTokens":20}}}),
+        )
+        .await;
+        peer.answer("a", "two", "bad-json").await;
+        peer.done("a", "two").await;
+
+        // A validation retry on the final turn also stays on thread "a".
+        let retry = peer.read("turn/start").await;
+        assert_eq!(retry["params"]["threadId"], "a");
+        let retry_prompt = retry["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(retry_prompt.contains("fix-json"), "{retry_prompt}");
+        assert!(!retry_prompt.contains("initial-question"), "{retry_prompt}");
+        peer.ack(&retry, "three").await;
+        peer.event(
+            "a",
+            "three",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":180,"outputTokens":25}}}),
+        )
+        .await;
+        peer.answer("a", "three", "final").await;
+        peer.done("a", "three").await;
+    };
+    let client = async {
+        let mut req = final_request(&provider).await;
+        let first = provider.generate_content(req.clone()).await.unwrap();
+        assert_eq!(first.content.as_deref(), Some("bad-json"));
+        let u = first.usage.as_ref().unwrap();
+        assert_eq!(u.prompt_tokens, 60);
+        assert_eq!(u.completion_tokens, 10);
+
+        req.messages.push(first.to_assistant_message());
+        req.messages.push(crate::ai::AiMessage {
+            role: AiRole::User,
+            content: Some("fix-json".into()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        let second = provider.generate_content(req).await.unwrap();
+        assert_eq!(second.content.as_deref(), Some("final"));
+        let u2 = second.usage.as_ref().unwrap();
+        assert_eq!(u2.prompt_tokens, 20);
+        assert_eq!(u2.completion_tokens, 5);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+    let records = usage_records(&log);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1]["continued"], true);
+    assert_eq!(records[1]["replay_reason"], Value::Null);
+    assert_eq!(records[2]["continued"], true);
+    assert_eq!(records[2]["replay_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn repeated_disabled_tool_calls_interrupt_the_final_turn() {
+    for early in [true, false] {
+        disabled_call_limit(early).await;
+    }
+}
+
+async fn disabled_call_limit(early: bool) {
+    let (log, _guard, _other) = capture_log();
+    let (server, provider) = setup();
+    let serve = async {
+        let mut peer = server.thread("a").await;
+        tool_call(&mut peer).await;
+        let cancel = peer.read("turn/interrupt").await;
+        peer.event(
+            "a",
+            "one",
+            "turn/completed",
+            json!({"turn":{"id":"one","status":"interrupted"}}),
+        )
+        .await;
+        // The completion can arrive before the interrupt acknowledgement.
+        peer.reply(&cancel, json!({})).await;
+
+        let next = peer.read("turn/start").await;
+        if !early {
+            peer.ack(&next, "two").await;
+        }
+        // The last usage update belongs to this attempt but is not
+        // in any call's snapshot.
+        for i in 0..9 {
+            peer.send(
+                json!({"method":"item/tool/call","id":format!("r{i}"),"params":{
+                    "threadId":"a","turnId":"two","callId":format!("c{i}"),"namespace":null,
+                    "tool":"git_show","arguments":{"object":"HEAD"}
+                }}),
+            )
+            .await;
+        }
+        peer.event(
+            "a",
+            "two",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":140,"outputTokens":15}}}),
+        )
+        .await;
+        if early {
+            // Overflow is known before dispatch. Interrupt immediately
+            // once the acknowledgement identifies the turn.
+            peer.ack(&next, "two").await;
+        } else {
+            for _ in 0..8 {
+                let reply = peer.tool_reply().await;
+                assert_eq!(reply["result"]["success"], false);
+            }
+        }
+        let stop = peer.read("turn/interrupt").await;
+        assert_eq!(stop["params"]["turnId"], "two");
+        peer.reply(&stop, json!({})).await;
+    };
+    let client = async {
+        let req = final_request(&provider).await;
+        let err = provider.generate_content(req).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("repeatedly called tools after tools were disabled"),
+            "{err:#}"
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, serve)
+    })
+    .await
+    .unwrap();
+    let records = usage_records(&log);
+    let final_turn = records.iter().find(|r| r["turn"] == "two").unwrap();
+    assert_eq!(final_turn["input"], 40);
+    assert_eq!(final_turn["output"], 5);
 }
 
 #[tokio::test]
@@ -4328,6 +5735,27 @@ async fn replay(server: &Server) {
 }
 
 #[tokio::test]
+async fn removing_tools_after_an_idle_answer_replays_the_full_prompt() {
+    let (server, provider) = setup();
+    timeout(Duration::from_secs(5), async {
+        let (mut req, mut peer) = tokio::join!(after_bad_json(&provider), async {
+            let mut peer = server.thread("a").await;
+            malformed_answer(&mut peer).await;
+            peer
+        });
+        req.tools = None;
+        let (result, (), ()) = tokio::join!(
+            provider.generate_content(req),
+            peer.expect_close_after_terminal(),
+            replay(&server)
+        );
+        assert_eq!(result.unwrap().content.as_deref(), Some("final"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn missing_or_regressed_final_usage_cannot_continue_a_tool_thread() {
     for regressed in [false, true] {
         let (server, provider) = setup();
@@ -4399,7 +5827,7 @@ async fn retry_without_fresh_totals_cannot_continue_the_thread() {
     .unwrap();
     let reply = result.unwrap();
     assert!(reply.tool_calls.is_none());
-    assert!(reply.usage.is_none());
+    assert_eq!(reply.usage.unwrap().total_tokens, 110);
     assert!(
         provider
             .connector
@@ -4421,7 +5849,7 @@ async fn assistant_text_is_never_dispatched_as_a_tool() {
         }
         let text = r#"{"content":"verdict","tool_calls":[{"id":"x","function_name":"git_show","arguments":{}}]}"#;
         let serve = async {
-            let mut peer = server.connect_api(tools).await;
+            let mut peer = server.connect().await;
             peer.start("a", |_| {}).await;
             let first = peer.read("turn/start").await;
             peer.ack(&first, "one").await;
@@ -4440,8 +5868,8 @@ async fn unsolicited_tool_during_setup_fails_without_answering_it() {
     let (server, provider) = setup();
     let serve = async {
         let mut peer = server.connect().await;
-        let read = peer.read("config/read").await;
-        peer.send(call(read["id"].clone(), "c1")).await;
+        let start = peer.read("thread/start").await;
+        peer.send(call(start["id"].clone(), "c1")).await;
         assert!(!matches!(peer.0.next().await, Some(Ok(Message::Text(_)))));
     };
     let (result, ()) = timeout(Duration::from_secs(5), async {
@@ -4472,7 +5900,7 @@ async fn rejected_tool_requests_interrupt_only_the_active_turn() {
             req.tools = None;
         }
         let serve = async {
-            let mut peer = server.connect_api(case != "no-tools").await;
+            let mut peer = server.connect().await;
             peer.start("a", |_| {}).await;
             let first = peer.read("turn/start").await;
             let mut msg = call(json!(17), "c1");
@@ -4507,12 +5935,17 @@ async fn rejected_tool_requests_interrupt_only_the_active_turn() {
 
 #[tokio::test]
 async fn repeated_request_and_call_ids_are_not_dispatched_again() {
-    for duplicate in [call(json!(4), "c2"), call(json!("other"), "c1")] {
+    for repeat_request_id in [true, false] {
         let (server, provider) = setup();
         let serve = async {
             let mut peer = server.thread("a").await;
-            tool_call(&mut peer).await;
-            assert_eq!(peer.tool_reply().await["id"], 4);
+            let tool_id = tool_call(&mut peer).await;
+            assert_eq!(peer.tool_reply().await["id"], tool_id);
+            let duplicate = if repeat_request_id {
+                call(tool_id, "c2")
+            } else {
+                call(json!("other"), "c1")
+            };
             peer.send(duplicate).await;
             let interrupt = peer.read("turn/interrupt").await;
             peer.reply(&interrupt, json!({})).await;
@@ -4646,6 +6079,12 @@ async fn terminal_error_before_ack_takes_precedence_over_queued_tools() {
                     .await;
                 peer.send(call(json!(id + 16), &format!("c{id}"))).await;
             }
+            if calls == 3 {
+                // A terminal error must not replace the queued peak with
+                // a later, smaller total from the current step.
+                peer.event("a", "one", "thread/tokenUsage/updated", usage(15, 2))
+                    .await;
+            }
             peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"!"}))
                 .await;
             peer.send(json!({"method":"turn/completed","params":{
@@ -4688,7 +6127,7 @@ async fn queued_calls_snapshot_cumulative_usage_in_wire_order() {
     timeout(Duration::from_secs(5), async {
         let daemon = provider.connector.resolve().await.unwrap();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let client = async {
@@ -5107,7 +6546,7 @@ async fn buffered_cyber_refusal_during_tool_wait_beats_tool_result() {
     timeout(Duration::from_secs(5), async {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.has_next_route = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -5162,7 +6601,7 @@ async fn buffered_burst_before_cyber_refusal_during_tool_wait_beats_tool_result(
     timeout(Duration::from_secs(5), async {
         let (thread, mut peer, mut attempt, route) = stream_thread().await;
         attempt.has_next_route = true;
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.run("original-system".into(), attempt),
             tool_call(&mut peer)
         );
@@ -5289,10 +6728,10 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
-        let (reply, ()) = tokio::join!(
+        let (reply, _) = tokio::join!(
             thread.unwrap().run_until(
                 "original-system".into(),
                 Attempt::new(&route, &request()),
@@ -5304,7 +6743,6 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
             panic!("expected a tool request");
         };
 
-        tool_usage(&mut peer).await;
         peer.event("a", "one", "item/agentMessage/delta", json!({"delta":"hi"}))
             .await;
         peer.0
@@ -5321,6 +6759,7 @@ async fn queued_tool_resume_waits_for_interrupt_on_shutdown() {
         stop.send(true).unwrap();
         let interrupt = peer.read("turn/interrupt").await;
         assert!(resumed.as_mut().now_or_never().is_none());
+        tool_usage(&mut peer).await;
         peer.reply(&interrupt, json!({})).await;
         let (_, result) = resumed.await.unwrap();
         let error = result.err().unwrap();
@@ -5406,7 +6845,7 @@ async fn validation_feedback_after_bad_json_does_not_replay_the_prompt() {
 async fn check_json_retry(tools: bool) {
     let (server, provider) = setup();
     let serve = async {
-        let mut peer = server.connect_api(tools).await;
+        let mut peer = server.connect().await;
         peer.start("a", |_| {}).await;
         let first = peer.read("turn/start").await;
         let prompt = first["params"]["input"][0]["text"].as_str().unwrap();
@@ -5478,26 +6917,34 @@ async fn check_json_retry(tools: bool) {
 
 #[tokio::test]
 async fn no_tool_instructions_for_a_plain_request() {
-    let (server, provider) = setup();
-    let mut req = request();
-    req.tools = None;
-    let expected = crate::ai::cli_common::build_prompt(&req);
-    let serve = async {
-        let mut peer = server.connect_api(false).await;
-        let role = peer.start("a", |_| {}).await;
-        assert!(!role.contains("RESPONSE FORMAT"));
-        let turn = peer.read("turn/start").await;
-        assert_eq!(turn["params"]["input"][0]["text"], expected);
-        peer.ack(&turn, "one").await;
-        peer.answer("a", "one", "done").await;
-        peer.done("a", "one").await;
-    };
-    let (answer, ()) = timeout(Duration::from_secs(5), async {
-        tokio::join!(provider.generate_content(req), serve)
-    })
-    .await
-    .unwrap();
-    assert_eq!(answer.unwrap().content.as_deref(), Some("done"));
+    for (system, text) in [
+        (Some("original-system"), "initial-question".to_owned()),
+        (None, "a".repeat(900_000)),
+        (Some(""), "🦀".repeat(300_000)),
+    ] {
+        let (server, provider) = setup();
+        let mut req = request();
+        req.system = system.map(str::to_owned);
+        req.messages[0].content = Some(text);
+        req.tools = None;
+        let expected = crate::ai::cli_common::build_prompt(&req);
+        let serve = async {
+            let mut peer = server.connect().await;
+            let role = peer.start("a", |_| {}).await;
+            assert!(!role.contains("RESPONSE FORMAT"));
+            let turn = peer.read("turn/start").await;
+            assert_eq!(turn["params"]["input"][0]["text"], expected);
+            peer.ack(&turn, "one").await;
+            peer.answer("a", "one", "done").await;
+            peer.done("a", "one").await;
+        };
+        let (answer, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(provider.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap().content.as_deref(), Some("done"));
+    }
 }
 
 #[tokio::test]
@@ -5508,20 +6955,26 @@ async fn shutdown_drains_parked_threads_before_expiry() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let mut cwd = PathBuf::new();
-        let (thread, mut peer) =
-            tokio::join!(Thread::start(&daemon.path, &route, &TEST_TOOLS), async {
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
+            async {
                 let mut peer = server.connect().await;
                 peer.start("a", |r| cwd = PathBuf::from(r["cwd"].as_str().unwrap()))
                     .await;
                 peer
-            });
+            }
+        );
         let stage = Uuid::new_v4();
         daemon.park(
-            stage,
-            1,
-            [0; 32],
-            PendingKind::Answer(0),
-            Continuation::Idle(thread.unwrap().park()),
+            Pending {
+                stage,
+                known: 1,
+                key: [0; 32],
+                tools_key: None,
+                kind: PendingKind::Answer(0),
+                expires: Instant::now(),
+                thread: Continuation::Idle(thread.unwrap().park()),
+            },
             stop.subscribe(),
         );
         tokio::task::yield_now().await;
@@ -5599,6 +7052,10 @@ fn configured(options: Value) -> CodexCliProvider {
 #[test]
 fn cache_identity_is_independent_of_daemon_startup() {
     let plain = configured(Value::Null);
+    assert_eq!(
+        plain.cache_identity(),
+        configured(json!({})).cache_identity()
+    );
     let default = configured(json!({"effort":"medium"}));
     let running_only = configured(json!({"effort":"medium","auto_start":false}));
     assert!(plain.connector.auto_start && default.connector.auto_start);
@@ -5606,7 +7063,7 @@ fn cache_identity_is_independent_of_daemon_startup() {
     assert!(
         plain
             .cache_identity()
-            .contains("transport=daemon-native-tools-v7")
+            .contains("transport=daemon-hybrid-tools-v1")
     );
     assert_ne!(plain.cache_identity(), default.cache_identity());
     assert_eq!(default.cache_identity(), running_only.cache_identity());
@@ -5667,8 +7124,8 @@ async fn cached_explicit_tier_reply_does_not_require_a_running_daemon() {
             .await;
         let mut peer = server.connect().await;
         peer.start("a", |_| {}).await;
-        tool_call(&mut peer).await;
-        assert_eq!(peer.tool_reply().await["id"], 4);
+        let tool_id = tool_call(&mut peer).await;
+        assert_eq!(peer.tool_reply().await["id"], tool_id);
         peer.answer("a", "one", "final").await;
         peer.done("a", "one").await;
     };
@@ -5697,71 +7154,102 @@ async fn cached_explicit_tier_reply_does_not_require_a_running_daemon() {
 }
 
 #[tokio::test]
-async fn thread_disables_enabled_mcp_servers_without_copying_config() {
-    let (server, provider) = setup();
-    let serve = async {
-        let mut peer = server.connect().await;
-        let read = peer.read("config/read").await;
-        assert_eq!(read["params"]["includeLayers"], false);
-        let mut settings = json!({"config":{
-            "mcp_servers":{
-                "read_only-2":{"command":"private-setting"},
-                "vendor/tool:@one":{"enabled":true},
-                "disabled.name":{"enabled":false,"args":["private-setting"]}
-            },
-            "model":"private-setting"
-        }});
-        for n in 0..300 {
-            settings["config"]["mcp_servers"][format!("s{n:03}")] = json!({});
+async fn isolated_threads_declare_only_the_requested_tools() {
+    for tools in [false, true] {
+        let (server, provider) = setup();
+        let mut req = request();
+        if !tools {
+            req.tools = None;
         }
-        peer.reply(&read, settings).await;
-        let start = peer.read_raw("thread/start").await;
-        assert_eq!(read["params"]["cwd"], start["params"]["cwd"]);
-        let config = &start["params"]["config"];
-        assert!(!start.to_string().contains("private-setting"));
-        assert!(!config.to_string().contains("disabled.name"));
-        for name in ["read_only-2", "vendor/tool:@one", "s000", "s299"] {
-            assert_eq!(config[format!("mcp_servers.{name}.enabled")], false);
-        }
-        peer.send(json!({"id":start["id"],"error":{"code":-32602}}))
-            .await;
-    };
-    let (result, ()) = tokio::join!(provider.generate_content(request()), serve);
-    assert!(result.is_err());
+        let serve = async {
+            let mut peer = server.connect().await;
+            let start = peer.read("thread/start").await;
+            let p = &start["params"];
+            assert_no_review_input(&start);
+            assert_eq!(p["isolatedDynamicTools"], true);
+            assert_eq!(
+                p["dynamicTools"],
+                if tools {
+                    json!([{
+                        "name":"git_show", "type":"function", "description":"show",
+                        "outputSchema": null,
+                        "inputSchema":{"type":"object","properties":{"object":{"type":"string"}}}
+                    }])
+                } else {
+                    json!([])
+                }
+            );
+            peer.send(json!({"id":start["id"],"error":{"code":429}}))
+                .await;
+        };
+        let (result, ()) = tokio::join!(provider.generate_content(req), serve);
+        assert!(matches!(
+            classify_ai_error(&result.unwrap_err()),
+            AiErrorClass::RateLimit { .. }
+        ));
+    }
 }
 
 #[tokio::test]
-async fn thread_requires_verifiable_mcp_overrides() {
-    for mut response in [
-        json!({"error":{"code":-32601}}),
-        json!({"error":{"code":-32603}}),
-        json!({"result":{}}),
-        json!({"result":{"config":{}}}),
-        json!({"result":{"config":{"mcp_servers":null}}}),
-        json!({"result":{"config":{"mcp_servers":[]}}}),
-        json!({"result":{"config":{"mcp_servers":{"bad":null}}}}),
-        json!({"result":{"config":{"mcp_servers":{"bad":{"enabled":"false"}}}}}),
-        json!({"result":{"config":{"mcp_servers":{"":{}}}}}),
-        json!({"result":{"config":{"mcp_servers":{"bad.name":{}}}}}),
-        json!({"result":{"config":{"mcp_servers":{"bad.name":{"enabled":true}}}}}),
-    ] {
-        let (server, provider) = setup();
+async fn malformed_default_effort_cannot_trigger_compatibility_mode() {
+    for effort in [json!(" "), json!(false), json!({})] {
+        let (server, provider) = setup_with(json!({"auto_start": false}));
         let serve = async {
             let mut peer = server.connect().await;
-            let read = peer.read("config/read").await;
-            response["id"] = read["id"].clone();
-            peer.send(response).await;
-            // The connection must close before any thread RPC.
-            if let Some(Ok(frame)) = peer.0.next().await {
-                assert!(frame.is_close(), "unexpected RPC: {frame:?}");
-            }
+            peer.start_route("probe", "test", None, |reply| {
+                reply
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("isolatedDynamicTools");
+                reply["reasoningEffort"] = effort;
+            })
+            .await;
+            assert!(matches!(
+                peer.0.next().await,
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
         };
         let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(provider.generate_content(request()), serve)
         })
         .await
         .unwrap();
-        assert!(format!("{:#}", result.unwrap_err()).contains("MCP"));
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("invalid Codex reasoning effort"));
+    }
+}
+
+#[tokio::test]
+async fn denied_or_malformed_isolation_stops_before_sending_input() {
+    for confirmation in [json!(false), Value::Null, json!("true")] {
+        let (server, provider) = setup();
+        let mut req = request();
+        if confirmation.is_null() {
+            // Reject malformed replies before even a long prompt's first injection.
+            req.tools = None;
+            req.system = Some("original-system".repeat(80_000));
+        }
+        let serve = async {
+            let mut peer = server.connect().await;
+            peer.start("a", |reply| {
+                reply["isolatedDynamicTools"] = confirmation;
+            })
+            .await;
+            if let Some(Ok(frame)) = peer.0.next().await {
+                assert!(
+                    frame.is_close(),
+                    "unexpected RPC after unconfirmed isolation"
+                );
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(provider.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(classify_ai_error(&error), AiErrorClass::Fatal);
+        assert!(format!("{error:#}").contains("upgrade Codex and restart the daemon"));
     }
 }
 
@@ -5801,7 +7289,16 @@ async fn simultaneous_stages_get_independent_threads() {
 
 #[tokio::test]
 async fn changed_prefix_or_tools_require_a_new_full_prompt() {
-    for edit in ["history", "system", "tools", "stage", "reply", "call_id"] {
+    for edit in [
+        "history",
+        "system",
+        "tools",
+        "schema",
+        "description",
+        "stage",
+        "reply",
+        "call_id",
+    ] {
         let (server, provider) = setup();
         let client = async {
             let mut req = follow_up(&provider).await;
@@ -5809,6 +7306,10 @@ async fn changed_prefix_or_tools_require_a_new_full_prompt() {
                 "history" => req.messages[0].content = Some("updated-question".into()),
                 "system" => req.system = Some("updated-system".into()),
                 "tools" => req.tools = None,
+                "schema" => {
+                    req.tools.as_mut().unwrap()[0].parameters["required"] = json!(["object"]);
+                }
+                "description" => req.tools.as_mut().unwrap()[0].description.push_str(" HEAD"),
                 "stage" => req.conversation_id = Some(Uuid::new_v4()),
                 "reply" => req.messages[1].content = Some("different-answer".into()),
                 "call_id" => req.messages[2].tool_call_id = Some("other".into()),
@@ -5824,7 +7325,7 @@ async fn changed_prefix_or_tools_require_a_new_full_prompt() {
                 assert_eq!(cancel["params"]["turnId"], "one");
                 first.reply(&cancel, json!({})).await;
             }
-            let mut second = server.connect_api(edit != "tools").await;
+            let mut second = server.connect().await;
             second.start("b", |_| {}).await;
             let next = second.read("turn/start").await;
             let prompt = next["params"]["input"][0]["text"].as_str().unwrap();
@@ -5887,7 +7388,7 @@ async fn dropping_before_submission_does_not_start_a_turn() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         // On the single-thread runtime, drop the caller after its first
@@ -5991,7 +7492,7 @@ async fn dropping_an_active_turn_interrupts_it_before_releasing_shutdown() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let pending = tokio::spawn(thread.unwrap().run_until(
@@ -6130,7 +7631,7 @@ async fn unknown_termination_cannot_trigger_session_feedback() {
 
     let (server, provider) = setup();
     let serve = async {
-        let mut peer = server.connect_api(false).await;
+        let mut peer = server.connect().await;
         peer.start("a", |_| {}).await;
         let start = peer.read("turn/start").await;
         peer.ack(&start, "one").await;
@@ -6383,8 +7884,11 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
         "half-close",
         "notLoaded",
         "active",
+        "systemError",
         "closed",
         "settings",
+        "agent-item",
+        "other-turn-tool-item",
         "request",
         "missing-id",
         "unknown",
@@ -6400,6 +7904,12 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
                 _ => peer.send(match close {
                     "closed" => json!({"method":"thread/closed","params":{"threadId":"a"}}),
                     "settings" => json!({"method":"thread/settings/updated","params":{"threadId":"a"}}),
+                    "agent-item" => json!({"method":"item/completed","params":{
+                        "threadId":"a","turnId":"one","item":{"type":"agentMessage","id":"m1"}
+                    }}),
+                    "other-turn-tool-item" => json!({"method":"item/completed","params":{
+                        "threadId":"a","turnId":"other","item":{"type":"dynamicToolCall","id":"c1"}
+                    }}),
                     "request" => json!({"id": 5, "method":"thread/closed","params":{"threadId":"b"}}),
                     "missing-id" => json!({"method":"thread/status/changed","params":{"status":{"type":"idle"}}}),
                     "unknown" => json!({"method":"unknown","params":{"threadId":"b"}}),
@@ -6422,6 +7932,48 @@ async fn unusable_parked_thread_starts_a_fresh_thread_before_submission() {
 }
 
 #[tokio::test]
+async fn parked_socket_handoff_traces_pre_reclaim_not_idle_frame() {
+    let (log, _guard, _other) = capture_log_with("warn,sashiko::ai::wait=debug");
+    let conversation = Uuid::new_v4();
+    timeout(Duration::from_secs(5), async {
+        let (server, provider) = setup();
+        let daemon = provider.connector.resolve().await.unwrap();
+        let route = provider.routes.lock().unwrap()[0].clone();
+        let (thread, mut peer) = tokio::join!(
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
+            server.thread("a")
+        );
+        let parked = thread.unwrap().park();
+        peer.send(json!({
+            "method": "item/completed",
+            "params": {"threadId": "a", "turnId": "other", "item": {"type": "dynamicToolCall"}}
+        }))
+        .await;
+        assert!(matches!(
+            peer.0.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        let result = parked.resume(&route, true, Some(conversation)).await;
+        assert_eq!(result.err(), Some("socket_not_idle"));
+    })
+    .await
+    .unwrap();
+    let events: Vec<Value> = fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("socket_handoff "))
+        .map(|(_, record)| serde_json::from_str(record).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["conversation"], json!(conversation));
+    assert_eq!(events[0]["thread"], "a");
+    assert_eq!(events[0]["outcome"], "socket_not_idle");
+    assert_eq!(events[0]["phase"], "reader_reclaim");
+    assert_eq!(events[0]["other_frames"], 1);
+    assert_eq!(events[0]["last_frame"], "item/completed");
+}
+
+#[tokio::test]
 async fn parked_socket_probe_progresses_while_other_stages_occupy_the_caller() {
     use futures_util::FutureExt;
 
@@ -6429,7 +7981,7 @@ async fn parked_socket_probe_progresses_while_other_stages_occupy_the_caller() {
     let daemon = provider.connector.resolve().await.unwrap();
     let route = provider.routes.lock().unwrap()[0].clone();
     let (thread, mut peer) = tokio::join!(
-        Thread::start(&daemon.path, &route, &TEST_TOOLS),
+        Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
         server.thread("a")
     );
     let parked = thread.unwrap().park();
@@ -6455,7 +8007,7 @@ async fn cancelling_parked_socket_probe_releases_the_socket() {
     let daemon = provider.connector.resolve().await.unwrap();
     let route = provider.routes.lock().unwrap()[0].clone();
     let (thread, mut peer) = tokio::join!(
-        Thread::start(&daemon.path, &route, &TEST_TOOLS),
+        Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
         server.thread("a")
     );
     let mut resume = Box::pin(thread.unwrap().park().resume(&route, true, None));
@@ -6485,7 +8037,7 @@ async fn parked_socket_handoff_bounds_partial_frames() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let parked = thread.unwrap().park();
@@ -6536,7 +8088,7 @@ async fn parked_socket_handoff_traces_matching_pong() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         let parked = thread.unwrap().park();
@@ -6573,7 +8125,7 @@ async fn idle_probe_accepts_unsolicited_pong_backlog() {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
         let (thread, mut peer) = tokio::join!(
-            Thread::start(&daemon.path, &route, &TEST_TOOLS),
+            Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone),
             server.thread("a")
         );
         // Only the probe should consume these frames, not a parked reader.
@@ -6583,14 +8135,17 @@ async fn idle_probe_accepts_unsolicited_pong_backlog() {
             .await
             .unwrap();
         let mut thread = thread.unwrap();
-        let (result, ()) = tokio::join!(thread.check_idle(None), async {
-            let ping = peer.0.next().await.unwrap().unwrap();
-            let Message::Ping(data) = ping else {
-                panic!("expected ping");
-            };
-            peer.0.send(Message::Pong(data)).await.unwrap();
-        });
-        assert_eq!(result, Ok(()));
+        let (result, ()) = tokio::join!(
+            thread.check_idle(protocol::IdleCheck::Parked(None)),
+            async {
+                let ping = peer.0.next().await.unwrap().unwrap();
+                let Message::Ping(data) = ping else {
+                    panic!("expected ping");
+                };
+                peer.0.send(Message::Pong(data)).await.unwrap();
+            }
+        );
+        result.unwrap();
     })
     .await
     .unwrap();
@@ -6690,7 +8245,7 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     let client = async {
         let daemon = provider.connector.resolve().await.unwrap();
         let route = provider.routes.lock().unwrap()[0].clone();
-        let thread = Thread::start(&daemon.path, &route, &TEST_TOOLS)
+        let thread = Thread::start(&daemon.path, &route, &TEST_TOOLS, ThreadMode::Standalone)
             .await
             .unwrap();
         let mut trace = Attempt::new(&route, &request());
@@ -6752,4 +8307,467 @@ async fn shutdown_waits_for_a_delayed_ack_before_interrupting() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["wait_id"], Value::Null);
     assert_eq!(records[0]["input"], 140);
+}
+
+#[tokio::test]
+async fn oversized_prompt_injects_prefix_chunks_before_turn_start() {
+    let (log, _guard, _other) = capture_log_with("debug,sashiko::ai::wait=debug");
+    let (server, provider) = setup();
+    let stage = Uuid::new_v4();
+    let block = format!("{}\n", "x".repeat(4000));
+    let mut req = request();
+    req.conversation_id = Some(stage);
+    req.tools = None;
+    req.messages = vec![
+        crate::ai::AiMessage {
+            role: AiRole::User,
+            content: Some(block.repeat(120)),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        crate::ai::AiMessage {
+            role: AiRole::Assistant,
+            content: Some("checked first batch".into()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        crate::ai::AiMessage {
+            role: AiRole::User,
+            content: Some(format!("{}final-question", block.repeat(290))),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ];
+    let (expected_turns, _) = build_thread_prompt(&req);
+    assert!(
+        expected_turns.chars().count() > 1_048_576,
+        "test prompt must exceed Codex's turn/start character limit"
+    );
+
+    let serve = async {
+        let mut peer = server.connect().await;
+        peer.start("oversized", |_| {}).await;
+        let mut seen = String::new();
+        let mut injected = 0usize;
+        let turn = loop {
+            let msg = peer.read_any().await;
+            match msg["method"].as_str() {
+                Some("thread/inject_items") => {
+                    injected += 1;
+                    assert_eq!(msg["params"]["threadId"], "oversized");
+                    let items = msg["params"]["items"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0]["type"], "message");
+                    assert_eq!(items[0]["role"], "user");
+                    assert_eq!(items[0]["content"][0]["type"], "input_text");
+                    let chunk = items[0]["content"][0]["text"].as_str().unwrap();
+                    assert!(!chunk.is_empty() && chunk.len() <= 512 * 1024);
+                    seen.push_str(chunk);
+                    peer.reply(&msg, json!({})).await;
+                }
+                Some("turn/start") => break msg,
+                other => panic!("unexpected method {other:?}"),
+            }
+        };
+        assert!(injected >= 2);
+        assert_eq!(turn["params"]["model"], "test");
+        assert_eq!(turn["params"]["effort"], "medium");
+        assert_eq!(turn["params"]["input"][0]["type"], "text");
+        let tail = turn["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(!tail.is_empty() && tail.chars().count() <= 1_048_576);
+        seen.push_str(tail);
+        assert_eq!(seen, expected_turns);
+        peer.ack(&turn, "t1").await;
+        peer.answer("oversized", "t1", "completed-oversized").await;
+        peer.event(
+            "oversized",
+            "t1",
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"total":{"inputTokens":200,"outputTokens":10}}}),
+        )
+        .await;
+        peer.done("oversized", "t1").await;
+    };
+
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(provider.generate_content(req), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result.unwrap().content.as_deref(),
+        Some("completed-oversized")
+    );
+    assert!(!waits(&log, "thread/inject_items").is_empty());
+}
+
+#[tokio::test]
+async fn long_synthesis_accepts_only_its_interrupted_tools_during_injection() {
+    for matching in [true, false] {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider) = setup();
+        timeout(Duration::from_secs(10), async {
+            let (mut req, (mut peer, rpc)) = tokio::join!(final_request(&provider), async {
+                let mut peer = server.thread("a").await;
+                let rpc = tool_call(&mut peer).await;
+                (peer, rpc)
+            });
+            req.messages[2].content = Some("x".repeat(1_100_000));
+            let serve = async {
+                let cancel = peer.read("turn/interrupt").await;
+                peer.reply(&cancel, json!({})).await;
+                peer.event(
+                    "a",
+                    "one",
+                    "turn/completed",
+                    json!({"turn":{"id":"one","status":"interrupted"}}),
+                )
+                .await;
+                let inject = peer.read("thread/inject_items").await;
+                tool_usage(&mut peer).await;
+                peer.event(
+                    "a",
+                    "one",
+                    "serverRequest/resolved",
+                    json!({"requestId":rpc}),
+                )
+                .await;
+                peer.reply(&inject, json!({})).await;
+                tool_usage(&mut peer).await;
+                peer.event(
+                    "a",
+                    if matching { "one" } else { "other" },
+                    "item/completed",
+                    json!({"item":{"type":"dynamicToolCall"}}),
+                )
+                .await;
+                if matching {
+                    let turn = peer.read("turn/start").await;
+                    peer.ack(&turn, "two").await;
+                    peer.answer("a", "two", "ok").await;
+                    peer.done("a", "two").await;
+                } else {
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    assert!(matches!(
+                        peer.0.next().await,
+                        None | Some(Err(_) | Ok(Message::Close(_)))
+                    ));
+                }
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let generate = crate::ai::FAILED_USAGE.scope(
+                Arc::new(move |model, usage| tx.send((model, usage)).unwrap()),
+                provider.generate_content(req),
+            );
+            let (result, ()) = tokio::join!(generate, serve);
+            if matching {
+                let answer = result.unwrap();
+                assert_eq!(answer.content.as_deref(), Some("ok"));
+                assert_eq!(answer.usage.unwrap().total_tokens, 45);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("not idle"));
+                let (model, usage) = rx.try_recv().unwrap();
+                assert_eq!(model, "test");
+                assert_eq!(usage.total_tokens, 45);
+                let records = usage_records(&log);
+                assert_eq!(records.len(), 3);
+                assert_eq!(records[1]["input_kind"], "interrupt");
+                assert_eq!(records[2]["outcome"], "setup_error");
+            }
+            assert!(rx.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn final_injection_probe_runs_on_the_sender_and_observes_cancellation() {
+    for case in ["closed", "cancel", "shutdown"] {
+        timeout(Duration::from_secs(5), async {
+            let (thread, mut peer, attempt, _) = stream_thread().await;
+            let stop = tokio::sync::watch::Sender::new(false);
+            let mut caller =
+                Box::pin(thread.run_until("x".repeat(1_100_000), attempt, stop.subscribe()));
+            tokio::select! {
+                _ = &mut caller => panic!("request finished before final probe"),
+                _ = async {
+                    let chunk = peer.read("thread/inject_items").await;
+                    peer.reply(&chunk, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                } => {}
+            }
+            // Stop polling the caller. Only the sender can now see closure
+            // or cancellation and discard the thread without sending input.
+            if case == "cancel" {
+                drop(caller);
+                peer.expect_close_after_terminal().await;
+            } else {
+                let expected = if case == "shutdown" {
+                    stop.send(true).unwrap();
+                    "shutting down"
+                } else {
+                    peer.send(json!({"method":"thread/closed","params":{"threadId":"a"}}))
+                        .await;
+                    "not idle"
+                };
+                peer.expect_close_after_terminal().await;
+                let err = caller.await.err().unwrap();
+                assert!(err.to_string().contains(expected), "{err:#}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn prefix_injection_accepts_delayed_confirmation_of_selected_settings() {
+    timeout(Duration::from_secs(5), async {
+        let (mut thread, mut peer, _, mut route) = stream_thread().await;
+        route.effort = Some("high".into());
+        let select = thread.select_route(&route, None, true, protocol::shutdown_signal());
+        let (selected, ()) = tokio::join!(select, async {
+            let update = peer.read("thread/settings/update").await;
+            peer.reply(&update, json!({})).await;
+        });
+        selected.unwrap();
+        // The notification is independent of the settings RPC reply.
+        let event = json!({"method":"thread/settings/updated","params":{
+            "threadId":"a","threadSettings":{"model":"test","effort":"high"}
+        }});
+        peer.send(event.clone()).await;
+        let attempt = Attempt::new(&route, &request());
+        let (reply, ()) = tokio::join!(thread.run("x".repeat(1_100_000), attempt), async {
+            let chunk = peer.read("thread/inject_items").await;
+            peer.send(event.clone()).await;
+            peer.reply(&chunk, json!({})).await;
+            peer.send(event).await;
+            let start = peer.read("turn/start").await;
+            assert_eq!(start["params"]["effort"], "high");
+            peer.ack(&start, "next").await;
+            peer.answer("a", "next", "ok").await;
+            peer.done("a", "next").await;
+        });
+        reply.unwrap().1.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_prefix_injection_discards_the_partial_thread() {
+    use crate::ai::concurrency_limited_provider::ConcurrencyLimitedProvider;
+
+    for (after_append, expected) in [
+        (false, "thread/inject_items timed out"),
+        (true, "prompt injection validation timed out"),
+    ] {
+        let (server, provider) = setup();
+        let provider = Arc::new(provider);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let limited = ConcurrencyLimitedProvider::new(provider.clone(), permits.clone());
+        let mut req = request();
+        let stage = req.conversation_id.unwrap();
+        req.messages[0].content = Some("x".repeat(1_100_000));
+        let serve = async {
+            let mut peer = server.thread("partial").await;
+            let append = peer.read("thread/inject_items").await;
+            if after_append {
+                peer.reply(&append, json!({})).await;
+                assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+            }
+            // Keep the socket open without flushing an automatic pong.
+            assert_eq!(permits.available_permits(), 0);
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            peer
+        };
+        let (result, mut peer) = timeout(Duration::from_secs(40), async {
+            tokio::join!(limited.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        tokio::time::resume();
+        let err = result.unwrap_err();
+        assert!(matches!(
+            classify_ai_error(&err),
+            AiErrorClass::Transient { .. }
+        ));
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert_eq!(permits.available_permits(), 1);
+        assert!(
+            provider
+                .connector
+                .resolve()
+                .await
+                .unwrap()
+                .take(stage)
+                .is_none()
+        );
+        let next = timeout(Duration::from_secs(2), peer.0.next())
+            .await
+            .unwrap();
+        assert!(matches!(next, None | Some(Err(_) | Ok(Message::Close(_)))));
+    }
+}
+
+#[tokio::test]
+async fn failed_prefix_injection_drops_thread_without_starting_turn() {
+    for failure in [
+        "unsupported",
+        "partial",
+        "stale",
+        "effort",
+        "after-first",
+        "after-last",
+        "after-effort",
+        "after-missing-effort",
+        "after-pong",
+        "closed",
+        "active",
+        "disconnect",
+    ] {
+        let (log, _guard, _other) = capture_log();
+        let (server, provider) = setup();
+        let mut req = request();
+        let stage = req.conversation_id.unwrap();
+        req.tools = None;
+        req.messages[0].content = Some("y".repeat(1_700_000));
+
+        let serve = async {
+            let mut peer = server.connect().await;
+            peer.start("broken-inject", |_| {}).await;
+            if !matches!(failure, "unsupported" | "after-first") {
+                let first = peer.read("thread/inject_items").await;
+                peer.reply(&first, json!({})).await;
+            }
+            let inject = peer.read("thread/inject_items").await;
+            match failure {
+                "disconnect" => {
+                    peer.reply(&inject, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    return;
+                }
+                "closed" | "active" => {
+                    let method = if failure == "closed" {
+                        "thread/closed"
+                    } else {
+                        "thread/status/changed"
+                    };
+                    peer.send(json!({"method":method,"params":{
+                        "threadId":"broken-inject","status":{"type":"active"}
+                    }}))
+                    .await;
+                }
+                "after-pong" => {
+                    peer.reply(&inject, json!({})).await;
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                    peer.0.flush().await.unwrap(); // Send the automatic pong first.
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":{"model":"other"}
+                    }}))
+                    .await;
+                }
+                "after-first" | "after-last" | "after-effort" | "after-missing-effort" => {
+                    peer.reply(&inject, json!({})).await;
+                    let settings = match failure {
+                        "after-effort" => json!({"model":"test","effort":"low"}),
+                        "after-missing-effort" => json!({"model":"test"}),
+                        _ => json!({"model":"other","effort":"medium"}),
+                    };
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":settings
+                    }}))
+                    .await;
+                    // No subsequent chunk or turn/start may pass the probe.
+                    assert!(peer.0.next().await.unwrap().unwrap().is_ping());
+                }
+                "stale" => {
+                    // Seeing the expected effort later cannot disambiguate
+                    // an earlier update that omitted it.
+                    for settings in [json!({"model":"test"}), json!({"effort":"medium"})] {
+                        peer.send(json!({"method":"thread/settings/updated","params":{
+                            "threadId":"broken-inject","threadSettings":settings
+                        }}))
+                        .await;
+                    }
+                    peer.reply(&inject, json!({})).await;
+                }
+                "effort" => {
+                    peer.send(json!({"method":"thread/settings/updated","params":{
+                        "threadId":"broken-inject","threadSettings":{"effort":"low"}
+                    }}))
+                    .await
+                }
+                _ => {
+                    peer.send(json!({
+                        "id": inject["id"],
+                        "error": {"code": -32601, "message": "Method not found"}
+                    }))
+                    .await
+                }
+            }
+            assert!(matches!(
+                peer.0.next().await,
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(provider.generate_content(req), serve)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        if failure == "disconnect" {
+            assert!(
+                matches!(classify_ai_error(&error), AiErrorClass::Transient { .. }),
+                "{error:#}"
+            );
+        } else if matches!(failure, "closed" | "active") {
+            assert!(matches!(classify_ai_error(&error), AiErrorClass::Fatal));
+            assert!(
+                error
+                    .to_string()
+                    .contains("not idle during prompt injection"),
+                "{error:#}"
+            );
+        } else if failure == "stale" {
+            assert!(
+                error
+                    .to_string()
+                    .contains("settings changed during prompt injection"),
+                "{error:#}"
+            );
+        } else if failure == "effort" {
+            assert!(format!("{error:#}").contains("reasoning effort"));
+        } else if failure.starts_with("after-") {
+            assert!(
+                error
+                    .to_string()
+                    .contains("not idle after prompt injection"),
+                "{error:#}"
+            );
+        }
+        assert!(
+            provider
+                .connector
+                .resolve()
+                .await
+                .unwrap()
+                .take(stage)
+                .is_none()
+        );
+        let records = usage_records(&log);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["outcome"], "setup_error");
+        assert_eq!(records[0]["thread"], "broken-inject");
+    }
 }

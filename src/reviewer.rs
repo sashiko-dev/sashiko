@@ -4968,7 +4968,7 @@ async fn generate_for_worker(
     provider: &dyn AiProvider,
     request: &AiRequest,
     endpoint: Option<Value>,
-    context_tag: String,
+    system_prefix: Option<usize>,
 ) -> Result<AiResponse> {
     let endpoint = if provider.uses_agent_tools() {
         endpoint
@@ -4989,8 +4989,11 @@ async fn generate_for_worker(
     {
         anyhow::bail!("missing session tool bridge");
     }
-    let generation =
-        crate::ai::LOG_CONTEXT.scope(context_tag, provider.generate_content(request.clone()));
+    let generation = crate::ai::LOG_CONTEXT.scope(
+        request.context_tag.clone().unwrap_or_default(),
+        provider.generate_content(request.clone()),
+    );
+    let generation = crate::ai::session::SYSTEM_PREFIX.scope(system_prefix, generation);
     match endpoint {
         Some(endpoint) => {
             crate::ai::agent_tools::ENDPOINT
@@ -5432,6 +5435,8 @@ async fn run_review_tool_with_cmd_and_overrides(
                                         let tx_id = json_msg.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                         let payload = json_msg["payload"].clone();
                                         let endpoint = json_msg.get("agent_tools").cloned();
+                                        let system_prefix = json_msg["system_prefix"].as_u64()
+                                            .and_then(|end| usize::try_from(end).ok());
                                         let conversation_stop = payload.get("conversation_id")
                                             .and_then(|id| serde_json::from_value::<uuid::Uuid>(id.clone()).ok())
                                             .map(|id| conversations.track(id));
@@ -5465,9 +5470,8 @@ async fn run_review_tool_with_cmd_and_overrides(
                                                 }
                                             }
 
-                                            let ctx_tag = req.context_tag.clone().unwrap_or_default();
                                             let generation = crate::ai::FAILED_USAGE.scope(report_failure, generate_for_worker(
-                                                provider_clone.as_ref(), &req, endpoint, ctx_tag,
+                                                provider_clone.as_ref(), &req, endpoint, system_prefix,
                                             ));
                                             let resp_payload = match conversation_stop {
                                                 Some(stop) => tokio::select! {
@@ -9558,12 +9562,11 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             "port": 1234,
             "secret": "60cfa6ac-2ae8-4fc0-b463-81e150968243"
         });
-        let reply =
-            generate_for_worker(&provider, &request, Some(endpoint.clone()), String::new()).await?;
+        let reply = generate_for_worker(&provider, &request, Some(endpoint.clone()), None).await?;
         assert_eq!(reply.content.as_deref(), Some("ok"));
         assert!(crate::ai::agent_tools::ENDPOINT.try_with(|_| ()).is_err());
         assert!(
-            generate_for_worker(&provider, &request, None, String::new())
+            generate_for_worker(&provider, &request, None, None)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -9571,7 +9574,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
         );
         let bad = json!({"port": 0, "secret": endpoint["secret"]});
         assert!(
-            generate_for_worker(&provider, &request, Some(bad), String::new())
+            generate_for_worker(&provider, &request, Some(bad), None)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -9612,7 +9615,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             &provider,
             &AiRequest::default(),
             Some(json!({"invalid":true})),
-            String::new(),
+            None,
         )
         .await?;
         Ok(())
@@ -9875,6 +9878,10 @@ exit 0
         #[async_trait]
         impl AiProvider for RoutedProvider {
             async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+                assert_eq!(
+                    crate::ai::session::SYSTEM_PREFIX.get(),
+                    (request.context_tag.as_deref() == Some("routed")).then_some(5)
+                );
                 if request.context_tag.as_deref() == Some("error") {
                     crate::ai::report_failed_usage("primary".into(), usage(4, 1, 2));
                     crate::ai::report_failed_usage("fallback".into(), usage(2, 1, 1));
@@ -9919,7 +9926,7 @@ exit 0
 
         let script = r#"#!/bin/bash
 read -r input || exit 1
-echo '{"type":"ai_request","tx_id":1,"payload":{"messages":[],"context_tag":"routed"}}'
+echo '{"type":"ai_request","tx_id":1,"system_prefix":5,"payload":{"system":"guide patch","messages":[],"context_tag":"routed"}}'
 read -r first || exit 1
 echo '{"type":"ai_request","tx_id":2,"payload":{"messages":[],"context_tag":"direct"}}'
 read -r second || exit 1

@@ -903,11 +903,7 @@ impl AiProvider for StdioClaudeClient {
 
         let registry = crate::ai::ipc_registry();
         let tx_id = registry.next_id();
-        let envelope = serde_json::json!({
-            "type": "ai_request",
-            "tx_id": tx_id,
-            "payload": request
-        });
+        let envelope = super::request_envelope(tx_id, &request);
 
         let line = serde_json::to_string(&envelope)?;
         let (tx, rx) = tokio::sync::oneshot::channel();

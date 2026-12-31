@@ -36,6 +36,20 @@ pub(super) struct Tokens {
 }
 
 impl Tokens {
+    pub fn has_progress(self) -> bool {
+        self.input != 0 || self.output != 0
+    }
+
+    /// Repeated snapshots may fill gaps, but must not replace known
+    /// counters or mix details from two different calls.
+    pub fn fill_missing(&mut self, other: Self) {
+        if self.input == other.input && self.output == other.output {
+            self.cached = self.cached.or(other.cached);
+            self.written = self.written.or(other.written);
+            self.reasoning = self.reasoning.or(other.reasoning);
+        }
+    }
+
     pub fn parse(value: &Value) -> Option<Self> {
         let count = |key: &str| {
             let n = value.get(key)?.as_u64()?;
@@ -487,7 +501,7 @@ impl VisibleTrace {
 /// the caller drops its future. Unknown counters are not zero-cost calls.
 pub(super) struct Attempt {
     start: Instant,
-    model: String,
+    pub model: String,
     pub program: Option<super::CyberTier>,
     pub has_next_route: bool,
     // The daemon may report an account default even when the route
@@ -527,27 +541,52 @@ impl Attempt {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || b"[ps: ]".contains(&b))
         });
+        let mut attempt = Self::start(
+            request.conversation_id,
+            context.map(str::to_owned),
+            match request.messages.last().map(|m| &m.role) {
+                Some(AiRole::Tool) => "tool_result",
+                Some(AiRole::User) if request.messages.len() > 1 => "follow_up",
+                _ => "initial",
+            },
+        );
+        attempt.model.clone_from(&provider.model);
+        attempt.program = provider.pass_cyber_tier.then_some(provider.cyber_tier);
+        attempt.requested_effort.clone_from(&provider.effort);
+        attempt
+    }
+
+    // The tool was already published. Charge any later progress to its
+    // owner, even if the caller abandons synthesis during the interrupt.
+    pub fn interruption(&self) -> Self {
+        let mut attempt = Self::start(self.conversation, self.context.clone(), "interrupt");
+        attempt.charges.clone_from(&self.charges);
+        attempt.outcome = "interrupted";
+        attempt
+    }
+
+    fn start(
+        conversation: Option<Uuid>,
+        context: Option<String>,
+        input_kind: &'static str,
+    ) -> Self {
         Self {
             start: Instant::now(),
-            model: provider.model.clone(),
-            program: provider.pass_cyber_tier.then_some(provider.cyber_tier),
+            model: String::new(),
+            program: None,
             has_next_route: false,
-            requested_effort: provider.effort.clone(),
+            requested_effort: None,
             observed_effort: None,
-            conversation: request.conversation_id,
+            conversation,
             thread_id: None,
             turn_id: None,
-            context: context.map(str::to_owned),
+            context,
             wait_id: None,
             trace_stream: std::env::var_os("SASHIKO_CODEX_TRACE_STREAM").is_some_and(|v| v == "1"),
             trace_messages: std::env::var_os("SASHIKO_CODEX_TRACE_MESSAGES")
                 .is_some_and(|v| v == "1"),
             stream: Stream::default(),
-            input_kind: match request.messages.last().map(|m| &m.role) {
-                Some(AiRole::Tool) => "tool_result",
-                Some(AiRole::User) if request.messages.len() > 1 => "follow_up",
-                _ => "initial",
-            },
+            input_kind,
             prompt_bytes: 0,
             warm_wait_ms: 0,
             warm_group: None,
@@ -563,12 +602,16 @@ impl Attempt {
         }
     }
 
-    // Publish before waking a tool caller, or on drop for a final result.
-    pub fn account(&mut self) {
-        let Some(charges) = self.charges.take() else {
-            return;
+    // Serialize delivery with RequestUsage::finish. A cancelled send
+    // leaves the charge with the actor until cleanup has drained usage.
+    pub fn account_if(&mut self, deliver: impl FnOnce() -> bool) -> bool {
+        let Some(charges) = &self.charges else {
+            return deliver();
         };
-        let mut charges = lock_unpoisoned(&charges);
+        let mut charges = lock_unpoisoned(charges);
+        if !deliver() {
+            return false;
+        }
         let usage = self.tokens.map(Tokens::usage);
         if let Some(count) = &usage {
             charges.total.get_or_insert_default().accumulate(count);
@@ -584,6 +627,9 @@ impl Attempt {
             self.model.clone()
         };
         charges.by_model.push((model, usage.unwrap_or_default()));
+        drop(charges);
+        self.charges = None;
+        true
     }
 
     fn messages_enabled(&self) -> bool {
@@ -591,16 +637,22 @@ impl Attempt {
             && tracing::enabled!(target: "sashiko::ai::codex_messages", tracing::Level::TRACE)
     }
 
-    pub async fn encode_start(&self, request: Value) -> Result<String, JoinError> {
+    pub async fn encode_input(&self, request: Value) -> Result<String, JoinError> {
         let trace = self
             .messages_enabled()
             .then(|| (self.conversation, self.model.clone()));
         trace_blocking(move || {
             if let Some((conversation, model)) = trace {
                 let params = &request["params"];
+                let method = &request["method"];
+                let text = if method == "thread/inject_items" {
+                    &params["items"][0]["content"][0]["text"]
+                } else {
+                    &params["input"][0]["text"]
+                };
                 tracing::trace!(target: "sashiko::ai::codex_messages", "codex_message {}", json!({
                     "conversation": conversation, "thread": params["threadId"], "request_id": request["id"],
-                    "model": model, "seq": 0, "event": "turn/start", "text": params["input"][0]["text"],
+                    "model": model, "seq": 0, "event": method, "text": text,
                 }));
             }
             request.to_string()
@@ -662,7 +714,10 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.account();
+        if self.input_kind == "interrupt" && self.tokens.is_none() {
+            return;
+        }
+        self.account_if(|| true);
         tracing::debug!(target: "sashiko::ai::usage", "codex_usage {}", self.record());
     }
 }

@@ -23,7 +23,7 @@ pub(super) use parent::CacheParent;
 use turn::Turn;
 
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,7 @@ use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error as WsError, Message, error::ProtocolError, protocol::WebSocketConfig},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
 use super::{Attempt, CodexRoute, CyberTier, ModelSnapshot, Tokens, lock_unpoisoned};
@@ -52,7 +53,51 @@ use crate::utils::{redact_secret, utf8_prefix};
 
 const SETUP: Duration = Duration::from_secs(30);
 const CLEANUP: Duration = Duration::from_secs(2);
+const CLEANUP_SLACK: Duration = Duration::from_secs(1);
 const BLOCKING_JSON: usize = 64 * 1024;
+// Codex validates turn/start in Unicode scalar values. The injection
+// chunk size is a byte budget, not a limit on ordinary prompts.
+const MAX_TURN_INPUT_CHARS: usize = 1 << 20;
+const INJECT_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_DISABLED_TOOL_REJECTIONS: usize = 8;
+const DISABLED_TOOL_LIMIT: &str = "Codex repeatedly called tools after tools were disabled";
+const DISABLED_TOOL_REPLY: &str = r#"{"error":"Tools are disabled on this turn. Do not call any tools; provide your final response directly."}"#;
+
+fn split_turn_input(prompt: &str) -> (Vec<&str>, &str) {
+    split_turn_input_with_limits(prompt, MAX_TURN_INPUT_CHARS, INJECT_CHUNK_BYTES)
+}
+
+fn split_turn_input_with_limits(
+    prompt: &str,
+    max_turn_chars: usize,
+    chunk_bytes: usize,
+) -> (Vec<&str>, &str) {
+    debug_assert!(chunk_bytes >= 4 && chunk_bytes <= max_turn_chars);
+    if prompt.len() <= max_turn_chars {
+        return (Vec::new(), prompt);
+    }
+    let mut chunks = Vec::new();
+    let mut rest = prompt;
+    let mut remaining = prompt.chars().count();
+    while remaining > max_turn_chars {
+        let end = rest.floor_char_boundary(chunk_bytes);
+        let prefix = &rest[..end];
+        let min_split = prefix.ceil_char_boundary(end / 2);
+        let split = prefix[min_split..]
+            .rfind("\n\n")
+            .map(|pos| min_split + pos + 2)
+            .or_else(|| {
+                prefix[min_split..]
+                    .rfind('\n')
+                    .map(|pos| min_split + pos + 1)
+            })
+            .unwrap_or(end);
+        remaining -= rest[..split].chars().count();
+        chunks.push(&rest[..split]);
+        rest = &rest[split..];
+    }
+    (chunks, rest)
+}
 
 fn progress_timeout(deadline: Option<Instant>) -> Duration {
     deadline
@@ -104,7 +149,7 @@ pub(super) async fn drain(stop: &watch::Sender<bool>) {
     stop.send_replace(true);
     // A submitted turn may still need its start acknowledgement before
     // we can name it in turn/interrupt.
-    if timeout(SETUP + CLEANUP + Duration::from_secs(1), stop.closed())
+    if timeout(SETUP + CLEANUP + CLEANUP_SLACK, stop.closed())
         .await
         .is_err()
     {
@@ -134,8 +179,45 @@ impl std::fmt::Display for StaleSocket {
 pub(super) struct Client {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
-    experimental: bool,
     home: Option<PathBuf>,
+    // A confirmed interrupt can still have usage in flight on this socket.
+    interrupted_usage: Option<Box<InterruptedUsage>>,
+}
+
+struct InterruptedUsage {
+    attempt: Attempt,
+    billed: Option<Tokens>,
+    latest: Option<Tokens>,
+}
+
+impl InterruptedUsage {
+    fn observe(&mut self, event: &Value) -> bool {
+        let p = &event["params"];
+        if event["method"] != "thread/tokenUsage/updated"
+            || event.get("id").is_some()
+            || p["threadId"].as_str() != self.attempt.thread_id.as_deref()
+            || p["turnId"].as_str() != self.attempt.turn_id.as_deref()
+            || p.get("turn").is_some()
+        {
+            return false;
+        }
+        if turn::update_usage(
+            &mut self.latest,
+            &mut self.attempt.last_call,
+            &p["tokenUsage"],
+        )
+        .is_none()
+        {
+            return false;
+        }
+        // Keep one charge for all late snapshots, relative to what was
+        // published when the interrupt completed, not to the last update.
+        self.attempt.tokens = self
+            .latest
+            .and_then(|total| total.since(self.billed))
+            .filter(|n| n.has_progress());
+        true
+    }
 }
 
 fn transient(message: impl Into<String>) -> anyhow::Error {
@@ -222,6 +304,30 @@ struct ProgramRejected;
 pub(super) enum SettingsChange {
     Effort(String),
     Unknown,
+}
+
+// A later effort replaces the observed value, but does not certify the
+// rest of a configuration invalidated by an earlier incomplete update.
+#[derive(Default)]
+struct SettingsUpdates {
+    latest: Option<SettingsChange>,
+    stale: bool,
+}
+
+impl SettingsUpdates {
+    fn record(&mut self, event: &Value, thread: &str) {
+        if let Some(change) = observed_settings_change(event, thread) {
+            self.stale |= change == SettingsChange::Unknown;
+            self.latest = Some(change);
+        }
+    }
+
+    fn apply(self, thread: &mut Thread, attempt: Option<&mut Attempt>) {
+        thread.settings_stale |= self.stale;
+        if let Some(change) = self.latest {
+            thread.apply_settings_change(change, attempt);
+        }
+    }
 }
 
 pub(super) fn observed_settings_change(event: &Value, thread: &str) -> Option<SettingsChange> {
@@ -322,7 +428,7 @@ fn check_settings(
 impl Client {
     pub(super) async fn catalog_connection(path: &Path) -> Result<Self> {
         subprocess(async {
-            timeout(SETUP, Self::connect(path, true))
+            timeout(SETUP, Self::connect(path))
                 .await
                 .map_err(|_| transient("timed out connecting to Codex for model/list"))?
         })
@@ -401,7 +507,7 @@ impl Client {
         bail!("too many Codex model/list pages")
     }
 
-    async fn connect(path: &Path, experimental: bool) -> Result<Self> {
+    async fn connect(path: &Path) -> Result<Self> {
         let stream = daemon_wait("daemon_connect")
             .run(UnixStream::connect(path))
             .await
@@ -431,8 +537,8 @@ impl Client {
         let mut client = Self {
             socket,
             next_id: 1,
-            experimental,
             home: None,
+            interrupted_usage: None,
         };
         let info = json!({"name": "sashiko", "version": env!("CARGO_PKG_VERSION")});
         // Thread starts are broadcast to every client and can include a
@@ -442,7 +548,7 @@ impl Client {
             .call(
                 "initialize",
                 json!({"clientInfo": info, "capabilities": {
-                    "experimentalApi": experimental,
+                    "experimentalApi": true,
                     "optOutNotificationMethods": [
                         "thread/started", "thread/name/updated",
                         "account/rateLimits/updated", "skills/changed", "remoteControl/status/changed"
@@ -465,6 +571,16 @@ impl Client {
         params: Value,
         route: &CodexRoute,
     ) -> Result<Value> {
+        self.setup_watching(method, params, route, None).await
+    }
+
+    async fn setup_watching(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        route: &CodexRoute,
+        child: Option<&str>,
+    ) -> Result<Value> {
         // A fork names its parent in the request. As with thread/start,
         // the new thread ID isn't known until the reply arrives.
         let thread = match method {
@@ -479,11 +595,20 @@ impl Client {
             .call(method, params, |notification| {
                 if let Some((event, _)) = &notification {
                     let id = &event["params"]["threadId"];
+                    // The post-fork read names the parent but shares the
+                    // child's socket. Do not use a stale fork reply to
+                    // initialize the child if its settings have changed.
+                    let for_child = child.is_some_and(|child| id.is_null() || id == child);
                     if id.is_null()
+                        || for_child
                         || id.as_str() == thread.as_deref()
                         || (thread.is_none() && event["method"] != "thread/settings/updated")
                     {
                         check_settings(event, route.pass_cyber_tier, model, effort)?;
+                        ensure!(
+                            !for_child || event["method"] != "thread/settings/updated",
+                            "Codex child settings changed during parent verification"
+                        );
                     }
                 }
                 ignore_notification(notification)
@@ -590,7 +715,14 @@ impl Client {
         notify: impl FnMut(Option<(Value, usize)>) -> Result<()>,
     ) -> Result<Value> {
         let (id, request) = self.request(method, params);
-        self.exchange(method, id, request.to_string(), notify).await
+        // Tool schemas and per-server overrides can be large. Keep the
+        // small control messages on the async path.
+        let encoded = if matches!(method, "thread/start" | "thread/fork") {
+            tokio::task::spawn_blocking(move || request.to_string()).await?
+        } else {
+            request.to_string()
+        };
+        self.exchange(method, id, encoded, notify).await
     }
 
     async fn exchange(
@@ -664,8 +796,16 @@ impl Client {
                 ensure!(msg["result"].is_object(), "invalid Codex {method} response");
                 return Ok(msg["result"].take());
             }
-            notify.handle(Some((msg, bytes))).await?;
+            if !self.observe_interrupted_usage(&msg) {
+                notify.handle(Some((msg, bytes))).await?;
+            }
         }
+    }
+
+    fn observe_interrupted_usage(&mut self, event: &Value) -> bool {
+        self.interrupted_usage
+            .as_mut()
+            .is_some_and(|usage| usage.observe(event))
     }
 }
 
@@ -823,6 +963,27 @@ pub(super) struct Thread {
     usage_gap: bool,
     tools: Vec<String>,
     reusable: bool,
+    interrupted: Option<InterruptedTools>,
+}
+
+struct InterruptedTools {
+    turn: String,
+    requests: HashSet<Value>,
+    overflowed: bool,
+}
+
+impl InterruptedTools {
+    // IDs are at most 256 bytes each. Bound the late-resolution state
+    // only, never the number of tools a running turn may use.
+    const MAX_IDS: usize = 256;
+
+    fn remember(&mut self, rpc: Value) {
+        if self.requests.len() < Self::MAX_IDS {
+            self.requests.insert(rpc);
+        } else {
+            self.overflowed = true;
+        }
+    }
 }
 
 pub(super) enum Continuation {
@@ -838,7 +999,8 @@ type Delivery = (Reply, Admission);
 // Keep a path back to that continuation until the next dispatch takes over.
 struct Slot {
     dispatch: Option<Dispatch>,
-    failure: Option<(oneshot::Sender<tools::Failure>, turn::Usage)>,
+    failure: Option<(tools::Pending, turn::Usage)>,
+    handoff: Option<Box<tools::Handoff>>,
 }
 
 struct Dispatch {
@@ -881,9 +1043,10 @@ struct Startup<'a> {
     request_id: u64,
     attempt: &'a Attempt,
     early: HashMap<String, Turn>,
+    disabled_calls: Option<usize>,
     failure: Option<anyhow::Error>,
     finished: HashSet<String>,
-    settings_changes: Vec<SettingsChange>,
+    settings_changes: SettingsUpdates,
 }
 
 impl Notify for &mut Startup<'_> {
@@ -896,6 +1059,13 @@ impl Notify for &mut Startup<'_> {
         };
         if self.failure.is_some() {
             // Still read the acknowledgement to interrupt the correct turn.
+            if event["method"] == "thread/tokenUsage/updated"
+                && let Some(id) = event["params"]["turnId"].as_str()
+                && let Some(state) = self.early.get_mut(id)
+            {
+                state.drain_discarded(event, self.thread);
+                return Ok(());
+            }
             if let Some(id) = event["params"]["turn"]["id"].as_str()
                 && terminal_for(&event, self.thread, id)
             {
@@ -912,9 +1082,7 @@ impl Notify for &mut Startup<'_> {
         ) {
             Ok(Some(id)) if relevant_notification(&event) => id,
             Ok(_) => {
-                if let Some(change) = observed_settings_change(&event, self.thread) {
-                    self.settings_changes.push(change);
-                }
+                self.settings_changes.record(&event, self.thread);
                 return Ok(());
             }
             Err(error) => {
@@ -922,11 +1090,26 @@ impl Notify for &mut Startup<'_> {
                 return Ok(());
             }
         };
+        // Enforce the same budget before the acknowledgement, across all
+        // candidate IDs. Do not allocate a queue entry for an excess call.
+        if event["method"] == "item/tool/call"
+            && let Some(count) = &mut self.disabled_calls
+        {
+            if *count == MAX_DISABLED_TOOL_REJECTIONS {
+                self.failure = Some(anyhow::anyhow!(DISABLED_TOOL_LIMIT));
+                return Ok(());
+            }
+            *count += 1;
+        }
         // Stale notifications must not set the new turn's answer or usage.
-        let state = self
-            .early
-            .entry(id.to_owned())
-            .or_insert_with(|| Turn::new(id, self.request_id, self.attempt));
+        let state = self.early.entry(id.to_owned()).or_insert_with(|| {
+            Turn::new(
+                id,
+                self.request_id,
+                self.attempt,
+                self.disabled_calls.is_none(),
+            )
+        });
         if let Err(error) = state.observe(event, self.tools, None).await {
             self.failure = Some(error);
         }
@@ -936,12 +1119,12 @@ impl Notify for &mut Startup<'_> {
 
 enum Step {
     Answer(AiResponse),
-    Tool(tools::Call),
+    Tool(tools::Call, Option<Tokens>),
 }
 
 // The daemon broadcasts lifecycle events for *other* clients too. Only
 // ignore known notifications, never replies or requests for interaction.
-fn idle_notification(event: &Value, thread: &str) -> bool {
+fn idle_notification(event: &Value, thread: &str, interrupted: Option<&InterruptedTools>) -> bool {
     if event.get("id").is_some() {
         return false;
     }
@@ -953,6 +1136,24 @@ fn idle_notification(event: &Value, thread: &str) -> bool {
                 || (params["threadId"] == thread && params["status"]["type"] == "idle")
         }
         Some("thread/closed") => other(&params["threadId"]),
+        // The daemon can finish tearing down calls after confirming the
+        // interruption. Accept only the cancelled turn's tool events.
+        Some("item/completed") => {
+            params["threadId"] == thread
+                && interrupted.is_some_and(|tool| params["turnId"] == tool.turn)
+                && matches!(
+                    params["item"]["type"].as_str(),
+                    Some("dynamicToolCall" | "functionCallOutput")
+                )
+        }
+        Some("serverRequest/resolved") => {
+            other(&params["threadId"])
+                || (params["threadId"] == thread
+                    && interrupted.is_some_and(|tools| {
+                        params.get("turnId").is_none_or(|id| id == &tools.turn)
+                            && tools.requests.contains(&params["requestId"])
+                    }))
+        }
         // Older daemons may not honor notification opt-outs.
         Some("thread/started") => other(&params["thread"]["id"]),
         Some("thread/name/updated") => params["threadId"].is_string(),
@@ -964,11 +1165,98 @@ fn idle_notification(event: &Value, thread: &str) -> bool {
     }
 }
 
+fn raw_frame_label(frame: &Option<Result<Message, WsError>>) -> &'static str {
+    match frame {
+        Some(Ok(Message::Ping(_))) => "ping",
+        Some(Ok(Message::Pong(_))) => "pong",
+        Some(Ok(Message::Text(_))) => "text",
+        Some(Ok(Message::Binary(_))) => "binary",
+        Some(Ok(Message::Close(_))) => "close",
+        Some(Err(_)) => "socket_error",
+        None => "eof",
+        _ => "other",
+    }
+}
+
+fn event_frame_label(event: &Value) -> &'static str {
+    if event.get("id").is_some() {
+        return "rpc";
+    }
+    match event["method"].as_str() {
+        Some("thread/status/changed") => "thread/status/changed",
+        Some("thread/closed") => "thread/closed",
+        Some("thread/started") => "thread/started",
+        Some("thread/name/updated") => "thread/name/updated",
+        Some("thread/settings/updated") => "thread/settings/updated",
+        Some("item/started") => "item/started",
+        Some("item/completed") => "item/completed",
+        Some("turn/started") => "turn/started",
+        Some("turn/completed") => "turn/completed",
+        Some("serverRequest/resolved") => "serverRequest/resolved",
+        Some("error") => "error",
+        Some("account/rateLimits/updated") => "account/rateLimits/updated",
+        Some("skills/changed") => "skills/changed",
+        Some("remoteControl/status/changed") => "remoteControl/status/changed",
+        _ => "text",
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IdleCheck<'a> {
+    Parked(Option<&'a Mutex<SocketTrace>>),
+    Injection,
+}
+
+// Parked threads need stable trace labels. Before turn/start, retain the
+// actual transport error as well so backoff can classify a disconnect.
+#[derive(Debug)]
+pub(super) enum IdleError {
+    Closed,
+    Socket(anyhow::Error),
+    NotIdle,
+}
+
+impl IdleError {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Closed => "socket_closed",
+            Self::Socket(_) => "socket_error",
+            Self::NotIdle => "socket_not_idle",
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Closed => transient("Codex daemon disconnected during prompt injection"),
+            Self::Socket(error) => error,
+            Self::NotIdle => anyhow::anyhow!("Codex not idle after prompt injection"),
+        }
+    }
+}
+
+struct ParkError {
+    reason: &'static str,
+    thread_id: Option<String>,
+    other_frames: usize,
+    last_frame: Option<&'static str>,
+}
+
+impl ParkError {
+    fn reason(reason: &'static str) -> Self {
+        Self {
+            reason,
+            thread_id: None,
+            other_frames: 0,
+            last_frame: None,
+        }
+    }
+}
+
 /// Only the reader owns the thread while parked. Dropping the sender on
 /// expiry, eviction or a history mismatch releases the socket, too.
 pub(super) struct ParkedThread {
     reclaim: oneshot::Sender<Reclaim>,
-    reader: tokio::task::JoinHandle<Result<Thread, &'static str>>,
+    reader: tokio::task::JoinHandle<Result<Thread, ParkError>>,
 }
 
 struct Reclaim {
@@ -976,16 +1264,6 @@ struct Reclaim {
     primary: bool,
     deadline: tokio::time::Instant,
     trace: Option<Arc<Mutex<SocketTrace>>>,
-}
-
-// A dropped JoinHandle detaches the task. After reclaim, dropping the
-// sender no longer stops the reader, which may still be waiting for a pong.
-struct AbortReader(tokio::task::AbortHandle);
-
-impl Drop for AbortReader {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 pub(super) struct SocketTrace {
@@ -1023,18 +1301,9 @@ impl SocketTrace {
         self.phase_at = Instant::now();
     }
 
-    fn frame(&mut self, frame: &Option<Result<Message, WsError>>) {
+    fn record_frame(&mut self, label: &'static str) {
         self.other_frames += 1;
-        self.last_frame = Some(match frame {
-            Some(Ok(Message::Ping(_))) => "ping",
-            Some(Ok(Message::Pong(_))) => "pong",
-            Some(Ok(Message::Text(_))) => "text",
-            Some(Ok(Message::Binary(_))) => "binary",
-            Some(Ok(Message::Close(_))) => "close",
-            Some(Err(_)) => "socket_error",
-            None => "eof",
-            _ => "other",
-        });
+        self.last_frame = Some(label);
     }
 
     fn report(&self, outcome: &'static str, timing: wait_trace::PollTiming) {
@@ -1068,7 +1337,8 @@ impl ParkedThread {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let trace = tracing::enabled!(target: "sashiko::ai::wait", tracing::Level::DEBUG)
             .then(|| Arc::new(Mutex::new(SocketTrace::new(conversation))));
-        let _abort = AbortReader(self.reader.abort_handle());
+        // Once reclaimed, dropping the sender no longer stops the reader.
+        let mut reader = AbortOnDropHandle::new(self.reader);
         // A reader that has already stopped carries the reason for replay.
         let _ = self.reclaim.send(Reclaim {
             route: route.clone(),
@@ -1077,35 +1347,80 @@ impl ParkedThread {
             trace: trace.clone(),
         });
         let work = async {
-            timeout_at(deadline, self.reader)
-                .await
-                .map_err(|_| "socket_timeout")?
-                .unwrap_or(Err("socket_error"))
+            if let Ok(result) = timeout_at(deadline, &mut reader).await {
+                return result.unwrap_or_else(|_| Err(ParkError::reason("socket_error")));
+            }
+            // Settle late charges before a replay can finish. The reader
+            // may have returned the thread as we aborted it.
+            reader.abort();
+            drop(reader.await);
+            Err(ParkError::reason("socket_timeout"))
         };
         let Some(trace) = trace else {
-            return work.await;
+            return work.await.map_err(|err| err.reason);
         };
         let (result, timing) = wait_trace::poll_timed(work).await;
-        let outcome = result.as_ref().err().copied().unwrap_or("ok");
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(err) => {
+                let mut trace = lock_unpoisoned(&trace);
+                if trace.reclaimed_ms.is_none() && err.thread_id.is_some() {
+                    trace.thread_id.clone_from(&err.thread_id);
+                    trace.other_frames = err.other_frames;
+                    trace.last_frame = err.last_frame;
+                }
+                err.reason
+            }
+        };
         lock_unpoisoned(&trace).report(outcome, timing);
-        result
+        result.map_err(|err| err.reason)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadMode {
+    Standalone,
+    Shared,
 }
 
 impl Thread {
     pub(super) fn park(mut self) -> ParkedThread {
         let (reclaim, mut requested) = oneshot::channel();
         let reader = tokio::spawn(async move {
+            // The stop is confirmed, but we cannot identify every late
+            // resolution. Use the normal stale-socket recovery path.
+            if self
+                .interrupted
+                .as_ref()
+                .is_some_and(|tools| tools.overflowed)
+            {
+                return Err(ParkError {
+                    thread_id: Some(self.id),
+                    ..ParkError::reason("interrupt_backlog")
+                });
+            }
+            let mut parked_frames = 0usize;
             loop {
                 tokio::task::consume_budget().await;
                 tokio::select! {
                     // Broadcasts must not delay eviction or a new turn.
                     biased;
                     result = &mut requested => {
-                        self.probe(result.map_err(|_| "expired")?).await?;
+                        let req = result.map_err(|_| ParkError::reason("expired"))?;
+                        self.probe(req).await.map_err(ParkError::reason)?;
                         return Ok(self);
                     }
-                    frame = self.client.socket.next() => self.idle_frame(frame).await?,
+                    frame = self.client.socket.next() => {
+                        parked_frames += 1;
+                        if let Err((error, label)) = self.idle_frame(frame, IdleCheck::Parked(None)).await {
+                            return Err(ParkError {
+                                reason: error.label(),
+                                thread_id: Some(self.id),
+                                other_frames: parked_frames,
+                                last_frame: Some(label),
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -1126,10 +1441,6 @@ impl Thread {
             trace.reclaimed_ms = Some(trace.started.elapsed().as_millis());
             trace.thread_id = Some(self.id.clone());
         }
-        // Catalog discovery can recover after this socket was initialized.
-        if route.pass_cyber_tier && !self.client.experimental {
-            return Err("capabilities_changed");
-        }
         // Settings updates require a concrete effort. Only a new user
         // turn can start fresh to recover an unreported account default
         // or replace unknown daemon-side settings changes.
@@ -1147,37 +1458,59 @@ impl Thread {
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => Err("socket_timeout"),
-            result = self.check_idle(trace.as_deref()) => result,
+            result = self.check_idle(IdleCheck::Parked(trace.as_deref())) => result.map_err(|e| e.label()),
         }
     }
 
+    // The notification confirming a route change can follow its RPC
+    // acknowledgement. Accept it only while appending to that route,
+    // never as evidence that a parked thread is still idle.
+    fn confirms_route(&self, event: &Value) -> bool {
+        event.get("id").is_none()
+            && event["params"]["threadId"] == self.id
+            && matches!(
+                observed_settings_change(event, &self.id),
+                Some(SettingsChange::Effort(effort)) if self.effort.as_deref() == Some(&effort)
+            )
+            && check_model(&event["params"], &self.model).is_ok()
+    }
+
     async fn idle_frame(
-        &self,
+        &mut self,
         frame: Option<Result<Message, WsError>>,
-    ) -> Result<(), &'static str> {
+        check: IdleCheck<'_>,
+    ) -> Result<&'static str, (IdleError, &'static str)> {
+        let raw = raw_frame_label(&frame);
         match frame {
             // Tungstenite queues the pong and flushes it on the next poll.
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(raw),
             Some(Ok(Message::Text(text))) => {
-                let event = Client::decode(text).await.map_err(|_| "socket_not_idle")?;
-                if idle_notification(&event, &self.id) {
-                    Ok(())
+                let event = Client::decode(text)
+                    .await
+                    .map_err(|_| (IdleError::NotIdle, "invalid_json"))?;
+                let label = event_frame_label(&event);
+                if self.client.observe_interrupted_usage(&event)
+                    || idle_notification(&event, &self.id, self.interrupted.as_ref())
+                    || (matches!(check, IdleCheck::Injection) && self.confirms_route(&event))
+                {
+                    Ok(label)
                 } else {
-                    Err("socket_not_idle")
+                    Err((IdleError::NotIdle, label))
                 }
             }
-            None | Some(Ok(Message::Close(_))) => Err("socket_closed"),
-            Some(Err(_)) => Err("socket_error"),
-            _ => Err("socket_not_idle"),
+            None | Some(Ok(Message::Close(_))) => Err((IdleError::Closed, raw)),
+            Some(Err(e)) => Err((IdleError::Socket(socket_error("receive", e)), raw)),
+            _ => Err((IdleError::NotIdle, raw)),
         }
     }
 
     /// The decoder may still hold a partial frame at handoff. Require
     /// a round trip before sending a delta.
-    pub(super) async fn check_idle(
-        &mut self,
-        trace: Option<&Mutex<SocketTrace>>,
-    ) -> Result<(), &'static str> {
+    pub(super) async fn check_idle(&mut self, check: IdleCheck<'_>) -> Result<(), IdleError> {
+        let trace = match check {
+            IdleCheck::Parked(trace) => trace,
+            IdleCheck::Injection => None,
+        };
         let nonce = uuid::Uuid::new_v4();
         if let Some(trace) = trace {
             lock_unpoisoned(trace).phase("ping_send");
@@ -1186,7 +1519,7 @@ impl Thread {
             .socket
             .send(Message::Ping(nonce.as_bytes().to_vec().into()))
             .await
-            .map_err(|_| "socket_error")?;
+            .map_err(|e| IdleError::Socket(socket_error("ping", e)))?;
         if let Some(trace) = trace {
             let mut trace = lock_unpoisoned(trace);
             trace.ping_sent_ms = Some(trace.started.elapsed().as_millis());
@@ -1205,14 +1538,26 @@ impl Thread {
                 return Ok(());
             }
             if let Some(trace) = trace {
-                lock_unpoisoned(trace).frame(&frame);
+                lock_unpoisoned(trace).record_frame(raw_frame_label(&frame));
             }
-            self.idle_frame(frame).await?;
+            let result = self.idle_frame(frame, check).await;
+            if let Some(trace) = trace {
+                let label = match &result {
+                    Ok(label) | Err((_, label)) => *label,
+                };
+                lock_unpoisoned(trace).last_frame = Some(label);
+            }
+            result.map_err(|(reason, _)| reason)?;
         }
     }
 
-    pub(super) async fn start(path: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Self> {
-        subprocess(Self::open(path, route, tools)).await
+    pub(super) async fn start(
+        path: &Path,
+        route: &CodexRoute,
+        tools: &[AiTool],
+        mode: ThreadMode,
+    ) -> Result<Self> {
+        subprocess(Self::open(path, route, tools, mode)).await
     }
 
     fn start_params(cwd: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Value> {
@@ -1222,108 +1567,42 @@ impl Thread {
                 "Call the supplied functions directly. Never write tool requests in your answer.\n",
             );
         }
-        // Sashiko executes the tools it supplies. A coding agent's shell,
-        // skill catalog and collaboration tools only add unrelated context.
-        // A model's default agent tools can override the legacy feature
-        // flag, so disable agents themselves for this thread too.
-        let mut config = json!({
-            "project_doc_max_bytes": 0,
-            "agents.enabled": false,
-            "features.apps": false,
-            "features.plugins": false,
-            "features.shell_tool": false,
-            "features.multi_agent": false,
-            "features.multi_agent_v2": false,
-            "features.view_image": false,
-            "features.image_generation": false,
-            "features.goals": false,
-            "tools.update_plan.enabled": false,
-            "tools.experimental_request_user_input.enabled": false,
-            "thread_unload_delay_secs": 0,
-            "skills.include_instructions": false,
-            "include_apps_instructions": false,
-            "include_collaboration_mode_instructions": false,
-            "include_environment_context": false,
-            "web_search": "disabled"
-        });
+        let mut config = json!({"thread_unload_delay_secs": 0});
         if let Some(effort) = &route.effort {
             config["model_reasoning_effort"] = json!(effort);
         }
-        let mut params = json!({
+        // Isolation requires a fresh ephemeral thread, both instruction
+        // fields and an explicit empty environment list, even without tools.
+        Ok(json!({
             "model": route.model,
             "serviceName": "sashiko",
             "baseInstructions": instructions,
+            "developerInstructions": "",
+            "environments": [],
+            "isolatedDynamicTools": true,
+            "dynamicTools": tools::declarations(tools)?,
             "cwd": cwd.to_str().context("Codex requires a UTF-8 working directory")?,
             "ephemeral": true,
             "approvalPolicy": "never",
             "sandbox": "read-only",
             "config": config,
-        });
-        if !tools.is_empty() {
-            params["dynamicTools"] = tools::declarations(tools)?;
-        }
-        Ok(params)
+        }))
     }
 
-    async fn configured(
+    async fn open(
         path: &Path,
         route: &CodexRoute,
-        cwd: &Path,
         tools: &[AiTool],
-    ) -> Result<(Client, Value)> {
-        let mut params = Self::start_params(cwd, route, tools)?;
-        // A later fallback can request a cyber program on this same socket.
-        let mut client = Client::connect(
-            path,
-            route.enable_experimental_api || route.pass_cyber_tier || !tools.is_empty(),
-        )
-        .await?;
-        // Settings merge by key. An empty mcp_servers table would
-        // inherit every tool catalog. Only carry the server names
-        // into thread-local overrides, never their configuration.
-        let settings = client
-            .setup(
-                "config/read",
-                json!({
-                    "includeLayers": false, "cwd": params["cwd"]
-                }),
-                route,
-            )
-            .await
-            .context("cannot verify Codex MCP servers via config/read")?;
-        let servers = settings["config"]["mcp_servers"]
-            .as_object()
-            .context("missing or invalid Codex MCP server table")?;
-        for (name, server) in servers {
-            let server = server.as_object().context("invalid Codex MCP server")?;
-            match server.get("enabled") {
-                Some(Value::Bool(false)) => continue,
-                Some(Value::Bool(true)) | None => {}
-                Some(_) => bail!("invalid Codex MCP server enabled setting"),
-            }
-            // Codex accepts dots in server names but splits override paths
-            // on them. Never inherit a catalog we cannot explicitly disable.
-            ensure!(
-                !name.is_empty()
-                    && name.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'@' | b'/')
-                    }),
-                "cannot disable an enabled Codex MCP server with a thread-local override"
-            );
-            params["config"][format!("mcp_servers.{name}.enabled")] = json!(false);
-        }
-        Ok((client, params))
-    }
-
-    async fn open(path: &Path, route: &CodexRoute, tools: &[AiTool]) -> Result<Self> {
+        mode: ThreadMode,
+    ) -> Result<Self> {
         let directory = WorkingDir::create().await?;
         let (client, reply, cache_parent) = timeout(
             SETUP,
-            Self::open_conversation(path, route, &directory.path, tools),
+            Self::open_conversation(path, route, &directory.path, tools, mode),
         )
         .await
         .map_err(|_| transient("timed out starting a Codex thread"))??;
-        let effort = reasoning_effort(&reply["reasoningEffort"])?.map(str::to_owned);
+        let effort = reply["reasoningEffort"].as_str().map(str::to_owned);
         Ok(Self {
             client,
             _directory: directory,
@@ -1344,6 +1623,7 @@ impl Thread {
             usage_gap: false,
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
             reusable: false,
+            interrupted: None,
         })
     }
 
@@ -1429,6 +1709,10 @@ impl Thread {
                 "{}Codex thread route update failed", get_log_prefix());
         }
         update.context("Codex thread route update failed")?;
+        // A tool can be published before its usage arrives. Interruption
+        // confirms that it stopped, not that the last bill was complete.
+        // Keep the cumulative delta, but don't charge two models to one.
+        self.usage_gap |= self.interrupted.is_some() && self.model != route.model;
         self.model.clone_from(&route.model);
         info!(stage = ?stage, thread = %self.id, model = %self.model,
             effort, "{}Codex thread route updated", get_log_prefix());
@@ -1438,13 +1722,22 @@ impl Thread {
         Ok(())
     }
 
+    pub(super) fn shared(&self) -> bool {
+        matches!(
+            self.cache_parent,
+            CacheParent::Created | CacheParent::Reused
+        )
+    }
+
     async fn open_conversation(
         path: &Path,
         route: &CodexRoute,
         cwd: &Path,
         tools: &[AiTool],
+        mode: ThreadMode,
     ) -> Result<(Client, Value, CacheParent)> {
-        let (mut client, mut params) = Self::configured(path, route, cwd, tools).await?;
+        let params = Self::start_params(cwd, route, tools)?;
+        let mut client = Client::connect(path).await?;
         let warn_unshared = |cause: &str| {
             let reason = redact_secret(cause);
             warn!(
@@ -1453,14 +1746,16 @@ impl Thread {
                 get_log_prefix()
             );
         };
-        if client.home.is_some() {
-            let fork = parent::fork(&mut client, path, route, params);
+        if mode == ThreadMode::Shared && client.home.is_some() {
+            let fork = parent::fork(&mut client, path, route, params.clone());
             match timeout(SETUP / 2, fork).await {
                 Ok(Ok((reply, usage))) => return Ok((client, reply, usage)),
                 Ok(Err(e)) if e.is::<ProgramRejected>() => return Err(e),
                 Ok(Err(e))
-                    if e.downcast_ref::<RemoteAiError>()
-                        .is_some_and(|e| matches!(e.class, AiErrorClass::RateLimit { .. })) =>
+                    if e.downcast_ref::<RemoteAiError>().is_some_and(|e| {
+                        e.terminal_non_completion
+                            || matches!(e.class, AiErrorClass::RateLimit { .. })
+                    }) =>
                 {
                     return Err(e);
                 }
@@ -1470,13 +1765,36 @@ impl Thread {
             // A failed fork may leave pending replies or an unusable
             // connection. No review input has been submitted yet.
             drop(client);
-            (client, params) = Self::configured(path, route, cwd, tools).await?;
-        } else {
+            client = Client::connect(path).await?;
+        } else if mode == ThreadMode::Shared {
             warn_unshared("daemon did not provide an absolute codexHome");
         }
         let reply = client.setup("thread/start", params.clone(), route).await?;
-        Self::validate(&reply, &params)?;
-        Ok((client, reply, CacheParent::Standalone))
+        let id = Self::validate(&reply, &params)?;
+        if reply["isolatedDynamicTools"] == true {
+            return Ok((client, reply, CacheParent::Isolated));
+        }
+        // Older daemons silently ignore unknown fields. Only a missing
+        // field on an otherwise valid reply qualifies, never an explicit
+        // denial, malformed flag or setup error. Discard the probe before
+        // sending any review text, including injected history.
+        ensure!(
+            reply.get("isolatedDynamicTools").is_none(),
+            "Codex did not confirm isolatedDynamicTools; upgrade Codex and restart the daemon"
+        );
+        drop(client);
+        warn!(
+            "{}codex-cli: daemon omitted isolatedDynamicTools; using a fresh ephemeral thread with restricted tools",
+            get_log_prefix()
+        );
+        let mut client = Client::connect(path).await?;
+        let params = parent::ordinary_params(&mut client, route, params).await?;
+        let standalone = client.setup("thread/start", params.clone(), route).await?;
+        ensure!(
+            Self::validate(&standalone, &params)? != id,
+            "Codex reused the unconfirmed thread"
+        );
+        Ok((client, standalone, CacheParent::Standalone))
     }
 
     fn validate<'a>(reply: &'a Value, params: &Value) -> Result<&'a str> {
@@ -1501,9 +1819,11 @@ impl Thread {
             reply["model"] == params["model"] && reply["cwd"] == params["cwd"],
             "Codex daemon changed the model or working directory"
         );
+        // Validate the daemon default even on an unused isolation probe.
+        let actual = reasoning_effort(&reply["reasoningEffort"])?;
         if let Some(effort) = params["config"]["model_reasoning_effort"].as_str() {
             ensure!(
-                reply["reasoningEffort"] == effort,
+                actual == Some(effort),
                 "Codex daemon did not use the configured reasoning effort"
             );
         }
@@ -1525,58 +1845,289 @@ impl Thread {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub(super) async fn run(self, prompt: String, attempt: Attempt) -> Reply {
-        self.run_until(prompt, attempt, STOP.subscribe()).await
+        self.run_until_with_tools(prompt, attempt, STOP.subscribe(), true)
+            .await
     }
 
+    pub(super) async fn run_with_tools(
+        self,
+        prompt: String,
+        attempt: Attempt,
+        allow_tools: bool,
+    ) -> Reply {
+        self.run_until_with_tools(prompt, attempt, STOP.subscribe(), allow_tools)
+            .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn run_until(
+        self,
+        prompt: String,
+        attempt: Attempt,
+        stop: watch::Receiver<bool>,
+    ) -> Reply {
+        self.run_until_with_tools(prompt, attempt, stop, true).await
+    }
+
+    // Probe after each append, on the task about to write the next
+    // request. Include frames that followed the pong in the same read.
+    async fn check_injection(&mut self, after_append: bool) -> Result<()> {
+        timeout(SETUP, async {
+            if after_append {
+                self.check_idle(IdleCheck::Injection)
+                    .await
+                    .map_err(IdleError::into_error)?;
+            }
+            while let Some(frame) =
+                tokio::task::unconstrained(self.client.socket.next()).now_or_never()
+            {
+                self.idle_frame(frame, IdleCheck::Injection)
+                    .await
+                    .map_err(|(e, _)| e.into_error())?;
+                tokio::task::consume_budget().await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| transient("Codex prompt injection validation timed out"))?
+    }
+
+    async fn inject_chunk(
+        &mut self,
+        chunk: String,
+        after_append: bool,
+        attempt: &mut Attempt,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut params = json!({
+            "threadId": self.id,
+            "items": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                }],
+            }],
+        });
+        params["items"][0]["content"][0]["text"] = Value::String(chunk);
+        let (id, request) = self.client.request("thread/inject_items", params);
+        let encoded = tokio::select! {
+            biased;
+            _ = stop.changed() => bail!("Codex is shutting down"),
+            result = attempt.encode_input(request) => result?,
+        };
+        let mut settings = SettingsUpdates::default();
+        let call = run_subprocess(stop.clone(), async {
+            self.check_injection(after_append).await?;
+            timeout(
+                SETUP,
+                self.client.exchange(
+                    "thread/inject_items",
+                    id,
+                    encoded,
+                    |event: Option<(Value, usize)>| {
+                        if let Some((event, _)) = &event {
+                            turn::addressed(
+                                event,
+                                &self.id,
+                                attempt.program.is_some(),
+                                &self.model,
+                                attempt.requested_effort.as_deref(),
+                            )?;
+                            ensure!(
+                                event["method"] == "thread/settings/updated"
+                                    || idle_notification(
+                                        event,
+                                        &self.id,
+                                        self.interrupted.as_ref()
+                                    ),
+                                "Codex not idle during prompt injection"
+                            );
+                            settings.record(event, &self.id);
+                        }
+                        ignore_notification(event)
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| transient("Codex thread/inject_items timed out"))?
+        });
+        let result = CONVERSATION.scope(attempt.conversation, call).await;
+        settings.apply(self, Some(attempt));
+        result?;
+        ensure!(
+            !self.settings_stale,
+            "Codex thread settings changed during prompt injection"
+        );
+        Ok(())
+    }
+
+    async fn check_submission(
+        &mut self,
+        injected: bool,
+        stop: &mut watch::Receiver<bool>,
+        dispatch: &mut Dispatch,
+    ) -> Result<()> {
+        let reply = dispatch.reply.as_mut().context("missing Codex reply")?;
+        if injected {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => bail!("Codex turn cancelled"),
+                result = run_subprocess(stop.clone(), self.check_injection(true)) => result?,
+            }
+        }
+        ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
+        ensure!(!reply.is_closed(), "Codex turn cancelled");
+        Ok(())
+    }
+
+    // Consume the thread before releasing admission or notifying the
+    // caller. Only a successful handoff may retain the late usage tracker.
+    fn into_handoff(
+        self,
+        stop: &watch::Receiver<bool>,
+        result: Result<AiResponse>,
+    ) -> Result<ParkedThread> {
+        ensure!(!*stop.borrow(), "Codex is shutting down");
+        if !self.reusable {
+            result?;
+            bail!("Codex final turn interruption not confirmed");
+        }
+        Ok(self.park())
+    }
+
+    async fn run_until_with_tools(
         mut self,
         prompt: String,
         mut attempt: Attempt,
         mut stop: watch::Receiver<bool>,
+        allow_tools: bool,
     ) -> Reply {
         // Only detach the actual submission. If the caller goes away while
-        // encoding a large prompt, the encoder has no socket to write to.
+        // encoding or injecting a large prompt, the encoder has no socket to
+        // write to and no model turn has started yet.
         ensure!(!*stop.borrow_and_update(), "Codex is shutting down");
         self.reusable = false;
         if !attempt.continued {
             attempt.cache_parent = Some(self.cache_parent);
         }
+        attempt.thread_id = Some(self.id.clone());
+        attempt.observed_effort.clone_from(&self.effort);
+        // Only the explicit requirement constrains daemon updates. Snapshot
+        // it once before sending input, independently of observed settings.
+        if self.effort_required {
+            attempt.requested_effort.clone_from(&self.effort);
+        }
+        let (final_prompt, injected) = if prompt.len() <= MAX_TURN_INPUT_CHARS {
+            (prompt, false)
+        } else {
+            // Counting Unicode scalars and finding boundaries scans the
+            // entire transcript. Pass offsets back, not a second copy.
+            let (prompt, lengths) = tokio::select! {
+                biased;
+                _ = stop.changed() => bail!("Codex is shutting down"),
+                result = tokio::task::spawn_blocking(move || {
+                    let (chunks, _) = split_turn_input(&prompt);
+                    let lengths = chunks.into_iter().map(str::len).collect::<Vec<_>>();
+                    (prompt, lengths)
+                }) => result?,
+            };
+            let mut start = 0;
+            for len in lengths {
+                let end = start + len;
+                if let Err(err) = self
+                    .inject_chunk(
+                        prompt[start..end].to_owned(),
+                        start != 0,
+                        &mut attempt,
+                        &mut stop,
+                    )
+                    .await
+                {
+                    if !*stop.borrow() {
+                        attempt.outcome = "setup_error";
+                    }
+                    return Err(err);
+                }
+                start = end;
+            }
+            if start == 0 {
+                (prompt, false)
+            } else {
+                (prompt[start..].to_owned(), true)
+            }
+        };
         let mut params = json!({"threadId":self.id, "input":[{"type":"text"}]});
+        if injected {
+            // A pong is not a settings lock. Pin the requested route on
+            // the actual model turn, even if settings change at submission.
+            params["model"] = json!(self.model);
+            if let Some(effort) = &attempt.requested_effort {
+                params["effort"] = json!(effort);
+            }
+        }
         // The saved Daybreak setting applies only to persistent threads.
         // Each turn requests its route's program; the server authorizes it.
         if let Some(program) = attempt.program {
             params["cyberAccessProgram"] = json!(program);
         }
-        params["input"][0]["text"] = Value::String(prompt);
+        params["input"][0]["text"] = Value::String(final_prompt);
         let (id, request) = self.client.request("turn/start", params);
         let encoded = tokio::select! {
             biased;
             _ = stop.changed() => bail!("Codex is shutting down"),
-            result = attempt.encode_start(request) => result?,
+            result = attempt.encode_input(request) => result?,
         };
-        attempt.thread_id = Some(self.id.clone());
-        let (dispatch, rx) = Dispatch::new(attempt);
+        let (mut dispatch, rx) = Dispatch::new(attempt);
         // Hold the shutdown subscription through interrupt acknowledgement.
         // Even a dropped caller needs the turn/start reply to name its turn.
         tokio::spawn(LOG_CONTEXT.scope(get_log_prefix(), async move {
-            if dispatch
-                .reply
-                .as_ref()
-                .is_none_or(oneshot::Sender::is_closed)
-                || *stop.borrow_and_update()
+            // Do not yield to another task between the last validation
+            // and submission. Interrupted call IDs remain valid until then.
+            if let Err(error) = self
+                .check_submission(injected, &mut stop, &mut dispatch)
+                .await
             {
+                // No turn/start acknowledgement will settle the interrupted
+                // turn. Publish its usage before releasing the new dispatch.
+                drop(self.client.interrupted_usage.take());
+                if !*stop.borrow() && dispatch.reply.as_ref().is_some_and(|r| !r.is_closed()) {
+                    dispatch.attempt.outcome = "setup_error";
+                }
+                drop(dispatch.attempt);
+                drop(dispatch.admission);
+                if let Some(reply) = dispatch.reply {
+                    let _ = reply.send((Err(error), None));
+                }
                 return;
             }
+            self.interrupted = None;
             let stage = dispatch.attempt.conversation;
             let mut slot = Slot {
                 dispatch: Some(dispatch),
                 failure: None,
+                handoff: None,
             };
             let result = CONVERSATION
-                .scope(stage, self.turn(id, encoded, &mut slot, &mut stop))
+                .scope(
+                    stage,
+                    self.turn(id, encoded, &mut slot, &mut stop, allow_tools),
+                )
                 .await;
-            if let Some(Dispatch {
+            if let Some(handoff) = slot.handoff {
+                let tools::Handoff {
+                    reply,
+                    attempt,
+                    _admission,
+                } = *handoff;
+                // Publish the old turn's charges before waking synthesis.
+                drop(attempt);
+                let ready = self.into_handoff(&stop, result);
+                drop(_admission);
+                let _ = reply.send(ready);
+            } else if let Some(Dispatch {
                 mut attempt,
                 reply: Some(reply),
                 admission,
@@ -1592,15 +2143,17 @@ impl Thread {
                 let retain = self.reusable && stage.is_some();
                 let idle = retain.then(|| Continuation::Idle(self.park()));
                 let _ = reply.send((Ok((idle, result)), None));
-            } else if let (Some((failure, usage)), Err(error)) = (slot.failure, result) {
+            } else if let (Some((pending, usage)), Err(error)) = (slot.failure, result) {
+                let model = self.model.clone();
                 let observed_effort = self.effort.clone();
                 let retain = self.reusable && stage.is_some();
                 let idle = retain.then(|| Continuation::Idle(self.park()));
                 // Only publish the final error after any interrupt. An
                 // unconfirmed stop must not retain a retryable class.
-                let _ = failure.send(tools::Failure {
+                let _ = pending.failed.send(tools::Failure {
                     error,
                     usage,
+                    model,
                     observed_effort,
                     idle,
                     shutting_down: *stop.borrow(),
@@ -1616,6 +2169,7 @@ impl Thread {
         encoded: String,
         slot: &mut Slot,
         stop: &mut watch::Receiver<bool>,
+        allow_tools: bool,
     ) -> Result<AiResponse> {
         let attempt = &mut slot
             .dispatch
@@ -1623,11 +2177,6 @@ impl Thread {
             .context("missing Codex dispatch")?
             .attempt;
         let has_next_route = attempt.has_next_route;
-        attempt.observed_effort.clone_from(&self.effort);
-        // The primary's account default alone is only informational.
-        if self.effort_required {
-            attempt.requested_effort.clone_from(&self.effort);
-        }
         // The daemon can send notifications before the turn ID is known.
         let mut startup = Startup {
             thread: &self.id,
@@ -1636,9 +2185,10 @@ impl Thread {
             request_id,
             attempt,
             early: HashMap::new(),
+            disabled_calls: (!allow_tools).then_some(0),
             failure: None,
             finished: HashSet::new(),
-            settings_changes: Vec::new(),
+            settings_changes: SettingsUpdates::default(),
         };
         let reply = timeout(
             SETUP,
@@ -1646,6 +2196,18 @@ impl Thread {
                 .exchange("turn/start", request_id, encoded, &mut startup),
         )
         .await;
+        // Account for the previous turn before billing any notifications
+        // buffered for the new one, including on a rejected turn/start.
+        if let Some(usage) = self.client.interrupted_usage.take() {
+            self.usage = usage.latest;
+            // Late progress closes the interrupted turn's gap, but not
+            // a new one opened by switching models for synthesis.
+            if usage.attempt.tokens.is_some_and(Tokens::has_progress)
+                && self.model == usage.attempt.model
+            {
+                self.usage_gap = false;
+            }
+        }
         let Startup {
             mut early,
             mut failure,
@@ -1653,9 +2215,7 @@ impl Thread {
             settings_changes,
             ..
         } = startup;
-        for change in settings_changes {
-            self.apply_settings_change(change, Some(attempt));
-        }
+        settings_changes.apply(self, Some(attempt));
         let reply = reply.context("Codex turn acknowledgement timed out; acceptance unknown")?;
         let reply = match reply {
             Ok(reply) => reply,
@@ -1676,25 +2236,91 @@ impl Thread {
         attempt.turn_id = Some(id.to_owned());
         let mut turn = early
             .remove(id)
-            .unwrap_or_else(|| Turn::new(id, request_id, attempt));
+            .unwrap_or_else(|| Turn::new(id, request_id, attempt, allow_tools));
         if early.values().any(Turn::has_calls) {
             failure.get_or_insert_with(|| anyhow::anyhow!("unexpected Codex tool request"));
         }
         drop(early);
         if let Some(message) = failure {
+            let stopped =
+                turn.completed() || finished.contains(id) || self.stop_turn(id, &mut turn).await;
             turn.failed_usage(self).apply(attempt);
-            if !turn.completed() && !finished.contains(id) && !self.interrupt(id).await {
+            if !stopped {
                 bail!("{message:#}; Codex turn termination unknown; cannot safely retry");
             }
             return Err(message);
         }
-        let response = self.steps(&mut turn, slot, stop).await;
-        if !turn.completed() && !self.interrupt(id).await {
+        let mut response = self.steps(&mut turn, slot, stop).await;
+        if let Some(handoff) = &mut slot.handoff
+            && self.interrupted.is_some()
+        {
+            let stopped = !turn.completed() && self.stop_turn(id, &mut turn).await;
+            turn.account_queued().await;
+            self.account_interruption(handoff, &turn, turn.failed_usage(self));
+            if let Some(error) = turn.cleanup_error().await? {
+                return Err(error.into());
+            }
+            ensure!(stopped, "Codex final turn interruption not confirmed");
+            let mut attempt = handoff.attempt.interruption();
+            self.identify_interruption(&mut attempt, &turn);
+            attempt.program = handoff.attempt.program;
+            attempt.unattributed = self.usage_gap;
+            self.client.interrupted_usage = Some(Box::new(InterruptedUsage {
+                attempt,
+                billed: self.usage,
+                latest: self.usage,
+            }));
+            self.reusable = true;
+            return response;
+        }
+        let completed = turn.completed();
+        let stopped = completed || self.stop_turn(id, &mut turn).await;
+        // A terminal step may already have advanced the billing baseline.
+        // Otherwise include queued calls and usage received during cleanup,
+        // even if a late handoff is the only remaining owner of the charge.
+        if !completed {
+            if let Some((_, usage)) = &mut slot.failure {
+                *usage = turn.failed_usage(self);
+                // A late handoff can still be queued below. Report the
+                // terminal error to either caller, but never promote a
+                // fatal protocol error to a retryable one.
+                if let Some(error) = turn.cleanup_error().await?
+                    && (error.class == AiErrorClass::Fatal
+                        || response
+                            .as_ref()
+                            .is_err_and(|e| crate::ai::classify_ai_error(e) != AiErrorClass::Fatal))
+                {
+                    response = Err(error.into());
+                }
+            } else if let Some(dispatch) = &mut slot.dispatch {
+                turn.failed_usage(self).apply(&mut dispatch.attempt);
+            }
+        }
+        // Close the resume channel only after cleanup. A caller that times
+        // out during the interrupt can still leave its accounting and
+        // admission with the actor. Do not await again before delivery.
+        if let Some((mut pending, usage)) = slot.failure.take() {
+            pending.resume.close();
+            match pending.resume.try_recv() {
+                Ok(tools::ToolResume::Reply(mut next, _)) => {
+                    next.attempt.observed_effort.clone_from(&self.effort);
+                    usage.apply(&mut next.attempt);
+                    slot.dispatch = Some(*next);
+                }
+                Ok(tools::ToolResume::Interrupt(mut handoff)) => {
+                    self.account_interruption(&mut handoff, &turn, usage);
+                    slot.handoff = Some(handoff);
+                }
+                Err(_) => slot.failure = Some((pending, usage)),
+            }
+        }
+        if !stopped {
             // Discard both the retry class and the remote message: session
             // feedback handlers can retry even fatal errors by matching text.
             bail!("Codex turn termination unknown; cannot safely retry");
         }
         if turn.completed()
+            && slot.handoff.is_none()
             && has_next_route
             && response
                 .as_ref()
@@ -1706,6 +2332,27 @@ impl Thread {
         response
     }
 
+    fn identify_interruption(&self, attempt: &mut Attempt, turn: &Turn) {
+        attempt.model.clone_from(&self.model);
+        attempt.observed_effort.clone_from(&self.effort);
+        attempt.thread_id = Some(self.id.clone());
+        attempt.turn_id = Some(turn.id.clone());
+    }
+
+    fn account_interruption(
+        &mut self,
+        handoff: &mut tools::Handoff,
+        turn: &Turn,
+        usage: turn::Usage,
+    ) {
+        if usage.tokens().is_some_and(Tokens::has_progress) {
+            self.usage = turn.latest_total();
+            self.usage_gap = false;
+            self.identify_interruption(&mut handoff.attempt, turn);
+            usage.apply(&mut handoff.attempt);
+        }
+    }
+
     async fn steps(
         &mut self,
         turn: &mut Turn,
@@ -1713,6 +2360,7 @@ impl Thread {
         stop: &mut watch::Receiver<bool>,
     ) -> Result<AiResponse> {
         let mut result: Option<(Value, String)> = None;
+        let mut rejected_tools = 0usize;
         loop {
             tokio::task::consume_budget().await;
             let dispatch = slot.dispatch.as_mut().context("missing Codex dispatch")?;
@@ -1736,16 +2384,29 @@ impl Thread {
                     self.collect(turn, &mut dispatch.attempt).await
                 }) => step,
             };
-            // Cancellation can strand a usage update in a trace write.
-            // On failure only a terminal step inside collect() could have
-            // advanced the baseline; it already accounted for the turn.
-            if step.is_err() && !(collecting && turn.completed()) {
+            // A terminal frame can arrive before collect even starts.
+            // Nonterminal failures are accounted after the interrupt.
+            if step.is_err() && !collecting && turn.completed() {
                 turn.failed_usage(self).apply(&mut dispatch.attempt);
             }
             match step? {
                 Step::Answer(answer) => return Ok(answer),
-                Step::Tool(call) => {
+                Step::Tool(call, _) if !turn.allow_tools => {
+                    rejected_tools += 1;
+                    ensure!(
+                        rejected_tools <= MAX_DISABLED_TOOL_REJECTIONS,
+                        DISABLED_TOOL_LIMIT
+                    );
+                    result = Some((call.into_rpc(), DISABLED_TOOL_REPLY.to_owned()));
+                }
+                Step::Tool(call, billed) => {
                     let mut pending = call.publish(slot, stop)?;
+                    // A cancelled publication still belongs to this dispatch.
+                    // Only advance the baseline once the caller owns the call.
+                    if billed.is_some() {
+                        self.usage = billed;
+                        self.usage_gap = false;
+                    }
                     let resumed = tokio::select! {
                         biased;
                         _ = stop.changed() => Err(anyhow::anyhow!("Codex is shutting down")),
@@ -1756,31 +2417,23 @@ impl Thread {
                         result = self.wait_for_tool(turn, &mut pending.resume) => result,
                     };
                     match resumed {
-                        Ok((mut next, text)) => {
+                        Ok(tools::ToolResume::Reply(mut next, text)) => {
                             next.attempt.observed_effort.clone_from(&self.effort);
-                            slot.dispatch = Some(next);
+                            slot.dispatch = Some(*next);
                             result = Some((pending.rpc, text));
                         }
+                        Ok(tools::ToolResume::Interrupt(handoff)) => {
+                            self.interrupted = Some(turn.interrupted_tools(pending.rpc));
+                            slot.handoff = Some(handoff);
+                            return Err(anyhow::anyhow!("Codex turn interrupted for follow-up"));
+                        }
                         Err(error) => {
-                            // A resume can race an error while handling a
-                            // frame or shutdown. Keep its admission and
-                            // reply until turn/interrupt has finished.
-                            pending.resume.close();
+                            turn.account_queued().await;
                             let usage = turn.failed_usage(self);
                             if turn.completed() && error.is::<super::RouteRejection>() {
-                                let tokens = usage.tokens();
-                                self.usage_gap = tokens.is_none();
-                                if tokens.is_some() {
-                                    self.usage = turn.latest_total();
-                                }
+                                self.record_terminal_usage(turn, usage.tokens());
                             }
-                            if let Ok((mut next, _)) = pending.resume.try_recv() {
-                                next.attempt.observed_effort.clone_from(&self.effort);
-                                usage.apply(&mut next.attempt);
-                                slot.dispatch = Some(next);
-                            } else {
-                                slot.failure = Some((pending.failed, usage));
-                            }
+                            slot.failure = Some((pending, usage));
                             return Err(error);
                         }
                     }
@@ -1789,48 +2442,96 @@ impl Thread {
         }
     }
 
-    async fn interrupt(&mut self, id: &str) -> bool {
+    async fn stop_turn(&mut self, id: &str, turn: &mut Turn) -> bool {
+        let deadline = tokio::time::Instant::now() + CLEANUP;
         let params = json!({"threadId":self.id, "turnId":id});
-        let mut terminated = false;
+        let reuse = self.interrupted.is_some();
+        let mut interrupted = None;
+        let mut settings = SettingsUpdates::default();
+        let mut invalid = false;
+        let mut drain = |event: Value| {
+            if let Some(tools) = &mut self.interrupted {
+                settings.record(&event, &self.id);
+                // Still drain through both confirmations on a mismatch,
+                // but never reuse a thread whose settings changed.
+                invalid |= turn
+                    .drain_event(event, &self.id, &self.model, &self.tools, tools)
+                    .is_err();
+                return turn.has_terminal_error();
+            }
+            turn.drain_discarded(event, &self.id);
+            turn.has_terminal_error()
+        };
         let call = self.client.call("turn/interrupt", params, |event| {
             // Drain in-flight parallel calls without replying. Codex cancels
             // them when the turn ends; an RPC error would inject a failed
             // tool result into the turn we are stopping.
             if let Some((event, _)) = event {
-                terminated |= terminal_for(&event, &self.id, id);
+                if terminal_for(&event, &self.id, id) {
+                    interrupted.get_or_insert(event["params"]["turn"]["status"] == "interrupted");
+                }
+                // A confirmed failure precludes reuse. Do not let a missing
+                // RPC reply hide its diagnostic behind the caller's timer.
+                ensure!(!drain(event), "Codex turn failed during interruption");
             }
             Ok(())
         });
-        let reason = match timeout(CLEANUP, call).await {
-            Ok(Ok(_)) => return true,
-            _ if terminated => return true,
-            Ok(Err(_)) => "failed",
-            Err(_) => "timed out",
-        };
-        warn!(thread = ?utf8_prefix(&self.id, 100), turn = ?utf8_prefix(id, 100),
-            "{}Codex turn/interrupt {reason}; inference may still be running",get_log_prefix());
-        false
+        let result = timeout_at(deadline, call).await;
+        if !matches!(result, Ok(Ok(_))) {
+            if interrupted.is_some() {
+                return !reuse;
+            }
+            let reason = if result.is_err() {
+                "timed out"
+            } else {
+                "failed"
+            };
+            warn!(thread = ?utf8_prefix(&self.id, 100), turn = ?utf8_prefix(id, 100),
+                "{}Codex turn/interrupt {reason}; inference may still be running",get_log_prefix());
+            return false;
+        }
+        if !reuse {
+            return true;
+        }
+        // The acknowledgement can precede turn/completed or follow it.
+        // Only reuse after both, with one deadline for the whole exchange.
+        while interrupted.is_none() {
+            let Ok(Ok(event)) = timeout_at(deadline, self.client.receive()).await else {
+                return false;
+            };
+            if let Some((event, _)) = event {
+                if terminal_for(&event, &self.id, id) {
+                    interrupted = Some(event["params"]["turn"]["status"] == "interrupted");
+                }
+                if drain(event) {
+                    return false;
+                }
+            }
+        }
+        settings.apply(self, None);
+        !invalid && interrupted == Some(true)
+    }
+
+    // Bill any known progress once, but only a fresh, monotonic final
+    // total establishes a reliable boundary for the following turn.
+    fn record_terminal_usage(&mut self, turn: &Turn, billed: Option<Tokens>) {
+        self.usage_gap = billed.is_none() || !turn.has_final_usage();
+        if billed.is_some() {
+            self.usage = turn.latest_total();
+        }
     }
 
     async fn collect(&mut self, turn: &mut Turn, attempt: &mut Attempt) -> Result<Step> {
-        let usage = loop {
+        loop {
             let usage = turn.account(attempt, self);
             if let Some(call) = turn.next_call()? {
-                // Never advance the baseline past a still-pending call.
-                if attempt.tokens.is_some() {
-                    self.usage = usage;
-                    self.usage_gap = false;
-                }
-                return Ok(Step::Tool(call));
+                return Ok(Step::Tool(call, attempt.tokens.and(usage)));
             }
             match turn.terminal() {
-                Some(turn::Terminal::Completed) => break usage,
+                Some(turn::Terminal::Completed) => break,
                 Some(turn::Terminal::Failed { error, explicit }) => {
                     let tokens = attempt.tokens;
-                    self.usage_gap = tokens.is_none();
-                    if tokens.is_some() {
-                        self.usage = usage;
-                    }
+                    self.record_terminal_usage(turn, tokens);
                     // A notification can supply a missing diagnostic, but
                     // only the terminal error confirms the reason for failure.
                     return Err(tokio::task::spawn_blocking(move || {
@@ -1882,7 +2583,7 @@ impl Thread {
                 Ok(result) => result?,
                 Err(_) => turn.on_timeout(deadline).await?,
             }
-        };
+        }
         let answer = turn
             .answer()?
             .filter(|s| !s.trim().is_empty())
@@ -1917,23 +2618,9 @@ impl Thread {
         } else {
             parse()
         };
-        if parsed
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.is::<super::RouteRejection>())
-        {
-            self.usage_gap = tokens.is_none();
-            if tokens.is_some() {
-                self.usage = usage;
-            }
-        }
+        self.record_terminal_usage(turn, tokens);
         let reply = parsed?;
-        // Only a fresh, monotonic total is a valid baseline for another turn.
-        self.reusable = tokens.is_some();
-        if self.reusable {
-            self.usage = usage;
-            self.usage_gap = false;
-        }
+        self.reusable = !self.usage_gap;
         Ok(Step::Answer(reply))
     }
 }
@@ -1969,6 +2656,110 @@ pub(super) fn relevant_notification(event: &Value) -> bool {
 #[cfg(test)]
 mod remote_error_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_socket_timeout_settles_usage_before_replay() {
+        let route = crate::ai::codex_cli::tests::route(None);
+        let usage = crate::ai::codex_cli::usage::RequestUsage::new();
+        let mut late = Attempt::new(&route, &Default::default()).interruption();
+        usage.track(&mut late);
+        late.tokens = Tokens::parse(&json!({"inputTokens":40,"outputTokens":5}));
+
+        // Hold an unreported charge until the caller cancels the reader.
+        // The reader's own probe deadline must not win the race here.
+        let (reclaim, requested) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let _late = late;
+            requested.await.unwrap();
+            std::future::pending().await
+        });
+        let parked = ParkedThread { reclaim, reader };
+        assert_eq!(
+            parked.resume(&route, true, None).await.err(),
+            Some("socket_timeout")
+        );
+
+        // A replay can finish immediately, without yielding to the reader.
+        let mut response = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(usage.finish(&mut response).len(), 1);
+        assert_eq!(response.usage.unwrap().total_tokens, 45);
+    }
+
+    #[test]
+    fn interrupt_bookkeeping_is_bounded_independently_of_tool_budget() {
+        let mut tools = InterruptedTools {
+            turn: "one".into(),
+            requests: HashSet::new(),
+            overflowed: false,
+        };
+        for id in 0..InterruptedTools::MAX_IDS {
+            tools.remember(json!(id));
+        }
+        assert!(!tools.overflowed);
+        tools.remember(json!("extra"));
+        assert!(tools.overflowed);
+        assert_eq!(tools.requests.len(), InterruptedTools::MAX_IDS);
+    }
+
+    #[test]
+    fn interrupted_usage_accepts_only_matching_monotonic_notifications() {
+        let route = crate::ai::codex_cli::tests::route(None);
+        let mut attempt = Attempt::new(&route, &Default::default()).interruption();
+        attempt.thread_id = Some("a".into());
+        attempt.turn_id = Some("one".into());
+        let billed = Tokens::parse(&json!({"inputTokens":100,"outputTokens":10}));
+        let mut usage = InterruptedUsage {
+            attempt,
+            billed,
+            latest: billed,
+        };
+        let event = json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"a", "turnId":"one",
+            "tokenUsage":{"total":{"inputTokens":140,"outputTokens":15}}
+        }});
+        for (path, value) in [
+            ("/method", json!("turn/started")),
+            ("/params/threadId", json!("b")),
+            ("/params/turnId", json!("two")),
+            ("/params/tokenUsage/total/inputTokens", json!(99)),
+            ("/params/tokenUsage/total/outputTokens", Value::Null),
+        ] {
+            let mut bad = event.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!usage.observe(&bad), "{path}");
+        }
+        let mut request = event.clone();
+        request["id"] = json!(1);
+        assert!(!usage.observe(&request));
+        assert!(usage.attempt.tokens.is_none());
+        assert!(usage.observe(&event));
+        let mut later = event.clone();
+        later["params"]["tokenUsage"]["total"]["outputTokens"] = json!(20);
+        assert!(usage.observe(&later));
+        assert!(!usage.observe(&event));
+        assert_eq!(usage.attempt.tokens.unwrap().usage().total_tokens, 50);
+    }
+
+    #[test]
+    fn only_resolutions_for_known_interrupted_requests_are_idle() {
+        let tools = InterruptedTools {
+            turn: "one".into(),
+            requests: HashSet::from([json!(3), json!("sibling")]),
+            overflowed: false,
+        };
+        for (turn, request, idle) in [
+            ("one", json!(3), true),
+            ("one", json!("sibling"), true),
+            ("two", json!("sibling"), false),
+            ("one", json!("3"), false),
+            ("one", json!("unrelated"), false),
+        ] {
+            let event = json!({"method":"serverRequest/resolved","params":{
+                "threadId":"a","turnId":turn,"requestId":request
+            }});
+            assert_eq!(idle_notification(&event, "a", Some(&tools)), idle);
+        }
+    }
 
     #[test]
     fn unresumable_refusal_overrides_transient_codes() {
@@ -2014,5 +2805,43 @@ mod remote_error_tests {
                 assert!(matches!(class, AiErrorClass::Fatal));
             }
         }
+    }
+
+    #[test]
+    fn split_turn_input_preserves_boundaries_and_utf8() {
+        let small = "a".repeat(24);
+        let (chunks, tail) = split_turn_input_with_limits(&small, 24, 16);
+        assert!(chunks.is_empty());
+        assert_eq!(tail, small);
+
+        let mut exact = "🦀".repeat(MAX_TURN_INPUT_CHARS);
+        assert!(split_turn_input(&exact).0.is_empty());
+        exact.push('x');
+        let (chunks, tail) = split_turn_input(&exact);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len() + tail.len(), exact.len());
+        assert!(tail.chars().count() <= MAX_TURN_INPUT_CHARS);
+
+        // Prefers paragraph (\n\n) boundaries in the second half of each chunk.
+        let blocks =
+            "<user>\nalpha\n</user>\n\n<assistant>\nbeta\n</assistant>\n\n<user>\ngamma\n</user>\n";
+        let (chunks, tail) = split_turn_input_with_limits(blocks, 36, 28);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 28));
+        assert!(chunks[0].ends_with("\n\n"));
+        assert!(!tail.is_empty() && tail.len() <= 36);
+        let mut reassembled = chunks.concat();
+        reassembled.push_str(tail);
+        assert_eq!(reassembled, blocks);
+
+        // Falls back cleanly on unbroken multi-byte UTF-8 without panicking.
+        let emoji = "🦀".repeat(25); // 100 bytes
+        let (chunks, tail) = split_turn_input_with_limits(&emoji, 24, 14);
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 14));
+        assert!(!tail.is_empty() && tail.chars().count() <= 24);
+        let mut reassembled = chunks.concat();
+        reassembled.push_str(tail);
+        assert_eq!(reassembled, emoji);
     }
 }

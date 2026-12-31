@@ -569,9 +569,8 @@ Uses the local [Codex CLI](https://github.com/openai/codex) app-server
 daemon with your existing Codex login. A subscription login does not
 require an API key in Sashiko.
 
-**Prerequisites:** Install a version of the `codex` CLI that supports
-`codex app-server daemon version` and `codex app-server daemon start`,
-and authenticate with Codex.
+**Prerequisites:** Install and authenticate Codex CLI with app-server
+daemon support.
 
 **Apply the example config:**
 
@@ -594,20 +593,6 @@ can probe again after two seconds. If the socket disappears or refuses
 a connection, Sashiko repeats discovery once before submitting a turn.
 The probe and start commands each have a 1 MiB output limit.
 
-Across a local patch-series review, initial turns on the primary Codex
-model first warm the shared instructions (the same tools and the first
-8 KiB of system text). One turn per distinct full system prompt can
-then run in parallel to warm the patch or scan chunk for its other
-stages. Each successful primary first turn refreshes both groups, even
-when they were already warm. After four minutes without a refresh, the
-gate treats a group as cold again. Waiting turns do not occupy dispatch
-slots; other prefixes and follow-up turns remain
-parallel. This reduces simultaneous cold-cache requests but does not
-guarantee a cache hit. Debug usage records include `warm_wait_ms`,
-`warm_group`, and the daemon's
-cached-input count for checking the effect. A fallback does not mark the
-primary model's prefix warm unless that primary turn consumed prompt tokens.
-
 Set `auto_start = false` under `[ai.codex_cli]` to require an already
 running daemon. When settings come from the invoking checkout, target
 repository or reused worktree, or Git cannot resolve a required
@@ -624,55 +609,68 @@ whole review by the Sashiko service.
 
 Sashiko runs the daemon discovery and startup commands in empty temporary
 directories. Each stage gets a separate ephemeral, read-only Codex
-thread in an empty working directory. Sashiko
-sets a short review role in place of Codex's usual base instructions
-(including any `model_instructions_file`). It asks Codex to omit the
-checkout's `AGENTS.md`, skill list and environment details, and to
-disable native tools such as the shell, subagents, apps, plugins and
-web search.
-These settings apply only to the review thread. Sashiko requests
-`never` for approvals and accepts a managed `on-request` policy.
-It rejects interactive requests in either case.
+thread in an empty working directory. Sashiko supplies a short review
+role in place of Codex's usual base instructions. For standalone requests,
+Sashiko prefers isolated dynamic tools. In this mode Codex omits the
+checkout's `AGENTS.md`, skill list, environment details, built-in tools
+and MCP servers. This applies only to the review thread. Sashiko
+requests `never` for approvals, accepts
+a managed `on-request` policy and rejects interactive requests in either
+case.
 
-For stages with tools, the daemon must support the experimental
-`thread/start.dynamicTools` API. Sashiko registers the stage's functions
-once per thread. Codex requests a function with `item/tool/call`.
+Sashiko registers only the stage's functions at thread startup, or an
+empty list for a tool-free stage. Codex requests a function with
+`item/tool/call`.
 Sashiko's session runner executes it and returns the result on the
 same turn. Each call counts against the stage's normal turn budget.
 Assistant text is always an answer, never a tool request.
 
-For primary requests, if the history or tool list changes, the result ID
-does not match, or the continuation expires, the next request includes
-the full prompt.
-This includes the tool-free final turn at the budget limit. A retry
-after malformed JSON can reuse an idle thread with known token totals.
-Even with `--resume`, earlier text-protocol responses are not reused.
+At the turn limit, a primary request can send just the pending tool
+result and the final question. Sashiko interrupts the waiting turn and
+requires both acknowledgement and a matching interruption event before
+reusing the thread. A terminal rejection during this handoff is reported
+without replay. Further tool calls are rejected without running them.
+If the history or tool definitions otherwise change, the result ID does
+not match, or the continuation expires, the next primary request includes
+the full prompt. A retry after malformed JSON can reuse an idle thread
+only with a fresh token total after the last tool call.
 
-Independent stages fork separate ephemeral threads from an empty,
-named Codex session. Reusing the same parent across runs gives matching
-prompts the same cache routing key. Codex controls cache hits and
-eviction. Sashiko never sends a model turn to the parent.
+Sashiko sends the review prompt as user input after checking the thread
+settings. Inputs up to 1,048,576 Unicode characters use a single
+`turn/start`. For longer inputs, `thread/inject_items` appends leading
+chunks without starting model turns. If an append fails or the settings
+become uncertain, Sashiko discards the thread without submitting the
+remainder.
 
-The parent persists in Codex with fixed instructions, tool definitions
-and no review history. Sashiko stores its ID and publication status
-in the user's private
-`$XDG_CACHE_HOME/sashiko/codex` directory (default
-`~/.cache/sashiko/codex`), keyed by daemon, Codex home, model and
-thread settings. Sashiko replaces a missing or modified parent and
-leaves existing Codex sessions alone. If sharing is unavailable,
-Sashiko warns and starts an independent ephemeral thread. If a new
-parent is not yet available, later requests recheck it for five
-minutes before attempting to create a replacement.
+**Automatic prefix sharing:**
 
-Sashiko asks Codex to omit its built-in tools from review threads. An empty
-MCP server table would inherit the operator's tool catalogs, so Sashiko
-uses `config/read` in the thread's empty working directory before
-`thread/start` or `thread/fork`. Only the server names are used for thread-local
-overrides. This leaves the daemon's settings and other clients alone.
-Sashiko stops before creating a thread if Codex cannot return a valid
-MCP server table or if an enabled server cannot be disabled by name.
-For example, Codex splits overrides on dots, so a server with a dotted
-name must already be disabled. Sashiko rejects interactive tool requests.
+The first stage starts immediately. If another stage presents the
+same initial system prompt, ordered tools and primary route within
+four minutes, that stage starts on an ephemeral fork.
+The first stage stays on its own thread. There is no minimum system
+prompt size: tool definitions alone can form a shared prefix. Each
+cold system prompt gets one leader. Leaders with identical text through
+the last inline guide slot warm those instructions once, then run in
+parallel. Without an inline slot only complete prompts match. Waiting
+stages hold no dispatch slots.
+Requests with neither system text nor tools and full-history replays
+start standalone. These rules apply regardless of the settings file's
+location.
+
+Forks cannot use isolated dynamic tools. If an older daemon omits
+`isolatedDynamicTools` in an otherwise valid standalone reply, Sashiko
+discards the unused thread and starts a fresh ordinary ephemeral thread.
+Both ordinary paths disable configured MCP servers, shell and agent
+features per thread, but Codex may still include built-in tools and host
+context. An explicit rejection or invalid reply stops setup.
+
+Sashiko saves an empty template in Codex and its ID in the private
+`sashiko/codex` directory under the user cache directory. Compatible
+runs can reuse the template. Only the children receive review input.
+If the template cannot be verified, Sashiko can start a standalone thread
+before submitting any input. Codex controls hits and eviction. Check
+`cache_parent`, `warm_group`, `warm_wait_ms` and `cached_input` in the
+debug usage records to measure the effect.
 
 **Reasoning effort:**
 
@@ -766,8 +764,6 @@ It sends no periodic heartbeat. Before reusing an idle thread, it checks
 the socket with a local WebSocket ping. This does not start a model turn. Socket
 checks distinguish a close, an error, a timeout, a backlog and an
 unexpected event.
-For a new conversation, `cache_parent` reports `created`, `reused` or
-`standalone`. A reused parent does not guarantee cached tokens.
 
 To diagnose a stall, set
 `RUST_LOG=warn,sashiko::ai::usage=debug,sashiko::ai::wait=debug`.

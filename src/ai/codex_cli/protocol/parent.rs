@@ -130,6 +130,7 @@ impl Drop for IndexLock {
 pub(in crate::ai::codex_cli) enum CacheParent {
     Created,
     Reused,
+    Isolated,
     Standalone,
 }
 
@@ -296,9 +297,15 @@ impl Template {
         }
     }
 
-    async fn inspect(&self, client: &mut Client, route: &CodexRoute, id: Uuid) -> Result<bool> {
+    async fn inspect(
+        &self,
+        client: &mut Client,
+        route: &CodexRoute,
+        id: Uuid,
+        child: Option<&str>,
+    ) -> Result<bool> {
         let reply = client
-            .setup("thread/read", json!({"threadId":id}), route)
+            .setup_watching("thread/read", json!({"threadId":id}), route, child)
             .await?;
         let root = &reply["thread"];
         // The first client sets the daemon's process-wide originator.
@@ -419,7 +426,7 @@ impl Template {
         // Unsubscription schedules unload; the rollout may not be
         // available to a second connection immediately.
         for _ in 0..20 {
-            if self.inspect(client, route, id).await? {
+            if self.inspect(client, route, id, None).await? {
                 Self::publish(lock).await?;
                 return Ok(id);
             }
@@ -448,7 +455,7 @@ impl Template {
         loop {
             let lock = match self.reserve(stale).await? {
                 Reservation::Existing(id) => {
-                    if self.inspect(client, route, id).await? {
+                    if self.inspect(client, route, id, None).await? {
                         return Ok((id, CacheParent::Reused));
                     }
                     // Another process may already have replaced this ID.
@@ -456,7 +463,7 @@ impl Template {
                     continue;
                 }
                 Reservation::Pending(lock, id, recent) => {
-                    if self.inspect(client, route, id).await? {
+                    if self.inspect(client, route, id, None).await? {
                         Self::publish(lock).await?;
                         return Ok((id, CacheParent::Reused));
                     }
@@ -477,13 +484,102 @@ enum Reservation {
     Create(IndexLock),
 }
 
+fn configure(settings: Value, params: &mut Value) -> Result<()> {
+    let fields = params.as_object_mut().context("invalid thread settings")?;
+    fields.remove("isolatedDynamicTools");
+    fields.remove("environments");
+    if fields
+        .get("dynamicTools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        fields.remove("dynamicTools");
+    }
+    // Sashiko executes the tools it supplies. A coding agent's shell,
+    // skill catalog and collaboration tools only add unrelated context.
+    // A model's default agent tools can override the legacy feature
+    // flag, so disable agents themselves for this thread too.
+    let mut config = json!({
+        "project_doc_max_bytes": 0,
+        "agents.enabled": false,
+        "features.apps": false,
+        "features.plugins": false,
+        "features.shell_tool": false,
+        "features.multi_agent": false,
+        "features.multi_agent_v2": false,
+        "features.view_image": false,
+        "features.image_generation": false,
+        "features.goals": false,
+        "tools.update_plan.enabled": false,
+        "tools.experimental_request_user_input.enabled": false,
+        "features.sleep_tool": false,
+        "skills.include_instructions": false,
+        "include_apps_instructions": false,
+        "include_collaboration_mode_instructions": false,
+        "include_environment_context": false,
+        "web_search": "disabled"
+    });
+    let overrides = params["config"]
+        .as_object_mut()
+        .context("invalid Codex config")?;
+    overrides.append(config.as_object_mut().expect("literal config object"));
+    let servers = settings["config"]["mcp_servers"]
+        .as_object()
+        .context("missing or invalid Codex MCP server table")?;
+    for (name, server) in servers {
+        let server = server.as_object().context("invalid Codex MCP server")?;
+        match server.get("enabled") {
+            Some(Value::Bool(false)) => continue,
+            Some(Value::Bool(true)) | None => {}
+            Some(_) => bail!("invalid Codex MCP server enabled setting"),
+        }
+        // Codex accepts dots in server names but splits override paths
+        // on them. Never inherit a catalog we cannot explicitly disable.
+        ensure!(
+            !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'@' | b'/')
+                }),
+            "cannot disable an enabled Codex MCP server with a thread-local override"
+        );
+        params["config"][format!("mcp_servers.{name}.enabled")] = json!(false);
+    }
+    Ok(())
+}
+
+pub(super) async fn ordinary_params(
+    client: &mut Client,
+    route: &CodexRoute,
+    mut params: Value,
+) -> Result<Value> {
+    // Settings merge by key. An empty mcp_servers table would
+    // inherit every tool catalog. Only carry the server names
+    // into thread-local overrides, never their configuration.
+    let settings = client
+        .setup(
+            "config/read",
+            json!({
+                "includeLayers": false, "cwd": params["cwd"]
+            }),
+            route,
+        )
+        .await
+        .context("cannot verify Codex MCP servers via config/read")?;
+    spawn_blocking(move || {
+        configure(settings, &mut params)?;
+        Ok(params)
+    })
+    .await?
+}
+
 pub(super) async fn fork(
     client: &mut Client,
     socket: &Path,
     route: &CodexRoute,
-    mut params: Value,
+    params: Value,
 ) -> Result<(Value, CacheParent)> {
     let home = client.home.clone().context("missing Codex home")?;
+    let mut params = ordinary_params(client, route, params).await?;
     let socket = socket.to_owned();
     let program = route.pass_cyber_tier.then_some(route.cyber_tier);
     let (template, original) = spawn_blocking(move || {
@@ -500,9 +596,9 @@ pub(super) async fn fork(
     params["threadId"] = json!(id);
     params["excludeTurns"] = json!(true);
     let reply = client.setup("thread/fork", params.clone(), route).await?;
-    Thread::validate(&reply, &params)?;
+    let child = Thread::validate(&reply, &params)?;
     ensure!(
-        template.inspect(client, route, id).await?,
+        template.inspect(client, route, id, Some(child)).await?,
         "Codex parent changed during fork"
     );
     Ok((reply, usage))
@@ -512,6 +608,31 @@ pub(super) async fn fork(
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn ordinary_threads_disable_mcp_without_copying_configuration() {
+        let mut params = json!({"config":{"model_reasoning_effort":"high"}, "dynamicTools":[],
+            "environments":[], "isolatedDynamicTools":true});
+        let settings = json!({"config":{"mcp_servers":{
+            "source/tree":{"command":"private-setting"},
+            "off.name":{"enabled":false}
+        }}});
+        configure(settings, &mut params).unwrap();
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        assert_eq!(params["config"]["mcp_servers.source/tree.enabled"], false);
+        assert!(!params.to_string().contains("private-setting"));
+        assert!(!params.to_string().contains("off.name"));
+        for key in ["dynamicTools", "environments", "isolatedDynamicTools"] {
+            assert!(params.get(key).is_none());
+        }
+        for servers in [
+            Value::Null,
+            json!({"bad.name":{}}),
+            json!({"bad":{"enabled":42}}),
+        ] {
+            assert!(configure(json!({"config":{"mcp_servers":servers}}), &mut params).is_err());
+        }
+    }
 
     #[test]
     fn parent_index_requires_a_private_single_link_file() {
@@ -612,6 +733,23 @@ mod tests {
             Reservation::Existing(seen) if seen == id
         ));
         assert!(!local_locks().lock().unwrap().contains_key(&first.key));
+    }
+
+    #[tokio::test]
+    async fn cancelled_creator_releases_the_index_for_an_async_waiter() {
+        use futures_util::FutureExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let template = template(home.path()).unwrap();
+        let creator = template.reserve(None).await.unwrap();
+        let mut waiter = Box::pin(template.reserve(None));
+        assert!(waiter.as_mut().now_or_never().is_none());
+        drop(creator);
+        let next = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(next, Reservation::Create(_)));
     }
 
     #[tokio::test]
