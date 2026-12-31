@@ -91,10 +91,7 @@ impl LlmTool<SashikoToolContext> for GitLsTool {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Ok(Value::String(format!(
-                "Error: git ls-tree failed for {}: {}",
-                tree_spec, stderr
-            )));
+            return Err(anyhow!("git ls-tree failed for {}: {}", tree_spec, stderr));
         }
 
         if total_entries == 0 {

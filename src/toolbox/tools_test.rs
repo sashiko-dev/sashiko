@@ -211,6 +211,13 @@ mod tests {
             .trim()
             .to_string();
         assert!(!content.contains(&current_head));
+
+        // The same request must miss the shared cache after HEAD changes.
+        toolbox.set_virtual_head(current_head.clone());
+        let current = rt
+            .block_on(toolbox.call("git_show", json!({"object":"HEAD"})))
+            .unwrap();
+        assert!(current.as_str().unwrap().contains(&current_head));
     }
     #[test]
     fn test_git_show_file_full() {
@@ -323,10 +330,7 @@ mod tests {
         // Verify that no extra git_show raw keys were created
         {
             let cache = toolbox.cache.read().unwrap();
-            // There should be exactly 3 keys:
-            // 1. git_show:{"end_line":5,"object":"HEAD:README.md","start_line":1}
-            // 2. git_show_raw:HEAD:README.md:false:None
-            // 3. git_show:{"end_line":15,"object":"HEAD:README.md","start_line":10}
+            // Two page results and the raw file they share.
             assert_eq!(cache.len(), 3);
         }
     }
@@ -497,6 +501,35 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(toolbox.cache.read().unwrap().len(), after_one);
+    }
+
+    #[tokio::test]
+    async fn git_command_failures_are_not_cached_but_no_matches_are() {
+        let (_dir, path) = setup_test_repo();
+        let tb = ToolBox::new(path);
+        let missing = "f".repeat(40);
+        for (name, args, expected) in [
+            (
+                "git_grep",
+                json!({"revision": missing, "pattern":"needle"}),
+                "git grep failed",
+            ),
+            ("git_log", json!({"range": missing}), "git log failed"),
+            (
+                "git_ls",
+                json!({"revision": missing, "path":"."}),
+                "git ls-tree failed",
+            ),
+        ] {
+            let text = tb.call(name, args).await.unwrap_err().to_string();
+            assert!(text.contains(expected), "{text}");
+            assert!(tb.cache.read().unwrap().is_empty());
+        }
+
+        let args = json!({"revision":"HEAD", "pattern":"needle"});
+        let text = tb.call("git_grep", args).await.unwrap();
+        assert_eq!(text, "No matches found.");
+        assert_eq!(tb.cache.read().unwrap().len(), 1);
     }
 
     #[test]
@@ -711,8 +744,8 @@ mod tests {
                         "files": [{ "path": bad_path }]
                     }),
                 ))
-                .unwrap();
-            let file_text = res.as_str().unwrap();
+                .unwrap_err();
+            let file_text = res.to_string();
             assert!(
                 file_text.contains(": ERROR:"),
                 "git_read_files should report error for {bad_path}: {file_text}"

@@ -87,11 +87,13 @@ impl LlmTool<SashikoToolContext> for GitReadFilesTool {
             ));
         }
 
+        let mut failed = false;
         let mut sections = Vec::with_capacity(files.len());
 
         for file_args in files {
             let path_str = file_args["path"].as_str().unwrap_or_default();
             if path_str.is_empty() {
+                failed = true;
                 sections.push("=== <missing path>: ERROR: Missing path ===".to_string());
                 continue;
             }
@@ -104,11 +106,19 @@ impl LlmTool<SashikoToolContext> for GitReadFilesTool {
                 .await
             {
                 Ok(section) => sections.push(section),
-                Err(e) => sections.push(format!("=== {path_str}: ERROR: {e} ===")),
+                Err(e) => {
+                    failed = true;
+                    sections.push(format!("=== {path_str}: ERROR: {e} ==="));
+                }
             }
         }
 
-        Ok(Value::String(sections.join("\n\n")))
+        let text = sections.join("\n\n");
+        if failed {
+            // Keep the successful sections visible in the tool error.
+            return Err(anyhow!(text));
+        }
+        Ok(Value::String(text))
     }
 }
 
