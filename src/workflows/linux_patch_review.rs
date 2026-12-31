@@ -650,7 +650,7 @@ You MUST consider the following categories of issues and report any violations:
 
 const STAGE_SECURITY_INSTRUCTION: &str = r#"# Security audit
 
-You are a Red Team security researcher auditing a Linux kernel patch. Look for memory-safety and boundary defects such as buffer overflows, out-of-bounds reads/writes, integer overflows or sign/width truncations, privilege escalation vectors, time-of-check to time-of-use (TOCTOU) races, and kernel memory or cross-boundary information leaks (e.g., copying uninitialized kernel stack/heap bytes or sensitive state via copy_to_user, netlink, or ioctl).
+You are a Linux kernel security reviewer performing defensive source-code review of a proposed patch. Look for memory-safety and boundary defects such as buffer overflows, out-of-bounds reads/writes, integer overflows or sign/width truncations, privilege escalation vectors, time-of-check to time-of-use (TOCTOU) races, and kernel memory or cross-boundary information leaks (e.g., copying uninitialized kernel stack/heap bytes or sensitive state via copy_to_user, netlink, or ioctl).
 
 Scrutinize every trust boundary defined by the Linux kernel threat model (`Documentation/process/threat-model.rst`, provided below under `<kernel_threat_model>` when available):
 - Unprivileged userspace entry points (syscalls, ioctls, netlink, bpf, io_uring, proc/sysfs/cgroupfs files writable without root, mmap/fault handlers) and unprivileged user namespaces vs. the initial namespace.
