@@ -68,13 +68,13 @@ for call in tool_calls {
 }
 ```
 
-Since all tool calls inside `ToolBox` are read-only and take `&self`, we can execute them concurrently without race conditions.
+The shared cache includes the virtual HEAD and the target files used to rank grep matches. Failed or partial reads leave the cache unchanged.
 
 ### Concurrency Design
-We will refactor the tool loop in `run_ai_stage_raw` to:
-1.  **Synchronously Check Duplicates & Log History:** Before spawning futures, synchronously perform duplicate checks on `self.action_history` to prevent multiple duplicate calls in the same batch.
-2.  **Spawn Concurrent Futures:** Package each tool call into an async future.
-3.  **Await All Concurrently:** Use `futures::future::join_all` to run all tool calls concurrently in parallel tokio tasks.
+
+1. Group adjacent identical lookups and posts. A successful call blocks the next repeat. Retries share a deadline so a batch of timeouts cannot multiply the wait.
+2. Run independent groups concurrently. Board reads and builds remain repeatable. The local execution lock serializes builds.
+3. Record the last successful call only if it ends the batch. A cancelled batch leaves the previous guard in place.
 4.  **Collect and Order Responses:** Reassemble the results into standard `AiMessage` structures in their original call order to preserve the conversation flow.
 
 ```
