@@ -2242,15 +2242,18 @@ impl Reviewer {
         // OpenJDK checkout whose origin is a non-trunk fork) there is no
         // trusted remote to ask.
         if let Some(mainline_remote) = mainline_remote {
-            Self::try_fetch(repo_path, &["fetch", mainline_remote, sha.as_str()]).await;
+            Self::try_fetch_commit(repo_path, mainline_remote, sha, FETCH_TIMEOUT).await;
             if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
                 return Ok(resolved);
             }
 
-            // b4 can emit annotated tag object SHAs as base-commit (e.g. the tag
-            // object for v7.2-rc2). Those aren't fetchable by SHA, so pull tags
-            // from the mainline remote and retry.
-            Self::try_fetch(repo_path, &["fetch", mainline_remote, "--tags"]).await;
+            // b4 can name an annotated tag object that the remote won't serve
+            // by SHA. Check for it even if another tag failed to update.
+            let _ = tokio::time::timeout(
+                FETCH_TIMEOUT,
+                crate::git_ops::fetch_tags(repo_path, mainline_remote),
+            )
+            .await;
             if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
                 return Ok(resolved);
             }
@@ -2302,21 +2305,7 @@ impl Reviewer {
             // protocol v2, and the fetch writes no FETCH_HEAD so that
             // concurrent reviews of the same repository do not serialise on
             // its lock.
-            Self::try_fetch_within(
-                repo_path,
-                &[
-                    "-c",
-                    "protocol.version=2",
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--end-of-options",
-                    url,
-                    sha.as_str(),
-                ],
-                budget,
-            )
-            .await;
+            Self::try_fetch_commit(repo_path, url, sha, budget).await;
             if let Ok(resolved) = get_commit_hash(repo_path, sha.as_str()).await {
                 debug!("Fetched base-commit {} from {}", sha, name);
                 return Ok(resolved);
@@ -2338,23 +2327,27 @@ impl Reviewer {
         })
     }
 
-    /// Run a fetch bounded by the default budget.
-    async fn try_fetch(repo_path: &Path, args: &[&str]) {
-        Self::try_fetch_within(repo_path, args, FETCH_TIMEOUT).await
-    }
-
-    /// Run a bounded fetch, ignoring its outcome: callers judge the result by
-    /// resolving the revision they are after.
-    async fn try_fetch_within(repo_path: &Path, args: &[&str], timeout: Duration) {
-        let _ = tokio::time::timeout(
-            timeout,
-            crate::git_cmd::in_dir_async(repo_path)
-                .args(crate::git_ops::GIT_PROTOCOL_RESTRICTIONS)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
+    /// Fetch just the object, without writing shared refs. Callers check
+    /// for the object rather than relying on Git's exit status.
+    async fn try_fetch_commit(repo_path: &Path, remote: &str, sha: &CommitId, timeout: Duration) {
+        let mut command = crate::git_cmd::in_dir_async(repo_path);
+        command
+            .args(crate::git_ops::GIT_PROTOCOL_RESTRICTIONS)
+            .args([
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--atomic",
+                "--no-tags",
+                "--no-prune",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--end-of-options",
+                remote,
+                sha.as_str(),
+            ]);
+        let _ =
+            tokio::time::timeout(timeout, crate::git_ops::run_owned_git(command, (), None)).await;
     }
 
     #[cfg(test)]
@@ -7282,6 +7275,65 @@ mod tests {
         }
 
         worktree.remove().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tag_fallback_keeps_local_tags_and_fetches_unrelated_tags() -> Result<()> {
+        let upstream = tempdir()?;
+        let local = tempdir()?;
+        let (upstream, local) = (upstream.path(), local.path());
+        for (repo, subject) in [(upstream, "upstream"), (local, "local")] {
+            run_git(repo, &["init", "-q"])?;
+            run_git(repo, &["config", "user.name", "Test Author"])?;
+            run_git(repo, &["config", "user.email", "author@example.com"])?;
+            run_git(repo, &["commit", "-q", "--allow-empty", "-m", subject])?;
+            run_git(repo, &["tag", "v1"])?;
+        }
+        run_git(upstream, &["tag", "-a", "v2", "-m", "release"])?;
+        run_git(local, &["tag", "local-only"])?;
+        run_git(local, &["config", "fetch.prune", "true"])?;
+        run_git(
+            local,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        )?;
+        run_git(
+            local,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/remotes/origin/tags/*",
+            ],
+        )?;
+
+        // A successful object fetch must not follow the tag pointing to it.
+        let head = CommitId::parse(&run_git(upstream, &["rev-parse", "HEAD"])?).unwrap();
+        Reviewer::fetch_missing_commit(local, Some("origin"), &head, &[]).await?;
+        assert!(run_git(local, &["tag", "--list", "v2"])?.is_empty());
+
+        // A missing object forces the tag fallback even on transports that
+        // serve annotated tags by object ID.
+        let missing = CommitId::parse("1111111111111111111111111111111111111111").unwrap();
+        assert!(
+            Reviewer::fetch_missing_commit(local, Some("origin"), &missing, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/v1"])?,
+            run_git(local, &["rev-parse", "HEAD"])?
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/v2"])?,
+            run_git(upstream, &["rev-parse", "refs/tags/v2"])?
+        );
+        assert_eq!(
+            run_git(local, &["rev-parse", "refs/tags/local-only"])?,
+            run_git(local, &["rev-parse", "HEAD"])?
+        );
+        assert!(run_git(local, &["for-each-ref", "refs/remotes/"])?.is_empty());
+        assert!(!local.join(".git/FETCH_HEAD").exists());
         Ok(())
     }
 

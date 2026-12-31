@@ -14,6 +14,7 @@
 
 //! Shared cancellation and shutdown ownership of child process groups.
 
+use rustix::process::Signal;
 use std::sync::Mutex;
 use tokio::process::{Child, Command};
 
@@ -27,18 +28,27 @@ pub fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
 /// Signal the whole group, having spawned its leader with `process_group(0)`
 /// so that the group holds the child and its descendants and nothing else.
 pub(crate) fn kill_group(pgid: i32) {
-    // Guard `pgid > 1` so `kill_process_group` (`kill(-pgid, SIGKILL)`) can
+    signal_group(pgid, Signal::KILL);
+}
+
+pub(crate) fn terminate_group(pgid: i32) {
+    signal_group(pgid, Signal::TERM);
+}
+
+fn signal_group(pgid: i32, signal: Signal) {
+    // Guard `pgid > 1` so `kill_process_group` (`kill(-pgid, signal)`) can
     // never target the caller's group (`0`), all user processes (`1`), or a
     // negated PID.
     if pgid > 1
         && let Some(pid) = rustix::process::Pid::from_raw(pgid)
     {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let _ = rustix::process::kill_process_group(pid, signal);
     }
 }
 
 struct LiveGroups {
-    pgids: Vec<i32>,
+    // Git writers need SIGTERM at shutdown so Git can remove its lockfiles.
+    entries: Vec<(i32, Signal)>,
     shutting_down: bool,
 }
 
@@ -46,15 +56,15 @@ impl LiveGroups {
     fn kill_all(&mut self) {
         // A concurrent emergency exit must not see an empty list before
         // normal shutdown has finished issuing the signals.
-        for pgid in self.pgids.drain(..) {
-            kill_group(pgid);
+        for (pgid, signal) in self.entries.drain(..) {
+            signal_group(pgid, signal);
         }
     }
 }
 
 fn live_groups() -> std::sync::MutexGuard<'static, LiveGroups> {
     static GROUPS: Mutex<LiveGroups> = Mutex::new(LiveGroups {
-        pgids: Vec::new(),
+        entries: Vec::new(),
         shutting_down: false,
     });
     GROUPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -62,24 +72,37 @@ fn live_groups() -> std::sync::MutexGuard<'static, LiveGroups> {
 
 #[cfg(test)]
 pub(crate) fn live_group_ids() -> Vec<i32> {
-    live_groups().pgids.clone()
+    live_groups()
+        .entries
+        .iter()
+        .map(|&(pgid, _)| pgid)
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn is_shared_writer(pgid: i32) -> bool {
+    live_groups().entries.contains(&(pgid, Signal::TERM))
 }
 
 /// Track a process group, or kill it if shutdown already began.
 pub fn register_live_group(pgid: i32) {
+    register_group(pgid, Signal::KILL);
+}
+
+fn register_group(pgid: i32, signal: Signal) {
     if pgid > 1 {
         let mut groups = live_groups();
         if groups.shutting_down {
-            kill_group(pgid);
+            signal_group(pgid, signal);
         } else {
-            groups.pgids.push(pgid);
+            groups.entries.push((pgid, signal));
         }
     }
 }
 
 /// Remove a process group once its leader has been reaped.
 pub fn unregister_live_group(pgid: i32) {
-    live_groups().pgids.retain(|g| *g != pgid);
+    live_groups().entries.retain(|&(g, _)| g != pgid);
 }
 
 /// Kill the currently registered groups without preventing new work.
@@ -102,30 +125,49 @@ pub fn shutdown_live_groups() {
 /// The group must not be signalled once its leader has been reaped, because
 /// the pid is then free for reuse, so `disarm` follows the wait and `kill`
 /// precedes it.
-pub(crate) struct GroupGuard(Option<i32>);
+pub(crate) struct GroupGuard {
+    pgid: Option<i32>,
+    shutdown_signal: Signal,
+}
 
 impl GroupGuard {
     pub(crate) fn new(pgid: Option<i32>) -> Self {
+        Self::register(pgid, Signal::KILL)
+    }
+
+    pub(crate) fn shared_writer(pgid: Option<i32>) -> Self {
+        Self::register(pgid, Signal::TERM)
+    }
+
+    fn register(pgid: Option<i32>, shutdown_signal: Signal) -> Self {
         if let Some(pgid) = pgid {
-            register_live_group(pgid);
+            register_group(pgid, shutdown_signal);
         }
-        Self(pgid)
+        Self {
+            pgid,
+            shutdown_signal,
+        }
     }
 
     pub(crate) fn disarm(&mut self) -> Option<i32> {
-        let pgid = self.0.take()?;
+        let pgid = self.pgid.take()?;
         unregister_live_group(pgid);
         Some(pgid)
     }
 
     pub(crate) fn kill(&mut self) {
-        if let Some(pgid) = self.0.take() {
+        if let Some(pgid) = self.pgid.take() {
             // An emergency exit must either signal this group itself or
             // wait for our signal. Do not expose a gap between the two.
             let mut groups = live_groups();
-            if groups.pgids.contains(&pgid) {
+            // A sweep or late registration only sends SIGTERM to a writer.
+            // Its unreaped leader still reserves the group ID, and a hook
+            // may ignore SIGTERM and keep the writer's pipes open.
+            if self.shutdown_signal == Signal::TERM
+                || groups.entries.iter().any(|&(g, _)| g == pgid)
+            {
                 kill_group(pgid);
-                groups.pgids.retain(|g| *g != pgid);
+                groups.entries.retain(|&(g, _)| g != pgid);
             }
         }
     }

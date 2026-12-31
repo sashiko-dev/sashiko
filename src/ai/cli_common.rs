@@ -1150,35 +1150,71 @@ mod tests {
             return;
         }
 
-        async fn expect_killed(mut child: Child) {
+        async fn expect_signal(mut child: Child, signal: Signal) {
             let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
                 .await
                 .expect("shutdown left a process group running")
                 .unwrap();
-            assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+            assert_eq!(status.signal(), Some(signal.as_raw()));
+        }
+
+        async fn check_writer_escalation(sweep: Option<fn()>) {
+            use tokio::io::AsyncReadExt;
+
+            // The descendant inherits both the ignored signal and the pipe.
+            // Wait for the trap before registering, including on late startup.
+            let mut child = spawn_sh("trap '' TERM; sleep 30 & printf x; wait");
+            let mut ready = [0];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .await
+                .unwrap();
+            let mut guard = GroupGuard::shared_writer(child.id().map(|id| id as i32));
+            if let Some(sweep) = sweep {
+                sweep();
+            }
+            guard.kill();
+            let output = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
+                .await
+                .expect("a writer or its pipe holder survived escalation")
+                .unwrap();
+            assert_eq!(output.status.signal(), Some(Signal::KILL.as_raw()));
         }
 
         // A one-time sweep must still permit new work.
-        kill_live_groups();
+        check_writer_escalation(Some(kill_live_groups)).await;
         let current = spawn_sh("exec sleep 30");
         let pgid = current.id().unwrap() as i32;
         let mut guard = GroupGuard::new(Some(pgid));
         assert!(live_group_ids().contains(&pgid));
-        shutdown_live_groups();
-        expect_killed(current).await;
+        let writer = spawn_sh("exec sleep 30");
+        let mut writer_guard = GroupGuard::shared_writer(writer.id().map(|id| id as i32));
+        check_writer_escalation(Some(shutdown_live_groups)).await;
+        expect_signal(writer, Signal::TERM).await;
+        writer_guard.disarm();
+        expect_signal(current, Signal::KILL).await;
         guard.disarm();
 
-        // Both registration paths can race the cleanup before exit.
+        // Any registration can race the cleanup before exit.
+        check_writer_escalation(None).await;
+        let writer = spawn_sh("exec sleep 30");
+        let mut writer_guard = GroupGuard::shared_writer(writer.id().map(|id| id as i32));
+        expect_signal(writer, Signal::TERM).await;
+        writer_guard.disarm();
+
         let late = spawn_sh("exec sleep 30");
         let mut late_guard = GroupGuard::new(late.id().map(|id| id as i32));
-        expect_killed(late).await;
+        expect_signal(late, Signal::KILL).await;
         late_guard.disarm();
 
         let tool = spawn_sh("exec sleep 30");
         let pgid = tool.id().unwrap() as i32;
         register_live_group(pgid);
         assert!(live_group_ids().is_empty());
-        expect_killed(tool).await;
+        expect_signal(tool, Signal::KILL).await;
         unregister_live_group(pgid);
     }
 
