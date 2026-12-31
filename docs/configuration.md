@@ -759,9 +759,11 @@ on a Patchwork instance. Two delivery modes are available and can be
 enabled simultaneously for the same mailing list.
 
 **API mode** posts checks directly to the Patchwork REST API with
-retry-queuing (3 attempts, exponential backoff). Requires a maintainer
-API token. Note: Patchwork tokens grant full project-maintainer
-permissions (state changes, delegation, etc.), not just check access.
+retry-queuing (3 attempts, exponential backoff). Requires a non-empty
+maintainer API token; when no token is configured, checks fail locally
+without sending HTTP requests. Note: Patchwork tokens grant full
+project-maintainer permissions (state changes, delegation, etc.), not
+just check access.
 
 ```toml
 ["netdev@vger.kernel.org".patchwork]
