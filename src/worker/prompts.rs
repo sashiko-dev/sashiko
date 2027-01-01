@@ -455,43 +455,24 @@ impl Worker {
             })
             .unwrap_or_else(|| "unknown".to_string());
 
-        let mut target_commit_sha = "unknown".to_string();
-        if let Some(patches) = patchset["patches"].as_array() {
-            if let Some(idx) = patchset["patch_index"].as_i64()
-                && let Some(p) = patches.iter().find(|p| p["index"].as_i64() == Some(idx))
-                && let Some(sha) = p["commit_id"].as_str()
-            {
-                target_commit_sha = sha.to_string();
-            }
-            if target_commit_sha == "unknown"
-                && !patches.is_empty()
-                && let Some(sha) = patches[0]["commit_id"].as_str()
-            {
-                target_commit_sha = sha.to_string();
-            }
-        }
-        if target_commit_sha == "unknown"
-            && let Some(vhead) = self.tools.get_virtual_head()
-        {
-            target_commit_sha = vhead;
-        }
-
+        let mut target_commit_sha = None;
         let mut prior_version_context: Option<crate::prior_context::PriorVersionContext> = None;
 
         if let Some(patches) = patchset["patches"].as_array() {
-            let target_patches: Vec<&Value> = if let Some(idx) = patchset["patch_index"].as_i64() {
-                let filtered: Vec<&Value> = patches
-                    .iter()
-                    .filter(|p| p["index"].as_i64() == Some(idx))
-                    .collect();
-                if filtered.is_empty() {
-                    patches.iter().collect()
-                } else {
-                    filtered
+            // The diff, commit and prior feedback must refer to the same patch.
+            // Single-patch requests may omit the index on the patch itself.
+            let target_patches = match (patchset["patch_index"].as_i64(), patches.as_slice()) {
+                (None, patches) => patches,
+                (Some(_), [only]) if only["index"].is_null() => patches.as_slice(),
+                (Some(index), _) => {
+                    let target = patches
+                        .iter()
+                        .find(|p| p["index"].as_i64() == Some(index))
+                        .ok_or_else(|| anyhow::anyhow!("patch {index} not found in series"))?;
+                    std::slice::from_ref(target)
                 }
-            } else {
-                patches.iter().collect()
             };
+            target_commit_sha = target_patches.first().and_then(|p| p["commit_id"].as_str());
 
             if let Some(first) = target_patches.first()
                 && let Some(raw_ctx) = first.get("prior_version_context")
@@ -530,6 +511,11 @@ impl Worker {
             }
         }
 
+        let target_commit_sha = target_commit_sha
+            .filter(|sha| !sha.is_empty() && *sha != "unknown")
+            .map(str::to_owned)
+            .or_else(|| self.tools.get_virtual_head())
+            .unwrap_or_else(|| "unknown".to_string());
         let worktree_path = self.tools.get_worktree_path();
         let (prefetched_context, prefetch_failed) = match crate::worker::prefetch::prefetch_context(
             worktree_path,
@@ -1806,11 +1792,6 @@ mod tests {
         let prompts_dir = temp_dir.path().join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
 
-        let provider = std::sync::Arc::new(MockBlockedProvider {
-            attempts: AtomicUsize::new(0),
-        });
-        let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
-        let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
             project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
@@ -1828,9 +1809,22 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
         };
-        let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
+        let make_worker = |head: Option<&str>| {
+            let mut tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
+            if let Some(sha) = head {
+                tools.set_virtual_head(sha.to_string());
+            }
+            Worker::new(
+                std::sync::Arc::new(MockBlockedProvider {
+                    attempts: AtomicUsize::new(0),
+                }),
+                std::sync::Arc::new(tools),
+                PromptRegistry::new(prompts_dir.clone()),
+                config.clone(),
+            )
+        };
 
-        let patchset = serde_json::json!({
+        let mut patchset = serde_json::json!({
             "id": 100,
             "patch_index": 2,
             "patches": [
@@ -1855,17 +1849,26 @@ mod tests {
             ]
         });
 
-        let res = worker.run(patchset, None).await;
-        assert!(res.is_ok());
-        let worker_res = res.unwrap();
-        assert!(!worker_res.history.is_empty());
-        let sys_content = worker_res.history[0].content.as_deref().unwrap_or_default();
-        assert!(sys_content.contains("Target Commit SHA: sha2"));
-        assert!(sys_content.contains("Target Parent: sha2~1"));
-        assert!(sys_content.contains("Baseline SHA: base_sha"));
-        assert!(sys_content.contains("patch2_unique_symbol"));
-        assert!(!sys_content.contains("patch1_unique_symbol"));
-        assert!(!sys_content.contains("patch3_unique_symbol"));
+        for (commit, head, expected, parent) in [
+            (Some("sha2"), Some("vhead"), "sha2", "sha2~1"),
+            (None, Some("vhead"), "vhead", "vhead~1"),
+            (Some(""), Some("vhead"), "vhead", "vhead~1"),
+            (None, None, "unknown", "unknown"),
+        ] {
+            patchset["patches"][1]["commit_id"] = serde_json::json!(commit);
+            let res = make_worker(head).run(patchset.clone(), None).await.unwrap();
+            let sys = res.history[0].content.as_deref().unwrap();
+            assert!(sys.contains(&format!("Target Commit SHA: {expected}\n")));
+            assert!(sys.contains(&format!("Target Parent: {parent}\n")));
+            assert!(sys.contains("Baseline SHA: base_sha"));
+            assert!(sys.contains("patch2_unique_symbol"));
+            assert!(!sys.contains("patch1_unique_symbol"));
+            assert!(!sys.contains("patch3_unique_symbol"));
+        }
+
+        patchset["patch_index"] = serde_json::json!(4);
+        let error = make_worker(None).run(patchset, None).await.err().unwrap();
+        assert!(error.to_string().contains("patch 4 not found"));
     }
 
     struct MockMultiStageSeriesProvider;
