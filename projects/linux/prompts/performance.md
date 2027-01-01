@@ -14,7 +14,7 @@ Most severe kernel performance regressions do **not** appear in commits intended
 
 ### 1. Caller Hotness, Multi-Instance $O(N)$ Fan-Out & Global Teardown Amplification
 Whenever the patch adds `synchronize_rcu()`, `synchronize_rcu_expedited()`, `synchronize_net()`, global RCU/slab barriers, `flush_workqueue()`, `rtnl_lock()`, shared mutexes/spinlocks, atomic refcounts, `vfs_fsync()`, sleeps/delays, or cross-CPU IPIs (`on_each_cpu*`, `tlb_remove_table_sync_one()`, per-entry TLB/cache shootdowns), inspect callers with `git_grep`:
-- **Hot runtime callers:** Check whether any caller executes per-packet (NAPI/softirq/XDP), per-page-fault, per-syscall, per-I/O completion, per-VM-exit, or per-event (audio/MIDI/input/timer). Adding a `spin_lock_irqsave` or atomic refcount cycle on an event/data path where lockless or RCU access is viable is a real regression — **never** dismiss it because the critical section is short, per-port/per-object, or because downstream callees take their own locks (`local_irq_save`/`restore` + atomic RMWs + producer/teardown serialization directly degrade hot paths).
+- **Hot runtime callers:** Check whether any caller executes per-packet (NAPI/softirq/XDP), per-page-fault, per-syscall, per-I/O completion, per-VM-exit, or per-event (audio/MIDI/input/timer). An added `spin_lock_irqsave` or atomic refcount cycle needs the impact and correctness-cost checks below. Trace interrupt masking, atomic RMWs and producer/teardown serialization; do not assume the effect harmless because the section is short, per-port/per-object, or a callee takes another lock. If proposing lockless or RCU access, show that the alternative preserves the fixed invariant without a wider lifetime redesign.
 - **Per-entry shootdowns where batching exists:** Adding a synchronous broadcast IPI (`tlb_remove_table_sync_one()`, `smp_call_function*`) inside a page-table unmap/unshare helper called in an `exit`/`munmap` loop causes IPI storms across large mappings when `mmu_gather` (`tlb_gather_mmu`) batching could coalesce the shootdown.
 - **"Cold" paths multiplied by $N$ or global state:** A probe, unregister, or cache-destroy helper may look cold in isolation yet:
   1. Execute once per disk/LUN at boot or once per vport/netdev during namespace/OVS teardown (taking global `rtnl_lock()` unnecessarily or sleeping per instance stalls the whole system), OR
@@ -46,9 +46,23 @@ Bug fixes and cleanups frequently alter predicates, IRQ flags, or limits in ways
 
 ## Step 2: Strict Anti-Charity vs. Anti-Noise Rules (MANDATORY)
 
-### Anti-Charity Rule (NEVER self-dismiss real mechanisms into `dismissed_concerns`)
-1. **"Stated mechanism" is NOT an accepted performance regression:** Authors fixing a race, durability issue, or refactoring code routinely state *what* they added (`tlb_remove_table_sync_one()`, `vfs_fsync()`, threaded IRQ, VMA readahead clamp, `spin_lock_irqsave`, `min_shallow_depth = 1`) **without realizing the severe workload regression**. Do **NOT** dismiss a real IPI storm, hot-path spinlock, unconditional `vfs_fsync()`, threaded-IRQ completion latency, VMA readahead clamp, or global `flush_all_*` barrier as "intentional design" unless the commit message *explicitly acknowledges and accepts that severe throughput/latency cliff on affected workloads*. Even if a commit message claims "barriers are rare", verify whether single-object `destroy()` callers run per-cache/per-container and still report the global-vs-per-cache scope bug!
-2. **When in doubt on a newly added cost, emit in `concerns`:** Only place an item in `dismissed_concerns` when concrete code proves **zero** new synchronization, IPI, I/O, rescan, or cacheline-sharing cost is introduced. Never use "critical section is short", "per-port lock", "extra workqueue wakeup is benign", or "teardown is cold" to self-dismiss a newly introduced cost.
+### Establish impact instead of assuming costs are harmless
+1. **Describing the mechanism does not justify its cost:** A commit explaining a lock, barrier, flush or threaded IRQ does not establish that its overhead is necessary or acceptable. Verify the actual workload effect. If the author explicitly accepts a throughput or latency trade-off, check that the implementation stays within that stated scope rather than dismissing additional costs. For example, a barrier described as rare may actually run per object while flushing global state; report the unnecessary amplification.
+2. **Added work is not by itself a defect:** Check the actual callers,
+   frequency, fan-out and invariant being protected. A performance
+   finding needs material workload harm supported by a concrete path
+   and scale, or unnecessary work that a specific, comparable-scope
+   alternative removes without weakening the fix. A benchmark is not
+   required when code establishes the effect. Do not dismiss a proved
+   slowdown merely because the repair would be large.
+3. **Account for correctness work:** Required synchronization or lifetime
+   protection can cost more than the broken parent. If that is the only
+   demonstrated cost, reject a claim of avoidable overhead by citing the
+   code that requires the ordering and its scope; do not claim zero
+   overhead. Do not demand a lockless redesign, a new provider contract
+   or removal of necessary work to regain the old cost. Calling a lock
+   short, an operation cold or a design intentional is not proof. Nor
+   does failing to find a local alternative prove the cost necessary.
 
 ### Anti-Noise Exclusions (True Non-Issues — Do NOT Report)
 1. **Zero-delta lock/cleanup refactorings:** Converting an *existing* `mutex_lock`/`unlock` or `pm_runtime` sequence to `guard(mutex)`, `scoped_guard`, or `devm_*` on the exact same scope introduces **zero** new locking or runtime cost — do not report it.
@@ -63,4 +77,8 @@ Every `concern` in `concerns` MUST state:
    costs inherited from earlier patches. A new caller of an existing slow
    path counts; show how the target changes the frequency or cost.
 2. **Concrete path & scale proof:** Exact file/function callers or embedding `struct`s verified with `git_grep` / `git_read_files`.
-3. **Workload impact:** Why this causes measurable throughput loss, latency spikes, lock/cacheline contention, IPI storms, or stalls.
+3. **Workload impact or local alternative:** Establish material throughput,
+   latency or scaling harm for a reachable workload, or show concrete
+   unnecessary work and a comparable-scope way to avoid it while preserving
+   the protected invariant. Extra instructions or lock acquisitions alone
+   do not establish harm; do not infer measured results from code analysis.

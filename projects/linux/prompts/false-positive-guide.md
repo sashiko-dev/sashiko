@@ -234,9 +234,23 @@ context, otherwise the pins held on each side and the free point. If analysis
 already produced one, check it against the code again rather than copying it.
 
 ### 9. Performance Tradeoffs
-**Not a regression if**:
-- The commit message or code comments explicitly acknowledge and accept the specific workload performance degradation as a deliberate tradeoff (IMPORTANT: merely describing the correctness mechanism added by the patch—such as adding `vfs_fsync()`, `tlb_remove_table_sync_one()` broadcast IPIs, a hot-path `spin_lock_irqsave`, delegating a high-IOPS completion ISR to a threaded IRQ, clamping `filemap_fault` readahead to VMA boundaries, or flushing all global slab caches on a single `kmem_cache_destroy()`—is **NOT** an accepted performance tradeoff when the author did not recognize the severe throughput, latency, or IPI cliff on real workloads; report such regressions!)
-- Simplicity/maintainability was explicitly prioritized by the author in the commit message or comments for a genuinely cold path (never invent an unstated "simplicity", "short critical section", "benign extra workqueue wakeup", or "cold teardown" rationalization to excuse operating on unmodified ranges/all global caches, shifting hot embedding-struct cachelines such as `struct mem_cgroup` or `struct netns_*`, reducing block `wake_batch`/async depth, or narrowing large-folio/readahead/offload support)
+Apply the impact and correctness-cost checks in `performance.md`:
+
+- Added synchronization or ownership tracking is not by itself a defect.
+  Establish material workload harm from concrete callers and scale, or
+  unnecessary work that a comparable-scope alternative removes without
+  weakening the fixed invariant. Required work can cost more than buggy
+  code; do not demand a new lifetime protocol merely to regain that cost.
+- Apply the same impact check to fast-path/offload, readahead, large-folio,
+  tag-depth, wake_batch and TPA clamps, threaded-IRQ conversions, duplicate
+  workqueue wakeups and removed hardware polling. Removing useful work or
+  delaying completion can regress a workload without adding synchronization
+  or I/O. Check these cases even when performance.md is not loaded.
+- Verify any stated trade-off against the actual implementation and
+  workload. Neither the author's acceptance nor calling a path cold or a
+  critical section short disproves additional harm. Conversely, rejecting
+  an avoidable-overhead claim does not require proving zero added cost:
+  cite the ordering or lifetime requirement and the scope of the work.
 - **No speculative micro-optimizations or zero-delta lock nitpicks**: Never report `likely()`/`unlikely()`, manual `inline`, extra function parameters, static-key plumbing, small fixed-bound loops ($\le 16$ entries), converting an existing lock to `guard(mutex)` / `scoped_guard`, or taking a local `mutex` on a one-shot control, `probe`, `resume`, `open`, or sensor mode-switch path that has no hot runtime caller, no $O(N)$ multi-instance fan-out, and no `synchronize_rcu*` / `fsync` / broadcast-IPI stall. Confirming a performance finding requires concrete code proof of hot-path execution frequency, $O(N)$/$O(N^2)$ scaling, hot-struct cacheline false sharing, asymmetric unbatched high-order page teardown, or silent fast-path/offload/readahead/priority demotion.
 
 ### 9.1 Documented API Guarantees

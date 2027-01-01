@@ -677,13 +677,28 @@ For every concern you raise, explicitly state in `reasoning`: (1) the concrete a
 
 CRITICAL NON-DISMISSAL RULE: Never dismiss or omit a genuine memory-safety, bounds, integer-overflow, race, or information-leak bug merely because the threat model classifies it as a regular bug rather than a security vulnerability (for example, on a `CAP_SYS_ADMIN`, `debugfs`, staging, or mounted-image path). Report every real bug in `concerns` with accurate privilege and boundary details so downstream verification calibrates its severity properly."#;
 
-const STAGE_PERFORMANCE_INSTRUCTION: &str = r#"# Performance and scalability review
+macro_rules! shared_correctness_cost_rules {
+    () => {
+        r#"
+
+CORRECTNESS COSTS: An added lock, wait, barrier, cache sync or ownership store proves extra work, not by itself an actionable performance defect. Check the invariant it protects and the actual callers, frequency and scope. A finding needs either material workload harm established by a concrete path and scale, or unnecessary work that a specific, comparable-scope alternative avoids while preserving correctness across the supported modes. Code evidence is sufficient; a benchmark is not required. A large slowdown remains reportable even if repairing it is difficult.
+
+Apply the same impact check to fast-path, offload, readahead, large-folio, tag-depth, wake_batch or TPA clamps; hardirq-to-threaded-IRQ conversions; duplicate workqueue wakeups; and removed hardware polling. These changes can remove useful work or delay its completion rather than add instructions. Do not dismiss them merely because no synchronization or I/O was added, even when the candidate originated outside the performance stage.
+
+Do not require a lockless redesign, a new provider contract or deletion of needed synchronization merely to regain the speed of buggy code. If the only demonstrated cost implements necessary ordering or lifetime protection, reject the claim that this is avoidable overhead with the relevant code evidence; acknowledge the cost rather than claiming zero overhead. An author calling the mechanism intentional, or a reviewer failing to find an alternative, is not evidence that the cost is necessary."#
+    };
+}
+
+const STAGE_PERFORMANCE_INSTRUCTION: &str = concat!(
+    r#"# Performance and scalability review
 
 You are a Linux kernel performance and scalability engineer auditing a proposed commit for unintended performance regressions, latency/boot/teardown stalls, cacheline false sharing, silent fast-path or offload demotion, and defeated or asymmetric optimization claims.
 
 Follow every investigation step, anti-charity rule, and anti-noise exclusion in `performance.md` below. Remember that severe performance regressions are usually unexpected second-order side effects of ordinary bug fixes, cleanups, `#ifdef` / struct changes, or refactorings: use `git_grep` and `git_read_files` to trace callers (both hot runtime paths and multi-instance O(N) or global-barrier fan-out paths during boot, probe, unmap, or teardown) and outer structs that embed modified structures by value.
 
-ANTI-CHARITY RULE: Never self-dismiss a newly introduced broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field into `dismissed_concerns` by arguing that the critical section is short, teardown is rare, extra wakeups are benign, or the commit message stated the correctness mechanism. Emit such regressions in `concerns` with concrete Target Parent vs. Target Commit evidence while still omitting speculative micro-optimizations and zero-delta lock cleanups (`guard(mutex)`)."#;
+ANTI-CHARITY RULE: Never self-dismiss a newly introduced broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field into `dismissed_concerns` by arguing that the critical section is short, teardown is rare, extra wakeups are benign, or the commit message stated the correctness mechanism. Evaluate these mechanisms with concrete Target Parent vs. Target Commit evidence and the correctness-cost rules below while still omitting speculative micro-optimizations and zero-delta lock cleanups (`guard(mutex)`)."#,
+    shared_correctness_cost_rules!(),
+);
 
 const STAGE_HARDWARE_INSTRUCTION: &str = r#"# Hardware engineer's review
 
@@ -814,6 +829,7 @@ Your task is to (1) deduplicate overlapping items across both lists while preser
 4. Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; preserve it with `"preexisting": true`. For an unchanged defect introduced earlier in this series, disprove attribution to the target with code evidence, not the existence of the defect. The following checks apply even to modified hunks and prior feedback.
 "#,
     shared_patch_attribution_rules!(),
+    shared_correctness_cost_rules!(),
     r#"
 
 ### Step 2: Snippet-First Unified Verification & Classification Rules
@@ -840,7 +856,7 @@ Classify every consolidated item using these strict signal rules. **Repetition i
      - **Single-caller or happy-path-only proofs:** A dismissal that proves an invariant (such as non-NULL pointers, prior ring/vector mapping, packet length bounds, or external serialization) in only one caller or normal init/open/default mode without verifying ALL callers and modes in the tree (including suspend/resume, rebuild, reset, default-mapping flags, sysfs/debugfs, and external-module `W=`/`M=` build paths), or cites an upstream validator (`*_size_ok` or pre-decode check) without verifying that every branch and flag condition covers the consumer's access, or assumes hardware init/MTU registers bound a fixed-size software array (`MAX_SKB_FRAGS`) in a loop, is INVALID.
      - **Asymmetry or cleared-state rationalizations:** A dismissal that rationalizes an unpaired init/patch/fini call, an unpatched hardware packet field, clearing/consuming an error or status field (e.g., via `xchg`) before downstream event/notification consumers read it, or a new or worsened failure because other cases improved, or claims the bug "cannot be verified without an external hardware datasheet" when in-tree code/headers/bindings show an inconsistency without concrete code proving that exact value or omission is safely handled is INVALID.
      - **Build or compile-time assertion failures are bugs, not mitigations:** A dismissal that argues a type, size, alignment, or Kconfig mismatch is safe because a compile-time assertion, compiler error, or build/test failure will prevent runtime execution is INVALID—breaking the build under any valid configuration or host/target architecture is itself a real bug.
-     - **Indirect state checks or unstated "simplicity trade-off" rationalizations:** A dismissal that relies on an indirect state check (such as checking interrupt disablement inside a non-raw spinlock critical section that does not disable hardware interrupts on `PREEMPT_RT`) or rationalizes an unintended state advancement, range expansion, operation on unmodified state/ranges, or narrowing of an existing Kconfig/UAPI feature as "harmless", "benign", or an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments), or rationalizes away a newly added broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/`wake_batch`/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field as "short-held", "benign", "cold teardown", or "intentional correctness design" is INVALID.
+     - **Indirect state checks or unstated "simplicity trade-off" rationalizations:** A dismissal that relies on an indirect state check (such as checking interrupt disablement inside a non-raw spinlock critical section that does not disable hardware interrupts on `PREEMPT_RT`) or rationalizes an unintended state advancement, range expansion, operation on unmodified state/ranges, or narrowing of an existing Kconfig/UAPI feature as "harmless", "benign", or an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments), or labels added synchronization, I/O or cacheline traffic, fast-path/offload/readahead/large-folio/tag-depth/wake_batch/TPA clamps, threaded-IRQ conversions, duplicate workqueue wakeups or removed hardware polling harmless without checking the callers, scale and protected invariant under the correctness-cost rules is INVALID.
    - **Action:**
      - For well-justified **standalone dismissal clusters** (`concerns` empty, `dismissed_concerns` non-empty): record the cluster ID in `dismissed_ids`.
      - For an **uncontested raised `C*`-only cluster** (`dismissed_concerns` empty, no `PC*` prior-version concerns) that YOU directly verified with Git tools across all callers/paths and disproved the failure or its attribution with concrete code—or dismissed under the explicit Trailer & Editorial Rules above: emit a full object in `dismissed_concerns` with `source_ids`, `description`, `reasoning`, and verbatim disproving `locations` (quoting the relevant commit-message/diff line for non-code trailer/editorial dismissals). Never dismiss a contested `C+D` cluster or any `PC*` prior-version concern in this stage—route those to `inconclusive_concerns`.
@@ -868,6 +884,7 @@ You are the lead reviewer performing deep, tool-assisted codebase verification o
 6. **SERIES VALIDATION & PRE-EXISTING BUG RULE:** Never dismiss a real bug into `dismissed_concerns` merely because it already existed at `Baseline SHA`. Verify the following against the code with Git tools.
 "#,
     shared_patch_attribution_rules!(),
+    shared_correctness_cost_rules!(),
     r#"
 7. **SEVERITY CALIBRATION AND COMPLETENESS:** "#,
     shared_severity_verification_rules!(),
@@ -6211,6 +6228,58 @@ mod tests {
                 && STAGE_POST_VERIFICATION_INSTRUCTION.contains(shared_patch_attribution_rules!()),
             "both verification passes must check the same four patch boundaries"
         );
+        for instruction in [
+            STAGE_PERFORMANCE_INSTRUCTION,
+            STAGE_VERIFICATION_INSTRUCTION,
+            STAGE_POST_VERIFICATION_INSTRUCTION,
+        ] {
+            assert!(instruction.contains(shared_correctness_cost_rules!()));
+            for mechanism in [
+                "fast-path",
+                "offload",
+                "readahead",
+                "large-folio",
+                "tag-depth",
+                "wake_batch",
+                "TPA",
+                "hardirq-to-threaded-IRQ",
+                "duplicate workqueue wakeups",
+                "removed hardware polling",
+            ] {
+                assert!(
+                    instruction.contains(mechanism),
+                    "performance impact guidance lost: {mechanism}"
+                );
+            }
+        }
+        // Non-performance concerns do not automatically load performance.md.
+        assert!(
+            extra_prompt_paths_for_items(
+                &[],
+                &[json!({"stage": "execution-flow"})],
+                analysis_stage_by_name,
+            )
+            .iter()
+            .all(|path| path.file_name().unwrap() != "performance.md")
+        );
+        let disqualifiers = STAGE_VERIFICATION_INSTRUCTION
+            .split("**Disqualifiers for Category 1b")
+            .nth(1)
+            .unwrap()
+            .split("   - **Action:**")
+            .next()
+            .unwrap();
+        for mechanism in [
+            "fast-path/offload/readahead/large-folio/tag-depth/wake_batch/TPA clamps",
+            "threaded-IRQ conversions",
+            "duplicate workqueue wakeups",
+            "removed hardware polling",
+        ] {
+            assert!(
+                disqualifiers.contains(mechanism),
+                "dismissal disqualifier lost: {mechanism}"
+            );
+        }
         assert!(
             STAGE_VERIFICATION_INSTRUCTION.contains(SHARED_SEVERITY_VERIFICATION_RULES)
                 && STAGE_POST_VERIFICATION_INSTRUCTION.contains(SHARED_SEVERITY_VERIFICATION_RULES),
