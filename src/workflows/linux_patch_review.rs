@@ -861,11 +861,11 @@ Each comment will be anchored directly to its file and line in a code-review UI,
 - Ignore any `related_preexisting` entries or `[BUG_REF...]` lines that appear in `report_draft` when they are not part of your input `findings`.
 - Do NOT call any tools.
 
-Every line and word must either help the reader understand the problem or show why it is worth fixing. Follow inline-template.md: lead with a concrete question about the code (not an accusation), distill the `severity_explanation`, `reasoning`, and working notes into one most likely trigger and the consequence that matters most, use plain text with no markdown or backticks, never mention line numbers, and include an ASCII scenario diagram or minimal snippet only when prose cannot say it as briefly.
+Every line and word must either help the reader understand the problem or show why it is worth fixing. Follow inline-template.md: lead with a concrete question about the code (not an accusation), except for obvious typos or missing tags where a brief plain statement is clearer. Distill the `severity_explanation`, `reasoning`, and working notes into one most likely trigger and the consequence that matters most; never copy "Consequence:", "Triggering path:", "Reachability:", or "Detailed proof:" labels. Use plain text with no markdown or backticks, never mention line numbers, and include an ASCII scenario diagram or minimal snippet only when prose cannot say it as briefly.
 
 PRE-EXISTING ISSUES: If a finding has `"preexisting": true`, state explicitly at the start of its comment that the problem was not introduced by this patch (for example: "This problem wasn't introduced by this patch, but...").
 
-PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"`, begin that finding's comment with `<attribution_line>, ...` integrated naturally into the opening sentence (omitting email addresses, footnote markers, and without crediting Sashiko). When both `prior_attribution` and `preexisting` apply to the same finding, put the attribution first.
+PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"`, begin that finding's comment with `<attribution_line>, ...` integrated naturally into the opening sentence (omitting email addresses, `reference_url`, footnote markers, and without crediting Sashiko or distinguishing fresh analysis from prior-feedback). When both `prior_attribution` and `preexisting` apply to the same finding, put the attribution first (for example: "As reported by Jane Doe on v2, this problem wasn't introduced by this patch, but...").
 
 Return ONLY a JSON object with a `comments` array containing one entry per input finding:
 {

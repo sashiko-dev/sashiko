@@ -58,8 +58,10 @@ serialized with `skip_serializing_if = "std::ops::Not::not"`).
 
 - When an `OptionalStage` fails, `WorkflowEngine::execute` logs a warning,
   converts the error via `stage_outcome_from_error` (preserving token usage,
-  history slice, and error message), marks `non_fatal = true`, records the
-  `StageRunRecord`, and continues the workflow.
+  history slice, and error message), marks `non_fatal = true`, emits
+  `WorkflowEvent::StageFinished` with the partial token counts (so progress
+  trackers clear `active_stages` instead of leaving the stage stuck), records
+  the `StageRunRecord`, and continues the workflow.
 - In `src/worker/prompts.rs`, `failed_stages` filters out records with
   `r.non_fatal == true` so optional-stage failures remain visible for debugging
   in `review_map.stages` (with `error` populated) without failing the review or
@@ -95,10 +97,13 @@ and `.skip_if(|s| s.skip_report || s.findings.is_empty())`:
   citations or trailing `[N] <url>` footnote lists (since standalone inline
   comments carry no shared footer). Tell the model to ignore any
   `related_preexisting` entries or `[BUG_REF...]` lines appearing in
-  `report_draft` when absent from input `findings`. Pre-existing findings still
-  open by noting the issue was not introduced by the patch, and printable
-  `prior_attribution` lines integrate naturally without email addresses or
-  footnote markers (when both apply, attribution comes first).
+  `report_draft` when absent from input `findings`, and never copy
+  `"Consequence:"`/`"Triggering path:"`/`"Reachability:"`/`"Detailed proof:"`
+  labels. Keep the plain-statement carve-out for obvious typos or missing tags.
+  Pre-existing findings still open by noting the issue was not introduced by the
+  patch, and printable `prior_attribution` lines integrate naturally without
+  email addresses, `reference_url`, footnote markers, or distinguishing fresh
+  analysis from prior-feedback (when both apply, attribution comes first).
 - **Execution policy**:
   - `tools: ToolScope::None` (pure synthesis; no tool calls).
   - `max_turns: 1` (single synthesis turn per attempt; `SessionRunner`
