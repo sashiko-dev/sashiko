@@ -550,8 +550,13 @@ impl Worker {
         };
 
         let follow_up_series_context = match self.project {
-            ReviewProfile::Project(ProjectId::Linux)
-            | ReviewProfile::Project(ProjectId::Gcc)
+            ReviewProfile::Project(ProjectId::Linux) => follow_up_series_context_with_rule(
+                self.series_range.as_deref(),
+                &patchset,
+                &target_commit_sha,
+                "Discard harmless staging, not a real regression repaired later. Name the repair by subject, not by temporary commit ID.",
+            ),
+            ReviewProfile::Project(ProjectId::Gcc)
             | ReviewProfile::Project(ProjectId::Qemu)
             | ReviewProfile::Gnome
             | ReviewProfile::Project(ProjectId::Zephyr)
@@ -1051,6 +1056,20 @@ pub fn build_follow_up_series_context(
     patchset: &Value,
     target_commit_sha: &str,
 ) -> Option<String> {
+    follow_up_series_context_with_rule(
+        series_range,
+        patchset,
+        target_commit_sha,
+        "If a concern is resolved by follow-up patches in this series, discard it as a false positive.",
+    )
+}
+
+fn follow_up_series_context_with_rule(
+    series_range: Option<&str>,
+    patchset: &Value,
+    target_commit_sha: &str,
+    resolution_rule: &str,
+) -> Option<String> {
     let range = series_range?;
     let end_sha = range.split("..").nth(1)?;
     if end_sha.is_empty() {
@@ -1127,8 +1146,7 @@ pub fn build_follow_up_series_context(
 
     block.push_str("\nSERIES VERIFICATION DIRECTIVE:\n");
     block.push_str(&format!(
-        "Verify if any candidate concern raised against this patch is fixed, refactored, or resolved in the subsequent patches listed above. {} If a concern is resolved by follow-up patches in this series, discard it as a false positive.\n",
-        diff_directive
+        "Verify if any candidate concern raised against this patch is fixed, refactored, or resolved in the subsequent patches listed above. {diff_directive} {resolution_rule}\n"
     ));
     block.push_str("===================================\n");
 
@@ -1523,6 +1541,7 @@ mod tests {
         assert!(content.contains("base_revision=\"sha1\""));
         assert!(content.contains("target_revision=\"sha3\""));
         assert!(content.contains("git_read_files with revision=\"sha3\""));
+        assert!(content.contains("discard it as a false positive"));
     }
 
     #[test]
@@ -1869,14 +1888,14 @@ mod tests {
             // returns findings/inconclusive_concerns/dismissed_concerns, and
             // post-verification returns findings/dismissed_concerns.
             let content = if last_user.contains("# Analyze commit main goal") {
-                r#"{"concerns": [{"type": "Bug", "description": "some issue", "reasoning": "reason", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
+                r#"{"concerns": [{"type": "Bug", "description": "New flag has no reader", "reasoning": "Check the staged conversion", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
             } else if last_user.contains("# Verification and severity estimation")
                 || last_user.contains("# Consolidate, classify, and verify concerns")
             {
-                r#"{"findings": [], "inconclusive_concerns": [{"source_ids": ["C1"], "type": "Bug", "description": "some issue", "estimated_severity": "High", "signal_reason": "series_interaction", "concern_arguments": "reason", "dismissal_arguments": "", "verification_question": "check series end", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
+                r#"{"findings": [], "inconclusive_concerns": [{"source_ids": ["C1"], "type": "Bug", "description": "New flag has no reader", "estimated_severity": "High", "signal_reason": "series_interaction", "concern_arguments": "Check the staged conversion", "dismissal_arguments": "", "verification_question": "check series end", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
             } else if last_user.contains("# Per-finding post-verification and conflict resolution")
             {
-                r#"{"findings": [], "dismissed_concerns": [{"source_ids": ["I1"], "description": "some issue", "reasoning": "fixed in patch 2", "locations": [{"file": "file2.c", "function_or_symbol": "patch2", "line": 1, "code_snippet": "int patch2;", "side": "REVISION"}]}]}"#
+                r#"{"findings": [], "dismissed_concerns": [{"source_ids": ["I1"], "description": "New flag has no reader", "reasoning": "Declaring the flag changes no behavior until the next patch uses it.", "locations": [{"file": "file1.c", "function_or_symbol": "patch1", "line": 1, "code_snippet": "int patch1;", "side": "REVISION"}]}]}"#
             } else {
                 r#"{"concerns": [], "dismissed_concerns": []}"#
             };
@@ -1940,7 +1959,7 @@ mod tests {
                 {
                     "index": 2,
                     "subject": "Patch 2 Subject",
-                    "diff": "diff --git a/file2.c b/file2.c\n+int patch2;",
+                    "diff": "diff --git a/file2.c b/file2.c\n+extern int patch1;\n+int value(void) { return patch1; }",
                     "commit_id": "sha2"
                 }
             ]
@@ -1951,45 +1970,41 @@ mod tests {
         let worker_res = res.unwrap();
         assert!(!worker_res.history.is_empty());
 
-        let verification_user_msg = worker_res
-            .history
-            .iter()
-            .find(|m| {
-                m.role == crate::ai::AiRole::User
-                    && m.content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains("# Verification and severity estimation")
-            })
-            .expect("verification user message should be in history");
+        for heading in [
+            "# Verification and severity estimation",
+            "# Per-finding post-verification and conflict resolution",
+        ] {
+            let content = worker_res
+                .history
+                .iter()
+                .filter(|m| m.role == crate::ai::AiRole::User)
+                .filter_map(|m| m.content.as_deref())
+                .find(|content| content.contains(heading))
+                .unwrap_or_else(|| panic!("missing {heading}"));
 
-        let content = verification_user_msg.content.as_deref().unwrap();
-        assert!(content.contains("=== Follow-Up Patches in Series ==="));
-        assert!(content.contains("Series End Commit (Final State): sha2"));
-        assert!(content.contains(
-            "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
-        ));
-        assert!(content.contains("SERIES VERIFICATION DIRECTIVE:"));
-
-        let post_verification_user_msg = worker_res
-            .history
-            .iter()
-            .find(|m| {
-                m.role == crate::ai::AiRole::User
-                    && m.content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains("# Per-finding post-verification and conflict resolution")
-            })
-            .expect("post-verification user message should be in history");
-
-        let post_content = post_verification_user_msg.content.as_deref().unwrap();
-        assert!(post_content.contains("=== Follow-Up Patches in Series ==="));
-        assert!(post_content.contains("Series End Commit (Final State): sha2"));
-        assert!(post_content.contains(
-            "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
-        ));
-        assert!(post_content.contains("SERIES VERIFICATION DIRECTIVE:"));
+            assert!(content.contains("=== Follow-Up Patches in Series ==="));
+            assert!(content.contains("Series End Commit (Final State): sha2"));
+            assert!(content.contains(
+                "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
+            ));
+            assert!(content.contains("SERIES VERIFICATION DIRECTIVE:"));
+            assert!(content.contains("Series baseline (`Baseline SHA`)"));
+            assert!(content.contains("Immediate parent (`Target Parent`)"));
+            assert!(content.contains("Target (`Target Commit SHA`)"));
+            assert!(content.contains("Series tip (`Series End Commit`)"));
+            assert!(content.contains("**Reachable regression:**"));
+            assert!(content.contains("**Patch-local incomplete fix:**"));
+            assert!(content.contains("concrete, comparable-scope alternative"));
+            assert!(content.contains("evidence from both sides of the boundary"));
+            assert!(content.contains("repeated reports do not establish attribution"));
+            assert!(content.contains("For error propagation, replay the same underlying failure"));
+            assert!(content.contains("partial state, ownership, cleanup, rollback"));
+            assert!(content.contains("A newly returned error does not by itself"));
+            assert!(content.contains("Show the changed failure contract or state"));
+            assert!(content.contains("a larger repair requires a proven regression"));
+            assert!(content.contains("Discard harmless staging"));
+            assert!(!content.contains("discard it as a false positive"));
+        }
     }
 
     #[test]

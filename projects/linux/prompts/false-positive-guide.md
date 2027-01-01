@@ -311,8 +311,9 @@ to them before reading them
 
 ### 14. Patch series false positive removal
 
-Large changes are broken up into small logical units in order to make them
-easier to understand and review.
+A series may stage one large change or bundle independent fixes. Check
+each target against its immediate parent. Do not attribute work from an
+earlier patch to the target just because both touch the same code.
 
 - Example correct patch series:
   - PATCH 1: add a new API
@@ -323,15 +324,15 @@ easier to understand and review.
 Do not try to review the judgements made in breaking up large changes.  Just
 look for objective bugs as per the review prompts and false positive guide.
 
-If our potential bug is simply work in progress that is completed later in the series,
-it is a false positive and should be ignored.
+An unused API waiting for its first caller is harmless staging if the
+intermediate tree still builds and works. If that caller first makes a
+failure possible, report it against the caller patch.
 
 - Example incorrect patch series:
   - PATCH 1: create a regression (crash, overflow, various bugs)
   - PATCH 2: fix that regression
 
-We expect each patch in the series to be working toward a larger goal, BUT
-we require each patch to be self contained and correct.  Specifically:
+Each patch must be self contained and correct. Specifically:
 
 - Each patch must compile
 - New bugs must not be introduced
@@ -340,11 +341,9 @@ Intermediate patches in a series may intentionally introduce performance issues
 that are fixed later in the series.  The commit message or comments in the code
 should explain how this was intentional.
 
-If you've identified a real regression fixed later in the patch series, you
-must still report this regression []
-  - BUT, you must indicate in the bug report that you found the fix later in
-    the series []
-  - When reporting, include both the commit sha and the commit subject line []
+Report an actual build or functional regression at the introducing patch
+even if a later patch repairs it. Verify the repair in the code and
+identify it by subject, not by the temporary commit ID.
 
 #### Patch series Mandatory Validation
 - Was a git range provided in the prompt? [ y / n, range ]
@@ -469,7 +468,7 @@ Before reporting ANY regression, verify:
    - Search forward in git history (not back), only on this branch
      - Output: commits checked or "no git range provided"
    - If fix found later in series
-     - Output: "found fix in [commit] - reporting as real bug with later fix" or "no fix found"
+     - Output: "found fix in [subject] - reporting as real bug with later fix" or "no fix found"
 9. **If dismissing based on comments or documentation, verify the implementation**
    - Did you read the actual function implementation, not just the comment?
      - Output: quote the implementation code that proves the comment is accurate
@@ -526,7 +525,8 @@ Before reporting ANY regression, verify:
 - NEVER invent other methods to look forward in git history.
 - If the prompt included a range of git commits to check, look forward
   through that range for later patches that might resolve the bug you found.
-- Never search backwards in commit history when checking for series fixes.
+- Only later patches can repair the target. Compare earlier revisions
+  separately to establish which patch introduced the failure.
 
 ## Special Cases
 
