@@ -1778,6 +1778,7 @@ mod tests {
         let sys_content = worker_res.history[0].content.as_deref().unwrap_or_default();
         assert!(sys_content.contains("Baseline SHA: explicit_baseline_sha"));
         assert!(sys_content.contains("Target Commit SHA: target_sha"));
+        assert!(sys_content.contains("Target Parent: target_sha~1"));
     }
 
     #[tokio::test]
@@ -1796,7 +1797,7 @@ mod tests {
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
-            series_range: Some("base_sha..sha2".to_string()),
+            series_range: Some("base_sha..sha3".to_string()),
             baseline_sha: Some("base_sha".to_string()),
             custom_prompt: None,
             stages: Some(vec!["goal".to_string()]),
@@ -1812,7 +1813,7 @@ mod tests {
 
         let patchset = serde_json::json!({
             "id": 100,
-            "patch_index": 1,
+            "patch_index": 2,
             "patches": [
                 {
                     "index": 1,
@@ -1823,8 +1824,14 @@ mod tests {
                 {
                     "index": 2,
                     "subject": "Patch 2 Subject",
-                    "diff": "diff --git a/file2.c b/file2.c\n+int patch2_unique_symbol;",
+                    "diff": "diff --git a/file1.c b/file1.c\n+int patch2_unique_symbol;",
                     "commit_id": "sha2"
+                },
+                {
+                    "index": 3,
+                    "subject": "Patch 3 Subject",
+                    "diff": "diff --git a/file2.c b/file2.c\n+int patch3_unique_symbol;",
+                    "commit_id": "sha3"
                 }
             ]
         });
@@ -1834,9 +1841,12 @@ mod tests {
         let worker_res = res.unwrap();
         assert!(!worker_res.history.is_empty());
         let sys_content = worker_res.history[0].content.as_deref().unwrap_or_default();
-        assert!(sys_content.contains("Target Commit SHA: sha1"));
-        assert!(sys_content.contains("patch1_unique_symbol"));
-        assert!(!sys_content.contains("patch2_unique_symbol"));
+        assert!(sys_content.contains("Target Commit SHA: sha2"));
+        assert!(sys_content.contains("Target Parent: sha2~1"));
+        assert!(sys_content.contains("Baseline SHA: base_sha"));
+        assert!(sys_content.contains("patch2_unique_symbol"));
+        assert!(!sys_content.contains("patch1_unique_symbol"));
+        assert!(!sys_content.contains("patch3_unique_symbol"));
     }
 
     struct MockMultiStageSeriesProvider;

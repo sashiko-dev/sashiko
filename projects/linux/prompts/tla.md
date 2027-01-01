@@ -39,14 +39,16 @@ excerpts already posted on the swarm board):
 
 ## 3. Differential `Mode` Check (`"before"` vs. `"after"`)
 
-Use `git_show` on `Baseline SHA` or `<COMMIT>~1` when needed, and parameterize
-the spec with `CONSTANT Mode` (`Mode \in {"before", "after"}`):
+Compare the target with its immediate parent, keeping earlier patches in
+both modes. Parameterize the spec with `CONSTANT Mode`
+(`Mode \in {"before", "after"}`):
 - Run `"after"` first to see if an invariant (`invariant_violation`), action
   property (`action_property_violation`), temporal property
   (`temporal_violation`), or deadlock (`deadlock`) is violated.
-- If `"after"` violates, run `"before"` (when the call budget allows) to check
-  whether the patch **introduced or exposed** the violation (`"preexisting": false`)
-  or whether it already existed beforehand (`"preexisting": true`).
+- If `"after"` violates, run `"before"` when the call budget allows.
+  If both fail, compare triggers and consequences in the code. Check
+  `Baseline SHA` before attributing an unchanged failure to pre-series
+  code; an earlier patch in this series may have introduced it.
 
 ## 4. Audit Every Counterexample Step Against Code
 

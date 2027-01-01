@@ -58,6 +58,9 @@ Bug fixes and cleanups frequently alter predicates, IRQ flags, or limits in ways
 ## Step 3: Required Proof in Every Concern
 
 Every `concern` in `concerns` MUST state:
-1. **Baseline vs. Target Commit delta:** What `Baseline SHA` did vs. what `Target Commit SHA` now does.
+1. **Per-patch delta:** Compare the target with its immediate parent for
+   the same workload. Count only work this patch adds or amplifies, not
+   costs inherited from earlier patches. A new caller of an existing slow
+   path counts; show how the target changes the frequency or cost.
 2. **Concrete path & scale proof:** Exact file/function callers or embedding `struct`s verified with `git_grep` / `git_read_files`.
 3. **Workload impact:** Why this causes measurable throughput loss, latency spikes, lock/cacheline contention, IPI storms, or stalls.

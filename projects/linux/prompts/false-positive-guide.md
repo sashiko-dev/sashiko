@@ -45,10 +45,25 @@ must complete task POSITIVE.1 before completing the false positive check.
   - You can prove the error is possible
   - You've confirmed the function arguments used don't prevent the error
 
+In patch reviews, also establish attribution under the same underlying
+failure in the parent and target. Compare partial state, ownership,
+cleanup, rollback and the caller's subsequent actions. Newly returning
+an error does not establish a new failure: an unchanged caller may have
+silently ignored the same failed operation before. Keep that inherited
+failure separate from any new adverse behavior.
+
+Report new unsafe continuation, skipped cleanup or incompatible error
+conventions when the changed state and an actual caller prove the harm.
+A local omission in the changed logic may qualify as an incomplete fix
+when a concrete propagation/unwind alternative preserves the intended
+invariant and caller contract. Do not demand new return types across
+layers or a recovery redesign solely because a partial improvement
+reveals old propagation bugs.
+
 ### 1.2. Mandatory API Contract Violations vs. Defensive Requests
 Do not confuse **mandatory kernel API error-handling** with "defensive programming requests."
-* If newly added code calls an allocation, initialization, locking, or resource management function (e.g., `kmalloc`, `devm_pm_runtime_enable`, `pm_runtime_get_sync`, `mutex_lock_interruptible`, `device_add_software_node`), checking and propagating its return value is an **absolute API contract requirement**.
-* Failing to check these returns is a **concrete bug**, not a defensive suggestion, and **must be reported**.
+* When newly added code relies on the success of an allocation, initialization, locking or resource-management call (e.g., `kmalloc`, `devm_pm_runtime_enable`, `pm_runtime_get_sync`, `mutex_lock_interruptible`, `device_add_software_node`), verify the failure handling required by that API's contract.
+* Report a concrete violation with the feasible failure, invalid continuation or ownership outcome, and patch attribution from section 1.1. A missing syntactic return check alone does not establish those facts.
 * Do not discard ignored return values under the assumption that they are "low probability" (e.g., "memory allocation rarely fails during probe" or "PLL lock timeout is unlikely"). In the Linux kernel, all resource acquisition errors must be handled robustly.
 
 * **EXCEPTIONS to Mandatory Error Handling:**
@@ -394,6 +409,24 @@ Before reporting ANY regression, verify:
      - Output: step-by-step execution path with function names and locations showing the failure
    - Prove the failure mode is concrete (crash, deadlock, corruption, leak), not just "increases risk"
      - Output: the specific failure mode and triggering condition
+   - In patch reviews, proving that the target can fail does not prove
+     a regression. Replay the same case against the immediate parent.
+     For a partial fix, what still fails and what became worse, if anything?
+     - Output: the changed operation and its adverse effect, or evidence
+       that the failure is inherited. Check the series baseline separately.
+   - For a changed interaction outside the series scope, inspect both
+     sides of the boundary and its actual contract. Show a supported
+     configuration, reachable caller and event sequence that causes new
+     harm. A different route to an old defect or an assumed external
+     behavior is not enough; a feasible code path is enough without a
+     field incident. Do not require unrelated cleanup to prove safety.
+   - A concrete omission in the patch's new logic can still be an
+     incomplete-fix finding: name a comparable-scope alternative that
+     prevents the failing case for the same invariant without weakening
+     the intended fix or changing caller contracts. Identify the new
+     implementation defect, not the inherited symptom, as the finding.
+     An unrelated old bug does not qualify just because it is easy to fix.
+     Proven regressions remain findings regardless of the size of the fix.
    - NOTE: A deadlock, infinite wait, or crash that depends on runtime conditions
      (timing, memory pressure, shutdown state, allocation patterns) is a real bug
      if the code has no structural prevention (timeout, fallback wake condition,
