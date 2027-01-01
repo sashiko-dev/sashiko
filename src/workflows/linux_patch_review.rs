@@ -4430,11 +4430,14 @@ pub fn batch_inconclusive_concerns_by_severity(inconclusive_concerns: &[Value]) 
 
 pub(crate) fn record_verified_findings(state: &mut LinuxPatchReviewState, findings: Vec<Value>) {
     for mut finding in findings {
-        if let Some(map) = finding.as_object_mut()
-            && let Some(existing_id) = map.get("id").and_then(Value::as_str).map(str::to_string)
-            && (existing_id.starts_with("VF") || existing_id.starts_with("PVF"))
-        {
-            map.insert("stage_item_id".to_string(), json!(existing_id));
+        if let Some(map) = finding.as_object_mut() {
+            // Only finding-inline-reviews may populate inline_review after validation.
+            map.remove("inline_review");
+            if let Some(existing_id) = map.get("id").and_then(Value::as_str).map(str::to_string)
+                && (existing_id.starts_with("VF") || existing_id.starts_with("PVF"))
+            {
+                map.insert("stage_item_id".to_string(), json!(existing_id));
+            }
         }
 
         let is_preexisting = finding
@@ -11167,5 +11170,37 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
             ],
         };
         assert!(validate_finding_inline_reviews_output(&oob, &state).is_err());
+    }
+
+    #[test]
+    fn test_record_verified_findings_strips_inline_review() {
+        let mut state = LinuxPatchReviewState {
+            report_preexisting: true,
+            ..Default::default()
+        };
+        record_verified_findings(
+            &mut state,
+            vec![
+                json!({
+                    "id": "VF1",
+                    "problem": "new issue",
+                    "inline_review": "unvalidated prose"
+                }),
+                json!({
+                    "id": "PVF1",
+                    "problem": "preexisting issue",
+                    "preexisting": true,
+                    "inline_review": "unvalidated preexisting prose"
+                }),
+            ],
+        );
+        assert_eq!(state.findings.len(), 2);
+        for finding in &state.findings {
+            assert!(
+                finding.get("inline_review").is_none(),
+                "model-emitted inline_review leaked into state.findings: {finding:?}"
+            );
+        }
+        assert!(state.concerns[0].get("inline_review").is_none());
     }
 }
