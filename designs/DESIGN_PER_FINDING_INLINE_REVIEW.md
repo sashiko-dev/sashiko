@@ -154,8 +154,9 @@ strings for retry on:
   `planned_stages` when `skip_report` is true (matching `"report"` and
   `"summary"`).
 - `src/workflows/review_map.rs`: attach `inline-template.md` in
-  `static_stage_guides` for `"finding-inline-reviews"` and exclude it from
-  `is_fresh_stage_name`.
+  `static_stage_guides` for `"finding-inline-reviews"`, exclude it from
+  `is_fresh_stage_name`, and emit `"non_fatal": true` on `review_map.stages`
+  entries when `r.non_fatal` is true.
 - `src/benchmark.rs`: exclude `"finding-inline-reviews"` from
   `data.planned_stages` alongside `"report"` and `"summary"`.
 

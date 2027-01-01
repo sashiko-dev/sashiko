@@ -1195,7 +1195,7 @@ pub fn build_review_map(
         .map(|r| {
             let (concerns_count, dismissed_count) = stage_signal_counts(state, &r.name);
             let label = crate::workflows::stage_short_label(project, &r.name).unwrap_or(&r.name);
-            json!({
+            let mut entry = json!({
                 "name": r.name,
                 "label": label,
                 "skipped": r.skipped,
@@ -1208,7 +1208,11 @@ pub fn build_review_map(
                 "log_start": r.history_start.saturating_add(history_offset),
                 "log_end": r.history_end.saturating_add(history_offset),
                 "error": r.error,
-            })
+            });
+            if r.non_fatal {
+                entry["non_fatal"] = json!(true);
+            }
+            entry
         })
         .collect();
 
@@ -1789,6 +1793,29 @@ mod tests {
             state.prior_resolutions[0]["also_found_by_sashiko"], false,
             "A PC1 concern contested only by a fresh stage's D1 dismissal was not found by a fresh Sashiko stage"
         );
+    }
+
+    #[test]
+    fn test_build_review_map_emits_non_fatal_only_when_true() {
+        let state = LinuxPatchReviewState::default();
+        let stage_runs = vec![
+            StageRunRecord {
+                name: "report".to_string(),
+                non_fatal: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "finding-inline-reviews".to_string(),
+                non_fatal: true,
+                error: Some("validation failed".to_string()),
+                ..Default::default()
+            },
+        ];
+        let map = build_review_map(ProjectId::Linux, &state, &stage_runs, 0);
+        let stages = map["stages"].as_array().unwrap();
+        assert!(stages[0].get("non_fatal").is_none());
+        assert_eq!(stages[1]["non_fatal"], true);
+        assert_eq!(stages[1]["error"], "validation failed");
     }
 
     #[test]
