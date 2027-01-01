@@ -213,9 +213,23 @@ impl WorkflowEngine {
                             record_stage_outcome(outcome, stage.name(), stage_outcome)
                         }
                         Err(err) => {
-                            warn!("Optional stage '{}' failed: {}", stage.name(), err);
+                            if let Some(tag) = &env.context_tag {
+                                warn!("[{tag}] Optional stage '{}' failed: {}", stage.name(), err);
+                            } else {
+                                warn!("Optional stage '{}' failed: {}", stage.name(), err);
+                            }
                             let mut stage_outcome = stage_outcome_from_error(&err);
                             stage_outcome.non_fatal = true;
+                            // Emit StageFinished on non-fatal failure so progress trackers
+                            // clear active_stages instead of leaving the stage stuck.
+                            if let Some(cb) = event_cb {
+                                cb(WorkflowEvent::StageFinished {
+                                    stage_name: stage.name(),
+                                    tokens_in: stage_outcome.tokens_in,
+                                    tokens_out: stage_outcome.tokens_out,
+                                    tokens_cached: stage_outcome.tokens_cached,
+                                });
+                            }
                             record_stage_outcome(outcome, stage.name(), stage_outcome);
                         }
                     }
@@ -1362,16 +1376,35 @@ mod tests {
             .build();
 
         let finished = std::sync::Mutex::new(false);
-        let record = |event: WorkflowEvent| {
-            if let WorkflowEvent::WorkflowFinished { .. } = event {
+        let stage_finished = std::sync::Mutex::new(Vec::new());
+        let record = |event: WorkflowEvent| match event {
+            WorkflowEvent::StageFinished {
+                stage_name,
+                tokens_in,
+                tokens_out,
+                tokens_cached,
+            } => {
+                stage_finished.lock().unwrap().push((
+                    stage_name,
+                    tokens_in,
+                    tokens_out,
+                    tokens_cached,
+                ));
+            }
+            WorkflowEvent::WorkflowFinished { .. } => {
                 *finished.lock().unwrap() = true;
             }
+            _ => {}
         };
 
         let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, Some(&record))
             .await
             .unwrap();
         assert!(*finished.lock().unwrap());
+        assert_eq!(
+            *stage_finished.lock().unwrap(),
+            vec![("opt_fail", 11, 7, 3), ("after", 0, 0, 0)]
+        );
         assert_eq!(state.findings, vec!["kept"]);
         assert_eq!(outcome.stage_runs.len(), 2);
         assert_eq!(outcome.stage_runs[0].name, "opt_fail");
