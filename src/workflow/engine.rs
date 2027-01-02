@@ -213,12 +213,20 @@ impl WorkflowEngine {
                             record_stage_outcome(outcome, stage.name(), stage_outcome)
                         }
                         Err(err) => {
+                            let mut stage_outcome = stage_outcome_from_error(&err);
+                            // Never let an optional stage swallow a terminal non-completion.
+                            if crate::ai::codex_cli::is_incomplete_error(&err) {
+                                record_stage_outcome(outcome, stage.name(), stage_outcome);
+                                return Err(err.context(format!(
+                                    "Optional stage '{}' did not complete",
+                                    stage.name()
+                                )));
+                            }
                             if let Some(tag) = &env.context_tag {
                                 warn!("[{tag}] Optional stage '{}' failed: {}", stage.name(), err);
                             } else {
                                 warn!("Optional stage '{}' failed: {}", stage.name(), err);
                             }
-                            let mut stage_outcome = stage_outcome_from_error(&err);
                             stage_outcome.non_fatal = true;
                             // Emit StageFinished on non-fatal failure so progress trackers
                             // clear active_stages instead of leaving the stage stuck.
@@ -1414,5 +1422,61 @@ mod tests {
         assert_eq!(outcome.stage_runs[0].tokens_out, 7);
         assert_eq!(outcome.stage_runs[0].tokens_cached, 3);
         assert!(outcome.stage_runs[0].history_end > outcome.stage_runs[0].history_start);
+    }
+
+    #[tokio::test]
+    async fn optional_stage_propagates_incomplete_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MockProvider::queued(vec![
+            r#"{"items":[],"sashiko_completed":false}"#.into(),
+            r#"{"items":["should_not_run"]}"#.into(),
+        ]));
+        let env = WorkflowEnv {
+            provider: provider.clone(),
+            tools: Arc::new(ToolBox::new(tmp.path().to_path_buf())),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let mut state = DummyState::default();
+        let workflow = Workflow::builder("opt_incomplete_test")
+            .optional_stage(
+                Stage::builder("opt_incomplete")
+                    .user_prompt(PromptTemplate::new("Optional"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|_: &mut DummyState, _: DummyConcernsOutput| {})
+                    .build(),
+            )
+            .stage(
+                Stage::builder("after")
+                    .user_prompt(PromptTemplate::new("After"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|st: &mut DummyState, out: DummyConcernsOutput| {
+                        st.findings.extend(out.items);
+                    })
+                    .build(),
+            )
+            .build();
+
+        let err = WorkflowEngine::execute(&workflow, &env, &mut state, None)
+            .await
+            .unwrap_err();
+        assert!(crate::ai::codex_cli::is_incomplete_error(&err));
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+        assert!(state.findings.is_empty());
+        let runs = &err
+            .downcast_ref::<WorkflowFailure>()
+            .unwrap()
+            .outcome
+            .stage_runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].name, "opt_incomplete");
+        assert!(!runs[0].non_fatal);
+        assert!(
+            runs[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("could not complete")
+        );
     }
 }
