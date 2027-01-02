@@ -364,7 +364,7 @@ fn static_stage_guides(project: ReviewProfile, stage_name: &str) -> Vec<String> 
             push_unique(&mut guides, "false-positive-guide.md");
             push_unique(&mut guides, "severity.md");
         }
-        "report" => match project {
+        "report" | "finding-inline-reviews" => match project {
             ReviewProfile::Project(ProjectId::Linux)
             | ReviewProfile::Project(ProjectId::Gcc)
             | ReviewProfile::Project(ProjectId::E2fsprogs)
@@ -858,6 +858,7 @@ fn is_fresh_stage_name(name: &str) -> bool {
         && !s.starts_with("prior-attribution")
         && s != "deduplication"
         && s != "report"
+        && s != "finding-inline-reviews"
 }
 
 fn thread_matches_prior_id(thread: &Value, pid: &str) -> bool {
@@ -1194,7 +1195,7 @@ pub fn build_review_map(
         .map(|r| {
             let (concerns_count, dismissed_count) = stage_signal_counts(state, &r.name);
             let label = crate::workflows::stage_short_label(project, &r.name).unwrap_or(&r.name);
-            json!({
+            let mut entry = json!({
                 "name": r.name,
                 "label": label,
                 "skipped": r.skipped,
@@ -1207,7 +1208,11 @@ pub fn build_review_map(
                 "log_start": r.history_start.saturating_add(history_offset),
                 "log_end": r.history_end.saturating_add(history_offset),
                 "error": r.error,
-            })
+            });
+            if r.non_fatal {
+                entry["non_fatal"] = json!(true);
+            }
+            entry
         })
         .collect();
 
@@ -1324,6 +1329,7 @@ mod tests {
                 history_start: 0,
                 history_end: 2,
                 error: None,
+                non_fatal: false,
             },
             StageRunRecord {
                 name: "verification".to_string(),
@@ -1335,6 +1341,7 @@ mod tests {
                 history_start: 2,
                 history_end: 6,
                 error: Some("LLM output was truncated by provider".to_string()),
+                non_fatal: false,
             },
         ];
 
@@ -1786,6 +1793,29 @@ mod tests {
             state.prior_resolutions[0]["also_found_by_sashiko"], false,
             "A PC1 concern contested only by a fresh stage's D1 dismissal was not found by a fresh Sashiko stage"
         );
+    }
+
+    #[test]
+    fn test_build_review_map_emits_non_fatal_only_when_true() {
+        let state = LinuxPatchReviewState::default();
+        let stage_runs = vec![
+            StageRunRecord {
+                name: "report".to_string(),
+                non_fatal: false,
+                ..Default::default()
+            },
+            StageRunRecord {
+                name: "finding-inline-reviews".to_string(),
+                non_fatal: true,
+                error: Some("validation failed".to_string()),
+                ..Default::default()
+            },
+        ];
+        let map = build_review_map(ProjectId::Linux, &state, &stage_runs, 0);
+        let stages = map["stages"].as_array().unwrap();
+        assert!(stages[0].get("non_fatal").is_none());
+        assert_eq!(stages[1]["non_fatal"], true);
+        assert_eq!(stages[1]["error"], "validation failed");
     }
 
     #[test]

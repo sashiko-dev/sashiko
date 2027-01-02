@@ -41,6 +41,9 @@ pub struct StageRunRecord {
     /// Why the stage failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// True when a failure on this stage is non-fatal to the workflow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_fatal: bool,
 }
 
 /// Execution outcome and aggregated metrics from running a workflow.
@@ -83,6 +86,7 @@ fn stage_outcome_from_error(err: &anyhow::Error) -> StageOutcome {
             history: failure.history.clone(),
             skipped: false,
             error,
+            non_fatal: false,
         }
     } else {
         StageOutcome {
@@ -118,6 +122,7 @@ fn record_stage_outcome(
         history_start,
         history_end,
         error: stage_outcome.error,
+        non_fatal: stage_outcome.non_fatal,
     });
 }
 
@@ -201,6 +206,42 @@ impl WorkflowEngine {
                         return Err(err);
                     }
                 },
+
+                WorkflowStep::OptionalStage(stage) => {
+                    match stage.execute(env, state, event_cb).await {
+                        Ok(stage_outcome) => {
+                            record_stage_outcome(outcome, stage.name(), stage_outcome)
+                        }
+                        Err(err) => {
+                            let mut stage_outcome = stage_outcome_from_error(&err);
+                            // Never let an optional stage swallow a terminal non-completion.
+                            if crate::ai::codex_cli::is_incomplete_error(&err) {
+                                record_stage_outcome(outcome, stage.name(), stage_outcome);
+                                return Err(err.context(format!(
+                                    "Optional stage '{}' did not complete",
+                                    stage.name()
+                                )));
+                            }
+                            if let Some(tag) = &env.context_tag {
+                                warn!("[{tag}] Optional stage '{}' failed: {}", stage.name(), err);
+                            } else {
+                                warn!("Optional stage '{}' failed: {}", stage.name(), err);
+                            }
+                            stage_outcome.non_fatal = true;
+                            // Emit StageFinished on non-fatal failure so progress trackers
+                            // clear active_stages instead of leaving the stage stuck.
+                            if let Some(cb) = event_cb {
+                                cb(WorkflowEvent::StageFinished {
+                                    stage_name: stage.name(),
+                                    tokens_in: stage_outcome.tokens_in,
+                                    tokens_out: stage_outcome.tokens_out,
+                                    tokens_cached: stage_outcome.tokens_cached,
+                                });
+                            }
+                            record_stage_outcome(outcome, stage.name(), stage_outcome);
+                        }
+                    }
+                }
 
                 WorkflowStep::Parallel { stages, policy } => {
                     execute_parallel_batch(stages, *policy, env, state, event_cb, outcome).await?;
@@ -1259,6 +1300,183 @@ mod tests {
                 vec!["dyn_1".to_string()],
                 vec!["res_1".to_string(), "res_2".to_string()],
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optional_stage_failure_is_non_fatal_and_continues() {
+        struct FailingOptionalProvider;
+
+        #[async_trait::async_trait]
+        impl AiProvider for FailingOptionalProvider {
+            async fn generate_content(
+                &self,
+                request: crate::ai::AiRequest,
+            ) -> anyhow::Result<crate::ai::AiResponse> {
+                let prompt = request
+                    .messages
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                if prompt.contains("Optional") {
+                    return Ok(crate::ai::AiResponse {
+                        content: Some("not valid json".to_string()),
+                        thought: None,
+                        thought_signature: None,
+                        tool_calls: None,
+                        usage: Some(crate::ai::AiUsage {
+                            prompt_tokens: 11,
+                            completion_tokens: 7,
+                            total_tokens: 18,
+                            cached_tokens: Some(3),
+                            reasoning_tokens: None,
+                        }),
+                        truncated: false,
+                    });
+                }
+                Ok(crate::ai::AiResponse {
+                    content: Some(r#"{"items":["kept"]}"#.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    usage: None,
+                    truncated: false,
+                })
+            }
+
+            fn get_capabilities(&self) -> crate::ai::ProviderCapabilities {
+                crate::ai::ProviderCapabilities {
+                    model_name: "mock".to_string(),
+                    context_window_size: 1000,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let env = WorkflowEnv {
+            provider: Arc::new(FailingOptionalProvider),
+            tools: Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf())),
+            base_dir: temp.path(),
+            context_tag: None,
+        };
+        let mut state = DummyState::default();
+        let workflow = Workflow::builder("opt_test")
+            .optional_stage(
+                Stage::builder("opt_fail")
+                    .user_prompt(PromptTemplate::new("Optional"))
+                    .output_format(OutputFormat::json())
+                    .policy(crate::workflow::StagePolicy {
+                        max_validation_attempts: 1,
+                        ..Default::default()
+                    })
+                    .reduce(|_: &mut DummyState, _: DummyConcernsOutput| {})
+                    .build(),
+            )
+            .stage(
+                Stage::builder("after")
+                    .user_prompt(PromptTemplate::new("After"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|st: &mut DummyState, out: DummyConcernsOutput| {
+                        st.findings.extend(out.items);
+                    })
+                    .build(),
+            )
+            .build();
+
+        let finished = std::sync::Mutex::new(false);
+        let stage_finished = std::sync::Mutex::new(Vec::new());
+        let record = |event: WorkflowEvent| match event {
+            WorkflowEvent::StageFinished {
+                stage_name,
+                tokens_in,
+                tokens_out,
+                tokens_cached,
+            } => {
+                stage_finished.lock().unwrap().push((
+                    stage_name,
+                    tokens_in,
+                    tokens_out,
+                    tokens_cached,
+                ));
+            }
+            WorkflowEvent::WorkflowFinished { .. } => {
+                *finished.lock().unwrap() = true;
+            }
+            _ => {}
+        };
+
+        let outcome = WorkflowEngine::execute(&workflow, &env, &mut state, Some(&record))
+            .await
+            .unwrap();
+        assert!(*finished.lock().unwrap());
+        assert_eq!(
+            *stage_finished.lock().unwrap(),
+            vec![("opt_fail", 11, 7, 3), ("after", 0, 0, 0)]
+        );
+        assert_eq!(state.findings, vec!["kept"]);
+        assert_eq!(outcome.stage_runs.len(), 2);
+        assert_eq!(outcome.stage_runs[0].name, "opt_fail");
+        assert!(outcome.stage_runs[0].non_fatal);
+        assert!(outcome.stage_runs[0].error.is_some());
+        assert_eq!(outcome.stage_runs[0].tokens_in, 11);
+        assert_eq!(outcome.stage_runs[0].tokens_out, 7);
+        assert_eq!(outcome.stage_runs[0].tokens_cached, 3);
+        assert!(outcome.stage_runs[0].history_end > outcome.stage_runs[0].history_start);
+    }
+
+    #[tokio::test]
+    async fn optional_stage_propagates_incomplete_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MockProvider::queued(vec![
+            r#"{"items":[],"sashiko_completed":false}"#.into(),
+            r#"{"items":["should_not_run"]}"#.into(),
+        ]));
+        let env = WorkflowEnv {
+            provider: provider.clone(),
+            tools: Arc::new(ToolBox::new(tmp.path().to_path_buf())),
+            base_dir: tmp.path(),
+            context_tag: None,
+        };
+        let mut state = DummyState::default();
+        let workflow = Workflow::builder("opt_incomplete_test")
+            .optional_stage(
+                Stage::builder("opt_incomplete")
+                    .user_prompt(PromptTemplate::new("Optional"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|_: &mut DummyState, _: DummyConcernsOutput| {})
+                    .build(),
+            )
+            .stage(
+                Stage::builder("after")
+                    .user_prompt(PromptTemplate::new("After"))
+                    .output_format(OutputFormat::json())
+                    .reduce(|st: &mut DummyState, out: DummyConcernsOutput| {
+                        st.findings.extend(out.items);
+                    })
+                    .build(),
+            )
+            .build();
+
+        let err = WorkflowEngine::execute(&workflow, &env, &mut state, None)
+            .await
+            .unwrap_err();
+        assert!(crate::ai::codex_cli::is_incomplete_error(&err));
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+        assert!(state.findings.is_empty());
+        let runs = &err
+            .downcast_ref::<WorkflowFailure>()
+            .unwrap()
+            .outcome
+            .stage_runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].name, "opt_incomplete");
+        assert!(!runs[0].non_fatal);
+        assert!(
+            runs[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("could not complete")
         );
     }
 }

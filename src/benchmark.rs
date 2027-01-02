@@ -2696,6 +2696,7 @@ fn populate_findings_and_stages_from_output(data: &mut CommitReviewData, output:
                             | "deduplication"
                             | "verification"
                             | "report"
+                            | "finding-inline-reviews"
                             | "summary"
                     )
                     && !name.starts_with("verification-")
