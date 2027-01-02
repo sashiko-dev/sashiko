@@ -45,10 +45,25 @@ must complete task POSITIVE.1 before completing the false positive check.
   - You can prove the error is possible
   - You've confirmed the function arguments used don't prevent the error
 
+In patch reviews, also establish attribution under the same underlying
+failure in the parent and target. Compare partial state, ownership,
+cleanup, rollback and the caller's subsequent actions. Newly returning
+an error does not establish a new failure: an unchanged caller may have
+silently ignored the same failed operation before. Keep that inherited
+failure separate from any new adverse behavior.
+
+Report new unsafe continuation, skipped cleanup or incompatible error
+conventions when the changed state and an actual caller prove the harm.
+A local omission in the changed logic may qualify as an incomplete fix
+when a concrete propagation/unwind alternative preserves the intended
+invariant and caller contract. Do not demand new return types across
+layers or a recovery redesign solely because a partial improvement
+reveals old propagation bugs.
+
 ### 1.2. Mandatory API Contract Violations vs. Defensive Requests
 Do not confuse **mandatory kernel API error-handling** with "defensive programming requests."
-* If newly added code calls an allocation, initialization, locking, or resource management function (e.g., `kmalloc`, `devm_pm_runtime_enable`, `pm_runtime_get_sync`, `mutex_lock_interruptible`, `device_add_software_node`), checking and propagating its return value is an **absolute API contract requirement**.
-* Failing to check these returns is a **concrete bug**, not a defensive suggestion, and **must be reported**.
+* When newly added code relies on the success of an allocation, initialization, locking or resource-management call (e.g., `kmalloc`, `devm_pm_runtime_enable`, `pm_runtime_get_sync`, `mutex_lock_interruptible`, `device_add_software_node`), verify the failure handling required by that API's contract.
+* Report a concrete violation with the feasible failure, invalid continuation or ownership outcome, and patch attribution from section 1.1. A missing syntactic return check alone does not establish those facts.
 * Do not discard ignored return values under the assumption that they are "low probability" (e.g., "memory allocation rarely fails during probe" or "PLL lock timeout is unlikely"). In the Linux kernel, all resource acquisition errors must be handled robustly.
 
 * **EXCEPTIONS to Mandatory Error Handling:**
@@ -219,9 +234,23 @@ context, otherwise the pins held on each side and the free point. If analysis
 already produced one, check it against the code again rather than copying it.
 
 ### 9. Performance Tradeoffs
-**Not a regression if**:
-- The commit message or code comments explicitly acknowledge and accept the specific workload performance degradation as a deliberate tradeoff (IMPORTANT: merely describing the correctness mechanism added by the patch—such as adding `vfs_fsync()`, `tlb_remove_table_sync_one()` broadcast IPIs, a hot-path `spin_lock_irqsave`, delegating a high-IOPS completion ISR to a threaded IRQ, clamping `filemap_fault` readahead to VMA boundaries, or flushing all global slab caches on a single `kmem_cache_destroy()`—is **NOT** an accepted performance tradeoff when the author did not recognize the severe throughput, latency, or IPI cliff on real workloads; report such regressions!)
-- Simplicity/maintainability was explicitly prioritized by the author in the commit message or comments for a genuinely cold path (never invent an unstated "simplicity", "short critical section", "benign extra workqueue wakeup", or "cold teardown" rationalization to excuse operating on unmodified ranges/all global caches, shifting hot embedding-struct cachelines such as `struct mem_cgroup` or `struct netns_*`, reducing block `wake_batch`/async depth, or narrowing large-folio/readahead/offload support)
+Apply the impact and correctness-cost checks in `performance.md`:
+
+- Added synchronization or ownership tracking is not by itself a defect.
+  Establish material workload harm from concrete callers and scale, or
+  unnecessary work that a comparable-scope alternative removes without
+  weakening the fixed invariant. Required work can cost more than buggy
+  code; do not demand a new lifetime protocol merely to regain that cost.
+- Apply the same impact check to fast-path/offload, readahead, large-folio,
+  tag-depth, wake_batch and TPA clamps, threaded-IRQ conversions, duplicate
+  workqueue wakeups and removed hardware polling. Removing useful work or
+  delaying completion can regress a workload without adding synchronization
+  or I/O. Check these cases even when performance.md is not loaded.
+- Verify any stated trade-off against the actual implementation and
+  workload. Neither the author's acceptance nor calling a path cold or a
+  critical section short disproves additional harm. Conversely, rejecting
+  an avoidable-overhead claim does not require proving zero added cost:
+  cite the ordering or lifetime requirement and the scope of the work.
 - **No speculative micro-optimizations or zero-delta lock nitpicks**: Never report `likely()`/`unlikely()`, manual `inline`, extra function parameters, static-key plumbing, small fixed-bound loops ($\le 16$ entries), converting an existing lock to `guard(mutex)` / `scoped_guard`, or taking a local `mutex` on a one-shot control, `probe`, `resume`, `open`, or sensor mode-switch path that has no hot runtime caller, no $O(N)$ multi-instance fan-out, and no `synchronize_rcu*` / `fsync` / broadcast-IPI stall. Confirming a performance finding requires concrete code proof of hot-path execution frequency, $O(N)$/$O(N^2)$ scaling, hot-struct cacheline false sharing, asymmetric unbatched high-order page teardown, or silent fast-path/offload/readahead/priority demotion.
 
 ### 9.1 Documented API Guarantees
@@ -296,8 +325,9 @@ to them before reading them
 
 ### 14. Patch series false positive removal
 
-Large changes are broken up into small logical units in order to make them
-easier to understand and review.
+A series may stage one large change or bundle independent fixes. Check
+each target against its immediate parent. Do not attribute work from an
+earlier patch to the target just because both touch the same code.
 
 - Example correct patch series:
   - PATCH 1: add a new API
@@ -308,15 +338,15 @@ easier to understand and review.
 Do not try to review the judgements made in breaking up large changes.  Just
 look for objective bugs as per the review prompts and false positive guide.
 
-If our potential bug is simply work in progress that is completed later in the series,
-it is a false positive and should be ignored.
+An unused API waiting for its first caller is harmless staging if the
+intermediate tree still builds and works. If that caller first makes a
+failure possible, report it against the caller patch.
 
 - Example incorrect patch series:
   - PATCH 1: create a regression (crash, overflow, various bugs)
   - PATCH 2: fix that regression
 
-We expect each patch in the series to be working toward a larger goal, BUT
-we require each patch to be self contained and correct.  Specifically:
+Each patch must be self contained and correct. Specifically:
 
 - Each patch must compile
 - New bugs must not be introduced
@@ -325,11 +355,9 @@ Intermediate patches in a series may intentionally introduce performance issues
 that are fixed later in the series.  The commit message or comments in the code
 should explain how this was intentional.
 
-If you've identified a real regression fixed later in the patch series, you
-must still report this regression []
-  - BUT, you must indicate in the bug report that you found the fix later in
-    the series []
-  - When reporting, include both the commit sha and the commit subject line []
+Report an actual build or functional regression at the introducing patch
+even if a later patch repairs it. Verify the repair in the code and
+identify it by subject, not by the temporary commit ID.
 
 #### Patch series Mandatory Validation
 - Was a git range provided in the prompt? [ y / n, range ]
@@ -394,6 +422,24 @@ Before reporting ANY regression, verify:
      - Output: step-by-step execution path with function names and locations showing the failure
    - Prove the failure mode is concrete (crash, deadlock, corruption, leak), not just "increases risk"
      - Output: the specific failure mode and triggering condition
+   - In patch reviews, proving that the target can fail does not prove
+     a regression. Replay the same case against the immediate parent.
+     For a partial fix, what still fails and what became worse, if anything?
+     - Output: the changed operation and its adverse effect, or evidence
+       that the failure is inherited. Check the series baseline separately.
+   - For a changed interaction outside the series scope, inspect both
+     sides of the boundary and its actual contract. Show a supported
+     configuration, reachable caller and event sequence that causes new
+     harm. A different route to an old defect or an assumed external
+     behavior is not enough; a feasible code path is enough without a
+     field incident. Do not require unrelated cleanup to prove safety.
+   - A concrete omission in the patch's new logic can still be an
+     incomplete-fix finding: name a comparable-scope alternative that
+     prevents the failing case for the same invariant without weakening
+     the intended fix or changing caller contracts. Identify the new
+     implementation defect, not the inherited symptom, as the finding.
+     An unrelated old bug does not qualify just because it is easy to fix.
+     Proven regressions remain findings regardless of the size of the fix.
    - NOTE: A deadlock, infinite wait, or crash that depends on runtime conditions
      (timing, memory pressure, shutdown state, allocation patterns) is a real bug
      if the code has no structural prevention (timeout, fallback wake condition,
@@ -436,7 +482,7 @@ Before reporting ANY regression, verify:
    - Search forward in git history (not back), only on this branch
      - Output: commits checked or "no git range provided"
    - If fix found later in series
-     - Output: "found fix in [commit] - reporting as real bug with later fix" or "no fix found"
+     - Output: "found fix in [subject] - reporting as real bug with later fix" or "no fix found"
 9. **If dismissing based on comments or documentation, verify the implementation**
    - Did you read the actual function implementation, not just the comment?
      - Output: quote the implementation code that proves the comment is accurate
@@ -493,7 +539,8 @@ Before reporting ANY regression, verify:
 - NEVER invent other methods to look forward in git history.
 - If the prompt included a range of git commits to check, look forward
   through that range for later patches that might resolve the bug you found.
-- Never search backwards in commit history when checking for series fixes.
+- Only later patches can repair the target. Compare earlier revisions
+  separately to establish which patch introduced the failure.
 
 ## Special Cases
 

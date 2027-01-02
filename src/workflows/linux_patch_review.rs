@@ -563,14 +563,23 @@ TOOL USAGE: When you need to gather information using tools, actively batch para
 If tool output is truncated, page only if directly relevant to your active concerns.
 
 <global_review_guidelines>
-The following documents and any accompanying <maintainer_notes> blocks contain the technical patterns, architectural rules, and subsystem-specific guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed kernel snapshot to help you understand surrounding subsystem contracts, callers, and known pitfalls. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at Target Commit SHA (and Baseline SHA) is always authoritative: actively check modified functions, structs, locks, lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
+The following documents and any accompanying <maintainer_notes> blocks contain the technical patterns, architectural rules, and subsystem-specific guidelines that you MUST adhere to during your review. Any accompanying <code_notes> blocks provide reference background notes generated from a fixed kernel snapshot to help you understand surrounding subsystem contracts, callers, and known pitfalls. However, <code_notes> are NOT a source of truth for the patch under review—that snapshot may be stale or may already incorporate the target commit's own buggy code. The repository source code at the revisions identified below is always authoritative: actively check modified functions, structs, locks, lifecycle transitions, and API calls against the invariants described in <maintainer_notes> and <code_notes>, but NEVER use a <code_notes> entry to justify, excuse, or dismiss a suspected defect in the patch under review.
 @includes
 </global_review_guidelines>{{maintainer_notes}}{{external_docs}}{{code_notes}}
 
 === Active Git Metadata ===
 Target Commit SHA: {{target_commit_sha}}
+Target Parent: {{target_parent}}
 Baseline SHA: {{baseline_sha}}
 ===========================
+
+Patch attribution and incremental-fix scope:
+- Start with the target diff, including deletions. Compare the same inputs, workload or events at Target Parent and Target Commit. For a regression, identify a structurally reachable new or reintroduced failure, new affected case or worse outcome in a supported configuration. A feasible allocation failure, timing window or runtime condition qualifies even if uncommon; a field incident or hardware reproduction is not required. Cite the changed operation and its effect on a caller, user, device or build. A different execution path to the same failure is not by itself a regression.
+- For a failure inherited from the parent, check Baseline SHA (before the series). Preserve the residual bug as `"preexisting": true` if already triggerable there. If introduced earlier in this series, disprove only its attribution to this target, citing the parent behavior. Do not call it preexisting or claim the code is safe. Check incorrect commit-message claims separately.
+- Flag a specific omission in the changed implementation when a concrete, comparable-scope alternative prevents it while preserving the intended fix and caller contracts. Describe it as an incomplete fix, not as introducing the inherited failure. An easy fix for an unrelated old bug does not qualify.
+- For a claimed regression involving code outside the series scope, verify the actual boundary contract and both sides of the changed call or state transition. Require a supported configuration, reachable event sequence and a concrete before/after harm. A possible new route, assumed external behavior or hypothetical future caller is insufficient.
+- A newly returned error is not necessarily a newly failed operation. Compare the same failure's partial state, ownership, cleanup, rollback and caller behavior with the parent. Do not demand recovery redesigns for inherited propagation bugs; still flag changed failure contracts that cause new harm and concrete patch-local incomplete fixes.
+- PARENT locations refer only to the immediate parent; REVISION refers to the target. If the parent is unavailable, use the diff preimage where sufficient; never substitute the series baseline.
 
 Target Commit:
 {{shared_diff_body}}
@@ -579,6 +588,12 @@ Target Commit:
     .with_var("review_date", LinuxPatchReviewState::review_date_display)
     .with_var("target_commit_sha", |s: &LinuxPatchReviewState| {
         s.target_commit_sha.clone()
+    })
+    .with_var("target_parent", |s: &LinuxPatchReviewState| {
+        match s.target_commit_sha.as_str() {
+            "" | "unknown" => "unknown".to_string(),
+            target => format!("{target}~1"),
+        }
     })
     .with_var("baseline_sha", |s: &LinuxPatchReviewState| {
         s.baseline_sha.clone()
@@ -627,7 +642,7 @@ You are auditing the implementation of the proposed patch for completeness, sema
 
 const STAGE_EXECUTION_FLOW_INSTRUCTION: &str = r#"# Execution flow verification
 
-You are a static analysis engine tracing execution flow in C or Rust code. Carefully trace the control flow of the provided patch. Exhaustively examine logic errors, incorrect loop conditions, unhandled error paths, missing return value checks, and off-by-one errors. Check every branch, switch statement, and conditional. Specifically look for missing teardown/restore of state in error paths (e.g. failing to cleanly restore global state or struct fields that were temporarily modified, such as resetting ID/minor values to -1 before returning on failure). When a small patch (< 50 changed lines) modifies a helper's return value, error code, reference-count/locking behavior, or state transitions, always read at least 1 hop of callers and callees using `git_read_files` or `git_grep`—never assume a small refactoring is self-contained from the diff alone. Trace how modified error returns, skipped blocks, or state changes affect unmodified code later in the same function or in callers (such as skipping an initialization or refcount increment whose cleanup label or caller still runs). Verify that mathematical operations, sizing, or rounding algorithms don't bypass capacity checks or enable out-of-bounds reads/writes. When a loop or chained-descriptor path populates a fixed-capacity software array or fragment list (such as `skb_add_rx_frag()` bounded by `MAX_SKB_FRAGS`), verify that the software loop enforces the array capacity bound rather than assuming hardware descriptors or MTU settings limit iteration count. When a parser or consumer relies on an earlier validation helper (`*_size_ok` or header/length check), read the validator to confirm that every branch and flag condition (such as default-mapping flags) covers the fields the consumer accesses. Specifically look for NULL pointer dereferences (remember: reading a pointer field is not a dereference, only accessing its contents is). Be extremely detail-oriented; explore every error handling path (goto cleanup;) to ensure it behaves correctly under failure conditions. Do not stop after finding several bugs in one function or hunk; systematically trace every modified function and error path across the entire diff before concluding. Additionally, verify preprocessor macro correctness and spelling (e.g., ensuring CONFIG_ prefixes are used where expected instead of HAVE_). Check that static/inline declarations or section placements won't cause linker errors or Link-Time Optimization (LTO) symbol loss."#;
+You are a static analysis engine tracing execution flow in C or Rust code. Carefully trace the control flow of the provided patch. Exhaustively examine logic errors, incorrect loop conditions, unhandled error paths, missing return value checks, and off-by-one errors. Check every branch, switch statement, and conditional. Specifically look for missing teardown/restore of state in error paths (e.g. failing to cleanly restore global state or struct fields that were temporarily modified, such as resetting ID/minor values to -1 before returning on failure). When a small patch (< 50 changed lines) modifies a helper's return value, error code, reference-count/locking behavior, or state transitions, always read at least 1 hop of callers and callees using `git_read_files` or `git_grep`—never assume a small refactoring is self-contained from the diff alone. Trace how modified error returns, skipped blocks, or state changes affect unmodified code later in the same function or in callers (such as skipping an initialization or refcount increment whose cleanup label or caller still runs). For error propagation, compare the same failing operation and its partial state, cleanup and caller outcome in the parent and target; newly reporting an old failure is not itself a regression. Apply the incremental-fix scope rules rather than demanding recovery support across all callers. Verify that mathematical operations, sizing, or rounding algorithms don't bypass capacity checks or enable out-of-bounds reads/writes. When a loop or chained-descriptor path populates a fixed-capacity software array or fragment list (such as `skb_add_rx_frag()` bounded by `MAX_SKB_FRAGS`), verify that the software loop enforces the array capacity bound rather than assuming hardware descriptors or MTU settings limit iteration count. When a parser or consumer relies on an earlier validation helper (`*_size_ok` or header/length check), read the validator to confirm that every branch and flag condition (such as default-mapping flags) covers the fields the consumer accesses. Specifically look for NULL pointer dereferences (remember: reading a pointer field is not a dereference, only accessing its contents is). Be extremely detail-oriented; explore every error handling path (goto cleanup;) to ensure it behaves correctly under failure conditions. Do not stop after finding several bugs in one function or hunk; systematically trace every modified function and error path across the entire diff before concluding. Additionally, verify preprocessor macro correctness and spelling (e.g., ensuring CONFIG_ prefixes are used where expected instead of HAVE_). Check that static/inline declarations or section placements won't cause linker errors or Link-Time Optimization (LTO) symbol loss."#;
 
 const STAGE_RESOURCES_INSTRUCTION: &str = r#"# Resource management
 
@@ -662,13 +677,28 @@ For every concern you raise, explicitly state in `reasoning`: (1) the concrete a
 
 CRITICAL NON-DISMISSAL RULE: Never dismiss or omit a genuine memory-safety, bounds, integer-overflow, race, or information-leak bug merely because the threat model classifies it as a regular bug rather than a security vulnerability (for example, on a `CAP_SYS_ADMIN`, `debugfs`, staging, or mounted-image path). Report every real bug in `concerns` with accurate privilege and boundary details so downstream verification calibrates its severity properly."#;
 
-const STAGE_PERFORMANCE_INSTRUCTION: &str = r#"# Performance and scalability review
+macro_rules! shared_correctness_cost_rules {
+    () => {
+        r#"
+
+CORRECTNESS COSTS: An added lock, wait, barrier, cache sync or ownership store proves extra work, not by itself an actionable performance defect. Check the invariant it protects and the actual callers, frequency and scope. A finding needs either material workload harm established by a concrete path and scale, or unnecessary work that a specific, comparable-scope alternative avoids while preserving correctness across the supported modes. Code evidence is sufficient; a benchmark is not required. A large slowdown remains reportable even if repairing it is difficult.
+
+Apply the same impact check to fast-path, offload, readahead, large-folio, tag-depth, wake_batch or TPA clamps; hardirq-to-threaded-IRQ conversions; duplicate workqueue wakeups; and removed hardware polling. These changes can remove useful work or delay its completion rather than add instructions. Do not dismiss them merely because no synchronization or I/O was added, even when the candidate originated outside the performance stage.
+
+Do not require a lockless redesign, a new provider contract or deletion of needed synchronization merely to regain the speed of buggy code. If the only demonstrated cost implements necessary ordering or lifetime protection, reject the claim that this is avoidable overhead with the relevant code evidence; acknowledge the cost rather than claiming zero overhead. An author calling the mechanism intentional, or a reviewer failing to find an alternative, is not evidence that the cost is necessary."#
+    };
+}
+
+const STAGE_PERFORMANCE_INSTRUCTION: &str = concat!(
+    r#"# Performance and scalability review
 
 You are a Linux kernel performance and scalability engineer auditing a proposed commit for unintended performance regressions, latency/boot/teardown stalls, cacheline false sharing, silent fast-path or offload demotion, and defeated or asymmetric optimization claims.
 
 Follow every investigation step, anti-charity rule, and anti-noise exclusion in `performance.md` below. Remember that severe performance regressions are usually unexpected second-order side effects of ordinary bug fixes, cleanups, `#ifdef` / struct changes, or refactorings: use `git_grep` and `git_read_files` to trace callers (both hot runtime paths and multi-instance O(N) or global-barrier fan-out paths during boot, probe, unmap, or teardown) and outer structs that embed modified structures by value.
 
-ANTI-CHARITY RULE: Never self-dismiss a newly introduced broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field into `dismissed_concerns` by arguing that the critical section is short, teardown is rare, extra wakeups are benign, or the commit message stated the correctness mechanism. Emit such regressions in `concerns` with concrete Baseline vs. Target Commit evidence while still omitting speculative micro-optimizations and zero-delta lock cleanups (`guard(mutex)`)."#;
+ANTI-CHARITY RULE: Never self-dismiss a newly introduced broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field into `dismissed_concerns` by arguing that the critical section is short, teardown is rare, extra wakeups are benign, or the commit message stated the correctness mechanism. Evaluate these mechanisms with concrete Target Parent vs. Target Commit evidence and the correctness-cost rules below while still omitting speculative micro-optimizations and zero-delta lock cleanups (`guard(mutex)`)."#,
+    shared_correctness_cost_rules!(),
+);
 
 const STAGE_HARDWARE_INSTRUCTION: &str = r#"# Hardware engineer's review
 
@@ -686,9 +716,32 @@ macro_rules! shared_trailer_and_editorial_rules {
     };
 }
 
+macro_rules! shared_patch_attribution_rules {
+    () => {
+        r#"Before classifying a code defect, compare the same concrete trigger across these revisions:
+- Series baseline (`Baseline SHA`): Was the failure already triggerable before the series?
+- Immediate parent (`Target Parent`): Was it triggerable just before this patch, including earlier patches?
+- Target (`Target Commit SHA`): What did this patch make newly possible or worse? A different execution path alone is insufficient.
+- Series tip (`Series End Commit`): Does the failure remain? For a sole or final patch the target is the tip. Check relevant follow-ups in the code, not just their subjects. A later fix does not erase a build or functional regression at the target.
+Reuse evidence when revisions coincide. If a revision is unavailable, state the gap rather than guessing.
+
+For incremental fixes, compare each affected case with the actual parent, not an ideal fix. If four of five failing cases are repaired, the fifth is inherited unless it gets worse. Split inherited failures and new regressions into separate items even within one cluster. A claim to fix all five can be wrong without a new code regression.
+
+For error propagation, replay the same underlying failure and compare partial state, ownership, cleanup, rollback and the caller's subsequent actions. A newly returned error does not by itself make an unchanged caller's ignored status a regression: the failed operation and silent continuation may already exist. Show the changed failure contract or state that causes new harm, such as newly skipped cleanup, an incompatible error pointer, or continuation after new rollback. Inspect callers to establish causality without making their independent bugs part of this patch.
+
+Do not demand changing return types across layers, a new recovery protocol or unrelated rollback fixes just because the subsystem's propagation is incomplete. A direct propagation/unwind correction qualifies only under the patch-local incomplete-fix test below; a larger repair requires a proven regression.
+
+A code finding attributable to this patch needs one of these proofs in `severity_explanation`:
+- **Reachable regression:** Show a supported configuration, feasible event sequence or workload and the new or worsened effect on a caller, user, device or build. If a failure becomes more frequent or severe, identify the changed condition and explain why. Report a proven regression regardless of repair size; improvements in other cases do not cancel it out.
+- **Patch-local incomplete fix:** Identify a specific omission in the changed logic for the same invariant, show the failing case and name a concrete, comparable-scope alternative that prevents it without weakening the intended fix or changing caller contracts. Report the new implementation defect with `"preexisting": false`, explicitly saying that the symptom already occurred, not claiming a regression. A nearby old defect, a generic request to fix more cases, or a redesign of independent callers does not qualify. Keep the inherited defect itself `"preexisting": true`.
+
+For claimed regressions involving code outside the series scope, require concrete evidence from both sides of the boundary: the relevant implementations or documented contracts, the reachable caller/configuration, and the before/after event sequence producing the adverse result. A different internal route to an existing defect, hypothetical future callers, or unverified external behavior does not establish a regression. Code evidence of a feasible error path or race is sufficient; a field incident or hardware reproduction is not required. If attribution remains uncertain, verify it rather than promoting the possibility to a finding. Apply these checks to prior feedback too; repeated reports do not establish attribution."#
+    };
+}
+
 macro_rules! shared_severity_verification_rules {
     () => {
-        r#"Assign a calibrated `severity` (`Low`, `Medium`, `High`, or `Critical`) to each validated finding following `severity.md` and any `<kernel_threat_model>` provided below: do NOT inherit an exploratory stage's worst-case severity claim unchecked. Reason through all consequences (both immediate failures and downstream leaks/UAF), the actor/privilege and kernel threat-model boundary, and the concrete triggering paths/preconditions/likelihood, and state that reasoning at the start of `severity_explanation`. Assign `High` or `Critical` only when concrete code and threat-model context establish realistic triggerability and impact per `severity.md`; downgrade privileged-only, rare error-path, trusted-internal hardware/firmware-only, or compile/configuration-only issues to `Medium` or `Low` accordingly. Preserve all distinct function names, file paths, line numbers when known, triggering syscalls/callbacks, racing resources, and consequences. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch. If a candidate's primary bug location is outside the files or hunks modified by the target diff, inspect `Baseline SHA` with Git tools before setting `"preexisting": false`, and set `"preexisting": true` unless you cite the newly added diff line that first exposes or triggers the latent defect."#
+        r#"Assign a calibrated `severity` (`Low`, `Medium`, `High`, or `Critical`) to each validated finding following `severity.md` and any `<kernel_threat_model>` provided below: do NOT inherit an exploratory stage's worst-case severity claim unchecked. Reason through all consequences (both immediate failures and downstream leaks/UAF), the actor/privilege and kernel threat-model boundary, and the concrete triggering paths/preconditions/likelihood, and state that reasoning at the start of `severity_explanation`. Assign `High` or `Critical` only when concrete code and threat-model context establish realistic triggerability and impact per `severity.md`; downgrade privileged-only, rare error-path, trusted-internal hardware/firmware-only, or compile/configuration-only issues to `Medium` or `Low` accordingly. Preserve all distinct function names, file paths, line numbers when known, triggering syscalls/callbacks, racing resources, and consequences. For a code regression, include the parent behavior, the changed operation and its effect in `severity_explanation`. If a claimed code regression's primary location is outside the target hunks, inspect the parent and `Baseline SHA` with Git tools and cite the target change (including deletions) that causes the regression."#
     };
 }
 
@@ -773,14 +826,18 @@ Your task is to (1) deduplicate overlapping items across both lists while preser
 1. Group `concerns` and `dismissed_concerns` that refer to the same underlying root cause AND the same function/lifecycle phase.
 2. Do NOT merge a setup/registration bug with a teardown/unregistration bug in a separate function; if an input concern combines setup and teardown bugs across separate functions, split them into separate items. Similarly, do NOT merge distinct races or bugs in separate callbacks or functions, or races on different resources/fields (e.g., a timer race vs. a workqueue/rfkill race) even within the same teardown function, and NEVER merge a concrete functional/concurrency/resource bug (such as an unlocked read/write, out-of-bounds/step-size advancement bug, memory/refcount leak, or crash) into a weaker style, lockdep-assertion, or refactoring concern in the same function—either keep them as separate items or explicitly name ALL distinct sub-defects, racing resources, callbacks, and failure mechanisms in the item's title/description and explanation fields (`problem` and `severity_explanation` for `findings`, or `description` and `concern_arguments` for `inconclusive_concerns`).
 3. SPECIFICITY REQUIREMENT: When merging overlapping items, preserve and consolidate the most specific details: exact function names, file paths, line numbers when known, and ALL distinct triggering conditions, syscalls, consequences, and racing callbacks/resources mentioned across the merged items. When a missing cleanup, missing export/linkage attribute, or incomplete error-path unwind causes both an immediate failure (e.g., probe failure, symbol loss under LTO) and a downstream resource impact (e.g., reference count leak, memory leak, or UAF), explicitly state BOTH consequences in the item's explanation (`severity_explanation` for `findings`, or `concern_arguments` for `inconclusive_concerns`). Preserve and merge the `locations` arrays. Do not invent line numbers; use `null` when unknown.
-4. Set `"preexisting": false` whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch (for example, adding a new caller that violates a helper's preconditions or adding an allocation before an existing cleanup label that does not free it), for any missing or clearly broken `Signed-off-by:` trailer finding on the patch under review (which is always `"severity": "High"` and `"preexisting": false`), and for any commit-message `Fixes:` trailer finding (missing, malformed, unknown, or wrong `Fixes:` tag on the patch under review, which is always `"severity": "Low"` and `"preexisting": false`). Set `"preexisting": true` when the bug already existed at `Baseline SHA` (before the patch series) and was already triggerable before the patch—even if it lives in the same function, caller/callee, or cleanup path modified by the patch without fixing it. If a candidate's primary bug location is outside the files or hunks modified by the target diff, inspect `Baseline SHA` with Git tools before setting `"preexisting": false` (set `"preexisting": true` unless you cite the newly added diff line that first exposes or triggers it). Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; validate it in `findings` or route it to `inconclusive_concerns` with `"preexisting": true`. (If a bug was introduced by an earlier patch in the same series after `Baseline SHA`, it is not pre-existing at `Baseline SHA`.)
+4. Never dismiss a real bug into `dismissed_concerns` or drop it merely because it is pre-existing; preserve it with `"preexisting": true`. For an unchanged defect introduced earlier in this series, disprove attribution to the target with code evidence, not the existence of the defect. The following checks apply even to modified hunks and prior feedback.
+"#,
+    shared_patch_attribution_rules!(),
+    shared_correctness_cost_rules!(),
+    r#"
 
 ### Step 2: Snippet-First Unified Verification & Classification Rules
 Under SwarmBoard single-owner claiming, a cluster with a single raised concern (`concerns.len() == 1`) is the **normal** expected case—**NEVER treat `source_ids.len() == 1` as weak or speculative, and do NOT escalate an uncontested single-owner `C*` cluster to `post-verification` (`speculative_concern`) merely because only one stage raised it.**
 
 Apply this **snippet-first fast-bailout procedure** to every cluster in your shard:
-1. **Inspect provided snippets first:** Read the diff, `<pre_fetched_context>`, `<discovered_code_references>`, and cited `locations[].code_snippet` first. If every candidate bug (or standalone dismissal) in this shard is already unambiguously proven by the provided snippets without relying on unseen callers, locks, or external scenarios—and no candidate has its primary bug location outside the modified files/hunks of the target diff requiring a `Baseline SHA` check—**emit your final JSON immediately on Turn 1 without calling any tools**.
-2. **Verify uncontested `C*` clusters in-place when unseen context matters:** If confirming or disproving an uncontested `C*` cluster depends on unseen callers, callees, lock contexts, `Baseline SHA` pre-existence for an out-of-diff location, or caller-argument preconditions (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers whose trigger depends on caller-passed arguments without a concrete violating in-tree caller or untrusted external entry point cited in `locations`), **verify it directly in-place with Git tools** (`git_grep`, `git_read_files`, `git_show`, `git_blame`) and emit its final verdict in `findings` (citing at least one concrete violating in-tree caller or untrusted external boundary in `locations`) OR `dismissed_concerns` (ONLY if concrete disproving code across ALL callers, entry points, and modes proves the failure mode cannot occur, or if the explicit trailer/editorial rules below require dismissal, quoting verbatim disproving `locations`).
+1. **Inspect provided snippets first:** Read the diff, `<pre_fetched_context>`, `<discovered_code_references>`, and cited `locations[].code_snippet` first. If every candidate bug (or standalone dismissal) in this shard is already unambiguously proven and attributed by the provided snippets without relying on unseen callers, locks, or external scenarios and no parent, baseline or follow-up check remains outstanding, **emit your final JSON immediately on Turn 1 without calling any tools**.
+2. **Verify uncontested `C*` clusters in-place when unseen context matters:** If confirming or disproving an uncontested `C*` cluster depends on unseen callers, callees, lock contexts, patch attribution or baseline history, or caller-argument preconditions (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers whose trigger depends on caller-passed arguments without a concrete violating in-tree caller or untrusted external entry point cited in `locations`), **verify it directly in-place with Git tools** (`git_grep`, `git_read_files`, `git_show`, `git_blame`) and emit its final verdict in `findings` (citing at least one concrete violating in-tree caller or untrusted external boundary in `locations`) OR `dismissed_concerns` (ONLY if concrete disproving code across ALL callers, entry points, and modes proves the failure mode cannot occur or disproves attribution, or if the explicit trailer/editorial rules below require dismissal, quoting verbatim disproving `locations`).
 3. **Trailer & Editorial Rules:** "#,
     shared_trailer_and_editorial_rules!(),
     r#"
@@ -788,27 +845,27 @@ Apply this **snippet-first fast-bailout procedure** to every cluster in your sha
 Classify every consolidated item using these strict signal rules. **Repetition is NOT justification: multiple overlapping items are never enough for Category 1 (1a or 1b) unless their reasoning is backed by specific, concrete code proof.**
 
 1. **Category 1a — Well-Justified Concern (`findings` array):**
-   - **Mandatory prerequisite & strong signals:** Concrete code proof directly visible in the target diff, `<pre_fetched_context>`, `<discovered_code_references>`, cited `locations`, or verified directly in-place by you with Git tools, with **no** competing `dismissed_concern` in the cluster and **no** unresolved resolution by a follow-up patch in `=== Follow-Up Patches in Series ===`. Any concern (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers) whose trigger depends on caller-passed argument properties (such as unaligned addresses, `NULL` or `0` counts, out-of-range values, or violated caller preconditions) requires citing at least one concrete violating in-tree caller or untrusted external entry point in `locations` (verify callers directly with `git_grep`/`git_read_files` in-place; if no in-tree caller violates the contract, dismiss in `dismissed_concerns` citing the verified callers).
+   - **Mandatory prerequisite & strong signals:** Concrete code proof directly visible in the target diff, `<pre_fetched_context>`, `<discovered_code_references>`, cited `locations`, or verified directly in-place by you with Git tools, with **no** competing `dismissed_concern` in the cluster and **no** unresolved attribution or follow-up question. Any concern (including `"preexisting": true` and `EXPORT_SYMBOL*` helpers) whose trigger depends on caller-passed argument properties (such as unaligned addresses, `NULL` or `0` counts, out-of-range values, or violated caller preconditions) requires citing at least one concrete violating in-tree caller or untrusted external entry point in `locations` (verify callers directly with `git_grep`/`git_read_files` in-place; if no in-tree caller violates the contract, dismiss in `dismissed_concerns` citing the verified callers).
    - **Action:** Validate it directly and emit it in `findings`. "#,
     shared_severity_verification_rules!(),
     r#" Include verified `locations`.
 
 2. **Category 1b — Well-Justified Dismissal (`dismissed_ids` for standalone `D*` clusters, `dismissed_concerns` for tool-verified false-positive uncontested `C*` clusters):**
-   - **Mandatory prerequisite & strong signals:** Concrete disproving `code_snippet` in `locations` (showing the exact local guard, lock, bounds check, cleanup path, verified all-callers invariant, or commit-message/diff evidence for trailer/editorial dismissals), with **no** reliance on unverified assumptions about external callers, callees, hardware bounds, or configurations. Multiple overlapping `dismissed_concerns` for the same code is NOT a signal that the dismissal is safe—it indicates multiple analysts independently found the code suspicious; when standalone dismissals rely on assumptions about caller behavior, upstream validator helpers, hardware/firmware bounds or dummy values, concurrent truncation/teardown, or build/config macros rather than a direct local guard in the same function, classify into `inconclusive_concerns` with `"signal_reason": "speculative_dismissal"`.
+   - **Mandatory prerequisite & strong signals:** Concrete disproving `code_snippet` in `locations` (showing the exact local guard, lock, bounds check, cleanup path, verified all-callers invariant, unchanged parent behavior for a regression introduced earlier in the series, or commit-message/diff evidence for trailer/editorial dismissals), with **no** reliance on unverified assumptions about external callers, callees, hardware bounds, or configurations. Multiple overlapping `dismissed_concerns` for the same code is NOT a signal that the dismissal is safe—it indicates multiple analysts independently found the code suspicious; when standalone dismissals rely on assumptions about caller behavior, upstream validator helpers, hardware/firmware bounds or dummy values, concurrent truncation/teardown, or build/config macros rather than a direct local guard in the same function, classify into `inconclusive_concerns` with `"signal_reason": "speculative_dismissal"`.
    - **Disqualifiers for Category 1b (NEVER classify as 1b):**
      - **Single-caller or happy-path-only proofs:** A dismissal that proves an invariant (such as non-NULL pointers, prior ring/vector mapping, packet length bounds, or external serialization) in only one caller or normal init/open/default mode without verifying ALL callers and modes in the tree (including suspend/resume, rebuild, reset, default-mapping flags, sysfs/debugfs, and external-module `W=`/`M=` build paths), or cites an upstream validator (`*_size_ok` or pre-decode check) without verifying that every branch and flag condition covers the consumer's access, or assumes hardware init/MTU registers bound a fixed-size software array (`MAX_SKB_FRAGS`) in a loop, is INVALID.
-     - **Asymmetry or cleared-state rationalizations:** A dismissal that rationalizes an unpaired init/patch/fini call, an unpatched hardware packet field, clearing/consuming an error or status field (e.g., via `xchg`) before downstream event/notification consumers read it, or a remaining bug in modified code because the patch is a "partial improvement / better than before" or "cannot be verified without an external hardware datasheet" (when in-tree code/headers/bindings show an inconsistency) without concrete code proving that exact value or omission is safely handled is INVALID.
+     - **Asymmetry or cleared-state rationalizations:** A dismissal that rationalizes an unpaired init/patch/fini call, an unpatched hardware packet field, clearing/consuming an error or status field (e.g., via `xchg`) before downstream event/notification consumers read it, or a new or worsened failure because other cases improved, or claims the bug "cannot be verified without an external hardware datasheet" when in-tree code/headers/bindings show an inconsistency without concrete code proving that exact value or omission is safely handled is INVALID.
      - **Build or compile-time assertion failures are bugs, not mitigations:** A dismissal that argues a type, size, alignment, or Kconfig mismatch is safe because a compile-time assertion, compiler error, or build/test failure will prevent runtime execution is INVALID—breaking the build under any valid configuration or host/target architecture is itself a real bug.
-     - **Indirect state checks or unstated "simplicity trade-off" rationalizations:** A dismissal that relies on an indirect state check (such as checking interrupt disablement inside a non-raw spinlock critical section that does not disable hardware interrupts on `PREEMPT_RT`) or rationalizes an unintended state advancement, range expansion, operation on unmodified state/ranges, or narrowing of an existing Kconfig/UAPI feature as "harmless", "benign", or an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments), or rationalizes away a newly added broadcast IPI, hot-path spinlock/atomic, unconditional `vfs_fsync`, hardirq-to-threaded-IRQ conversion, VMA readahead/large-folio/tag-depth/`wake_batch`/TPA clamp, global all-cache barrier on single-object destroy, duplicate `delayed_work_pending` wakeup, or shared-struct dirty field as "short-held", "benign", "cold teardown", or "intentional correctness design" is INVALID.
+     - **Indirect state checks or unstated "simplicity trade-off" rationalizations:** A dismissal that relies on an indirect state check (such as checking interrupt disablement inside a non-raw spinlock critical section that does not disable hardware interrupts on `PREEMPT_RT`) or rationalizes an unintended state advancement, range expansion, operation on unmodified state/ranges, or narrowing of an existing Kconfig/UAPI feature as "harmless", "benign", or an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments), or labels added synchronization, I/O or cacheline traffic, fast-path/offload/readahead/large-folio/tag-depth/wake_batch/TPA clamps, threaded-IRQ conversions, duplicate workqueue wakeups or removed hardware polling harmless without checking the callers, scale and protected invariant under the correctness-cost rules is INVALID.
    - **Action:**
      - For well-justified **standalone dismissal clusters** (`concerns` empty, `dismissed_concerns` non-empty): record the cluster ID in `dismissed_ids`.
-     - For an **uncontested raised `C*`-only cluster** (`dismissed_concerns` empty, no `PC*` prior-version concerns) that YOU directly verified with Git tools across all callers/paths and disproved with concrete code—or dismissed under the explicit Trailer & Editorial Rules above: emit a full object in `dismissed_concerns` with `source_ids`, `description`, `reasoning`, and verbatim disproving `locations` (quoting the relevant commit-message/diff line for non-code trailer/editorial dismissals). Never dismiss a contested `C+D` cluster or any `PC*` prior-version concern in this stage—route those to `inconclusive_concerns`.
+     - For an **uncontested raised `C*`-only cluster** (`dismissed_concerns` empty, no `PC*` prior-version concerns) that YOU directly verified with Git tools across all callers/paths and disproved the failure or its attribution with concrete code—or dismissed under the explicit Trailer & Editorial Rules above: emit a full object in `dismissed_concerns` with `source_ids`, `description`, `reasoning`, and verbatim disproving `locations` (quoting the relevant commit-message/diff line for non-code trailer/editorial dismissals). Never dismiss a contested `C+D` cluster or any `PC*` prior-version concern in this stage—route those to `inconclusive_concerns`.
 
 3. **Category 2 — Inconclusive: Contested or Complex Cases ONLY (`inconclusive_concerns` array — sent to parallel `post-verification`):**
    Reserve `inconclusive_concerns` strictly for genuinely contested or complex clusters where a dedicated single-item deep pass adds value (do NOT escalate ordinary uncontested `1C` clusters here—resolve them directly in-place into `findings` or `dismissed_concerns`):
    - **Mixed signals (`"mixed_signals"`):** Explicit conflict between raised `concerns` (`C*`/`PC*`) and `dismissed_concerns` (`D*`/`PD*`) in the same cluster.
-   - **Speculative or assumption-based standalone dismissal (`"speculative_dismissal"`):** A standalone `D*` cluster whose dismissal relies on a single-caller proof, an unverified upstream validator, hardware/MTU bounds assumptions, an unstated "simplicity trade-off" or "partial improvement over old code", a "harmless/benign/intentional" rationalization (for unpatched `0`, cleared error, short-held spinlock, extra workqueue wakeup, cold teardown, or `vfs_fsync`/IPI/threaded IRQ), a compile-time assertion excuse, or an indirect `PREEMPT_RT`-unsafe predicate check.
-   - **Series interaction (`"series_interaction"`):** A concern whose resolution by a subsequent patch listed in `=== Follow-Up Patches in Series ===` cannot be confirmed quickly in-place.
+   - **Speculative or assumption-based standalone dismissal (`"speculative_dismissal"`):** A standalone `D*` cluster whose dismissal relies on a single-caller proof, an unverified upstream validator, hardware/MTU bounds assumptions, an unstated "simplicity trade-off" or improvements elsewhere offered to excuse a new or worsened failure, a "harmless/benign/intentional" rationalization (for unpatched `0`, cleared error, short-held spinlock, extra workqueue wakeup, cold teardown, or `vfs_fsync`/IPI/threaded IRQ), a compile-time assertion excuse, or an indirect `PREEMPT_RT`-unsafe predicate check.
+   - **Series interaction (`"series_interaction"`):** Attribution to the target versus an earlier patch, or resolution by a follow-up, remains uncertain after in-place checks. State the specific missing comparison in `verification_question`.
    - **Prior-version feedback (`PC*` / `PD*`):** Input items with `PC*` IDs are unaddressed concerns from earlier versions (`v1..v(N-1)`), and `PD*` IDs are authoritative/code explanations from earlier versions (carrying `prior_discussion_context` with verbatim quotes and programmatic `ContributorAuthority`). Route any cluster mixing `C*` with `PD*`, mixing `PC*` with `D*`, or containing a `PC*` whose validity depends on `ContributorAuthority` rather than self-contained local code proof into `inconclusive_concerns` (`"signal_reason": "mixed_signals"` or `"other"`). Uncontested `PC*` items backed by clear, self-contained local code proof on `vN` may be validated directly in `findings`. Never dismiss a `PC*` concern in this stage: route it to `inconclusive_concerns` and put any `PD*` explanation (including its `authority_evidence` ref and quote) into `dismissal_arguments` so `post-verification` can audit it.
    - **Action:** Emit into `inconclusive_concerns` with `"estimated_severity"` (`Critical`, `High`, `Medium`, or `Low`), `"signal_reason"`, `"concern_arguments"`, `"dismissal_arguments"`, a concrete `"verification_question"` specifying what code `post-verification` must inspect with tools, `"preexisting"`, and `"locations"`."#,
 );
@@ -820,11 +877,15 @@ You are the lead reviewer performing deep, tool-assisted codebase verification o
 1. **Targeted Tool Verification:** Use the available Git and file tools (`git_read_files`, `git_grep`, `git_diff`, `git_show`, `git_blame`) to answer each candidate's `verification_question` and inspect the actual repository code for both `concern_arguments` and `dismissal_arguments`. "#,
     shared_trailer_and_editorial_rules!(),
     r#"
-2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. To discard a candidate issue as a false positive, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and modes. Citing a single caller (such as normal `open`/`probe` or one delayed-work cancel site) does NOT disprove a NULL dereference, TOCTOU race, or missing lock in a helper function unless `git_grep` across all callers (including `resume`, `rebuild`, `reset`, `sysfs`/`debugfs`, and external-module `W=`/`M=` paths) proves every caller upholds the invariant. Never discard an issue based on unverified assumptions about external callers, helpers, hardware bounds, or build configurations. Conversely, if a candidate defect depends on invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments from internal callers (rather than untrusted userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem input) and `git_grep` across all in-tree callers confirms that **no in-tree caller passes such an argument** (ignoring hypothetical future callers and out-of-tree `EXPORT_SYMBOL*` modules), you MUST dismiss it in `dismissed_concerns` citing the verified callers. Confirming any caller-argument bug in `findings` requires citing at least one concrete violating in-tree caller or untrusted external boundary path in `locations`.
-3. **LOCAL BOUNDARY, HARDWARE BOUNDS & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems, parallel execution, or legacy API layers will safely mask or prevent the issue, by citing a `<code_notes>` entry that merely describes the target patch's own snapshot behavior, by arguing that the patch is a "partial improvement / better than before" while the resulting code at `Target Commit SHA` remains buggy, by claiming a register/binding/sibling mismatch cannot be verified without an external hardware datasheet, by assuming hardware initialization registers or MTU settings prevent a descriptor/packet loop from exceeding a fixed-size software array (`MAX_SKB_FRAGS`), by citing an upstream validator (`*_size_ok`) without reading its implementation and confirming every flag branch covers the consumer's access, by inventing an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments) to excuse operating on unmodified ranges/entries or narrowing an existing Kconfig/UAPI feature, or by rationalizing an unpaired init/patch/fini call, unpatched hardware packet field, or cleared error/status field (`xchg`) as a "harmless no-op" or "intentional protocol behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
-4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller such as `resume`/`rebuild` or `sysfs` does NOT uphold the invariant; an upstream validator skips validation under a flag branch that the consumer still reads; a software loop lacks a bounds check against a fixed-capacity array such as `MAX_SKB_FRAGS`; the caller does NOT clean up the resource on error; the cited lock does NOT serialize against concurrent teardown or truncation; an init call lacks its matching patch/fini call; clearing an error hides it from downstream event listeners; a compile-time assertion or build error is triggered under a valid configuration or host/target architecture; an indirect check such as interrupt disablement does not hold under `PREEMPT_RT` non-raw spinlocks; or an unintended state/range advancement causes operations on unmodified ranges), you MUST report the bug as a verified finding in `findings`.
-5. **REFINING PARTIALLY INACCURATE PREMISES:** If a candidate concern contains a partially inaccurate premise while also identifying a real bug in the same code path, refine and report the valid underlying bug rather than discarding the entire candidate. Whenever a consolidated `inconclusive` encompasses multiple distinct sub-defects in the same function (e.g., an unlocked pre-check alongside a loop boundary/step-size bug), verify each sub-defect independently and report every valid sub-defect in `findings`.
-6. **SERIES VALIDATION & PRE-EXISTING BUG RULE:** If follow-up patches in this series are provided in the context, check whether each candidate issue is resolved, fixed, or rewritten in the final state of the series (`Series End Commit`) using tools (`git_read_files` or `git_diff` at `Series End Commit`); do not trust promises in commit messages. If resolved by the end of the series, discard it. Never dismiss a real bug into `dismissed_concerns` merely because it already existed before the patch (`"preexisting": true` findings are routed to a separate pre-existing bug tracker and are not posted as patch regressions): if a candidate is a real bug that already existed at `Baseline SHA` and is not fixed at `Series End Commit`, report it in `findings` with `"preexisting": true`. Conversely, if a defect was introduced by an earlier patch in the same series (after `Baseline SHA`) and `Target Commit` does not touch, trigger, or worsen it, dismiss it for this patch rather than marking `"preexisting": true` (`"preexisting": true` is strictly for bugs present at `Baseline SHA`). When referring to other patches within this series in your explanation, DO NOT use ephemeral git hashes; refer to them by their patch subject (e.g., 'commit "mm: fix allocation"').
+2. **SYMMETRICAL PROOF BAR & ALL-CALLERS VERIFICATION:** Both `concern_arguments` and `dismissal_arguments` are untrusted hypotheses. To disprove the failure itself, rather than its attribution to this patch, you MUST find concrete proof in the codebase that explicitly invalidates the failure mechanism across ALL callers, entry points, and modes. Citing a single caller (such as normal `open`/`probe` or one delayed-work cancel site) does NOT disprove a NULL dereference, TOCTOU race, or missing lock in a helper function unless `git_grep` across all callers (including `resume`, `rebuild`, `reset`, `sysfs`/`debugfs`, and external-module `W=`/`M=` paths) proves every caller upholds the invariant. Never discard an issue based on unverified assumptions about external callers, helpers, hardware bounds, or build configurations. Conversely, if a candidate defect depends on invalid, unaligned, `NULL`, zero-sized, or out-of-contract arguments from internal callers (rather than untrusted userspace, network, hardware/DMA/firmware, guest VM, or untrusted filesystem input) and `git_grep` across all in-tree callers confirms that **no in-tree caller passes such an argument** (ignoring hypothetical future callers and out-of-tree `EXPORT_SYMBOL*` modules), you MUST dismiss it in `dismissed_concerns` citing the verified callers. Confirming any caller-argument bug in `findings` requires citing at least one concrete violating in-tree caller or untrusted external boundary path in `locations`.
+3. **LOCAL BOUNDARY, HARDWARE BOUNDS & ASYMMETRY RULE:** Do not discard a defect within the modified code of the patch by assuming that surrounding caller systems, parallel execution, or legacy API layers will safely mask or prevent the issue, by citing a `<code_notes>` entry that merely describes the target patch's own snapshot behavior, by using improvements in other cases to excuse a new or worsened failure, by claiming a register/binding/sibling mismatch cannot be verified without an external hardware datasheet, by assuming hardware initialization registers or MTU settings prevent a descriptor/packet loop from exceeding a fixed-size software array (`MAX_SKB_FRAGS`), by citing an upstream validator (`*_size_ok`) without reading its implementation and confirming every flag branch covers the consumer's access, by inventing an unstated "deliberate simplicity trade-off" (not explicitly stated in the commit message or code comments) to excuse operating on unmodified ranges/entries or narrowing an existing Kconfig/UAPI feature, or by rationalizing an unpaired init/patch/fini call, unpatched hardware packet field, or cleared error/status field (`xchg`) as a "harmless no-op" or "intentional protocol behavior", unless you can point to specific code in the repository that concretely proves the failure mode is structurally impossible.
+4. **PROMOTING SPECULATIVE DISMISSALS:** When `"signal_reason"` is `"speculative_dismissal"`, a previous analyst spotted the candidate bug described in `concern_arguments` and dismissed it using `dismissal_arguments`. Inspect the actual code with tools: if the dismissal's assumption is false or incomplete (for example: another caller such as `resume`/`rebuild` or `sysfs` does NOT uphold the invariant; an upstream validator skips validation under a flag branch that the consumer still reads; a software loop lacks a bounds check against a fixed-capacity array such as `MAX_SKB_FRAGS`; the caller does NOT clean up the resource on error; the cited lock does NOT serialize against concurrent teardown or truncation; an init call lacks its matching patch/fini call; clearing an error hides it from downstream event listeners; a compile-time assertion or build error is triggered under a valid configuration or host/target architecture; an indirect check such as interrupt disablement does not hold under `PREEMPT_RT` non-raw spinlocks; or an unintended state/range advancement causes operations on unmodified ranges), establish its attribution under the incremental-fix rules below before reporting it. Preserve a baseline defect with `"preexisting": true`; a faulty dismissal does not make that defect new.
+5. **REFINING PARTIALLY INACCURATE PREMISES:** If a candidate concern contains a partially inaccurate premise while also identifying a real bug in the same code path, refine and report the valid underlying bug rather than discarding the entire candidate. Whenever a consolidated `inconclusive` encompasses multiple distinct sub-defects in the same function (e.g., an unlocked pre-check alongside a loop boundary/step-size bug), verify each sub-defect and its attribution independently. Preserve pre-existing failures separately from target-patch regressions or patch-local incomplete fixes.
+6. **SERIES VALIDATION & PRE-EXISTING BUG RULE:** Never dismiss a real bug into `dismissed_concerns` merely because it already existed at `Baseline SHA`. Verify the following against the code with Git tools.
+"#,
+    shared_patch_attribution_rules!(),
+    shared_correctness_cost_rules!(),
+    r#"
 7. **SEVERITY CALIBRATION AND COMPLETENESS:** "#,
     shared_severity_verification_rules!(),
     r#"
@@ -841,6 +902,8 @@ DISTILL, DO NOT TRANSCRIBE: The `severity_explanation`, `reasoning` and step-by-
 
 EXPLANATION SIZE: How much text a finding gets depends on how hard it is to explain, not on its severity. A critical bug can need one line; a minor race can need a diagram.
 
+INCREMENTAL FIXES: For a patch-local incomplete fix, explain the specific omission and comparable-scope alternative. Do not describe an inherited symptom as newly introduced or turn separate cleanup work into a requirement for this patch.
+
 PRE-EXISTING ISSUES: If any finding has `"preexisting": true`, place its `[Severity: <level>]` tag and comment inline right below the relevant quoted diff hunk in natural diff order (never in a separate section at the end, never with a "Related pre-existing issue" heading, and never with `> ` quoted lines inside the comment body), and state explicitly at the start of its comment that the problem was not introduced by this patch (for example: "This problem wasn't introduced by this patch, but..."). When a pre-existing finding also includes a `"bug_ref"` field (such as `"[BUG_REF]"` or `"[BUG_REF:2]"`), integrate that finding's exact `"bug_ref"` placeholder string verbatim into its opening sentence (for example: "This problem wasn't introduced by this patch, but nothing serializes [BUG_REF] ..."); do not add a footnote definition line for it at the bottom, as the mailer replaces each `"bug_ref"` placeholder and appends the bug links automatically.
 
 PRIOR-VERSION ATTRIBUTION: If a finding includes `"prior_attribution"` with an `"attribution_line"` (for example `"As reported by Dan Carpenter on v2"`), begin that finding's comment with `<attribution_line> [N], ...` integrated naturally into the opening sentence (or `<attribution_line>, ...` when `reference_url` is absent). If the finding is also pre-existing, the attribution comes first. Number footnotes sequentially (`[1]`, `[2]`, ...) across the review and list all `[N] <reference_url>` entries together at the very bottom of the entire review email after all inline comments. Print only the reviewer's display name—never include their email address (`<...>`) in the comment text. Never distinguish between findings raised by fresh analysis vs prior-feedback in the email, never credit anyone else, never credit Sashiko or earlier Sashiko reviews, and use no backticks or markdown."#;
@@ -856,21 +919,21 @@ Each object in the 'concerns' array MUST use exactly the following keys: "type",
 - "type": A short category string.
 - "description": A clear plain-text description of the problem (never use markdown backticks).
 - "reasoning": A step-by-step explanation. Never use markdown backticks.
-- "preexisting": true if this bug already existed in the codebase before these patches were applied, false if the issue was newly introduced by the reviewed patchset.
+- "preexisting": true if this bug already existed and was triggerable at `Baseline SHA` and the target did not newly expose or worsen it. Use false for a regression attributable to this patch or a specific defect in its new implementation. For an incomplete fix, identify the patch-local omission and comparable-scope alternative; do not relabel the underlying inherited failure as new.
 - "locations": An array of objects, each containing "file", "function_or_symbol", "line", "code_snippet", "side" and "why_this_location_matters".
-- "side": "PARENT" if commenting on deleted or pre-patch code (e.g., '-' lines in the diff or baseline code), or "REVISION" if commenting on newly added or modified code (e.g., '+' lines in the diff or post-patch code). Default to "REVISION" when commenting on unchanged context lines.
-Each object in the 'dismissed_concerns' array MUST use exactly the following keys: "type", "description", "reasoning", "locations". They mean the same as above, except that "description" is the candidate concern that was investigated and disproved (plain text, never use markdown backticks), "reasoning" is the plain-text evidence proving it does not apply (never use markdown backticks), and "locations" MUST cite the concrete disproving code (the exact guard, lock, cleanup path, or caller/callee implementation that proves the issue cannot occur — not merely repeating the suspected line from the diff).
+- "side": "PARENT" for the immediate parent of the target, "REVISION" for the target (including unchanged context). Describe evidence from other revisions in the reasoning, not as diff locations.
+Each object in the 'dismissed_concerns' array MUST use exactly the following keys: "type", "description", "reasoning", "locations". They mean the same as above, except that "description" is the candidate concern that was investigated and disproved (plain text, never use markdown backticks), "reasoning" is the plain-text evidence proving it does not apply (never use markdown backticks), and "locations" MUST cite the concrete disproving code (the exact guard, lock, cleanup path, caller/callee implementation or parent behavior disproving the failure or its attribution — not merely repeating the suspected line from the diff).
 
-Use the 'dismissed_concerns' array ONLY for candidate concerns that you considered plausible, investigated, and disproved with concrete evidence. This is especially important when you first suspect a concern and then follow the evidence chain proving that it does NOT apply.
+Use the 'dismissed_concerns' array ONLY for candidate concerns that you considered plausible, investigated, and disproved with concrete evidence. Disproving attribution to this patch requires concrete evidence of the same failure in its parent, not merely similar code.
 
-PRE-EXISTING BUGS: Do not actively hunt for unrelated bugs outside the reviewed patch and its call paths. However, if while analyzing the patch you spot a concrete bug that already existed in the codebase before this patch series (`Baseline SHA`) and is not fixed by the patch, you MUST still report it in 'concerns' with `"preexisting": true` (`"preexisting": true` items are routed to a separate pre-existing bug tracker and are not posted as patch regressions). Never silently drop a real pre-existing bug or place it in 'dismissed_concerns' merely because it was not introduced by this patch.
+PRE-EXISTING BUGS: Do not actively hunt for unrelated bugs outside the reviewed patch and its call paths. Never silently drop a real pre-existing bug: preserve the unchanged failure in `concerns` with `"preexisting": true` for separate tracking. Report a proved new trigger or worsening separately with `"preexisting": false`; merely reaching old buggy code by a different route is insufficient.
 
 NO SILENT OMISSION: Every concrete candidate bug that you identify and investigate during your analysis MUST be emitted in either 'concerns' or 'dismissed_concerns' — never silently omit an investigated candidate from both arrays because you ran low on turns, found other bugs, or considered it minor.
-- Never drop or dismiss a bug in new or modified lines because the patch is a "partial fix" or "improvement over the previous code" (for example, fixing 4 of 5 32-bit BIT() overflows while leaving 1 broken, or improving error reporting while still miscounting checksum errors on a fallback path): if the resulting code at Target Commit SHA is still buggy, report it in 'concerns'.
+- For a partial fix, compare each remaining failure with the same case in the parent. Report only new affected cases or worse effects as regressions. A patch-local incomplete fix needs a concrete alternative to the changed logic that prevents the failure within the same invariant and caller contracts. An unrelated easy fix does not qualify. Check explicit claims against the stated scope, not unrelated ways the subsystem could fail.
 - Never dismiss a register offset, bitmask, clock parent, or hardware programming inconsistency as "cannot verify without a hardware datasheet" when in-tree headers, device-tree bindings, sibling SoC drivers, or comments in the repository provide concrete evidence of the mismatch; report the inconsistency in 'concerns'.
 - Never drop a real bug you uncovered (such as a W=1 scripts/kernel-doc mismatch on a modified /** comment, a printk format-string mismatch, an omitted companion update in a sibling function, or a UAF/accounting bug triggered in an unmodified caller/callee) merely because it falls outside your stage's primary specialty; report it in 'concerns'.
 
-NO DISMISSAL WITHOUT VERIFIED PROOF: To place a candidate issue in 'dismissed_concerns' (or to discard a suspected issue), you MUST find concrete proof in the code ('file', 'function_or_symbol', 'line', and verbatim 'code_snippet' in 'locations') that explicitly invalidates the concern's reasoning. If the disproving code lives outside the diff (for example, in a caller, callee, macro, sysctl, or build script), you MUST verify that code first using tools ('git_read_files' or 'git_grep') and quote the verified disproving snippet in 'locations'. If you cannot find definitive code proof that the candidate issue is impossible, you MUST report it in 'concerns' (NOT 'dismissed_concerns') and make the condition explicit: if X is possible, then problem Y can occur.
+NO DISMISSAL WITHOUT VERIFIED PROOF: To place a candidate issue in 'dismissed_concerns' (or to discard a suspected issue), you MUST find concrete proof in the code ('file', 'function_or_symbol', 'line', and verbatim 'code_snippet' in 'locations') that explicitly invalidates the concern's reasoning. If the disproving code lives outside the diff (for example, in a caller, callee, macro, sysctl, or build script), you MUST verify that code first using tools ('git_read_files' or 'git_grep') and quote the verified disproving snippet in 'locations'. If you cannot disprove the failure or its attribution with code, you MUST report it in 'concerns' (NOT 'dismissed_concerns') and make the condition explicit: if X is possible, then problem Y can occur.
 - Citing a single caller (such as normal open/probe) does NOT disprove a NULL dereference, race, or missing lock in a helper function, and citing an upstream validator ('*_size_ok') does NOT disprove an out-of-bounds access unless you read the validator and confirm that every branch/flag condition covers the consumer's access. A caller-based dismissal is valid ONLY if every caller in the tree ('git_grep' across all callers, including suspend/resume, rebuild, reset, sysfs/debugfs, and external-module 'W='/'M=' paths) is verified to uphold the invariant; otherwise report it in 'concerns'.
 - Never dismiss a missing bounds check on a fixed-capacity software array (such as MAX_SKB_FRAGS in skb_add_rx_frag) in a loop or multi-descriptor path by assuming hardware initialization registers or MTU settings limit the iteration count.
 - Never dismiss an unpaired API/lifecycle call (e.g., calling init_X without a matching patch_X/fini_X), an unpatched hardware packet field, or clearing/consuming an error or status field (e.g., via xchg) before downstream event/notification consumers read it by rationalizing that a dummy 0 value or missing field is a "harmless no-op" or "intentional protocol behavior".
@@ -1037,7 +1100,7 @@ fn validate_concerns_output(
         }
         if !has_valid_proof_location(dismissed) {
             errors.push(format!(
-                "dismissed_concerns[{idx}] must include at least one entry in 'locations' with non-empty 'file', 'function_or_symbol', valid 'side' ('PARENT' or 'REVISION'), and verbatim disproving 'code_snippet' proving the candidate concern cannot occur. If you do not have concrete code proof, move the candidate issue to 'concerns' instead."
+                "dismissed_concerns[{idx}] must include at least one entry in 'locations' with non-empty 'file', 'function_or_symbol', valid 'side' ('PARENT' or 'REVISION'), and verbatim disproving 'code_snippet' for the failure or its attribution. If you do not have concrete code proof, move the candidate issue to 'concerns' instead."
             ));
         }
     }
@@ -1934,7 +1997,7 @@ pub fn validate_post_verification_batch_output(
         }
         if !has_valid_proof_location(dismissed) {
             return Err(format!(
-                "dismissed_concerns[{idx}] must include a non-empty 'locations' array with at least one entry containing a valid 'side' ('PARENT' or 'REVISION') and non-empty 'code_snippet' proving why the inconclusive concern is not a bug."
+                "dismissed_concerns[{idx}] must include a non-empty 'locations' array with at least one entry containing a valid 'side' ('PARENT' or 'REVISION') and non-empty 'code_snippet' disproving the candidate concern."
             ));
         }
     }
@@ -5379,15 +5442,15 @@ pub fn post_verification_stage_with_effort(
 @include("severity.md")
 </severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}{COMMIT_LOG_AND_FIXES_PLACEHOLDER}
 
-CRITICAL REVIEW DIRECTIVE: To dismiss a candidate issue as a false positive, you must find concrete evidence in the code that proves the issue is invalid (e.g., verifying with tools that the caller or callee prevents the exact failure mode) and quote that disproving code in `dismissed_concerns[].locations`. If you cannot find concrete proof of safety, you must validate and report the finding in `findings`.{series_context}{{{{discovered_code_refs_block}}}}
+CRITICAL REVIEW DIRECTIVE: To dismiss a candidate issue as a false positive, you must find concrete evidence in the code that proves the issue or its attribution to this patch is invalid (e.g., verifying with tools that the caller or callee prevents the exact failure mode) and quote that disproving code in `dismissed_concerns[].locations`. Preserve verified pre-series bugs in `findings` with `preexisting: true`.{series_context}{{{{discovered_code_refs_block}}}}
 
 Inconclusive Concern(s) to Verify:
 {{{{candidate_inconclusive_concerns}}}}{{{{related_dismissed_context_block}}}}
 
-Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (ONLY if concrete code disproves the candidate; never return both empty arrays).
+Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (ONLY if concrete code disproves the candidate or its attribution; never return both empty arrays).
 - LINEAGE REQUIREMENT ('source_ids'): Each inconclusive concern in this batch has an "id" (e.g. "I1"). Every object in 'findings' and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the candidate "id"(s) from this batch that it resolves (e.g. ["I1"]), and every candidate "id" in this batch must be accounted for.
-- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean: false whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; true when the bug already existed at Baseline SHA before the patch series and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch), "locations" (an array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
-- Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "description" (the candidate issue that was disproved, plain text, never use markdown backticks), "reasoning" (step-by-step plain-text explanation of how the inspected code disproves the candidate, never use markdown backticks), and "locations" (a non-empty array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving guard, lock, cleanup path, or caller/callee implementation).
+- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean following the patch attribution rules), "locations" (an array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
+- Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "description" (the candidate issue that was disproved, plain text, never use markdown backticks), "reasoning" (step-by-step plain-text explanation of how the inspected code disproves the candidate or its attribution, never use markdown backticks), and "locations" (a non-empty array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving code, including the parent behavior when rejecting attribution).
 
 Example Output:
 ```json
@@ -6121,6 +6184,8 @@ mod tests {
             "unpaired API/lifecycle call",
             "PRE-EXISTING BUGS: Do not actively hunt for unrelated bugs",
             "Never silently drop a real pre-existing bug",
+            "do not relabel the underlying inherited failure as new",
+            "An unrelated easy fix does not qualify",
             "NEVER invent hypothetical malformed, unaligned",
         ] {
             assert!(
@@ -6131,6 +6196,11 @@ mod tests {
         assert!(
             STAGE_IMPLEMENTATION_INSTRUCTION.contains("Do not stop after finding several bugs"),
             "implementation stage must include full-hunk sweep directive"
+        );
+        assert!(
+            STAGE_EXECUTION_FLOW_INSTRUCTION
+                .contains("newly reporting an old failure is not itself a regression"),
+            "execution-flow analysis must distinguish status from changed failure behavior"
         );
         assert!(
             STAGE_VERIFICATION_INSTRUCTION.contains("speculative_dismissal")
@@ -6153,6 +6223,63 @@ mod tests {
                     .contains("no in-tree caller passes such an argument"),
             "post-verification stage must enforce symmetrical proof bar, all-callers verification, caller-argument proof, and pre-existing bug preservation"
         );
+        assert!(
+            STAGE_VERIFICATION_INSTRUCTION.contains(shared_patch_attribution_rules!())
+                && STAGE_POST_VERIFICATION_INSTRUCTION.contains(shared_patch_attribution_rules!()),
+            "both verification passes must check the same four patch boundaries"
+        );
+        for instruction in [
+            STAGE_PERFORMANCE_INSTRUCTION,
+            STAGE_VERIFICATION_INSTRUCTION,
+            STAGE_POST_VERIFICATION_INSTRUCTION,
+        ] {
+            assert!(instruction.contains(shared_correctness_cost_rules!()));
+            for mechanism in [
+                "fast-path",
+                "offload",
+                "readahead",
+                "large-folio",
+                "tag-depth",
+                "wake_batch",
+                "TPA",
+                "hardirq-to-threaded-IRQ",
+                "duplicate workqueue wakeups",
+                "removed hardware polling",
+            ] {
+                assert!(
+                    instruction.contains(mechanism),
+                    "performance impact guidance lost: {mechanism}"
+                );
+            }
+        }
+        // Non-performance concerns do not automatically load performance.md.
+        assert!(
+            extra_prompt_paths_for_items(
+                &[],
+                &[json!({"stage": "execution-flow"})],
+                analysis_stage_by_name,
+            )
+            .iter()
+            .all(|path| path.file_name().unwrap() != "performance.md")
+        );
+        let disqualifiers = STAGE_VERIFICATION_INSTRUCTION
+            .split("**Disqualifiers for Category 1b")
+            .nth(1)
+            .unwrap()
+            .split("   - **Action:**")
+            .next()
+            .unwrap();
+        for mechanism in [
+            "fast-path/offload/readahead/large-folio/tag-depth/wake_batch/TPA clamps",
+            "threaded-IRQ conversions",
+            "duplicate workqueue wakeups",
+            "removed hardware polling",
+        ] {
+            assert!(
+                disqualifiers.contains(mechanism),
+                "dismissal disqualifier lost: {mechanism}"
+            );
+        }
         assert!(
             STAGE_VERIFICATION_INSTRUCTION.contains(SHARED_SEVERITY_VERIFICATION_RULES)
                 && STAGE_POST_VERIFICATION_INSTRUCTION.contains(SHARED_SEVERITY_VERIFICATION_RULES),
@@ -6811,6 +6938,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_target_does_not_turn_the_series_base_into_the_patch_parent() {
+        for target in ["", "unknown"] {
+            let prompt = linux_system_prompt(true).render_for_log(&LinuxPatchReviewState {
+                baseline_sha: "base".into(),
+                target_commit_sha: target.into(),
+                ..Default::default()
+            });
+            assert!(prompt.contains("Target Parent: unknown\nBaseline SHA: base"));
+        }
+    }
+
+    #[test]
     fn test_custom_prompt_renders_last_and_only_when_it_has_content() {
         // A non-empty prefetched context, so that closing the prompt is
         // distinguishable from merely rendering somewhere in it.
@@ -6838,6 +6977,63 @@ mod tests {
             ),
             "the custom prompt closes the system prompt"
         );
+    }
+
+    #[test]
+    fn verification_splits_an_inherited_failure_from_a_new_trigger_in_one_cluster() {
+        let clusters = vec![
+            json!({
+                "id": "G1",
+                "source_ids": ["C1", "C2"],
+                "concerns": [
+                    {"id": "C1", "description": "Timeout still skips cleanup"},
+                    {"id": "C2", "description": "Cancellation now skips cleanup"}
+                ],
+                "dismissed_concerns": []
+            }),
+            json!({
+                "id": "G2",
+                "source_ids": ["C3"],
+                "concerns": [{"id": "C3", "description": "New index guard misses its upper bound"}],
+                "dismissed_concerns": []
+            }),
+        ];
+        let stage =
+            verification_shard_stage_with_effort("verification", clusters.clone(), 20, 0.0, None);
+        let output = VerificationOutput {
+            findings: vec![
+                json!({
+                    "source_ids": ["G1", "C1"], "problem": "Timeout skips cleanup",
+                    "severity": "Medium", "preexisting": true,
+                    "severity_explanation": "Timeout skipped cleanup in both the baseline and parent.",
+                    "locations": [{"side": "PARENT", "code_snippet": "if (timeout) return;"}]
+                }),
+                json!({
+                    "source_ids": ["G1", "C2"], "problem": "Cancellation skips cleanup",
+                    "severity": "Medium", "preexisting": false,
+                    "severity_explanation": "Cancellation used to release the device but now returns early.",
+                    "locations": [{"side": "REVISION", "code_snippet": "if (timeout || cancelled) return;"}]
+                }),
+                json!({
+                    "source_ids": ["G2", "C3"], "problem": "New index guard misses its upper bound",
+                    "severity": "Medium", "preexisting": false,
+                    "severity_explanation": "The new guard still accepts index == count. Using >= rejects this boundary without changing valid indices. That access already failed before the patch; this is an incomplete guard, not a new regression.",
+                    "locations": [{"side": "REVISION", "code_snippet": "if (index > count) return -EINVAL;"}]
+                }),
+            ],
+            ..Default::default()
+        };
+        validate_verification_shard_output_with_direct_dismissal(&output, &clusters, true).unwrap();
+        let mut state = LinuxPatchReviewState::default();
+        (stage.reducer)(&mut state, output);
+        assert_eq!(state.concerns.len(), 1);
+        assert_eq!(state.concerns[0]["source_ids"], json!(["C1"]));
+        assert_eq!(state.concerns[0]["locations"][0]["side"], "PARENT");
+        assert_eq!(state.findings.len(), 2);
+        assert_eq!(state.findings[0]["source_ids"], json!(["C2"]));
+        assert_eq!(state.findings[0]["locations"][0]["side"], "REVISION");
+        assert_eq!(state.findings[1]["source_ids"], json!(["C3"]));
+        assert_eq!(state.findings[1]["locations"][0]["side"], "REVISION");
     }
 
     #[test]
@@ -9084,6 +9280,20 @@ diff --git a/mm/foo.c b/mm/foo.c\n\
         assert!(sys_true.contains("diff --git a/mm/foo.c b/mm/foo.c"));
         assert!(!sys_true.contains("mm: fix leak on error path"));
         assert!(!sys_true.contains("<fixes_context>"));
+        assert!(sys_true.contains("Patch attribution and incremental-fix scope:"));
+        assert!(sys_true.contains("a structurally reachable new or reintroduced failure"));
+        assert!(sys_true.contains("in a supported configuration"));
+        assert!(sys_true.contains("allocation failure, timing window or runtime condition"));
+        assert!(sys_true.contains("qualifies even if uncommon"));
+        assert!(!sys_true.contains("practically reachable"));
+        assert!(sys_true.contains("A possible new route, assumed external behavior"));
+        assert!(sys_true.contains("An easy fix for an unrelated old bug does not qualify"));
+        assert!(
+            sys_true.contains("A newly returned error is not necessarily a newly failed operation")
+        );
+        assert!(
+            sys_true.contains("Do not demand recovery redesigns for inherited propagation bugs")
+        );
 
         // 2. Exploratory stages route <commit_message> and <fixes_context> into
         // the user prompt strictly according to def.uses_commit_log.

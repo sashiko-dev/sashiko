@@ -11,10 +11,13 @@ Batch independent `git_grep` and `git_read_files` calls into a single turn whene
 A code path that can infinite-loop, crash, NULL-dereference, leak resources, or corrupt state is a bug even if preconditions seem uncommon. Do **not** dismiss a defect by arguing:
 - "The caller normally prevents this input" (unless you verified **every** caller in the tree with `git_grep`),
 - "This only happens if an upstream helper fails" (allocation and resource-acquisition failures are reachable),
-- "The old code already had a bug" (in patch reviews, report pre-existing defects with `"preexisting": true`),
+- "The old code already had a bug" (in patch reviews, preserve bugs inherited from the series baseline with `"preexisting": true`, but check for new triggers),
 - "Unlikely in practice."
 
-Only place a candidate in `dismissed_concerns` when concrete code in the repository proves the triggering state is **structurally impossible** (and quote that exact code in `locations`).
+To dismiss a failure as unreachable, prove the triggering state is
+**structurally impossible** and quote that code in `locations`. To dismiss
+attribution to the target, show that an earlier patch in this series
+introduced the failure and the target adds no trigger or worsening.
 
 ### Retraction Rule
 If you initially suspect a defect and later reverse your conclusion, apply strict scrutiny: verify the disproving guard across **all** callers, `#ifdef` branches, and error paths before dismissing.
@@ -30,6 +33,23 @@ If you initially suspect a defect and later reverse your conclusion, apply stric
 2. **Direct Callers (Critical on Small Refactorings):** Whenever a change alters a helper's return value, errno, NULL/`ERR_PTR` behavior, state transition, or ownership/refcount semantics (especially small `<50`-line patches), `git_grep` **all** callers in the tree and read them:
    - Check how callers inspect and propagate the return value (and whether callers' callers break on a changed errno or `NULL` vs `ERR_PTR`).
    - Check whether a skipped block, early return, or modified state breaks unmodified code later in the same function or in callers (e.g., skipping an initialization or refcount increment whose cleanup label or caller still runs).
+
+### Error-Propagation Attribution
+
+Replay the same underlying failure in the parent and target. Compare
+partial state, ownership, cleanup, rollback and the caller's subsequent
+actions. A newly returned error may only expose an already silent failure;
+an unchanged caller ignoring it is not by itself a new regression.
+Preserve that inherited failure rather than requiring every layer to
+gain recovery support.
+
+Still report newly skipped cleanup, incompatible return conventions or
+new unsafe continuation when the actual caller and changed state prove
+the harm. A direct propagation/unwind correction can be an incomplete-fix
+finding only if a concrete alternative preserves the same invariant
+and caller contract. Inspecting callers is necessary evidence gathering,
+not a requirement to repair their independent propagation or rollback
+bugs. See the patch-attribution rules for classification.
 
 ## Step 2: Chronological Early-Return & Error-Path Unwind Sweep
 

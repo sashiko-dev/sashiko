@@ -455,43 +455,24 @@ impl Worker {
             })
             .unwrap_or_else(|| "unknown".to_string());
 
-        let mut target_commit_sha = "unknown".to_string();
-        if let Some(patches) = patchset["patches"].as_array() {
-            if let Some(idx) = patchset["patch_index"].as_i64()
-                && let Some(p) = patches.iter().find(|p| p["index"].as_i64() == Some(idx))
-                && let Some(sha) = p["commit_id"].as_str()
-            {
-                target_commit_sha = sha.to_string();
-            }
-            if target_commit_sha == "unknown"
-                && !patches.is_empty()
-                && let Some(sha) = patches[0]["commit_id"].as_str()
-            {
-                target_commit_sha = sha.to_string();
-            }
-        }
-        if target_commit_sha == "unknown"
-            && let Some(vhead) = self.tools.get_virtual_head()
-        {
-            target_commit_sha = vhead;
-        }
-
+        let mut target_commit_sha = None;
         let mut prior_version_context: Option<crate::prior_context::PriorVersionContext> = None;
 
         if let Some(patches) = patchset["patches"].as_array() {
-            let target_patches: Vec<&Value> = if let Some(idx) = patchset["patch_index"].as_i64() {
-                let filtered: Vec<&Value> = patches
-                    .iter()
-                    .filter(|p| p["index"].as_i64() == Some(idx))
-                    .collect();
-                if filtered.is_empty() {
-                    patches.iter().collect()
-                } else {
-                    filtered
+            // The diff, commit and prior feedback must refer to the same patch.
+            // Single-patch requests may omit the index on the patch itself.
+            let target_patches = match (patchset["patch_index"].as_i64(), patches.as_slice()) {
+                (None, patches) => patches,
+                (Some(_), [only]) if only["index"].is_null() => patches.as_slice(),
+                (Some(index), _) => {
+                    let target = patches
+                        .iter()
+                        .find(|p| p["index"].as_i64() == Some(index))
+                        .ok_or_else(|| anyhow::anyhow!("patch {index} not found in series"))?;
+                    std::slice::from_ref(target)
                 }
-            } else {
-                patches.iter().collect()
             };
+            target_commit_sha = target_patches.first().and_then(|p| p["commit_id"].as_str());
 
             if let Some(first) = target_patches.first()
                 && let Some(raw_ctx) = first.get("prior_version_context")
@@ -530,6 +511,11 @@ impl Worker {
             }
         }
 
+        let target_commit_sha = target_commit_sha
+            .filter(|sha| !sha.is_empty() && *sha != "unknown")
+            .map(str::to_owned)
+            .or_else(|| self.tools.get_virtual_head())
+            .unwrap_or_else(|| "unknown".to_string());
         let worktree_path = self.tools.get_worktree_path();
         let (prefetched_context, prefetch_failed) = match crate::worker::prefetch::prefetch_context(
             worktree_path,
@@ -550,8 +536,13 @@ impl Worker {
         };
 
         let follow_up_series_context = match self.project {
-            ReviewProfile::Project(ProjectId::Linux)
-            | ReviewProfile::Project(ProjectId::Gcc)
+            ReviewProfile::Project(ProjectId::Linux) => follow_up_series_context_with_rule(
+                self.series_range.as_deref(),
+                &patchset,
+                &target_commit_sha,
+                "Discard harmless staging, not a real regression repaired later. Name the repair by subject, not by temporary commit ID.",
+            ),
+            ReviewProfile::Project(ProjectId::Gcc)
             | ReviewProfile::Project(ProjectId::Qemu)
             | ReviewProfile::Gnome
             | ReviewProfile::Project(ProjectId::Zephyr)
@@ -1051,6 +1042,20 @@ pub fn build_follow_up_series_context(
     patchset: &Value,
     target_commit_sha: &str,
 ) -> Option<String> {
+    follow_up_series_context_with_rule(
+        series_range,
+        patchset,
+        target_commit_sha,
+        "If a concern is resolved by follow-up patches in this series, discard it as a false positive.",
+    )
+}
+
+fn follow_up_series_context_with_rule(
+    series_range: Option<&str>,
+    patchset: &Value,
+    target_commit_sha: &str,
+    resolution_rule: &str,
+) -> Option<String> {
     let range = series_range?;
     let end_sha = range.split("..").nth(1)?;
     if end_sha.is_empty() {
@@ -1127,8 +1132,7 @@ pub fn build_follow_up_series_context(
 
     block.push_str("\nSERIES VERIFICATION DIRECTIVE:\n");
     block.push_str(&format!(
-        "Verify if any candidate concern raised against this patch is fixed, refactored, or resolved in the subsequent patches listed above. {} If a concern is resolved by follow-up patches in this series, discard it as a false positive.\n",
-        diff_directive
+        "Verify if any candidate concern raised against this patch is fixed, refactored, or resolved in the subsequent patches listed above. {diff_directive} {resolution_rule}\n"
     ));
     block.push_str("===================================\n");
 
@@ -1523,6 +1527,7 @@ mod tests {
         assert!(content.contains("base_revision=\"sha1\""));
         assert!(content.contains("target_revision=\"sha3\""));
         assert!(content.contains("git_read_files with revision=\"sha3\""));
+        assert!(content.contains("discard it as a false positive"));
     }
 
     #[test]
@@ -1778,6 +1783,7 @@ mod tests {
         let sys_content = worker_res.history[0].content.as_deref().unwrap_or_default();
         assert!(sys_content.contains("Baseline SHA: explicit_baseline_sha"));
         assert!(sys_content.contains("Target Commit SHA: target_sha"));
+        assert!(sys_content.contains("Target Parent: target_sha~1"));
     }
 
     #[tokio::test]
@@ -1786,17 +1792,12 @@ mod tests {
         let prompts_dir = temp_dir.path().join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
 
-        let provider = std::sync::Arc::new(MockBlockedProvider {
-            attempts: AtomicUsize::new(0),
-        });
-        let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
-        let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
             project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
-            series_range: Some("base_sha..sha2".to_string()),
+            series_range: Some("base_sha..sha3".to_string()),
             baseline_sha: Some("base_sha".to_string()),
             custom_prompt: None,
             stages: Some(vec!["goal".to_string()]),
@@ -1808,11 +1809,24 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
         };
-        let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
+        let make_worker = |head: Option<&str>| {
+            let mut tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
+            if let Some(sha) = head {
+                tools.set_virtual_head(sha.to_string());
+            }
+            Worker::new(
+                std::sync::Arc::new(MockBlockedProvider {
+                    attempts: AtomicUsize::new(0),
+                }),
+                std::sync::Arc::new(tools),
+                PromptRegistry::new(prompts_dir.clone()),
+                config.clone(),
+            )
+        };
 
-        let patchset = serde_json::json!({
+        let mut patchset = serde_json::json!({
             "id": 100,
-            "patch_index": 1,
+            "patch_index": 2,
             "patches": [
                 {
                     "index": 1,
@@ -1823,20 +1837,38 @@ mod tests {
                 {
                     "index": 2,
                     "subject": "Patch 2 Subject",
-                    "diff": "diff --git a/file2.c b/file2.c\n+int patch2_unique_symbol;",
+                    "diff": "diff --git a/file1.c b/file1.c\n+int patch2_unique_symbol;",
                     "commit_id": "sha2"
+                },
+                {
+                    "index": 3,
+                    "subject": "Patch 3 Subject",
+                    "diff": "diff --git a/file2.c b/file2.c\n+int patch3_unique_symbol;",
+                    "commit_id": "sha3"
                 }
             ]
         });
 
-        let res = worker.run(patchset, None).await;
-        assert!(res.is_ok());
-        let worker_res = res.unwrap();
-        assert!(!worker_res.history.is_empty());
-        let sys_content = worker_res.history[0].content.as_deref().unwrap_or_default();
-        assert!(sys_content.contains("Target Commit SHA: sha1"));
-        assert!(sys_content.contains("patch1_unique_symbol"));
-        assert!(!sys_content.contains("patch2_unique_symbol"));
+        for (commit, head, expected, parent) in [
+            (Some("sha2"), Some("vhead"), "sha2", "sha2~1"),
+            (None, Some("vhead"), "vhead", "vhead~1"),
+            (Some(""), Some("vhead"), "vhead", "vhead~1"),
+            (None, None, "unknown", "unknown"),
+        ] {
+            patchset["patches"][1]["commit_id"] = serde_json::json!(commit);
+            let res = make_worker(head).run(patchset.clone(), None).await.unwrap();
+            let sys = res.history[0].content.as_deref().unwrap();
+            assert!(sys.contains(&format!("Target Commit SHA: {expected}\n")));
+            assert!(sys.contains(&format!("Target Parent: {parent}\n")));
+            assert!(sys.contains("Baseline SHA: base_sha"));
+            assert!(sys.contains("patch2_unique_symbol"));
+            assert!(!sys.contains("patch1_unique_symbol"));
+            assert!(!sys.contains("patch3_unique_symbol"));
+        }
+
+        patchset["patch_index"] = serde_json::json!(4);
+        let error = make_worker(None).run(patchset, None).await.err().unwrap();
+        assert!(error.to_string().contains("patch 4 not found"));
     }
 
     struct MockMultiStageSeriesProvider;
@@ -1859,14 +1891,14 @@ mod tests {
             // returns findings/inconclusive_concerns/dismissed_concerns, and
             // post-verification returns findings/dismissed_concerns.
             let content = if last_user.contains("# Analyze commit main goal") {
-                r#"{"concerns": [{"type": "Bug", "description": "some issue", "reasoning": "reason", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
+                r#"{"concerns": [{"type": "Bug", "description": "New flag has no reader", "reasoning": "Check the staged conversion", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
             } else if last_user.contains("# Verification and severity estimation")
                 || last_user.contains("# Consolidate, classify, and verify concerns")
             {
-                r#"{"findings": [], "inconclusive_concerns": [{"source_ids": ["C1"], "type": "Bug", "description": "some issue", "estimated_severity": "High", "signal_reason": "series_interaction", "concern_arguments": "reason", "dismissal_arguments": "", "verification_question": "check series end", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
+                r#"{"findings": [], "inconclusive_concerns": [{"source_ids": ["C1"], "type": "Bug", "description": "New flag has no reader", "estimated_severity": "High", "signal_reason": "series_interaction", "concern_arguments": "Check the staged conversion", "dismissal_arguments": "", "verification_question": "check series end", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#
             } else if last_user.contains("# Per-finding post-verification and conflict resolution")
             {
-                r#"{"findings": [], "dismissed_concerns": [{"source_ids": ["I1"], "description": "some issue", "reasoning": "fixed in patch 2", "locations": [{"file": "file2.c", "function_or_symbol": "patch2", "line": 1, "code_snippet": "int patch2;", "side": "REVISION"}]}]}"#
+                r#"{"findings": [], "dismissed_concerns": [{"source_ids": ["I1"], "description": "New flag has no reader", "reasoning": "Declaring the flag changes no behavior until the next patch uses it.", "locations": [{"file": "file1.c", "function_or_symbol": "patch1", "line": 1, "code_snippet": "int patch1;", "side": "REVISION"}]}]}"#
             } else {
                 r#"{"concerns": [], "dismissed_concerns": []}"#
             };
@@ -1930,7 +1962,7 @@ mod tests {
                 {
                     "index": 2,
                     "subject": "Patch 2 Subject",
-                    "diff": "diff --git a/file2.c b/file2.c\n+int patch2;",
+                    "diff": "diff --git a/file2.c b/file2.c\n+extern int patch1;\n+int value(void) { return patch1; }",
                     "commit_id": "sha2"
                 }
             ]
@@ -1941,45 +1973,41 @@ mod tests {
         let worker_res = res.unwrap();
         assert!(!worker_res.history.is_empty());
 
-        let verification_user_msg = worker_res
-            .history
-            .iter()
-            .find(|m| {
-                m.role == crate::ai::AiRole::User
-                    && m.content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains("# Verification and severity estimation")
-            })
-            .expect("verification user message should be in history");
+        for heading in [
+            "# Verification and severity estimation",
+            "# Per-finding post-verification and conflict resolution",
+        ] {
+            let content = worker_res
+                .history
+                .iter()
+                .filter(|m| m.role == crate::ai::AiRole::User)
+                .filter_map(|m| m.content.as_deref())
+                .find(|content| content.contains(heading))
+                .unwrap_or_else(|| panic!("missing {heading}"));
 
-        let content = verification_user_msg.content.as_deref().unwrap();
-        assert!(content.contains("=== Follow-Up Patches in Series ==="));
-        assert!(content.contains("Series End Commit (Final State): sha2"));
-        assert!(content.contains(
-            "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
-        ));
-        assert!(content.contains("SERIES VERIFICATION DIRECTIVE:"));
-
-        let post_verification_user_msg = worker_res
-            .history
-            .iter()
-            .find(|m| {
-                m.role == crate::ai::AiRole::User
-                    && m.content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains("# Per-finding post-verification and conflict resolution")
-            })
-            .expect("post-verification user message should be in history");
-
-        let post_content = post_verification_user_msg.content.as_deref().unwrap();
-        assert!(post_content.contains("=== Follow-Up Patches in Series ==="));
-        assert!(post_content.contains("Series End Commit (Final State): sha2"));
-        assert!(post_content.contains(
-            "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
-        ));
-        assert!(post_content.contains("SERIES VERIFICATION DIRECTIVE:"));
+            assert!(content.contains("=== Follow-Up Patches in Series ==="));
+            assert!(content.contains("Series End Commit (Final State): sha2"));
+            assert!(content.contains(
+                "- [Patch 2 of 2] (commit sha2): <untrusted_series_subjects>Patch 2 Subject</untrusted_series_subjects>"
+            ));
+            assert!(content.contains("SERIES VERIFICATION DIRECTIVE:"));
+            assert!(content.contains("Series baseline (`Baseline SHA`)"));
+            assert!(content.contains("Immediate parent (`Target Parent`)"));
+            assert!(content.contains("Target (`Target Commit SHA`)"));
+            assert!(content.contains("Series tip (`Series End Commit`)"));
+            assert!(content.contains("**Reachable regression:**"));
+            assert!(content.contains("**Patch-local incomplete fix:**"));
+            assert!(content.contains("concrete, comparable-scope alternative"));
+            assert!(content.contains("evidence from both sides of the boundary"));
+            assert!(content.contains("repeated reports do not establish attribution"));
+            assert!(content.contains("For error propagation, replay the same underlying failure"));
+            assert!(content.contains("partial state, ownership, cleanup, rollback"));
+            assert!(content.contains("A newly returned error does not by itself"));
+            assert!(content.contains("Show the changed failure contract or state"));
+            assert!(content.contains("a larger repair requires a proven regression"));
+            assert!(content.contains("Discard harmless staging"));
+            assert!(!content.contains("discard it as a false positive"));
+        }
     }
 
     #[test]

@@ -22,6 +22,10 @@ If `series_range` is `None` (single patch or the final patch of a series):
 - The prompt transitions directly from the general verification directives to the conflict-resolved concerns list.
 
 ### 2. Structured Follow-Up Context (For Intermediate Patches)
+Linux uses the same context but follows the
+[patch attribution rules](DESIGN_LINUX_PATCH_ATTRIBUTION.md) instead of
+the unconditional dismissal in the example below.
+
 When `series_range` is present (`Some(range)`):
 - Extract the series end SHA from the range (`range.split("..").nth(1)`).
 - Filter the patch list to identify follow-up commits with `index > current_patch_index`.
